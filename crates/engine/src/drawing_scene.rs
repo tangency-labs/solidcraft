@@ -2040,7 +2040,7 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
     let d = copy.drawing(ADD)?.clone();
     let note = d.notes.by_id(id).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
     if let Anchor::Sheet(sheet) = note.anchor {
-        return sheet_text_scene(&copy, &d, ADD, sheet, id);
+        return sheet_text_scene(&copy, &d, ADD, sheet, id).map(|(scene, _)| scene);
     }
     let view = note.anchor.view().ok_or_else(|| bad(ADD, "the note is on no sheet and no view"))?;
     // Read as the sheet reads a note on a view ([`drawn_notes`]), on the copy it was added to.
@@ -2053,8 +2053,9 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
 
 /// The revision tag `params` (as `drawing.revision.tag.add` takes them) would add, alone on its
 /// sheet and drawn exactly as the sheet will draw it once placed, as [`note_preview_scene`] draws a
-/// note. What the Revision Tag tool previews under the pointer.
-pub fn revision_tag_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
+/// note. What the Revision Tag tool previews under the pointer; and whether its text still waits for
+/// a font to fall back to, so the preview is not yet the tag as it will be drawn.
+pub fn revision_tag_preview_scene(s: &Session, params: &serde_json::Value) -> Result<(Scene, bool)> {
     const ADD: &str = "drawing.revision.tag.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
@@ -2065,15 +2066,16 @@ pub fn revision_tag_preview_scene(s: &Session, params: &serde_json::Value) -> Re
 }
 
 /// Text `object` of sheet `sheet` (a note or a revision tag just added to `s`'s copy for `cmd`),
-/// alone on a scene of its sheet's size, as [`sheet_texts`] sets it.
-fn sheet_text_scene(s: &Session, d: &Drawing, cmd: &str, sheet: u64, object: u64) -> Result<Scene> {
+/// alone on a scene of its sheet's size, as [`sheet_texts`] sets it; and whether a text waits for
+/// a font.
+fn sheet_text_scene(s: &Session, d: &Drawing, cmd: &str, sheet: u64, object: u64) -> Result<(Scene, bool)> {
     let size = sheet_of(d, sheet)?.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
     let lettering = Lettering::of(s, d);
-    let (texts, _) = sheet_texts(s, d, sheet, &lettering, false);
+    let (texts, waiting) = sheet_texts(s, d, sheet, &lettering, false);
     let text = texts.into_iter().find(|text| text.object == object).ok_or_else(|| bad(cmd, "what was added wasn't drawn"))?;
     let mut scene = Scene::new(size, vec![text.group]);
     scene.add_fonts(text.fonts);
-    Ok(scene)
+    Ok((scene, waiting))
 }
 
 /// The notes on sheet `sheet` of `d`, by id, each with its fields read for that sheet, then its

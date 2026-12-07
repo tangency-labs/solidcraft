@@ -994,7 +994,7 @@ belongs to.
 
 A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
 text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
-showing the revision it had.
+showing the text it showed: the row's revision, or the text typed over it.
 
 - **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
   `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the

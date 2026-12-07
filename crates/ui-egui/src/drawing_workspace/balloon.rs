@@ -53,14 +53,14 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.balloon.take().is_some()
 }
 
-/// The tool's panel: what the next click does, then Cancel.
+/// The tool's panel: what the next click does, then Finish (D08).
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let key = if has_pick(app) { "ui.drawing_balloon_tool.place" } else { "ui.drawing_balloon_tool.pick" };
-    let cancel = super::inset(ui, |ui| {
+    let finished = super::inset(ui, |ui| {
         ui_kit::text(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Text::Note(key));
-        super::panels::cancel_placement(ui)
+        super::panels::finish_placement(ui)
     });
-    if cancel {
+    if finished {
         close_panel(app);
     }
 }
@@ -132,7 +132,8 @@ fn number(app: &mut SolveApp, id: u64) -> Option<String> {
 }
 
 /// Balloon `selected`'s panel: its number, read only, and the parts list it reads, ending with
-/// Cancel, Apply and OK. Its number is read once for each revision of the design, not each frame.
+/// Cancel, Apply and OK. Its number and list are read once for each revision of the design, not
+/// each frame, so after an undo the panel shows the balloon as it is and OK can't redo the change.
 /// Returns whether to close.
 pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
@@ -152,6 +153,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bo
     let revision = app.session.revision;
     if edit.read_at != Some(revision) {
         edit.number = number(app, selected);
+        edit.list = named;
         edit.read_at = Some(revision);
     }
     let mut labels = vec![tr!("ui.drawing_panel.auto")];

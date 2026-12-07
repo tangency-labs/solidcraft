@@ -1958,6 +1958,46 @@ fn a_balloons_parts_list_choice_survives_a_list_deleted_before_it() {
     assert_eq!(h.app.session.undo.len(), undo, "OK had nothing to change");
 }
 
+/// After Apply and an undo, a balloon's panel reads the list the balloon names again, with its
+/// number, so an untouched OK doesn't redo what the undo took back (CodeRabbit on #19943).
+#[test]
+fn a_balloons_panel_rereads_its_list_after_an_undo() {
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let lists: Vec<u64> = drawing
+        .tables
+        .iter()
+        .filter(|table| matches!(table.kind, solidcraft_engine::doc::drawing::table::Kind::PartsList(_)))
+        .map(|table| table.id)
+        .collect();
+    let params = json!({"view": encode(drawing.views[0].id), "edge": {"point": [50, 0, 0], "path": [part]}, "at": [-40, -30]});
+    let added = h.app.run("drawing.balloon.add", params).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.balloon.edit", json!({"balloon": encode(balloon), "set": {"parts_list": encode(lists[0])}})).unwrap();
+    settle(&mut h);
+    let named = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).map(|b| b.parts_list);
+    h.step(&json!({"click": on_screen(100.0, 150.0)})).unwrap();
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon");
+    h.step(&json!({"click": {"handle": "drawing:balloon:parts_list"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Parts list 2 · Sheet 1"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), Some(Some(lists[1])), "Apply names list 2");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), Some(Some(lists[0])), "the undo names list 1 again");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), Some(Some(lists[0])), "an untouched OK leaves the undo standing");
+    assert_eq!(h.app.session.undo.len(), undo, "and adds no step");
+}
+
 /// A dimension's record without its id: two placed alike have the same one.
 fn record_of(read: &Value) -> Value {
     let mut record = read["record"].clone();
@@ -2802,7 +2842,8 @@ fn a_revision_tag_previews_exactly_as_it_is_placed() {
             params[key] = value.clone();
         }
         let (doc, steps) = (h.app.session.doc.clone(), h.app.session.undo.len());
-        let preview = solidcraft_engine::drawing_scene::revision_tag_preview_scene(&h.app.session, &params).unwrap();
+        let (preview, waiting) = solidcraft_engine::drawing_scene::revision_tag_preview_scene(&h.app.session, &params).unwrap();
+        assert!(!waiting, "the test's fonts are found at once");
         assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == steps, "the preview adds nothing");
         let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
         let added = h.app.run("drawing.revision.tag.add", params).unwrap();
