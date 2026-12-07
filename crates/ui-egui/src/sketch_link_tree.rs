@@ -232,20 +232,25 @@ mod tests {
             let (mut h, sketch, face, _, _) = harness(enhanced);
             h.app.apply_off_thread = None;
             // Extrusion needs the complete projected perimeter. Deleting a side makes the
-            // downstream extrusion fail, so the real dry-run must ask for confirmation.
+            // downstream extrusion fail. Include an independent sketch in the delete so this
+            // remains a history-wide check with confirmation; sketch-only deletes defer
+            // that failure to Finish Sketch.
             h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new","body_name":"Receiver solid"})).unwrap();
+            let spare = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
             h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
             let sk = h.app.session.doc.sketch(sketch).unwrap();
             let victim =
                 sk.link_curves(&face).into_iter().find(|c| matches!(sk.curves[*c].kind, solidcraft_engine::sketch::CurveKind::Line { .. })).unwrap();
             let victim = sk.curves[victim].id.clone();
             let before = h.app.session.doc.to_json();
-            crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":victim}]}));
+            crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":victim},{"type":"feature","id":spare}]}));
             let pending = h.app.menu.confirm.as_ref().expect("the extrusion depends on this closed boundary");
             assert_eq!(pending.params["preserve_projection_link"], enhanced);
             assert_eq!(h.app.session.doc.to_json(), before, "the dry-run changes nothing");
             h.app.ui.project_link_tools = !enhanced;
             assert!(crate::delete::confirm(&mut h.app, true));
+            assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
             let sk = h.app.session.doc.sketch(sketch).unwrap();
             assert!(sk.curve_index(&victim).is_none());
             assert_eq!(sk.link(&face).is_some(), enhanced, "confirmation uses the choice at request time");
@@ -424,7 +429,7 @@ mod tests {
             assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.repair_link"));
             // A:1's top face, the same shape as the one that went.
             h.settle();
-            h.app.cam.target = solidcore_record::Vec3::new(20.0, 20.0, 10.0);
+            h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 10.0);
             h.app.cam.distance = 200.0;
             let at = h.call("ui.at", json!({"world":[5,5,10]}))["result"].clone();
             h.step(&json!({ "click": at })).unwrap();

@@ -1,8 +1,8 @@
 //! Booleans that failed, panicked or hung, replayed from the scripts in
 //! `examples/regressions/` (each script's description says what went wrong).
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
@@ -86,6 +86,42 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
+/// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
+/// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
+/// lies in a side's plane and meets the top edge where the plane is tangent to the wall; the
+/// intersection's marcher stopped 2e-5 short of that point and the join was refused with the
+/// loop left open. The curve now ends on the point: one valid body, which holds the shell and
+/// part of the block (less than all of it: the block overlaps the wall).
+#[test]
+fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
+    let mut s = Session::default();
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 50}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"command": "sketch.line", "params": {"points": [[-50, -12.5], [50, -12.5], [50, 12.5], [-50, 12.5], [-50, -12.5]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.loft", "params": {"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new"}},
+        {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
+    let block = json!([
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
+        {"command": "sketch.line", "params": {"points": [[-12.5, 100], [12.5, 100], [12.5, 70.5], [-12.5, 70.5], [-12.5, 100]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
+    ]);
+    s.run_script(&block).unwrap();
+    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let v = volume(&s, &name);
+    assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
@@ -98,6 +134,19 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!(errors.is_empty(), "{errors:?}");
     let v = volume(&s, "Body3");
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
+}
+
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
+/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
+/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
+/// halves and the slivers, 1.5 mm deep.
+#[test]
+fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
+    let s = replay(include_str!("../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
+    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
 }
 
 /// #18039: a 360° revolve cut whose sketch is in the same plane as the body it cuts (a body
@@ -414,10 +463,10 @@ fn shallow_cuts_rebuild_after_inserting_an_earlier_pocket() {
         let actual = volume(&session, "Plate");
         assert!((actual - expected).abs() < 0.02, "{actual} vs {expected}");
         let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap();
-        assert!(!mesh.contains(solidcore_record::Vec3::new(12.0, 14.0, 9.0)));
-        assert!(mesh.contains(solidcore_record::Vec3::new(12.0, 14.0, 8.0)));
-        assert!(!mesh.contains(solidcore_record::Vec3::new(20.0, 20.0, 9.5)));
-        assert!(mesh.contains(solidcore_record::Vec3::new(20.0, 20.0, 9.0)));
+        assert!(!mesh.contains(cad_values::Vec3::new(12.0, 14.0, 9.0)));
+        assert!(mesh.contains(cad_values::Vec3::new(12.0, 14.0, 8.0)));
+        assert!(!mesh.contains(cad_values::Vec3::new(20.0, 20.0, 9.5)));
+        assert!(mesh.contains(cad_values::Vec3::new(20.0, 20.0, 9.0)));
     }
 }
 
@@ -442,7 +491,7 @@ fn eighteen_tabs_join_the_ribs_of_a_chamfered_base() {
         println!("#2059 volume {got:.6} / {expected:.6} mm³; one valid shell, eighteen tabs");
         for k in 0..6 {
             let angle = k as f64 * std::f64::consts::TAU / 6.0;
-            let p = |x: f64, y: f64, z| solidcore_record::Vec3::new(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos(), z);
+            let p = |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos(), z);
             for x in [15.5, 25.5, 35.5] {
                 assert!(mesh.contains(p(x, 0.0, 12.0)), "tab {k} at {x}");
                 assert!(!mesh.contains(p(x, 1.2, 12.0)), "tab {k} grew sideways at {x}");
@@ -905,6 +954,9 @@ impl Drop for OwnProcessChild {
 /// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
 /// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
 /// this process's memory and libtest's summary and a panic message, which come last, survive.
+/// Only the tests that read what a child wrote back measure this, and those run the child through a
+/// shell, so they are `#[cfg(unix)]`: on Windows nothing reads it and clippy denies the build.
+#[cfg(unix)]
 const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
 const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;
@@ -1645,7 +1697,7 @@ fn closed_sweep_redefines_to_a_half_turn_torus_cut() {
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
     let expected = (std::f64::consts::PI * 64.0 - 64.0) * std::f64::consts::TAU * 30.0;
     assert!((mesh.measure().volume - expected).abs() < expected * 0.015);
-    for (point, material) in [(solidcore_record::Vec3::new(30.0, 0.0, 0.0), false), (solidcore_record::Vec3::new(30.0, 0.0, 7.0), true)] {
+    for (point, material) in [(cad_values::Vec3::new(30.0, 0.0, 0.0), false), (cad_values::Vec3::new(30.0, 0.0, 7.0), true)] {
         assert_eq!(mesh.contains(point), material, "material at {point:?}");
     }
 }
@@ -1677,7 +1729,7 @@ fn many_extrusion_profiles_preserve_material_and_body_identity() {
         assert!((volume(&s, "Stock") - expected).abs() < 1e-6);
         let stock = state.body("Stock").unwrap();
         for (point, present) in [([3.0, 3.0, 22.0], operation == "join"), ([3.0, 3.0, 18.0], operation != "cut"), ([7.0, 3.0, 18.0], true)] {
-            assert_eq!(stock.mesh().contains(solidcore_record::Vec3::from(point)), present, "{operation}: {point:?}");
+            assert_eq!(stock.mesh().contains(cad_values::Vec3::from(point)), present, "{operation}: {point:?}");
         }
         assert!(stock.body.validity().is_empty());
         assert!(s.revision > before);
@@ -1710,10 +1762,10 @@ fn many_circular_extrusion_profiles_cut_a_curved_target() {
     let stock = state.body("Stock").unwrap();
     assert!(stock.body.validity().is_empty());
     let mesh = stock.mesh();
-    assert!(mesh.contains(solidcore_record::Vec3::new(0.0, 0.0, 10.0)));
+    assert!(mesh.contains(cad_values::Vec3::new(0.0, 0.0, 10.0)));
     for x in [-9.0, -3.0, 3.0, 9.0] {
         for y in [-9.0, -3.0, 3.0, 9.0] {
-            assert!(!mesh.contains(solidcore_record::Vec3::new(x, y, 10.0)), "hole at {x}, {y}");
+            assert!(!mesh.contains(cad_values::Vec3::new(x, y, 10.0)), "hole at {x}, {y}");
         }
     }
 }
@@ -1783,7 +1835,7 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
 
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut source = Session::default();
     source.execute("solid.box", &json!({"corner":[-16,-16,-3],"length":32,"width":32,"height":1,"body_name":"Other"})).unwrap();
     source.execute("solid.cylinder", &json!({"radius":14,"height":8,"body_name":"Stock"})).unwrap();
@@ -2671,12 +2723,10 @@ fn fuzz_seed_73_boolean_join_builds() {
 }
 
 /// Issue #10: fuzzer seed 185. Box, join cylinder, cut cylinder, then rectangular pattern on the
-/// cut cylinder. The pattern's boolean result is refused as "SMLib's result is not a closed
-/// solid". Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
-/// regression test that fails without the fix.
-/// Root cause not yet found — pattern boolean result tolerance, topologically different from
-/// seed 73's "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the pattern boolean root cause for seed 185 is found (#10)"]
+/// cut cylinder. The pattern's boolean result was refused as "SMLib's result is not a closed
+/// solid" (a pattern boolean result tolerance, topologically different from seed 73's "Bad Gap"
+/// boolean tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug,
+/// fixed with a regression test that fails without the fix.
 #[test]
 fn fuzz_seed_185_pattern_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_185_pattern.json"));
@@ -2690,13 +2740,11 @@ fn fuzz_seed_185_pattern_builds() {
 }
 
 /// Issue #10: fuzzer seed 178. Box, fillet, cut cylinder, cut box, shell, rectangular pattern,
-/// then fillet. The final fillet is refused as "SMLib fillet: SMLib's check refuses the result:
-/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)".
-/// Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a regression test
-/// that fails without the fix.
-/// Root cause not yet found — fillet result tolerance, topologically different from seed 73's
-/// "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the fillet tolerance root cause for seed 178 is found (#10)"]
+/// then fillet. The final fillet was refused as "SMLib fillet: SMLib's check refuses the result:
+/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)"
+/// (a fillet result tolerance, topologically different from seed 73's "Bad Gap" boolean
+/// tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
+/// regression test that fails without the fix.
 #[test]
 fn fuzz_seed_178_fillet_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_178_fillet.json"));
@@ -3048,7 +3096,7 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
 /// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
 /// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
 fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut sketch = solidcraft_sketch::Sketch::new();
     let points: Vec<usize> =
         arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
@@ -3056,7 +3104,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     let source = sketch.add_curve(spline, None).unwrap();
     let pieces = sketch.exact_segs(source).unwrap();
     let inside = Vec2::new(inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
-    let normal_point = |seg: &solidcore_record::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
+    let normal_point = |seg: &cad_values::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
     // The side `inside` lies on, as Offset's `side` picks it: nearer the offset crown.
     let crown = &pieces[pieces.len() / 2];
     let d = if normal_point(crown, 0.0, 1.0).dist(inside) < normal_point(crown, 0.0, -1.0).dist(inside) { 1.0 } else { -1.0 };
@@ -3095,7 +3143,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
 /// legs is the loft, the two legs are equal), and the box's cut by the box's top, z = -10.
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), 16);
     let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), 32);
     let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), 32);
@@ -3464,7 +3512,7 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let body = &bodies[0].body;
     assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}, {} shells", body.validity(), body.shell_count());
     use solidcraft_kernel::PointClass::{Inside, Outside};
-    let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let class = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     for y in [-0.15, 0.0, 0.15] {
         assert_eq!(class(499.6, y, 0.1), Outside, "the hole at y {y} is cut");
         assert_eq!(class(499.6, y, 0.25), Inside, "the hole at y {y} stops at 0.2");
@@ -3555,7 +3603,7 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
     let body = &bodies[0].body;
     assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}, {} shells", body.validity(), body.shell_count());
     use solidcraft_kernel::PointClass::{Inside, Outside};
-    let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let class = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
     assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
 }
@@ -4056,6 +4104,104 @@ fn own_process_second_neighbour_does_not_grow() {
     assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
 }
 
+/// Runs a command, panicking with its error.
+fn exec(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command} {params}: {error}"))
+}
+
+/// #11393: two prisms standing on the plane z = 10, one on each side, whose spline edges there
+/// are almost the same curve (the upper profile's middle control point 1e-4 mm higher, so the
+/// edges are at most 5e-5 mm apart). Their join failed (status 1001). It joins into one closed
+/// body, and as the prisms only touch along that plane, the join's volume is the sum of the two.
+#[test]
+fn two_prisms_touching_along_near_coincident_spline_edges_join() {
+    let mut s = Session::default();
+    for (offset, middle, name) in [(0.0, 9.0, "A"), (10.0, 9.0001, "B")] {
+        exec(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset}));
+        exec(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [2, 6], [8, middle], [14, 6], [16, 0]]}));
+        exec(&mut s, "sketch.line", json!({"points": [[16, 0], [0, 0]]}));
+        exec(&mut s, "sketch.finish", json!({}));
+        exec(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new", "body_name": name}));
+    }
+    let (a, b) = (volume(&s, "A"), volume(&s, "B"));
+    exec(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!(st.body("A").unwrap().body.validity().is_empty(), "{:?}", st.body("A").unwrap().body.validity());
+    let joined = volume(&s, "A");
+    assert!((joined - (a + b)).abs() < 1e-6 * (a + b), "{joined} vs {a} + {b}");
+}
+
+/// The outline of #19258 and #19260 (a stress-corpus part): eight cubic control-point splines
+/// closed round the origin, through (1200, 0), (909, 606), (0, 720), (-909, 606), (-1200, 0),
+/// (-789, -526), (0, -880) and (789, -526), padded 1000 mm.
+fn spline_pad(s: &mut Session) {
+    let spans: [[[f64; 2]; 4]; 8] = [
+        [[1200.0, 0.0], [1189.6918583665367, 309.4500397569905], [1079.083192535555, 504.4243896495235], [909.0, 606.0]],
+        [[909.0, 606.0], [677.2153236904834, 744.4244358013509], [334.97761651681634, 709.3935381528902], [0.0, 720.0]],
+        [[0.0, 720.0], [-334.9776165168165, 730.6064618471098], [-662.6951423767825, 786.8502831897902], [-909.0, 606.0]],
+        [[-909.0, 606.0], [-1089.738076341297, 473.29237659005753], [-1226.638696405886, 212.91908804452765], [-1200.0, 0.0]],
+        [[-1200.0, 0.0], [-1173.54822876461, -211.4250233114752], [-985.8442169600575, -376.0594868948474], [-789.0, -526.0]],
+        [[-789.0, -526.0], [-533.9912952363893, -720.2456660857597], [-263.64275738845066, -889.8307535684761], [0.0, -880.0]],
+        [[0.0, -880.0], [263.64275738845066, -870.1692464315238], [520.5797343174133, -680.9226518118551], [789.0, -526.0]],
+        [[789.0, -526.0], [996.1967584929247, -406.4133838742908], [1210.2358088472424, -307.2786121255424], [1200.0, 0.0]],
+    ];
+    exec(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    for points in spans {
+        exec(s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"sketch": "Outline", "distance": "1000 mm", "operation": "new", "body_name": "Body1"}));
+}
+
+/// A circle of radius `r` about (x, y) on the level z, cut `depth` mm down into the body.
+fn blind_cut(s: &mut Session, name: &str, (x, y, z): (f64, f64, f64), r: f64, depth: f64) {
+    exec(s, "sketch.create", json!({"plane": {"origin": [x, y, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    exec(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"distance": depth, "direction": "negative", "operation": "cut", "name": name}));
+}
+
+/// The Pocket of #19258 and #19260: a 75 mm radius circle about (1124.99998, 0) cut 500 mm down
+/// from z = 500, its rim passing the outline's vertex at (1200, 0) 2e-5 mm inside it. The tool
+/// is the outline's material but for a sliver beside that vertex, so the cut takes the tool's
+/// cylinder, π 75² 500 mm³, less that sliver: under 0.1 % of it. The body stays one closed body.
+fn assert_pocket_takes_its_cylinder(s: &Session, before: f64, what: &str) {
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "{what}: one body, not pieces of the tool");
+    let body = &st.body("Body1").unwrap().body;
+    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    let removed = before - volume(s, "Body1");
+    let cylinder = std::f64::consts::PI * 75.0 * 75.0 * 500.0;
+    assert!(removed <= cylinder * (1.0 + 1e-9) && removed > cylinder * 0.999, "{what}: removed {removed} of {cylinder}");
+}
+
+/// #19258: the blind Pocket into the spline pad was refused, "it would remove all of `Body1`,
+/// which the tools do not cover".
+#[test]
+fn a_blind_cut_whose_rim_grazes_a_spline_outlines_vertex_takes_only_its_cylinder() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19258");
+}
+
+/// #19260: the same Pocket after a 65 mm radius hole about (-1072, -190) cut 400 mm down from
+/// z = 600 and patterned three times 190 mm along X left two small cylinders in place of the
+/// body, with no error. One body stays, less the Pocket's cylinder.
+#[test]
+fn a_blind_cut_after_a_hole_pattern_keeps_the_spline_body() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    blind_cut(&mut s, "Hole1", (-1072.0, -190.0, 600.0), 65.0, 400.0);
+    exec(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 190}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19260");
+}
+
 /// A ring that carries four diagonal ribs joins a tube with four diagonal ribs of the same
 /// thickness. One side of one tube rib is rounded 0.5 mm where it meets the bore. The ribs' sides
 /// coincide at z = -60 and z = -40. The control cases have no round, ring ribs 3.5 mm thick, or the
@@ -4270,4 +4416,116 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
     let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
     v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
+}
+
+/// Report #24466: replay the saved design's 50 mm ruled sheet, thickened by 5 mm on
+/// one side, and its quarter-turn copy. Unlike #19957's symmetric 2 mm offset,
+/// this covers an asymmetric offset and the saved construction-plane workflow.
+/// The strips cross at the z axis, so their join must have one shell and consume
+/// the copied tool when keep_tools is false.
+#[test]
+fn join_thickened_twisted_loft_and_rotated_copy() {
+    let doc = solidcraft_doc::Document::from_json(r#"{"features":[{"id":1,"name":"Sketch1","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[25.0,0.0]},{"fixed":false,"id":"l1.end","pos":[-25.0,0.0]}]},"suppressed":false,"type":"sketch"},{"id":2,"name":"Plane1","param_names":["d1"],"plane":{"base":{"name":"XY","type":"origin"},"distance":"100","type":"offset"},"suppressed":false,"type":"construction_plane"},{"id":3,"name":"Sketch2","plane":{"feature":2,"type":"construction"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[0.0,25.0]},{"fixed":false,"id":"l1.end","pos":[0.0,-25.0]}]},"suppressed":false,"type":"sketch"},{"body_names":["Body1"],"faced":true,"id":4,"name":"SurfaceLoft1","sections":[{"curves":["l1"],"sketch":1},{"curves":["l1"],"sketch":3}],"stays_surface":true,"suppressed":false,"type":"surface_loft"},{"bodies":["Body1"],"body_names":["Body2"],"id":5,"name":"Thicken1","operation":"new_body","param_names":["d2"],"suppressed":false,"symmetric":false,"thickness":"5","type":"thicken"},{"angle":"-90 deg","bodies":["Body2"],"body_names":["Body2 (2)"],"copy":true,"copy_frames":[[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]],"id":6,"name":"Move1","origin":["0 mm","0 mm","50 mm"],"param_names":["d3","d4","d5","d6"],"rotate_axis":[0.0,0.0,1.0],"suppressed":false,"translate":["0 mm","0 mm","0 mm"],"type":"move"}],"format":"solidcraft/75","name":"Boolean_failure","next_component_color_index":0,"next_id":7,"params":[],"reserved_body_names":["Body1","Body2"],"units":"mm","visibility":{"hidden_bodies":["Body1"],"hidden_occurrences":[],"hidden_origin":[],"hidden_sketches":[],"shown_sketches":[]}}"#).unwrap();
+    let mut s = Session::new(doc);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body2 (2)"], "operation": "join", "keep_tools": false})).unwrap();
+    let state = s.model.state();
+    let body = &state.body("Body2").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    assert!(state.body("Body2 (2)").is_none());
+}
+
+/// #25609: picking two adjacent regions split by a line that crosses a fit-point spline between
+/// two of its fit points extrudes cleanly as one valid solid (both `new` and `join` onto a base
+/// body), matching the combined volume of extruding the two regions separately.
+#[test]
+fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
+    let build_sketch = |s: &mut Session| {
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-6, 1], [0, 0], [10, 3], [20, 4.5], [30, 3], [39, 0.5], [41, -0.5], [44, -2]]}))
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[44, -2], [49, -2], [49, 20], [-11, 20], [-6, 1]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [41, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    };
+
+    // Baseline: extrude each region alone and sum their volumes.
+    let mut sum_vol = 0.0;
+    for pt in [[20.0, 12.0], [20.0, 2.0]] {
+        let mut s = Session::default();
+        build_sketch(&mut s);
+        s.execute("solid.extrude", &json!({"profiles": [{"point": pt}], "distance": 10, "operation": "new", "body_name": "Part"})).unwrap();
+        sum_vol += volume(&s, "Part");
+    }
+
+    // Joint pick as `new` (exact #25609 repro).
+    let mut s_new = Session::default();
+    build_sketch(&mut s_new);
+    s_new
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "new", "body_name": "Part"}),
+        )
+        .unwrap();
+    let state = s_new.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = state.body("Part").unwrap();
+    assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+    let vol_new = volume(&s_new, "Part");
+    assert!((vol_new - sum_vol).abs() < 1e-4, "new volume {vol_new} vs separate sum {sum_vol}");
+
+    // Joint pick as `join` onto a base plate under the sketch.
+    let mut s_join = Session::default();
+    s_join.execute("solid.box", &json!({"length": 80, "width": 40, "height": 5, "corner": [-20, -10, -5], "body_name": "Base"})).unwrap();
+    let base_vol = 80.0 * 40.0 * 5.0;
+    build_sketch(&mut s_join);
+    s_join
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "join", "targets": ["Base"]}),
+        )
+        .unwrap();
+    let state_join = s_join.model.state();
+    assert_eq!(state_join.bodies.len(), 1);
+    let joined = state_join.body("Base").unwrap();
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let vol_join = volume(&s_join, "Base");
+    assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
+}
+
+/// #22139: the lower plate meets the upper one at z = 0, with its first sketch corner
+/// shifted by 2e-5 mm in both directions. The original public sketch/extrude path must
+/// join them, including the first extrusion's rebuilt operand, as one closed body.
+#[test]
+fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
+    let mut s = Session::default();
+    let d = 2e-5;
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Top sketch"})),
+        ("sketch.line", json!({"points": [[0, 0], [70, 0], [70, 35], [0, 35], [0, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.3, "operation": "new", "name": "Top", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -0.6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Lower sketch"})),
+        ("sketch.line", json!({"points": [[d, d], [70, 0], [70, 35], [0, 35], [d, d]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.6, "operation": "join", "name": "Lower"})),
+    ] {
+        let result = s.execute(command, &params);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Plate").unwrap().body;
+    let validity = body.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+
+    // Shoelace removes d*(70+35)/2 from the lower rectangle's area. The plates'
+    // interiors do not overlap, so their volumes add. Use measure's documented
+    // 1e-8 relative integration accuracy (kernel/src/measure.rs), not a fitted bound.
+    let expected = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - d * (70.0 + 35.0) / 2.0) * 0.6;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((got - expected).abs() <= 1e-8 * expected, "volume {got} vs {expected}");
 }

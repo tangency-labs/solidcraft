@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_engine::SectionPlane;
 use solidcraft_engine::doc::{apply_point, is_identity};
 use solidcraft_engine::geom::Mesh;
@@ -647,7 +647,7 @@ struct VertexHit {
 }
 
 /// Where on the screen segment `a`–`b` the pixel `p` lies closest, as a 0..1 parameter.
-fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-9 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) }

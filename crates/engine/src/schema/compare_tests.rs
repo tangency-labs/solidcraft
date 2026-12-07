@@ -97,3 +97,13 @@ fn measure_regions_is_a_boolean() {
         assert_eq!(measured, Some(if flag == false { "not measured" } else { "boolean" }), "{flag}: {r}");
     }
 }
+
+/// `MeasuredBy::Sampled` serializes as `"sampled"` and matches the output schema.
+#[test]
+fn sampled_measured_by_matches_the_output_schema() {
+    let schema = output_schema_for::<super::MeasuredBy>();
+    let schema = schema.as_value();
+    let sampled = serde_json::to_value(super::MeasuredBy::Sampled).unwrap_or_default();
+    assert_eq!(sampled, json!("sampled"));
+    assert!(conforms(schema, schema, &sampled), "{sampled} doesn't match {schema}");
+}

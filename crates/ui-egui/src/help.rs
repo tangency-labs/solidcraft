@@ -43,10 +43,11 @@ pub(crate) fn diagnostics_for_session(
     let renderer = if has_gpu { "GPU" } else { "CPU" };
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     format!(
-        "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\nWindow: {}\nDesign: {} ({}, {}){}",
+        "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\n{}\nWindow: {}\nDesign: {} ({}, {}){}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         gpu.map(|g| format!(", {g}")).unwrap_or_default(),
+        solidcraft_kernel::kernel_route().line(),
         if custom_titlebar { "custom title bar" } else { "system title bar" },
         session.doc.name,
         count(session.doc.features.len(), "feature", "features"),
@@ -64,9 +65,23 @@ fn policy_line_for(policy: &crate::policy::Policy) -> String {
     format!("\nPolicy: managed; locks {}", if locked.is_empty() { "nothing".to_string() } else { locked.join(", ") })
 }
 
+/// Whether this build has a Help menu item at all: Install solidcraft-cli command is macOS only,
+/// and the Mac App Store build has no Check for Updates (the store updates it,
+/// [`crate::update::STORE_BUILD`]).
+pub fn listed(item: &str) -> bool {
+    match item {
+        "install_cli" => cfg!(target_os = "macos"),
+        "updates" => !crate::update::STORE_BUILD,
+        _ => true,
+    }
+}
+
 /// Whether a Help menu item can run now: behind an open bug report, the items that open a
 /// window would cover it (#7188). Report an Issue… shows the report.
 pub fn available(app: &SolveApp, item: &str) -> bool {
+    if item == "updates" && crate::update::STORE_BUILD {
+        return false;
+    }
     app.issue_report.draft.is_none() || !matches!(item, "about" | "shortcuts" | "messages" | "crashes" | "connect" | "updates")
 }
 
@@ -115,6 +130,9 @@ fn connect_assistants() -> Vec<String> {
         return vec!["solidcraft-cli was not found next to SolidCraft; run `solidcraft-cli mcp setup` from a terminal.".into()];
     };
     let cli = cli.canonicalize().unwrap_or(cli).to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+    let Some(cli) = setup::lasting_cli(&cli) else {
+        return vec![setup::NO_LASTING_CLI.into()];
+    };
     match setup::setup(&[], &setup::Env::from_process(), &cli) {
         Ok((lines, _)) => lines,
         Err(e) => vec![e],
@@ -167,7 +185,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
             ("install_cli", "Install solidcraft-cli command", "settings"),
         ]
         .into_iter()
-        .filter(|(id, ..)| *id != "install_cli" || cfg!(target_os = "macos"))
+        .filter(|(id, ..)| listed(id))
         {
             items.push(Item::action(id, label, icon).on_if(available(app, id)));
             if id == "about" && app.header.version == crate::toolbar::VersionPlace::HelpMenu {
@@ -317,6 +335,8 @@ mod tests {
         let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let d = diagnostics(&app);
         assert!(d.contains(VERSION) && d.contains(std::env::consts::OS) && d.contains("Renderer: CPU"), "{d}");
+        // Which kernel makes the bodies, the default route included.
+        assert!(d.contains(&solidcraft_kernel::kernel_route().line()) && d.contains("Kernel: "), "{d}");
     }
 
     /// One feature and one body are counted in the singular (#9085), more in the plural.
