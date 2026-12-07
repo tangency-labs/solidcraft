@@ -771,6 +771,8 @@ mod old_cap_anchor_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
 #[cfg(test)]
+mod prune_params_tests;
+#[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]
 mod tab_slot_tests;
