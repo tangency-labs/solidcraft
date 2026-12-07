@@ -11531,7 +11531,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
             if crate::dim_view::placing_radial(app).is_some() {
-                crate::context_menu::open_for(app, p, crate::context_menu::Target::DimensionPlacement);
+                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
+                // Radius / Diameter at its top (`context_menu::viewport_items`).
+                crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);

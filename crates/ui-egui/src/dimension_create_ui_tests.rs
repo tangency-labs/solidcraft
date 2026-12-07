@@ -3284,8 +3284,36 @@ fn hovering_a_dimension_names_its_parameter() {
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }
 
-/// #26227: while placing a radial dimension on a circle or arc, the right-click context menu
-/// and `sketch.toggle_diameter` switch between radius and diameter without altering defaults for the next shape.
+/// A real right-click on the view at `at` (sketch coordinates), through the same input path a
+/// mouse takes, and the rows of the menu it opened as `ui.menu` reports them: (id, label).
+fn right_click_menu(h: &mut Harness, at: [f64; 2]) -> Vec<(String, String)> {
+    h.step(&json!({"click": {"sketch": at}, "button": "right"})).unwrap();
+    h.frames(2);
+    let menu = h.call("ui.menu", json!({}));
+    assert_eq!(menu["result"]["open"], json!(true), "a right-click on the view opens its menu: {menu}");
+    menu["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["id"].as_str().unwrap_or_default().to_owned(), i["label"].as_str().unwrap_or_default().to_owned()))
+        .collect()
+}
+
+/// Click a row of the open menu where it is drawn, as a person does.
+fn click_menu_row(h: &mut Harness, id: &str) {
+    let r = crate::scenario::rect_of(&format!("menu:{id}")).unwrap_or_else(|| panic!("the menu row {id} is not drawn"));
+    h.step(&json!({"click": [r.center().x, r.center().y]})).unwrap();
+    h.frames(2);
+}
+
+fn menu_open(h: &mut Harness) -> bool {
+    h.call("ui.menu", json!({}))["result"]["open"] == json!(true)
+}
+
+/// #26227, #26649: while placing a dimension on a circle or arc, a right-click on the view opens
+/// the sketch's usual menu with Switch to Radius / Diameter as one row at its top (it never
+/// replaces the menu), clicking that row switches the dimension being placed, and Esc closes only
+/// the menu. The next circle or arc still starts from its default.
 #[test]
 fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves_defaults() {
     use solidcraft_engine::sketch::ConstraintKind;
@@ -3301,7 +3329,7 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, -15.0, 0.0);
     h.settle();
 
-    // First circle: defaults to Diameter ("Ø"), right-click menu switches live preview & value to Radius ("R").
+    // First circle: defaults to Diameter ("Ø").
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [10, 0]}})).unwrap();
     h.frames(2);
@@ -3309,29 +3337,35 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
     assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
 
-    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
-    h.frames(1);
-    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
-    assert_eq!(menu.len(), 1);
-    assert_eq!(menu[0].label, "Switch to Radius");
-    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
-    crate::context_menu::close(&mut h.app);
-    h.frames(2);
+    // A right-click on empty space: the sketch's whole menu, the switch its first row.
+    let menu = right_click_menu(&mut h, [17.0, 15.0]);
+    assert_eq!(menu[0], ("ui.togglePlacementDiameter".to_owned(), "Switch to Radius".to_owned()), "{menu:?}");
+    for id in ["sketch.trim", "ui.finishSketch", "ui.cancelSketch", "edit.undo"] {
+        assert!(menu.iter().any(|(i, _)| i == id), "the sketch's menu keeps {id}: {menu:?}");
+    }
+    assert_eq!(menu.iter().filter(|(i, _)| i == "ui.togglePlacementDiameter").count(), 1, "{menu:?}");
+    // Clicking the row switches the dimension being placed, which stays placed.
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
+    assert!(!menu_open(&mut h));
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
 
-    // Right-click menu toggles back to Diameter ("Ø"), and `sketch.toggle_diameter` switches to Radius ("R") then commits.
-    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
-    h.frames(1);
-    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
-    assert_eq!(menu.len(), 1);
-    assert_eq!(menu[0].label, "Switch to Diameter");
-    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
-    crate::context_menu::close(&mut h.app);
+    // Esc with the menu open closes the menu, not the dimension being placed.
+    let menu = right_click_menu(&mut h, [17.0, 15.0]);
+    assert_eq!(menu[0].1, "Switch to Diameter");
+    h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
+    assert!(!menu_open(&mut h));
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false), "Esc on the menu keeps the placement");
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+
+    // And back to Diameter ("Ø") from the menu.
+    right_click_menu(&mut h, [17.0, 15.0]);
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
 
+    // `sketch.toggle_diameter` switches to Radius ("R") then Enter commits it.
     h.app.start("sketch.toggle_diameter");
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
@@ -3366,7 +3400,31 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    // Tab keeps its job (the value box hands the keyboard back to placing) and switches nothing.
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     crate::dim_view::cancel();
+
+    // Out of the tool, a right-click on a circle with one radial dimension: the sketch's menu
+    // offers Toggle Radius / Diameter for it, and its row switches the dimension.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.tool.is_none());
+    let first = sketch_dimensions(&h).len();
+    assert!(sketch_dimensions(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { value, .. } if (*value - 10.0).abs() < 1e-6)));
+    let menu = right_click_menu(&mut h, [-7.071, -7.071]);
+    assert!(menu.iter().any(|(i, _)| i == "sketch.toggle_diameter"), "{menu:?}");
+    assert!(menu.iter().any(|(i, _)| i == "ui.finishSketch"), "the whole menu: {menu:?}");
+    assert!(!menu.iter().any(|(i, _)| i == "ui.togglePlacementDiameter"), "nothing is being placed: {menu:?}");
+    click_menu_row(&mut h, "sketch.toggle_diameter");
+    h.settle();
+    assert_eq!(sketch_dimensions(&h).len(), first);
+    let diameters_20 = |h: &Harness| {
+        sketch_dimensions(h).iter().filter(|k| matches!(k, ConstraintKind::Diameter { value, .. } if (*value - 20.0).abs() < 1e-6)).count()
+    };
+    assert!(!sketch_dimensions(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { .. })), "{:?}", sketch_dimensions(&h));
+    assert_eq!(diameters_20(&h), 2, "the first circle's Radius 10 became Diameter 20 beside the arc's: {:?}", sketch_dimensions(&h));
 }
 
 /// #26227: editing an existing Radius or Diameter dimension displays an unmistakable `R` or `Ø`
