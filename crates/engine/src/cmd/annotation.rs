@@ -65,7 +65,7 @@ const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_ADD, "Add Annotation Plane", crate::checked!("annotation.plane.add", plane_add))
-        .icon("new").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
+        .icon("plane").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)

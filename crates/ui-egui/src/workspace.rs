@@ -922,6 +922,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "INSPECT", panel: "HISTORY", promoted: 3, ids: &["timeline.play", "timeline.dependents", "document.inspect"] },
     // Annotations on the model (RFC 0025): the drawing's Annotate tab, in its order, with the model's
     // planes. Any tool here enters Annotate mode, which Finish or Cancel leaves, as a sketch does.
+    // The sheet is a drawing's one plane; the model's are made and chosen first, as a sketch's is.
+    Section { tab: "ANNOTATE", panel: "PLANE", promoted: 1, ids: &["annotation.plane.add"] },
     Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
     Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
@@ -1158,6 +1160,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.datum.add", "Datum"),
     ("annotation.finish", "Finish"),
     ("annotation.frame.add", "GD&T"),
+    ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
@@ -2329,7 +2332,7 @@ mod tests {
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
         // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
