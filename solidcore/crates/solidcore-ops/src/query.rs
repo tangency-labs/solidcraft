@@ -237,7 +237,9 @@ impl<'a> Query<'a> {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-        let (hits, untested) = self.inner.ray_known_conservative(vec3(o), vec3(d), accept, reach);
+        let (hits, untested) = self
+            .inner
+            .ray_known_conservative(vec3(o), vec3(d), accept, reach);
         (
             hits.into_iter()
                 .map(|(s, f, q)| (s, f, record_vec3(q)))
