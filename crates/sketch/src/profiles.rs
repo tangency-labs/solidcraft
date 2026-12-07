@@ -1719,7 +1719,7 @@ fn fingerprint(sk: &Sketch, curves: &[usize], max_edges: usize) -> u128 {
     (u128::from(a.finish()) << 64) | u128::from(b.finish())
 }
 
-fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
+pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     let v = |x: &mut dyn std::hash::Hasher, p: Vec2| {
         x.write_u64(p.x.to_bits());

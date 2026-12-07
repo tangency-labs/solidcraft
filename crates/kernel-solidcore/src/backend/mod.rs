@@ -35,6 +35,8 @@ mod tessellate;
 mod threads;
 mod topology;
 
+pub use query::QueryForm;
+
 use crate::body::Body;
 use crate::{KernelError, Result};
 
@@ -103,6 +105,9 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(crate::fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
+            KernelError::Refused { op, kernel, why } => {
+                BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
+            }
         }
     }
 }

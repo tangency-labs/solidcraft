@@ -29,6 +29,17 @@ pub fn kernel_body_import_issues<'a>(model: &'a Model, body: &kernel::Body) -> V
     out
 }
 
+/// All geometry defect notes for `body`: import notes from its imported faces, plus any
+/// unresolved `NeedsRepair` defect kept on `body` after a partial `Repair` feature.
+pub fn body_issues<'a>(model: &'a Model, body: &'a ModelBody) -> Vec<&'a ImportIssue> {
+    let mut out = body_import_issues(model, body);
+    if let Some(issue) = body.repair_issue.as_deref() {
+        out.retain(|i| i.kind != IssueKind::NeedsRepair);
+        out.push(issue);
+    }
+    out
+}
+
 /// The import notes about parts that were not imported, by the component that holds them (the
 /// nearest one the import made).
 pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap<u64, Vec<&'a ImportIssue>> {
@@ -150,6 +161,31 @@ mod tests {
         assert_eq!(holders(&doc, top, &issue, true), BTreeSet::from([left, right]));
         let file = ImportIssue { kind: IssueKind::File, item: None, paths: Vec::new(), ..issue };
         assert_eq!(holders(&doc, top, &file, true), BTreeSet::from([top]));
+    }
+
+    #[test]
+    fn body_issues_reports_unresolved_repair_defect_and_clears_when_resolved() {
+        let model = Model::default();
+        use kernel::api::Vec3;
+        let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut body = ModelBody::new("Part".into(), solid, 1);
+        assert!(body_issues(&model, &body).is_empty());
+
+        body.repair_issue = Some(std::sync::Arc::new(ImportIssue {
+            kind: IssueKind::NeedsRepair,
+            item: None,
+            part: "Part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "solid 'Part': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests".into(),
+        }));
+        let issues = body_issues(&model, &body);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::NeedsRepair);
+
+        body.repair_issue = None;
+        assert!(body_issues(&model, &body).is_empty());
     }
 
     #[test]

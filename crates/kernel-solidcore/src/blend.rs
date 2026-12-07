@@ -39,26 +39,43 @@ pub fn scale_fit_note(scale: f64) -> String {
     format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
 }
 
-/// Whether a refusal already names the largest size that fits ([`largest_fit_note`]).
-pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ")
+/// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
+/// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
+/// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
+/// a larger size than the one named may build too.
+pub fn built_fit_note(size: &str, built: f64) -> String {
+    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(built))
 }
 
-/// `why` with the largest size that fits it names ([`largest_fit_note`]) replaced by `largest`:
-/// solidcore names the size less a margin (34.99 where 35 builds), a feature's search the
-/// largest it built. `why` itself where it names none.
+/// The words before the size [`built_fit_note`] names.
+const BUILDS_AT: &str = "it builds at a ";
+
+/// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
+/// [`built_fit_note`]).
+fn fit_note_start(why: &str) -> Option<usize> {
+    why.find("the largest ").or_else(|| why.find(BUILDS_AT))
+}
+
+/// Whether a refusal already names a smaller size: the largest that fits
+/// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
+pub fn names_largest_fit(why: &str) -> bool {
+    why.contains("that fits is ") || why.contains(BUILDS_AT)
+}
+
+/// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
+/// `largest`: a feature's search the largest it built. `why` itself where it names none.
 pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
-    let Some(start) = why.find("the largest ") else { return why.to_owned() };
+    let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
     format!("{head}{}{tail}", largest_fit_note(size, largest))
 }
 
-/// `why` without the largest size that fits it names ([`largest_fit_note`]): the clause
-/// "the largest … that fits is … mm" and the "; " or ": " before it. `why` itself where it
-/// names none.
+/// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
+/// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
+/// it. `why` itself where it names none.
 pub fn without_fit_note(why: &str) -> String {
-    let Some(start) = why.find("the largest ") else { return why.to_owned() };
+    let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let head = why.get(..start).unwrap_or_default();
     let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
@@ -263,7 +280,8 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2(h, edges, radius)) {
             return made;
@@ -585,6 +603,116 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
 }
 
+/// A concave chamfer of the edges `picks` select (one chain sharing a floor) whose leg along
+/// the walls would stand proud of the outside surface past the walls' rims, which SMLib refuses
+/// as larger than the walls (#2695): `blend` of the edges on the body with the walls carried on
+/// past their rims, of what it adds, what lies inside the outside surface, joined to the body.
+/// So the outside surface grows over the groove up to the chamfer, the walls it covers are
+/// gone, and no new face appears. A chamfer that removes material is never this: past a rim it
+/// builds as if the faces went on (the owner's ruling of 2026-10-30, d7). `reach`: the
+/// chamfer's larger distance.
+///
+/// The kernel says where that applies and measures it
+/// ([`solidcore_ops::fill_past_rim_ordered`]: walls ruled along one direction, as an extruded
+/// cut's are, a floor and an outside surface each a plane or a cylinder holding the material).
+/// The walls are carried on by filling the groove, joining on the box past the outside surface
+/// (cut back to any plane the floor meets past the chain's ends) and cutting the groove again
+/// as one column down to the floor, so that each wall is one face from the floor up. This only
+/// sequences the operations. `Ok(None)` where it does not apply, or where the chamfer fails on
+/// the body with the walls carried on: the caller keeps SMLib's refusal. Where the chamfer
+/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. The
+/// result has no history: its faces come through several booleans, and a guessed history is
+/// never given. Its steps are checked as they are built whatever the evaluation checks.
+fn filled_past_rim(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || filled_past_rim_steps(body, picks, reach, blend)).0
+}
+
+/// The failure of a concave chamfer carried on past its walls' rims, at the step `what`, for
+/// `why`.
+fn filled_past_rim_failure((what, why, _): FailedStep) -> KernelError {
+    KernelError::Failed(format!(
+        "the chamfer fills past the rims of the walls beside its edges, and building it clipped at the outside surface failed {what}: {why}"
+    ))
+}
+
+/// [`filled_past_rim`]'s steps.
+fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
+    let Ok(Some(plan)) = plan else { return Ok(None) };
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let failed = |what: &'static str| {
+        move |cause: KernelError| -> FailedStep {
+            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+            (what, why, Some(cause))
+        }
+    };
+    let nothing = |what: &'static str| -> FailedStep { (what, "it gave no body".to_owned(), None) };
+    let bool_op = |what: &'static str, a: &Body, b: &Body, op: crate::BoolOp| -> std::result::Result<Body, FailedStep> {
+        crate::boolean(a, b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
+    };
+    let solid = |what: &'static str, bound: &solidcore_ops::RimBound| -> std::result::Result<Body, FailedStep> {
+        match *bound {
+            solidcore_ops::RimBound::Prism { origin, x, y, outline, from, to } => {
+                let plane = Plane { origin: v(origin), x: v(x), y: v(y) };
+                let square = Loop2::polygon(&outline.map(|p| Vec2::new(p[0], p[1])));
+                let made = crate::build::extrude(&plane, &[Region2 { outer: square, holes: vec![] }], from, to).map_err(failed(what))?;
+                made.into_iter().next().ok_or_else(|| nothing(what))
+            }
+            solidcore_ops::RimBound::Cylinder { base, axis, radius, height } => {
+                crate::build::cylinder(v(base), v(axis), radius, height).map_err(failed(what))
+            }
+        }
+    };
+    let steps = || -> std::result::Result<Option<Body>, FailedStep> {
+        let what = "building the box the walls are carried on within";
+        let mut block = crate::box_solid(v(plan.bounds[0]), v(plan.bounds[1])).map_err(failed(what))?;
+        for end in &plan.ends {
+            let behind = solid("building the solid behind a face the chain ends on", end)?;
+            block = bool_op("cutting the box back to a face the chain ends on", &block, &behind, crate::BoolOp::Intersect)?;
+        }
+        let inside = solid("building the solid inside the outside surface", &plan.inside)?;
+        let inside = bool_op("taking the solid inside the outside surface within the box", &inside, &block, crate::BoolOp::Intersect)?;
+        let outside = bool_op("taking what lies outside the outside surface within the box", &block, &inside, crate::BoolOp::Cut)?;
+        let what = "building the groove's column";
+        let column = crate::build::extrude(&plan.plane, std::slice::from_ref(&plan.profile), plan.levels[0], plan.levels[1]).map_err(failed(what))?;
+        let column = column.into_iter().next().ok_or_else(|| nothing(what))?;
+        // the groove filled and the box past the outside surface joined on, then the groove
+        // cut again in one piece: each wall is then one face from the floor up (a wall joined
+        // on at its rim need not merge with the wall it carries on, an edge of the part's own
+        // being looser than its faces)
+        let below = solid("building the solid below the floor", &plan.below)?;
+        let groove = bool_op("cutting what lies below the floor from the groove's column", &column, &below, crate::BoolOp::Cut)?;
+        let filling = bool_op("taking the groove's column inside the outside surface", &column, &inside, crate::BoolOp::Intersect)?;
+        let filled = bool_op("filling the groove", body, &filling, crate::BoolOp::Union)?;
+        let collared = bool_op("joining the box past the outside surface to the body", &filled, &outside, crate::BoolOp::Union)?;
+        let carried = bool_op("cutting the groove again, carried on past the rims", &collared, &groove, crate::BoolOp::Cut)?;
+        // the chamfer failing with the walls carried on: carrying them on does not apply
+        let chamfered = match blend(&carried) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let fill = bool_op("cutting the carried-on body from the chamfered one", &chamfered, &carried, crate::BoolOp::Cut)?;
+        let kept = bool_op("keeping what the chamfer adds inside the outside surface", &fill, &inside, crate::BoolOp::Intersect)?;
+        let joined = bool_op("joining what the chamfer adds to the body", body, &kept, crate::BoolOp::Union)?;
+        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        let what = "measuring the result";
+        let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
+        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
+            Ok(Some(joined.without_history()))
+        } else {
+            Err(("checking that the result adds material", "it adds none".to_owned(), None))
+        }
+    };
+    steps().map_err(filled_past_rim_failure)
+}
+
 /// What a refusal of a setback too short for its corner says before the least that builds (in
 /// mm): SMLib certifies the corner's fill convex only from that setback on ([`fillet_setback`]).
 pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
@@ -788,7 +916,8 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) =
             crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2_corners(h, edges, radius, setbacks, curvature))
@@ -982,19 +1111,34 @@ impl BlendFit {
     }
 }
 
-/// The largest size in mm a refusal names ([`largest_fit_note`]): 3 for "...; the largest radius
-/// that fits is 3 mm". `None` where it names none, or names a scale ("2 times the distances").
+/// The size in mm a refusal names ([`largest_fit_note`], [`built_fit_note`]): 3 for "...; the
+/// largest radius that fits is 3 mm" or "...; it builds at a radius of 3 mm". `None` where it
+/// names none, or names a scale ("2 times the distances").
 pub fn named_fit(why: &str) -> Option<f64> {
-    let (_, rest) = why.split_once("that fits is ")?;
+    let rest = match why.split_once("that fits is ") {
+        Some((_, rest)) => rest,
+        None => why.split_once(BUILDS_AT)?.1.split_once(" of ")?.1,
+    };
     let (number, _) = rest.split_once(" mm")?;
     number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// The typed largest fitting size a refusal names ([`largest_fit_note`] or [`scale_fit_note`]).
+/// The typed size a refusal names ([`largest_fit_note`], [`built_fit_note`] or [`scale_fit_note`]).
 /// `None` where the refusal names no usable positive size.
 pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
-    let (_, rest) = why.split_once("the largest ")?;
     let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if let Some((_, built)) = why.split_once(BUILDS_AT) {
+        let (kind, after) = built.split_once(" of ")?;
+        let (number, _) = after.split_once(" mm")?;
+        let size = positive(number)?;
+        return match kind {
+            "radius" => Some(BlendFit::Radius(size)),
+            "chord width" => Some(BlendFit::Chord(size)),
+            "distance" => Some(BlendFit::Distance(size)),
+            _ => None,
+        };
+    }
+    let (_, rest) = why.split_once("the largest ")?;
     if let Some(after) = rest.strip_prefix("radius that fits is ") {
         let (number, _) = after.split_once(" mm")?;
         return positive(number).map(BlendFit::Radius);
@@ -1057,7 +1201,9 @@ pub struct FitSearch {
 /// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
 /// error, before its next candidate or as the candidate it stopped returns.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    largest_that_fits_within(size, hint, blend, FIT_CANDIDATES)
+    // Each candidate's refusal is read only for where to look next: solidcore's estimate, not a
+    // size it builds again for each candidate.
+    solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
 /// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
@@ -1193,6 +1339,12 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// large is the error.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
+    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn))
+}
+
+/// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
+fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max(body, edges, radius, turn)?.map(|(r, b)| (vec![r; edges.len()], b))) };
@@ -1298,7 +1450,8 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) =
             crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_two_distances(h, edges, distances, flip))
@@ -1340,13 +1493,20 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
 /// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    match (chamfer(body, edges, distance), edges) {
+    match chamfer(body, edges, distance) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?.ok_or(e)
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+            if let [pick] = edges
+                && let Some(b) = concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?
+            {
+                return Ok(b);
+            }
+            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
+            // walls' rims, clipped there
+            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))?.ok_or(e)
         }
-        (plain, _) => plain,
+        plain => plain,
     }
 }
 
@@ -1361,12 +1521,10 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    match (chamfer_sides(body, edges, d1, side, flip), edges) {
+    match chamfer_sides(body, edges, d1, side, flip) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-            let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
             // The reach sizes only the slab the flat face is carried on as (four times the
             // body's size and the reach, each way from the edge). By an angle the second side's
             // contact may lie further than any multiple of the first distance: where it lies past
@@ -1376,10 +1534,26 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
-                .ok_or(e)
+            if let [pick] = edges {
+                // Deliberate: where the first face cannot be told, SMLib's refusal stands.
+                let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
+                if let Some(b) =
+                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
+                {
+                    return Ok(b);
+                }
+            }
+            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
+            // walls' rims, clipped there. The walls and the floor carried on lie on the same
+            // surfaces, so where every edge's two faces lean clearly apart the face facing up most
+            // (down most with `flip`) is the same one there; where they lean alike the face order
+            // chooses, which carrying them on may change, and SMLib's refusal stands.
+            if edges.iter().any(|pick| first_face_normal(body, *pick, flip).is_none()) {
+                return Err(e);
+            }
+            filled_past_rim(body, edges, reach, |carried| chamfer_sides(carried, edges, d1, side, flip))?.ok_or(e)
         }
-        (plain, _) => plain,
+        plain => plain,
     }
 }
 
@@ -1435,8 +1609,7 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 /// tangentially all along it, so a blend of it is refused (there is nothing to round).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    let rec = Faces::of(body)?;
-    edges.into_iter().map(|e| smooth_join(&rec, e)).collect()
+    smooth_joins(body, &edges)
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1471,10 +1644,17 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
             *slot = true;
         }
     }
+    let between_moved: Vec<usize> = (0..rec.rec.edges.len())
+        .filter(|&e| {
+            let faces = rec.faces_of(e);
+            faces.len() == 2 && faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let smooth = smooth_joins(body, &between_moved)?;
     let mut out = Vec::new();
-    for (e, edge) in rec.rec.edges.iter().enumerate() {
-        let faces = rec.faces_of(e);
-        if faces.len() != 2 || !faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false)) || smooth_join(&rec, e)? {
+    for (&e, smooth) in between_moved.iter().zip(smooth) {
+        let Some(edge) = rec.rec.edges.get(e) else { continue };
+        if smooth {
             continue;
         }
         if convex_at(&rec, e, edge.vertices[0]) == Some(grown) {
@@ -1581,15 +1761,60 @@ fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
 }
 
-/// Whether edge `e`'s two uses meet tangentially (within [`TANGENT`]) all along it: a
-/// smooth edge, with no corner to blend (a seam a face meets itself across is one). An edge
-/// whose faces are tangent at one end only (a round running into a wall it is tangent to where
-/// the wall meets its face) is a crease everywhere else, which is not smooth; nor is a cusp, its
-/// faces folded back on each other (outward normals opposite), which SMLib rounds like any other
-/// edge. Decided exactly from the faces' surfaces and the uses' pcurves
-/// ([`crate::tangent_edge`]).
+/// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
+/// [`TANGENT`]) all along it: a smooth edge, with no corner to blend (a seam a face meets itself
+/// across is one). An edge whose faces are tangent at one end only (a round running into a wall
+/// it is tangent to where the wall meets its face) is a crease everywhere else, which is not
+/// smooth; nor is a cusp, its faces folded back on each other (outward normals opposite), which
+/// SMLib rounds like any other edge, nor an edge with other than two uses. Decided by
+/// solidcore's exact test ([`solidcore_ops::tangent::edges_smooth_ordered`]); an edge it leaves
+/// undecided is not smooth, as the tangent chain reads it ([`chain_of`]).
+pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    Ok(edges_within(body, edges, TANGENT)?.into_iter().map(|s| s == Some(true)).collect())
+}
+
+/// Whether each of `edges` (record edges of `body`) has its faces meeting within `angle`
+/// radians (in `(0, π/2)`) all along it: solidcore's exact test
+/// ([`solidcore_ops::tangent::edges_smooth_ordered`]), `None` for an edge it leaves undecided
+/// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
+/// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
+/// stops the work.
+fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    let stops = |e: &solidcore_ops::Error| {
+        matches!(
+            e,
+            solidcore_ops::Error::Reentered
+                | solidcore_ops::Error::Cancelled
+                | solidcore_ops::Error::OutOfFuel { .. }
+                | solidcore_ops::Error::Argument
+        )
+    };
+    let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
+    match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
+        Ok(all) => Ok(all),
+        Err(e) if stops(&e) => Err(failed(e)),
+        Err(_) if edges.len() == 1 => Ok(vec![None]),
+        // One edge the kernel will not decide: ask edge by edge, so the others keep theirs.
+        Err(_) => edges
+            .iter()
+            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered(ops, order, &[e], angle) {
+                Ok(one) => Ok(one.first().copied().flatten()),
+                Err(e) if stops(&e) => Err(failed(e)),
+                Err(_) => Ok(None),
+            })
+            .collect(),
+    }
+}
+
+/// [`smooth_joins`] of the one edge `e`.
+#[cfg(test)]
 fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
-    crate::tangent_edge::tangent_all_along(&rec.rec, |f| rec.side(f), e, TANGENT)
+    Ok(smooth_joins(&rec.body, &[e])?.first().copied().unwrap_or(false))
 }
 
 /// `seeds` (edges in the record's order, each once), then every other edge that continues one
@@ -1600,51 +1825,11 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
     let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = match rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into())) {
-        Ok(form) => form,
-        // A record solidcore-ops' own import refuses (a plane whose axes a shear left skew): the
-        // same walk on the body's SMLib form, whose import reads such a face as its spline.
-        Err(refused) => return chain_on_smlib(&rec.body, seeds, &passed_over, angles).map_err(|_| refused),
-    };
+    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
     let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
-}
-
-/// [`chain_of`] on `body`'s SMLib form ([`solidcraft_smlib::Brep::tangent_chain_with`]): the record's
-/// edges `seeds` and `passed` taken to the form's by its numbering, the chain's back to the
-/// record's, each once, in the order they joined. An error where the form numbers no edge of
-/// the record's.
-fn chain_on_smlib(body: &Body, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<Vec<usize>> {
-    let (brep, order) = crate::native::smlib_body_ordered(body)?;
-    let unnumbered = || KernelError::Invalid("the body's SMLib form does not number its record's edges".into());
-    let order = order.ok_or_else(unnumbered)?;
-    let identity = order.edges.is_empty() && order.pieces.is_empty();
-    let native = |e: usize| {
-        if identity {
-            return Some(e);
-        }
-        order.pieces.iter().find(|p| p.canonical == e).map(|p| p.edge).or_else(|| order.edges.iter().position(|&r| r == e))
-    };
-    let record = |m: usize| {
-        if identity {
-            return Some(m);
-        }
-        order.pieces.iter().find(|p| p.edge == m).map(|p| p.canonical).or_else(|| order.edges.get(m).copied())
-    };
-    let seeds: Vec<usize> = seeds.iter().map(|&e| native(e)).collect::<Option<_>>().ok_or_else(unnumbered)?;
-    let passed: Vec<usize> = passed.iter().filter_map(|&e| native(e)).collect();
-    let (members, _) = brep.tangent_chain_with(&seeds, &passed, angles).map_err(|e| KernelError::smlib("tangent chain", e))?;
-    let mut chain = Vec::with_capacity(members.len());
-    let mut seen = BTreeSet::new();
-    for m in members {
-        let e = record(m).ok_or_else(unnumbered)?;
-        if seen.insert(e) {
-            chain.push(e);
-        }
-    }
-    Ok(chain)
 }
 
 /// Whether edges `a` and `b` lie between the same two faces.
@@ -1871,10 +2056,8 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
 pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
     let rec = Faces::of(body)?;
     let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    for (i, &e) in edges.iter().enumerate() {
-        if smooth_join(&rec, e)? {
-            return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-        }
+    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
+        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
     }
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
@@ -1889,17 +2072,46 @@ pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hid
 /// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
 /// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
 /// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). δ is the least turn along the edge
-/// ([`crate::tangent_edge::least_angle_along`]); the message names the smallest radius that
-/// rounds it, tolerance / (sec(δ/2) − 1), rounded up to the micrometre.
+/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
+/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
+/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
+/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
+/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
+/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
+/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
+/// check passes it.
 pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
     let rec = Faces::of(body)?;
+    let mut form = None;
     for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
         let Some(edge) = rec.rec.edges.get(e) else { continue };
+        let [ua, ub] = edge.uses.as_slice() else { continue };
+        if ua.face == ub.face {
+            continue;
+        }
         let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        let Some(turn) = crate::tangent_edge::least_angle_along(&rec.rec, |f| rec.side(f), e)? else { continue };
+        // The turn under which a round of radius r stays within the tolerance of its edge.
+        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
+        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
+            continue;
+        }
+        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
+        let form = match &form {
+            Some(form) => form,
+            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
+                Ok(f) => form.insert(f),
+                Err(_) => return Ok(()),
+            },
+        };
+        let (ops, order) = &**form;
+        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
+        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
+        let turn = crate::angle_between_deg(na, nb).to_radians();
         let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && reach.is_finite() && reach > 0.0) || r * reach >= tolerance {
+        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
+            continue;
+        }
+        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
             continue;
         }
         let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
@@ -1910,275 +2122,6 @@ pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], rad
         )));
     }
     Ok(())
-}
-
-/// Refuses a round whose section would cut through the material into a hollow behind its edge,
-/// opening the part (a slit into the hollow, or a cut through the part): the owner's rule of
-/// 2026-10-30, as [`KernelError::TooLarge`], so a fillet feature names the largest radius that
-/// fits. A round running past a rim of its faces into open air is left to the blend (tangent
-/// where it has room, cut where it runs out).
-///
-/// Decided exactly in the section square to a picked straight edge between two planar faces
-/// (A and B, convex): the round's circle of radius r has its centre at E + r k, the point at
-/// depth r below both planes (k = −(n_A + n_B)/(1 + n_A·n_B)), and removes the region between the
-/// edge E and its arc. That region grows with r. Material behind the faces first opens into a
-/// hollow where the arc, moving away from E, uncovers a point q of the body's boundary strictly
-/// inside the wedge with no material just beyond it (toward the centre): q lies on the circle,
-/// |q − E − r k| = r, whose larger root in r is where it opens ([`opening_radius`]). Where the
-/// strips of faces A and B themselves leave their faces, the round runs out past a rim into the
-/// air, which is not a point of this kind (it lies on a face's plane, not inside the wedge).
-///
-/// The boundary points looked at run along the edge, so their section is the same all along the
-/// stretch they share with it: straight edges parallel to it (a hollow's corner), cylindrical
-/// faces about axes parallel to it (a hollow's rounded corner), and a picked concave edge parallel
-/// to it, rounded in the same fillet (the arc of its round, which fills the hollow's corner).
-/// Whether the point uncovered is material is the body's exact point classification.
-pub(crate) fn rounds_into_hollow(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
-    let rec = Faces::of(body)?;
-    // The refused edge that opens at the smallest radius: that radius is the largest that keeps
-    // every refused edge's round out of its hollow, and the refusal names it, so a fillet feature
-    // searches for the largest radius that fits from there (`named_fit`).
-    let mut first: Option<(f64, usize, f64, Vec3)> = None;
-    for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
-        let Some(section) = Section::of(&rec, e) else { continue };
-        // Only an opening under the round's radius (less the tolerance) refuses it.
-        let Some((opens, at)) = section.opening(body, &rec, edges, radii, r - section.tolerance)? else { continue };
-        if first.is_none_or(|(least, ..)| opens < least) {
-            first = Some((opens, i, r, at));
-        }
-    }
-    let Some((opens, i, r, at)) = first else { return Ok(()) };
-    let pick = picks.get(i).map(|p| format!(" at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    Err(KernelError::TooLarge(format!(
-        "the round of radius {r} mm on the edge{pick} would cut through the material behind it into the hollow at ({:.3}, {:.3}, \
-         {:.3}) and open the part; {}",
-        at.x,
-        at.y,
-        at.z,
-        largest_fit_note("radius", opens)
-    )))
-}
-
-/// The section of a round of a straight, convex edge between two planar faces, as
-/// [`rounds_into_hollow`] reads it.
-struct Section {
-    /// The edge's start, its unit direction and its length.
-    start: Vec3,
-    dir: Vec3,
-    length: f64,
-    /// The faces' outward unit normals.
-    na: Vec3,
-    nb: Vec3,
-    /// The centre of the round of radius r is at `start + r k` in the section through `start`.
-    k: Vec3,
-    tolerance: f64,
-}
-
-impl Section {
-    fn of(rec: &Faces, e: usize) -> Option<Section> {
-        if !rec.straight(e) {
-            return None;
-        }
-        let [fa, fb] = <[u32; 2]>::try_from(rec.faces_of(e).into_iter().collect::<Vec<_>>()).ok()?;
-        let (na, nb) = (rec.plane_normal(fa as usize)?, rec.plane_normal(fb as usize)?);
-        let (start, end) = rec.ends(e)?;
-        let length = start.dist(end);
-        let dir = (end - start).normalized()?;
-        let g = na.dot(nb);
-        if !(g.is_finite() && g.abs() < 1.0 - 1e-9) {
-            return None;
-        }
-        // Convex: going into face A from the edge goes below face B's plane.
-        let use_a = rec.uses(fa as usize).find(|u| u.edge as usize == e)?;
-        let into_a = rec.direction_into_face(fa as usize, use_a)?;
-        if into_a.dot(nb) >= 0.0 {
-            return None;
-        }
-        let tolerance = rec.rec.edges.get(e)?.tolerance.max(rec.rec.tolerance).max(1e-9);
-        let k = (na + nb) * (-1.0 / (1.0 + g));
-        Some(Section { start, dir, length, na, nb, k, tolerance })
-    }
-
-    /// `p − start` without its part along the edge: its place in the section.
-    fn flat(&self, p: Vec3) -> Vec3 {
-        let w = p - self.start;
-        w - self.dir * w.dot(self.dir)
-    }
-
-    /// Whether `p` (in the section) runs along the edge: a direction parallel to it.
-    fn parallel(&self, d: Vec3) -> bool {
-        d.normalized().is_some_and(|d| d.cross(self.dir).len() <= 1e-9)
-    }
-
-    /// The stretch `[lo, hi]` along the edge (from its start) that `[a, b]` (points' places along
-    /// it) shares with it, its middle; `None` where they share none.
-    fn shared(&self, a: f64, b: f64) -> Option<f64> {
-        let (lo, hi) = (a.min(b).max(0.0), a.max(b).min(self.length));
-        (hi - lo > self.tolerance).then_some(0.5 * (lo + hi))
-    }
-
-    /// The smallest radius under `below` at which the round opens into a hollow behind it and
-    /// the point where it does (at the middle of the stretch the opening runs along); `None`
-    /// where it never does through the boundary looked at ([`rounds_into_hollow`]). `edges` and
-    /// `radii`: the fillet's.
-    ///
-    /// Where each boundary point would open is plain arithmetic; only the ones that would open
-    /// under `below` (the round's own radius, less the tolerance) can refuse it, so only theirs
-    /// are classified, all in one classification of the body ([`Body::classify_points`]): on a
-    /// large body most of a classification is setting it up, and a body with many edges
-    /// parallel to the round's has many such points, nearly all far beyond a small round.
-    fn opening(&self, body: &Body, rec: &Faces, edges: &[usize], radii: &[f64], below: f64) -> Result<Option<(f64, Vec3)>> {
-        let mut found: Vec<Opening> = Vec::new();
-        // Straight edges parallel to the round's: a hollow's corner, or a picked concave edge whose
-        // round of its own fills it.
-        for (j, edge) in rec.rec.edges.iter().enumerate() {
-            if !matches!(edge.curve, Curve::Line { .. }) {
-                continue;
-            }
-            let Some((a, b)) = rec.ends(j) else { continue };
-            if !self.parallel(b - a) {
-                continue;
-            }
-            let Some(middle) = self.shared((a - self.start).dot(self.dir), (b - self.start).dot(self.dir)) else { continue };
-            // The round's own edge, and edges on its line, lie at the section's origin.
-            let q = self.flat(a);
-            if q.len() <= self.tolerance {
-                continue;
-            }
-            let opening = match edges.iter().position(|&p| p == j) {
-                Some(at) => match (concave_round_centre(rec, j, radii.get(at).copied()), radii.get(at)) {
-                    (Some((o, arc)), Some(&rho)) => self.through_circle(self.flat(o), rho, middle, Some(arc), below),
-                    _ => None,
-                },
-                None => self.through_point(q, middle, below),
-            };
-            found.extend(opening);
-        }
-        // Cylindrical faces about axes parallel to the edge: a hollow's rounded corner.
-        for (f, face) in rec.rec.faces.iter().enumerate() {
-            let Surface::Cylinder { frame, radius } = &face.surface else { continue };
-            if !self.parallel(v3(frame.x_axis).cross(v3(frame.y_axis))) {
-                continue;
-            }
-            let along: Vec<f64> =
-                rec.uses(f).filter_map(|u| rec.ends(u.edge as usize)).flat_map(|(a, b)| [a, b]).map(|p| (p - self.start).dot(self.dir)).collect();
-            let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
-            let Some(middle) = self.shared(lo, hi) else { continue };
-            found.extend(self.through_circle(self.flat(v3(frame.origin)), *radius, middle, None, below));
-        }
-        if found.is_empty() {
-            return Ok(None);
-        }
-        let points: Vec<Vec3> = found.iter().flat_map(|o| o.probes.iter().map(|&(p, _)| p)).collect();
-        let mut classes = body.classify_points(&points)?.into_iter();
-        let mut best: Option<(f64, Vec3)> = None;
-        for o in found {
-            // Every probe is read, so each opening takes its own classes from the list.
-            let opens = o.probes.iter().fold(true, |all, &(_, want)| classes.next() == Some(want) && all);
-            if opens && best.is_none_or(|(r, _)| o.r < r) {
-                best = Some((o.r, o.at));
-            }
-        }
-        Ok(best)
-    }
-
-    /// Where the round opens through the section point `q` (a boundary point running along the
-    /// edge): its larger radius on the circle through `q`, when `q` then lies on the round's arc
-    /// strictly inside the wedge and no material lies just beyond it, toward the centre.
-    fn through_point(&self, q: Vec3, middle: f64, below: f64) -> Option<Opening> {
-        // |q − r k|² = r²: (|k|² − 1) r² − 2 (q·k) r + |q|² = 0.
-        let r = larger_root(self.k.len2() - 1.0, q.dot(self.k), q.len2())?;
-        self.opens_at(r, q, middle, below, None)
-    }
-
-    /// Where the round opens through a circle of the section, centre `o`, radius `rho`, with the
-    /// hollow inside it: where the circle's far point from the round's centre reaches the round's
-    /// arc (|o − r k| + rho = r). `arc`: the directions from `o` the circle is the boundary
-    /// along, when it is a picked concave edge's round, not yet built.
-    fn through_circle(&self, o: Vec3, rho: f64, middle: f64, arc: Option<(Vec3, Vec3)>, below: f64) -> Option<Opening> {
-        // |o − r k|² = (r − rho)²: (|k|² − 1) r² − 2 (o·k − rho) r + |o|² − rho² = 0.
-        let r = larger_root(self.k.len2() - 1.0, o.dot(self.k) - rho, o.len2() - rho * rho)?;
-        let out = (o - self.k * r).normalized()?;
-        let q = o + out * rho;
-        match arc {
-            // On the concave round's own arc: between its two contacts, seen from its centre.
-            Some((m1, m2)) => within(out, m1, m2, self.tolerance / rho.max(1.0)).then(|| self.opens_at(r, q, middle, below, None)).flatten(),
-            // On the face itself.
-            None => self.opens_at(r, q, middle, below, Some(self.place(q, middle))),
-        }
-    }
-
-    /// The section point `q` at `middle` along the edge.
-    fn place(&self, q: Vec3, middle: f64) -> Vec3 {
-        self.start + self.dir * middle + q
-    }
-
-    /// The opening at radius `r` through `q`, when `r` is under `below` and `q` lies on the
-    /// round's arc strictly inside the wedge: it opens when the body has no material just beyond
-    /// `q` toward the centre, and `on` (a point that must be on the body's boundary) is on it.
-    fn opens_at(&self, r: f64, q: Vec3, middle: f64, below: f64, on: Option<Vec3>) -> Option<Opening> {
-        if !(r.is_finite() && r > self.tolerance && r < below) {
-            return None;
-        }
-        let centre = self.k * r;
-        // q − centre = α n_A + β n_B with α, β > 0: on the arc between the contacts.
-        if !within(q - centre, self.na, self.nb, self.tolerance) {
-            return None;
-        }
-        let inward = (centre - q).normalized()?;
-        let step = (r * 1e-3).max(self.tolerance * 10.0);
-        let at = self.place(q, middle);
-        let mut probes = vec![(at + inward * step, crate::body::PointClass::Outside)];
-        probes.extend(on.map(|p| (p, crate::body::PointClass::OnBoundary)));
-        Some(Opening { r, at, probes })
-    }
-}
-
-/// Where a round may open into a hollow ([`Section::opening`]): at radius `r`, through `at`,
-/// when each probe point lies as it says.
-struct Opening {
-    r: f64,
-    at: Vec3,
-    probes: Vec<(Vec3, crate::body::PointClass)>,
-}
-
-/// Whether `w` = α a + β b with α, β > `margin` (a, b unit, not parallel).
-fn within(w: Vec3, a: Vec3, b: Vec3, margin: f64) -> bool {
-    let g = a.dot(b);
-    let det = 1.0 - g * g;
-    if !(det > 1e-12) {
-        return false;
-    }
-    let (wa, wb) = (w.dot(a), w.dot(b));
-    let alpha = (wa - g * wb) / det;
-    let beta = (wb - g * wa) / det;
-    alpha > margin && beta > margin
-}
-
-/// The larger root of a x² − 2 b x + c = 0 (a > 0).
-fn larger_root(a: f64, b: f64, c: f64) -> Option<f64> {
-    let disc = b * b - a * c;
-    (a > 1e-12 && disc >= 0.0).then(|| (b + disc.sqrt()) / a).filter(|r| r.is_finite())
-}
-
-/// The centre of the round of radius `r` of concave straight edge `e` between planar faces, and
-/// the directions from it to the round's two contacts: the circle tangent to both faces' planes
-/// on the side away from the material.
-fn concave_round_centre(rec: &Faces, e: usize, r: Option<f64>) -> Option<(Vec3, (Vec3, Vec3))> {
-    let r = r?;
-    let [f1, f2] = <[u32; 2]>::try_from(rec.faces_of(e).into_iter().collect::<Vec<_>>()).ok()?;
-    let (n1, n2) = (rec.plane_normal(f1 as usize)?, rec.plane_normal(f2 as usize)?);
-    let use1 = rec.uses(f1 as usize).find(|u| u.edge as usize == e)?;
-    // Concave: going into face 1 from the edge goes above face 2's plane.
-    if rec.direction_into_face(f1 as usize, use1)?.dot(n2) <= 0.0 {
-        return None;
-    }
-    let g = n1.dot(n2);
-    if !(g.is_finite() && g.abs() < 1.0 - 1e-9) {
-        return None;
-    }
-    let (a, _) = rec.ends(e)?;
-    Some((a + (n1 + n2) * (r / (1.0 + g)), (-n1, -n2)))
 }
 
 /// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
@@ -2359,6 +2302,110 @@ mod tests {
         let (_, _, area) = boss_chamfer_section(5.69);
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((24.0 * area - added).abs() < 1e-3, "{added}");
+    }
+
+    /// A racetrack pocket 0.5 deep in the top of a 60 x 30 x 10 plate (straights 20 long, ends
+    /// r 6), its floor's four edges chamfered 1: the chamfer's leg up each wall would pass the
+    /// rim, and SMLib refuses it. Carried on past the rims and clipped at the top face, each
+    /// edge's section is the chamfer's triangle less the part above the top, z + s <= 1 and
+    /// z <= 0.5 (s back from the wall), area d h - h^2 / 2 = 0.375; the straights add it over
+    /// their 2 x 20, the two half turns add it turned about their axes, by Pappus
+    /// 2 pi (6 x 0.375 - (d^3 - (d - h)^3) / 6). One valid shell. The same by two distances,
+    /// where the floor clearly takes the first.
+    #[test]
+    fn a_concave_chamfer_of_a_pockets_floor_past_its_rim_is_clipped_at_the_top() {
+        let (d, h, r, run) = (1.0, 0.5, 6.0, 20.0);
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 10.0)).unwrap();
+        let track = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+                Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: r, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+                Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: r, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+            ],
+        };
+        let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: track, holes: vec![] }], 10.0 - h, 11.0).unwrap().pop().unwrap();
+        let body = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let floor = 10.0 - h;
+        let picks = [Vec3::new(30.0, 9.0, floor), Vec3::new(46.0, 15.0, floor), Vec3::new(30.0, 21.0, floor), Vec3::new(14.0, 15.0, floor)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = d * h - h * h / 2.0;
+        let turn = 2.0 * std::f64::consts::PI * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let want = 2.0 * run * section + turn;
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.z <= 10.0 + 1e-9, "{:?}", m.bbox);
+        // 0.8 along the floor (it faces up most) and 1 up the walls: the section is
+        // s / 0.8 + z <= 1 below z = 0.5, area 0.8 (h - h^2 / 2) = 0.3, and turned about the
+        // ends' axes 2 pi (6 x 0.3 - 0.8^2 / 2 (1 - (1 - h)^3) / 3).
+        let a = 0.8;
+        assert!(chamfer_sides(&body, &picks, a, ChamferSide::Distance(d), false).is_err());
+        let out = chamfer_sides_carrying_face(&body, &picks, a, ChamferSide::Distance(d), false).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = a * (h - h * h / (2.0 * d));
+        let turn = 2.0 * std::f64::consts::PI * (r * section - a * a / 2.0 * d / 3.0 * (1.0 - (1.0 - h / d).powi(3)));
+        let want = 2.0 * run * section + turn;
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "by sides: added {added}, want {want}");
+    }
+
+    /// A slot 4 wide (|y| <= 2) cut along the whole length of a cylinder r 10, 20 long, its flat
+    /// floor at x = 9.5, so its walls rise only to the cylinder at x = sqrt(96); both floor edges
+    /// chamfered 0.5, which would pass the rims. Clipped at the cylinder, each edge's section is
+    /// the triangle (9.5, 2), (9.5, 1.5), (10, 2) less what lies outside the circle: the
+    /// triangle from the wall's top (sqrt(96), 2) to (10, 2) and to where the chamfer's line
+    /// meets the circle, less the circular segment on that chord. Over the 20 of length, both
+    /// edges alike. One valid shell, within the cylinder.
+    #[test]
+    fn a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder() {
+        let (big, w, h, d, length) = (10.0_f64, 2.0_f64, 9.5_f64, 0.5_f64, 20.0);
+        let rod = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, big, length).unwrap();
+        let slot = crate::box_solid(Vec3::new(h, -w, -1.0), Vec3::new(big + 1.0, w, length + 1.0)).unwrap();
+        let body = crate::boolean(&rod, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(h, -w, length / 2.0), Vec3::new(h, w, length / 2.0)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        // the chamfer's line (h + t, w - d + t) meets the circle at t
+        let b = h + w - d;
+        let t = (-b + (b * b - 2.0 * (h * h + (w - d).powi(2) - big * big)).sqrt()) / 2.0;
+        let (top, apex, q) = ((big * big - w * w).sqrt(), (h + d, w), (h + t, w - d + t));
+        let outside = 0.5 * ((apex.0 - top) * (q.1 - w) - (q.0 - top) * (apex.1 - w)).abs();
+        let phi = w.atan2(top) - q.1.atan2(q.0);
+        let segment = 0.5 * big * big * (phi - phi.sin());
+        let want = 2.0 * length * (d * d / 2.0 - outside + segment);
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// A groove like [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s
+    /// slot but with its floor on a cylinder r 9.8 about the rod's axis, so the floor and the
+    /// outside are both curved and its walls rise 0.2 or more; both floor edges chamfered 0.3. It
+    /// builds one valid shell that adds material, within the cylinder, and less than the
+    /// chamfer's whole triangle (0.045) over both edges' 20.
+    #[test]
+    fn a_concave_chamfer_of_a_grooves_curved_floor_past_its_rim_builds() {
+        let (big, w, d, length) = (10.0_f64, 2.0_f64, 0.3_f64, 20.0);
+        let rod = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, big, length).unwrap();
+        let reach = crate::box_solid(Vec3::new(0.0, -w, -1.0), Vec3::new(big + 1.0, w, length + 1.0)).unwrap();
+        let core = crate::cylinder(Vec3::new(0.0, 0.0, -2.0), Vec3::Z, 9.8, length + 4.0).unwrap();
+        let groove = crate::boolean(&reach, &core, crate::BoolOp::Cut).unwrap().unwrap();
+        let body = crate::boolean(&rod, &groove, crate::BoolOp::Cut).unwrap().unwrap();
+        let on_floor = (9.8_f64 * 9.8 - w * w).sqrt();
+        let picks = [Vec3::new(on_floor, -w, length / 2.0), Vec3::new(on_floor, w, length / 2.0)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && added > 0.0 && added < 2.0 * length * d * d / 2.0, "added {added}");
+        assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
     }
 
     /// The carried-on sequence checks each step as it is built, whatever the evaluation around it
@@ -3235,7 +3282,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
@@ -4095,6 +4142,26 @@ mod tests {
         }
     }
 
+    /// A sheared L-block's caps are planes parametrised skew: solidcore-ops' record import reads
+    /// them as their bilinear splines, so the body has its solidcore-ops form.
+    #[test]
+    fn a_sheared_body_has_its_solidcore_ops_form() {
+        let region = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::ZERO,
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(10.0, 20.0),
+                Vec2::new(0.0, 20.0),
+            ]),
+            holes: vec![],
+        };
+        let body = crate::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+        let body = crate::transform_matrix(&body, [[1.0, 0.0, 0.3, 0.0], [0.0, 1.0, 0.4, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        body.ops_body_result("test", || KernelError::Invalid("mesh".into())).unwrap();
+    }
+
     #[test]
     fn g2_fillet_on_concave_edge_meets_caps_sloped_in_both_directions() {
         let region = Region2 {
@@ -4408,11 +4475,15 @@ mod tests {
         let e = fillet(&case, &[top], 7.0).unwrap_err();
         assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
         let e = e.to_string();
-        assert!(e.contains("into the hollow at (0.000, 30.000, 40.000) and open the part"), "{e}");
-        // The refusal names the radius it opens at, 4 + 2 sqrt2 to the micrometre, so a fillet
-        // feature searches for the largest that fits from there.
+        // solidcore's own refusal (the adapter's copy of this check is gone): the wall it breaks
+        // through, and a radius it built, its estimate 6.818444 just under the 4 + 2 sqrt2 the
+        // wall opens at (less its fit margin); that radius builds.
+        assert!(e.contains("the blend would break through a wall into the hollow behind it"), "{e}");
+        assert!(e.contains("at the edge at (0.000, 32.000, 42.000)"), "{e}");
         let named = named_fit(&e).unwrap();
-        assert!((named - (4.0 + 2.0 * std::f64::consts::SQRT_2)).abs() <= 5e-7, "{e}");
+        assert!(e.contains("it builds at a radius of "), "{e}");
+        assert!((named - 6.818444).abs() <= 5e-7 && named < 4.0 + 2.0 * std::f64::consts::SQRT_2, "{e}");
+        fillet(&case, &[top], named).unwrap_or_else(|e| panic!("{named}: {e}"));
         let (largest, _) = fillet_max(&case, &[top], 7.0, FilletTurn::Mitre).unwrap().unwrap();
         assert!((largest - 6.828).abs() < 1e-9, "{largest}");
 
@@ -4429,7 +4500,7 @@ mod tests {
         assert!(fillet(&case, &[top, inside], 7.0).is_ok());
         assert!(fillet_each(&case, &[top, inside], &[13.8, 7.0], FilletTurn::Mitre).is_ok());
         let e = fillet_each(&case, &[top, inside], &[13.9, 7.0], FilletTurn::Mitre).unwrap_err().to_string();
-        assert!(e.contains("into the hollow at"), "{e}");
+        assert!(e.contains("into the hollow behind it"), "{e}");
     }
 
     #[test]
@@ -4990,8 +5061,12 @@ mod tests {
                 assert_eq!(made.faces(0.01).unwrap().len(), faces + 1, "{how} {d}");
             }
         }
+        // Refused naming a distance solidcore built the chamfer at, which builds.
         let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
-        assert!(too_large.contains("that fits"), "{too_large}");
+        assert!(too_large.contains("it builds at a distance of "), "{too_large}");
+        let named = crate::named_fit(&too_large).unwrap_or_else(|| panic!("{too_large}"));
+        assert!(named < 85.0, "{too_large}");
+        crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
     }
 
     /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
