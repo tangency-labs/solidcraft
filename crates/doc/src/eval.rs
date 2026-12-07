@@ -17665,7 +17665,7 @@ fn feature_tools_with_constructor(
             let thin_roles = match thin {
                 Some(thin) => {
                     let (inside, outside) = thin_distances(vals, thin)?;
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside] })
+                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners: Vec::new() })
                 }
                 None => None,
             };
