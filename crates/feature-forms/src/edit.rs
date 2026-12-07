@@ -67,7 +67,7 @@ impl Cage {
     pub fn extrude_faces(&self, selected: &[usize], delta: Vec3) -> Result<Self> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
-        if !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if !crate::stencils::extrusion_delta(delta) {
             return Err(bad("extrusion needs a finite nonzero displacement"));
         }
         let mut out = self.clone();
@@ -96,7 +96,7 @@ impl Cage {
     }
     pub fn extrude_edges(&self, selected: &[[usize; 2]], delta: Vec3) -> Result<Self> {
         let topology = self.topology()?;
-        if selected.is_empty() || selected.len() > self.points.len() || !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if selected.is_empty() || selected.len() > self.points.len() || !crate::stencils::extrusion_delta(delta) {
             return Err(bad("select boundary edges and a nonzero extrusion"));
         }
         let mut out = self.clone();
@@ -225,7 +225,7 @@ impl Cage {
         }
         let first = *set.first().ok_or_else(|| bad("empty weld"))?;
         let controls = set.iter().map(|&id| self.point(id)).collect::<Result<Vec<_>>>()?;
-        let center = solidcraft_geom::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
+        let center = crate::stencils::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
         let mut out = self.clone();
         out.points[first] = center;
         for f in &mut out.faces {

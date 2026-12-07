@@ -1,9 +1,9 @@
 //! Tensor B-spline fitting of original logical subdivision patches.
 //! Reported deviation is a sampled check on the next refinement level, not a bound.
 use super::{Cage, Result, bad};
+use crate::stencils::{converged_limit, crease_limit, smooth_limit};
 use cad_values::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
-use solidcraft_geom::form_services::form_subdivision::{converged_limit, crease_limit, smooth_limit};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -599,7 +599,7 @@ pub(super) fn restore_fixed_profile_handles(app: &mut SolveApp) {
         // Profile.preview has one mesh vertex per logical control. Restore the
         // same derived geometry for rendering and ray tests, not just markers.
         let mesh = &mut surface.mesh;
-        if let Ok(normals) = solidcraft_kernel::services::form_subdivision::vertex_normals(&mesh.positions, mesh.triangle_indices()) {
+        if let Ok(normals) = solidcraft_feature_forms::stencils::vertex_normals(&mesh.positions, mesh.triangle_indices()) {
             mesh.normals = normals;
         }
         surface.index = solidcraft_engine::geom::MeshIndex::new(mesh);

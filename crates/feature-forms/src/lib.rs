@@ -12,7 +12,9 @@ pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
 pub mod projection;
+pub mod refusal;
 pub mod stable_extrusion;
+pub mod stencils;
 pub mod symmetry;
 pub mod topology_tools;
 
@@ -220,15 +222,14 @@ impl Cage {
         let edges: Vec<_> = t
             .edges
             .iter()
-            .map(|edge| solidcraft_geom::form_services::form_subdivision::StepEdge {
+            .map(|edge| crate::stencils::StepEdge {
                 vertices: [edge.a, edge.b],
                 faces: [edge.faces.first().copied(), edge.faces.get(1).copied()],
                 sharpness: sharp.get(&key(edge.a, edge.b)).copied().unwrap_or(0.0),
             })
             .collect();
         let corners: Vec<_> = (0..self.points.len()).map(|vertex| vertex_sharp.get(&vertex).copied().unwrap_or(0.0)).collect();
-        let points = solidcraft_geom::form_services::form_subdivision::step_points(&self.points, &self.faces, &edges, &t.incident, &corners)
-            .map_err(|e| bad(&e.to_string()))?;
+        let points = crate::stencils::step_points(&self.points, &self.faces, &edges, &t.incident, &corners).map_err(|e| bad(&e.to_string()))?;
         let edge_start = self.points.len();
         let face_start = edge_start + t.edges.len();
         let mut faces = Vec::with_capacity(self.faces.len() * 4);
@@ -242,7 +243,7 @@ impl Cage {
                 faces.push(vec![v, edge_start + a, face_start + fi, edge_start + b]);
             }
         }
-        let decay = solidcraft_geom::form_services::form_subdivision::decay_sharpness;
+        let decay = crate::stencils::decay_sharpness;
         let mut edge_creases = Vec::new();
         for c in &self.edge_creases {
             let s = decay(c.sharpness);
@@ -313,8 +314,7 @@ impl Cage {
                 mesh.push_triangle(tri.map(|v| v as u32), roots.get(fi).copied().ok_or_else(|| bad("missing logical face"))? as u32);
             }
         }
-        mesh.normals = solidcraft_geom::form_services::form_subdivision::vertex_normals(&mesh.positions, mesh.triangle_indices())
-            .map_err(|e| bad(&e.to_string()))?;
+        mesh.normals = crate::stencils::vertex_normals(&mesh.positions, mesh.triangle_indices()).map_err(|e| bad(&e.to_string()))?;
         let index = solidcraft_geom::MeshIndex::new(&mesh);
         Ok(SurfacePreview { mesh, vertices, boundaries, index })
     }

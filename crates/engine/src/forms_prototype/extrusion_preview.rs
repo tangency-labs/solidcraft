@@ -78,9 +78,8 @@ impl ExtrusionResponse {
                 fixed.next();
             }
         }
-        preview.mesh.normals =
-            solidcraft_kernel::services::form_subdivision::vertex_normals(&preview.mesh.positions, preview.mesh.triangle_indices())
-                .map_err(|e| error(e.to_string()))?;
+        preview.mesh.normals = solidcraft_feature_forms::stencils::vertex_normals(&preview.mesh.positions, preview.mesh.triangle_indices())
+            .map_err(|e| error(e.to_string()))?;
         Ok(preview)
     }
 }

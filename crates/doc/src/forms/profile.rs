@@ -81,8 +81,8 @@ impl Profile {
                 mesh.push_triangle(triangle, if self.partition { id as u32 } else { u32::MAX });
             }
         }
-        mesh.normals = solidcraft_kernel::services::form_subdivision::vertex_normals(&mesh.positions, mesh.triangle_indices())
-            .map_err(|e| invalid(e.to_string()))?;
+        mesh.normals =
+            solidcraft_feature_forms::stencils::vertex_normals(&mesh.positions, mesh.triangle_indices()).map_err(|e| invalid(e.to_string()))?;
         let boundaries = cage
             .edges()
             .map_err(|e| invalid(e.to_string()))?

@@ -74,7 +74,6 @@ crates/solidcore-kernel/src/geom/form_match.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe/junction.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe/sweep.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/form_subdivision.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_surface_replace.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/global_solver.rs	curve::crv_on_surf	1
 crates/solidcore-kernel/src/geom/grid.rs	nurbs::b_spline_surface_n_lib::p2	1
