@@ -506,16 +506,34 @@ impl Body {
         points.iter().map(|p| self.classify_point(*p)).collect()
     }
 
-    /// The exact surface of face `face`: none in the stub build.
+    /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
+    /// faces, or (counted) where its kernel gives none.
     #[must_use]
-    pub fn face_exact(&self, _face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
-        unanswered("Body::face_exact", None)
+    pub fn face_exact(&self, face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        let id = self.numbered()?.1.face_id(face)?;
+        match self.held.face_exact(id) {
+            Some(Ok(exact)) => Some(exact),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no surface for face {face} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::face_exact", None),
+        }
     }
 
-    /// The exact curve of edge `edge`: none in the stub build.
+    /// Edge `edge`'s curve exactly (canonical index), as its kernel gives it; `None` past the
+    /// edges, or (counted) where its kernel gives none.
     #[must_use]
-    pub fn edge_exact(&self, _edge: usize) -> Option<solidcraft_kernel_api::EdgeExact> {
-        unanswered("Body::edge_exact", None)
+    pub fn edge_exact(&self, edge: usize) -> Option<solidcraft_kernel_api::EdgeExact> {
+        let id = self.numbered()?.1.edge_id(edge)?;
+        match self.held.edge_curve(id) {
+            Some(Ok(curve)) => curve.exact().or_else(|| unanswered("Body::edge_exact", None)),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no curve for edge {edge} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::edge_exact", None),
+        }
     }
 
     /// Edge `edge`'s tolerance: none in the stub build.
@@ -530,10 +548,20 @@ impl Body {
         unanswered("Body::vertex_tolerance", None)
     }
 
-    /// Whether face `face`'s normal is its surface's own: none in the stub build.
+    /// Whether face `face`'s (canonical index) normal out of the material is its surface's own
+    /// ([`Body::face_exact`]), as its kernel gives it; `None` past the faces, or (counted) where
+    /// its kernel gives none.
     #[must_use]
-    pub fn face_sense(&self, _face: usize) -> Option<bool> {
-        unanswered("Body::face_sense", None)
+    pub fn face_sense(&self, face: usize) -> Option<bool> {
+        let id = self.numbered()?.1.face_id(face)?;
+        match self.held.face_sense(id) {
+            Some(Ok(sense)) => Some(sense),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no side for face {face} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::face_sense", None),
+        }
     }
 
     /// The face nearest `p` and how far: none in the stub build.
@@ -912,6 +940,7 @@ pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel_api::record::brep::{Curve, Surface};
     use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// A body another kernel holds that gives its counts, box and kind and classifies points.
@@ -1006,6 +1035,15 @@ mod tests {
         fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
             None
         }
+        fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+            Some(solidcraft_kernel_api::EdgeExact { curve: Curve::Line { start: self.0, end: self.1 }, form: None, interval: [0.0, 1.0] })
+        }
+    }
+
+    /// The plane z = `z`.
+    fn flat(z: f64) -> solidcraft_kernel_api::FaceExact {
+        let surface = Surface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        solidcraft_kernel_api::FaceExact { surface, form: None }
     }
 
     impl HeldBody for Triangle {
@@ -1031,6 +1069,12 @@ mod tests {
         fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
             Some(Ok(Box::new(Line([0.0; 3], [edge as f64, 0.0, 0.0]))))
         }
+        fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::FaceExact, BackendError>> {
+            Some(Ok(flat(face as f64)))
+        }
+        fn face_sense(&self, _face: u64) -> Option<std::result::Result<bool, BackendError>> {
+            Some(Ok(false))
+        }
     }
 
     /// The stub numbers a held body as the solidcore build does: canonical index to the kernel's
@@ -1047,8 +1091,15 @@ mod tests {
         let curve = body.edge_curve(1).unwrap();
         assert_eq!((curve.interval(), curve.point(1.0)), ([0.0, 1.0], Some(Vec3::new(11.0, 0.0, 0.0))));
         assert!(body.edge_curve(3).is_none());
+        // Face 0 is the kernel's 70; edge 1 its 11.
+        assert_eq!((body.face_exact(0), body.face_sense(0)), (Some(flat(70.0)), Some(false)));
+        assert_eq!((body.face_exact(1), body.face_sense(1)), (None, None));
+        let edge = body.edge_exact(1).unwrap();
+        assert_eq!((edge.curve, edge.interval), (Curve::Line { start: [0.0; 3], end: [11.0, 0.0, 0.0] }, [0.0, 1.0]));
+        assert!(body.edge_exact(3).is_none());
         let unnumbered = Body::held(std::sync::Arc::new(Held));
         assert_eq!(unnumbered.topology().edge_count(), 0);
         assert!(unnumbered.edge_curve(0).is_none());
+        assert!(unnumbered.face_exact(0).is_none() && unnumbered.edge_exact(0).is_none() && unnumbered.face_sense(0).is_none());
     }
 }
