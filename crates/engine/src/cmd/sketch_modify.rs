@@ -5083,18 +5083,35 @@ fn copy_through(
         return Err(solidcraft_sketch::SketchError::TooLarge.into());
     }
     let pts = involved_points(sk, &sources, ps);
+    // A batch indexes the sketch's ids once, so each new point and curve id costs one lookup
+    // instead of a search of the whole sketch (#28132). It makes the same ids with the same
+    // checks: its index holds what `Sketch::add_point` and `Sketch::fresh` would search, the
+    // points added here included, and the curve ids it hands out are taken by the curves
+    // pushed below, after it, as before.
+    let mut batch = sk.batch();
+    #[cfg(test)]
+    copy_through_tests::count_id_scan();
     let mut map: Vec<(usize, usize)> = Vec::new();
+    // `map` stays the callers' list of pairs; `copy_of` finds a point's copy in one lookup. The
+    // first pair for a point wins, as the search of `map` from its front found it (`pts` lists
+    // each point once, so there is only one).
+    let mut copy_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for q in &pts {
-        let pos = sk.point(*q).unwrap_or_default();
-        let n = if keep(pos) { *q } else { sk.add_point(f(pos), None)? };
+        let pos = batch.sketch().point(*q).unwrap_or_default();
+        let n = if keep(pos) { *q } else { batch.add_point(f(pos), None)? };
         map.push((*q, n));
+        copy_of.entry(*q).or_insert(n);
     }
-    let m = |q: usize| map.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
+    let m = |q: usize| {
+        #[cfg(test)]
+        copy_through_tests::count_map_probes(1);
+        copy_of.get(&q).copied().unwrap_or(q)
+    };
     let mut made = Vec::new();
     let mut clones = Vec::with_capacity(sources.len());
     let mut curve_map = std::collections::BTreeMap::new();
     for c in &sources {
-        let Some(cu) = sk.curves.get(*c).cloned() else { continue };
+        let Some(cu) = batch.sketch().curves.get(*c).cloned() else { continue };
         let mut kind = cu.kind.clone();
         kind.map_points(&m);
         let helper_line = cu.spline_guide_owner().is_some();
@@ -5117,7 +5134,7 @@ fn copy_through(
                 }
             }
         };
-        let id = sk.fresh(prefix)?;
+        let id = batch.fresh(prefix)?;
         // A mirrored or patterned infinite line is an infinite line too (#1359).
         let infinite = cu.infinite && matches!(kind, CurveKind::Line { .. });
         let clone = Curve {
@@ -5135,6 +5152,7 @@ fn copy_through(
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);
     }
+    drop(batch);
     for clone in &mut clones {
         for owner in [&mut clone.spline_handle_of, &mut clone.spline_control_polygon_of] {
             *owner = owner.as_ref().and_then(|parent| curve_map.get(parent).cloned());
@@ -5144,6 +5162,10 @@ fn copy_through(
     }
     Ok((made, map))
 }
+
+#[cfg(test)]
+#[path = "sketch_copy_through_tests.rs"]
+mod copy_through_tests;
 
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.mirror";
