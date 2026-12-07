@@ -872,6 +872,19 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
                     Out::Spline { nodes, .. } => nodes.len(),
                     _ => usize::MAX,
                 };
+                // A rebuild whose held curve is a spline of one of the two forms tries that form
+                // first: the other is fitted only when it fails, as the rebuild keeps the form.
+                let out = match held.get(outs.len()) {
+                    Some(CurveKind::Spline { control: true, .. }) => hermite_run(raw, run, node, next, work).ok(),
+                    Some(CurveKind::Spline { control: false, .. }) => fit_run(raw, run, node, next, false, 1, work).ok(),
+                    _ => None,
+                };
+                if let Some(out) = out {
+                    outs.push(out);
+                    node = next;
+                    start = end;
+                    continue;
+                }
                 let hermite = hermite_run(raw, run, node, next, work);
                 let through = fit_run(raw, run, node, next, false, 1, work);
                 let out = match (hermite, through) {
@@ -933,6 +946,9 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
     };
     let mut spans: Vec<(usize, f64, f64)> = run.iter().enumerate().map(|(k, (_, from, to))| (k, *from, *to)).collect();
     let mut failure = bad("offset arc could not be fitted");
+    // Spans already proven, with the cubic proven: a span's cubic depends only on its own two
+    // ends, so a span a refinement keeps is proven once.
+    let mut proven_spans: Vec<((usize, u64, u64), [Vec2; 4])> = Vec::new();
     for _ in 0..32 {
         if 3 * spans.len() + 1 >= crate::MAX_SPLINE_POINTS {
             return Err(bad(&format!("the offset needs too many control points to stay within {OFFSET_TOLERANCE} mm: {failure}")));
@@ -966,6 +982,11 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
             };
             let third = (b - a) / 3.0;
             let cubic = [p0, p0 + *v0 * third, p3 - *v1 * third, p3];
+            let key = (*k, a.to_bits(), b.to_bits());
+            if proven_spans.iter().any(|(known, proven)| *known == key && *proven == cubic) {
+                cubics.push(cubic);
+                continue;
+            }
             let range = h.range(*a, *b);
             // Either certificate proves a span: the Hermite one where the fit is close over a
             // long span, the chord one ([`certify`]) where the curves bend a lot but little.
@@ -979,7 +1000,9 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
                         }
                     }
                 });
-            if !proven {
+            if proven {
+                proven_spans.push((key, cubic));
+            } else {
                 failing.push(index);
             }
             if *work == 0 {
@@ -1099,6 +1122,19 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
             ((sweep.abs() - turned).abs() < 0.5).then_some(Out::Arc { center, start: first, end: last, sweep })
         }
     }
+}
+
+/// The kept arc of an open smooth plain offset with nothing to trim: the whole run, fitted as
+/// `mode` fits it, and the fit proven simple.
+fn smooth_fitted(raw: &Raw, mode: Fit, held: &[CurveKind]) -> Result<Vec<Fitted>> {
+    if raw.closed || raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. })) {
+        return Err(bad("the offset is not one smooth open run"));
+    }
+    let arc = Arc { a: 0.0, b: raw.span(), start: End::Free, end: End::Free };
+    let mut work = MAX_OFFSET_WORK;
+    let fitted = vec![fit_arc(raw, &arc, &[], mode, held, &mut work)?];
+    verify_trimmed(&fitted)?;
+    Ok(fitted)
 }
 
 fn bounds(points: &[Vec2]) -> (Vec2, Vec2) {
@@ -1344,14 +1380,31 @@ fn explain(raw: &Raw, us: &[f64], distance: f64, error: crate::SketchError) -> c
 }
 
 impl Sketch {
-    /// Offset a free-form curve. A curve whose plain offset is smooth and simple gets a
-    /// linked offset ([`Sketch::add_freeform_offset`]). Where the plain offset folds over
-    /// a bend tighter than the distance, or crosses itself, its loops are trimmed away and
-    /// the result is open splines meeting at sharp corners, not linked to the source. A curve
-    /// with a corner of its own is offset the same way, its outer corners rounded.
+    /// Offset a free-form curve. An open smooth curve whose plain offset neither folds nor
+    /// crosses itself gets that offset as one compact spline ([`hermite_run`], #26663's fit: a
+    /// handful of control points on the source's own pieces, where the linked offset held one fit
+    /// point per subdivided span), certified within the offset tolerance and proven simple. It is
+    /// not linked: the caller keeps it with its source ([`Sketch::record_freeform_chain_offset`]),
+    /// so it rebuilds when the source or the distance changes, as a trimmed offset does. A closed
+    /// curve whose plain offset is smooth and simple gets the linked offset
+    /// ([`Sketch::add_freeform_offset`]). Where the plain offset folds over a bend tighter than the
+    /// distance, or crosses itself, its loops are trimmed away and the result is open splines
+    /// meeting at sharp corners. A curve with a corner of its own is offset the same way, its outer
+    /// corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
-        let plain = match self.add_freeform_offset(source, forward, distance) {
-            Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
+        // A fold stops the compact fit's certificate and a crossing its proof that it is simple:
+        // either leaves it to the offsets below.
+        let mut compact = self.clone();
+        if let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
+            *self = compact;
+            return Ok(FreeformOffsetOutput::Unlinked(curves));
+        }
+        let mut linked = self.clone();
+        let plain = match linked.add_freeform_offset(source, forward, distance) {
+            Ok(output) => {
+                *self = linked;
+                return Ok(FreeformOffsetOutput::Linked(output));
+            }
             Err(error) => error,
         };
         let Ok(raw) = Raw::chain(self, &[(source, forward)], distance) else {
@@ -1361,11 +1414,19 @@ impl Sketch {
         // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
         // linked offset on either side: like a chain's corner, it is rounded where it is outer.
         let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
-        match self.add_trimmed_offset(&raw, &us, !cornered) {
+        match self.add_trimmed_offset(&raw, &us, !cornered, None) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(&raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
         }
+    }
+
+    /// The offset of an open smooth free-form curve whose plain offset is already proven simple
+    /// (the linked offset's certificate), as the curves of a trimmed offset with nothing to trim.
+    fn add_smooth_offset(&mut self, source: usize, forward: bool, distance: f64) -> Result<Vec<usize>> {
+        let raw = Raw::chain(self, &[(source, forward)], distance)?;
+        let fitted = smooth_fitted(&raw, Fit::Exact, &[])?;
+        self.add_fitted(&fitted, 0)
     }
 
     /// Offset a chain of curves (oriented, in order) that includes free-form curves: every
@@ -1374,16 +1435,29 @@ impl Sketch {
     pub fn offset_freeform_chain(&mut self, order: &[(usize, bool)], distance: f64) -> Result<Vec<usize>> {
         let raw = Raw::chain(self, order, distance)?;
         let us = samples(&raw);
-        match self.add_trimmed_offset(&raw, &us, false) {
+        match self.add_trimmed_offset(&raw, &us, false, None) {
             Ok(curves) => Ok(curves),
             Err(Trim::NothingToTrim) => Err(bad("offset chain produced nothing")),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
         }
     }
 
-    fn add_trimmed_offset(&mut self, raw: &Raw, us: &[f64], require_crossing: bool) -> std::result::Result<Vec<usize>, Trim> {
-        let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
-        let crossings = crossings(raw, us, &pts)?;
+    /// `known`: the plain offset's crossings when the caller already knows them (none, for an
+    /// offset proven simple), else they are searched for.
+    fn add_trimmed_offset(
+        &mut self,
+        raw: &Raw,
+        us: &[f64],
+        require_crossing: bool,
+        known: Option<Vec<Crossing>>,
+    ) -> std::result::Result<Vec<usize>, Trim> {
+        let crossings = match known {
+            Some(crossings) => crossings,
+            None => {
+                let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
+                crossings(raw, us, &pts)?
+            }
+        };
         if crossings.is_empty() && require_crossing {
             return Err(Trim::NothingToTrim);
         }
@@ -1391,10 +1465,15 @@ impl Sketch {
             Ok(fitted) => fitted,
             Err(error) => return Err(Trim::Failed(error)),
         };
+        Ok(self.add_fitted(&fitted, crossings.len())?)
+    }
+
+    /// Add the curves of a fitted offset, its kept arcs meeting at its `crossings` crossings.
+    fn add_fitted(&mut self, fitted: &[Fitted], crossings: usize) -> Result<Vec<usize>> {
         let mut candidate = self.clone();
-        let mut corners: Vec<Option<usize>> = vec![None; crossings.len()];
+        let mut corners: Vec<Option<usize>> = vec![None; crossings];
         let mut outputs = Vec::new();
-        for arc in &fitted {
+        for arc in fitted {
             let mut shared = |end: End, at: Vec2, candidate: &mut Sketch| -> Result<usize> {
                 match end {
                     End::Crossing(i) => match corners.get(i).copied().flatten() {
@@ -1479,9 +1558,6 @@ impl Sketch {
             order.push((index, *forward));
         }
         let raw = Raw::chain(self, &order, record.distance)?;
-        let us = samples(&raw);
-        let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
-        let crossings = crossings(&raw, &us, &pts)?;
         // The curves it holds: a design saved before lines and arcs kept their form (#4590 on
         // the tracker) holds splines there, and rebuilds them as it made them.
         let held = record
@@ -1500,6 +1576,30 @@ impl Sketch {
                                 if nodes.len() != pts.len() || knots.is_some() != *control))
                 })
         };
+        // One open smooth curve's offset held as one curve (a compact offset, [`Sketch::offset_freeform`])
+        // is fitted whole, with no search for crossings: a fold stops the fit's certificate, and a
+        // crossing the fit's proof that it is simple ([`verify_trimmed`]), and either sends the
+        // rebuild on to the search.
+        if let [_] = order[..]
+            && let [_] = held[..]
+            && let Ok(exact) = smooth_fitted(&raw, Fit::Exact, &held)
+        {
+            // As below: the fit that gives back the very points it holds, then any of its form.
+            let fitted = if matches(&exact, true) {
+                Some(exact)
+            } else {
+                match smooth_fitted(&raw, Fit::Legacy, &[]) {
+                    Ok(legacy) if matches(&legacy, true) => Some(legacy),
+                    _ => matches(&exact, false).then_some(exact),
+                }
+            };
+            if let Some(fitted) = fitted {
+                return self.move_chain_outputs(record, &fitted);
+            }
+        }
+        let us = samples(&raw);
+        let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
+        let crossings = crossings(&raw, &us, &pts)?;
         let exact = self.kept_curves(&raw, &us, &crossings, Fit::Exact, &held);
         let fitted = match exact {
             Ok(fitted) if matches(&fitted, true) => fitted,
@@ -1514,11 +1614,16 @@ impl Sketch {
                 }
             }
         };
+        self.move_chain_outputs(record, &fitted)
+    }
+
+    /// Move the curves of a chain offset to its rebuilt `fitted` curves, in order.
+    fn move_chain_outputs(&mut self, record: &crate::freeform_offset::FreeformChainOffset, fitted: &[Fitted]) -> Result<()> {
         // The first curve's own start point is the chain's; every other start point is the
         // previous curve's end point, which that curve set.
         let mut first = true;
         let mut index = 0usize;
-        for arc in &fitted {
+        for arc in fitted {
             let outs = arc.outs.len();
             for (k, out) in arc.outs.iter().enumerate() {
                 let Some(id) = record.outputs.get(index) else {
@@ -1721,6 +1826,43 @@ mod tests {
                 panic!("a seam corner leaves no smooth linked offset ({distance})");
             };
             check_offset(&sk, &exact, &curves, 2.0, true);
+        }
+    }
+
+    /// One open spline offset on its own (#26663's named follow-up): one compact spline over the
+    /// source's own pieces, as a chain's offset is, instead of the linked offset's fit spline with
+    /// a node for every subdivided span (65 for this 4-span spline). It stays within the offset
+    /// tolerance of the true offset, and rebuilds in place when its distance changes (a smaller
+    /// one, which folds nowhere the first did not).
+    #[test]
+    fn a_single_open_spline_offsets_to_one_compact_spline() {
+        let points = [(0.0, 0.0), (10.0, 5.0), (20.0, -3.0), (30.0, 4.0), (40.0, 0.0)];
+        for control in [false, true] {
+            for d in [2.0, -2.0, 0.5] {
+                let mut sk = Sketch::new();
+                let pts = points.iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+                let source =
+                    sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+                let held = |sk: &Sketch, c: usize| match &sk.curves[c].kind {
+                    CurveKind::Spline { pts, .. } => pts.len(),
+                    kind => panic!("a spline: {kind:?}"),
+                };
+                let mut linked = sk.clone();
+                let plain = linked.add_freeform_offset(source, true, d).unwrap();
+                let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, d).unwrap() else {
+                    panic!("control {control}, {d}: the compact offset")
+                };
+                assert_eq!(curves.len(), 1, "control {control}, {d}: one curve");
+                assert!(held(&sk, curves[0]) < held(&linked, plain), "control {control}, {d}: {} points", held(&sk, curves[0]));
+                let exact = sk.exact_segs(source).unwrap();
+                check_offset(&sk, &exact, &curves, d.abs(), false);
+                let id = sk.curves[curves[0]].id.clone();
+                sk.record_freeform_chain_offset(&[(source, true)], &curves, d).unwrap();
+                sk.freeform_chain_offsets[0].distance = 0.75 * d;
+                sk.refresh_freeform_chain_offsets().unwrap();
+                let rebuilt = sk.curve_index(&id).unwrap();
+                check_offset(&sk, &exact, &[rebuilt], 0.75 * d.abs(), false);
+            }
         }
     }
 
