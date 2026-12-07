@@ -641,6 +641,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "sketch",
         "targets",
         "touching",
+        "whole_curves",
     ];
     solid.extend(shape);
     solid.sort_unstable();
