@@ -2505,10 +2505,11 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let p = pick.unwrap_or(Vec3::ZERO);
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
     for (bi, b) in bodies.clone() {
         let names = naming::names(b);
         for face in 0..names.faces.len() {
-            match crate::history_names::matches(&names, face, name) {
+            match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
                 Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
                 Some(Match::Stem) if best.is_none() => stem.push((bi, b, face)),
                 _ => {}
@@ -3133,6 +3134,11 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         }
     })
 }
+
+#[cfg(test)]
+#[path = "name_lookup_parse_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod parse_tests;
 
 #[cfg(test)]
 mod tests {
