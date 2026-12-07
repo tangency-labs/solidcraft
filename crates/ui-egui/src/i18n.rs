@@ -312,6 +312,42 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
+/// one profile. The engine has no catalog; translate them where they are shown. Generated
+/// sketch names follow the interface language, curve ids stay as the engine wrote them.
+fn curve_pick_error(locale: Locale, text: &str) -> Option<String> {
+    const MISSING_MIDDLE: &str = " is bounded by exactly the curves ";
+    const MISSING_END: &str = " (a curve was deleted, or another curve now cuts the region)";
+    if let Some(middle) = text.find(MISSING_MIDDLE)
+        && let Some(end) = text.find(MISSING_END).filter(|at| *at >= middle + MISSING_MIDDLE.len())
+        && let Some(start) = text[..middle].rfind("no profile of ")
+    {
+        let sketch = &text[start + "no profile of ".len()..middle];
+        let curves = &text[middle + MISSING_MIDDLE.len()..end];
+        if !sketch.is_empty() && curves.starts_with('[') && curves.ends_with(']') {
+            let sketch = locale.given_name(sketch);
+            let message = tr!(locale, "diagnostic.curve_pick_missing", sketch = &sketch, curves = curves);
+            return Some(format!("{}{message}{}", &text[..start], &text[end + MISSING_END.len()..]));
+        }
+    }
+    const AMBIGUOUS_MIDDLE: &str = " are bounded by exactly the curves ";
+    const AMBIGUOUS_END: &str = "; add a curve that tells them apart, or pick by index or point";
+    if let Some(middle) = text.find(AMBIGUOUS_MIDDLE)
+        && let Some(end) = text.find(AMBIGUOUS_END).filter(|at| *at >= middle + AMBIGUOUS_MIDDLE.len())
+        && let Some((head, sketch)) = text[..middle].rsplit_once(" profiles of ")
+    {
+        let count = head.rsplit(' ').next().unwrap_or_default();
+        let curves = &text[middle + AMBIGUOUS_MIDDLE.len()..end];
+        if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) && !sketch.is_empty() && curves.starts_with('[') && curves.ends_with(']') {
+            let sketch = locale.given_name(sketch);
+            let message = tr!(locale, "diagnostic.curve_pick_ambiguous", count = count, sketch = &sketch, curves = curves);
+            let before = head.strip_suffix(count).unwrap_or(head);
+            return Some(format!("{before}{message}{}", &text[end + AMBIGUOUS_END.len()..]));
+        }
+    }
+    None
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
@@ -397,6 +433,9 @@ impl LocaleNames for Locale {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
         if let Some(message) = delete_face_grew(self, text) {
+            return message;
+        }
+        if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
         for id in ["diagnostic.pattern_circular_coordinate_range", "diagnostic.pattern_spacing_coordinate_range", "diagnostic.blend_open_rim"] {
@@ -1187,6 +1226,42 @@ mod tests {
                 assert!(translated.contains(feature) && translated.contains(shown), "{language}: {translated}");
                 assert!(!translated.contains(" more"), "the count of the rest is translated too: {language}: {translated}");
             }
+        }
+    }
+
+    #[test]
+    fn curve_pick_errors_read_in_the_interface_language() {
+        install();
+        let curves = "[\"I43\", \"a39\", \"I44\"]";
+        let missing = format!(
+            "solid.extrude: no profile of Sketch4 is bounded by exactly the curves {curves} (a curve was deleted, or another curve now cuts the region)"
+        );
+        // "Bowl" is a custom name, not SketchN, so it stays exactly as the engine wrote it.
+        let ambiguous =
+            format!("2 profiles of Bowl are bounded by exactly the curves {curves}; add a curve that tells them apart, or pick by index or point");
+        for message in [&missing, &ambiguous] {
+            assert_eq!(Locale::for_language("en").diagnostic(message), *message);
+        }
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            // Generated names follow the interface; custom names stay; curve ids are never rewritten.
+            let translated_missing = locale.diagnostic(&missing);
+            assert_ne!(translated_missing, missing, "{language}: the refusal must be translated");
+            assert!(!translated_missing.contains("Sketch4"), "{language}: {translated_missing}");
+            assert!(translated_missing.contains(curves) && translated_missing.contains("I43"), "{language}: {translated_missing}");
+
+            let translated_ambiguous = locale.diagnostic(&ambiguous);
+            assert_ne!(translated_ambiguous, ambiguous, "{language}: the refusal must be translated");
+            assert!(translated_ambiguous.contains("Bowl"), "{language}: a custom sketch name is kept");
+            assert!(translated_ambiguous.contains(curves) && translated_ambiguous.contains("I43"), "{language}: {translated_ambiguous}");
+        }
+        // Lookalikes that are not the engine's exact messages stay unchanged.
+        for lookalike in [
+            format!("no profile of Sketch4 is bounded by the curves {curves} (a curve was deleted, or another curve now cuts the region)"),
+            format!("no profile of Sketch4 is bounded by exactly the curves {curves}"),
+            format!("2 profiles of Bowl are bounded by exactly the curves {curves}"),
+        ] {
+            assert_eq!(Locale::for_language("zh").diagnostic(&lookalike), lookalike);
         }
     }
 

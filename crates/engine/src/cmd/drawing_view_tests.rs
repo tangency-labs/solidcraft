@@ -158,7 +158,7 @@ fn inspect_says_where_each_setting_comes_from() {
     let chained = inspect_view(&mut s, top);
     assert_eq!(chained["settings"]["visual_style"], json!({"value": "visible_hidden", "from": "parent", "parent": front_id, "set": null}));
     assert!(chained["direction"].get("named").is_none(), "the right view's top view is no named view: {chained}");
-    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 5);
+    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 6, "every style in VisualStyle::ALL, unlit_visible included");
     assert_eq!(chained["choices"]["scale"][0], "50:1");
     assert!(s.execute(INSPECT, &json!({"view": ids::encode(99)})).unwrap_err().to_string().contains("no view"));
 }

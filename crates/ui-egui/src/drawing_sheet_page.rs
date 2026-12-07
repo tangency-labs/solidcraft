@@ -913,6 +913,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::View => "view",
         ObjectKind::Sketch => "sketch",
         ObjectKind::Fill => "fill",
+        ObjectKind::PlacedSymbol => "placed_symbol",
         ObjectKind::Dimension => "dimension",
         ObjectKind::Note => "note",
         ObjectKind::CentreMark => "centre_mark",

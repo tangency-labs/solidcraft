@@ -41,9 +41,17 @@ fn fail(s: &str) -> KernelError {
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
 const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
+/// The start of every refusal of an emboss onto a picked face ([`refuse`]).
+const REFUSED: &str = "emboss: ";
 /// A refusal of an emboss onto a picked face.
 fn refuse(s: &str) -> KernelError {
-    KernelError::Invalid(format!("emboss: {s}"))
+    KernelError::Invalid(format!("{REFUSED}{s}"))
+}
+/// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
+/// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+#[must_use]
+pub fn refused_by_picked_face(error: &str) -> bool {
+    error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
 }
 fn angle(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
     wall::angle_about(p, o, axis, radial, tangent)

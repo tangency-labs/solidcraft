@@ -3734,6 +3734,28 @@ fn drawn_control_polygon_uses_the_palette_checkbox() {
     }
 }
 
+/// Opening More in the sketch palette leaves the Line Type buttons as wide as they were: the
+/// long label of the "When opening an existing sketch" row no longer widens the label column
+/// the Line Type row shares (#27973).
+#[test]
+fn opening_more_keeps_the_line_type_buttons_their_width() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.settle();
+    h.frames(3);
+    let buttons = || ["normal", "infinite"].map(|key| crate::scenario::rect_of(key).unwrap());
+    let closed = buttons();
+    h.step(&json!({"click":{"handle":"sketch_palette:options_fold"}})).unwrap();
+    h.settle();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("sketch_palette:open_view").is_some(), "More is open");
+    let open = buttons();
+    for (closed, open) in closed.iter().zip(open) {
+        assert!((closed.left() - open.left()).abs() < 0.5 && (closed.width() - open.width()).abs() < 0.5, "{closed:?} became {open:?}");
+    }
+}
+
 /// A right-click menu taller than the window (a spline with stored tangent handles in a short
 /// window) stays inside the window and scrolls: its last rows start below the window's bottom
 /// edge, and a click on the full-width bar at its bottom brings them into view. A window that

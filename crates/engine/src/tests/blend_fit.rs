@@ -835,3 +835,34 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
 }
+
+/// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
+/// arc's top edge and the front upright at the arc) rounded R1000: no corner where the rounds
+/// meet is found ("Unable to Compute Geometry"), which solidcore refuses as too large naming no
+/// size. The exact fit is refused saying so; `fit: reduce` searches down and builds (the rounds
+/// build at 2, 5 and 9 and fail from 10), where before it failed with the corner's bare status.
+#[test]
+fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
+    let mut s = Session::default();
+    let x0 = 41.166666666666664;
+    run(&mut s, "solid.box", json!({"length": x0, "width": 21, "height": 10, "corner": [0, -21, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 21, "width": 21, "height": 10, "corner": [x0, -21, 0], "body_name": "Corner"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 21, "height": 10, "base": [x0 + 21.0, -21, 0], "body_name": "Round"}));
+    run(&mut s, "solid.combine", json!({"target": "Corner", "tools": ["Round"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Corner"], "operation": "join"}));
+    let before = volume(&mut s);
+    let edges = json!([[20, -21, 10], [47.3174, -6.1508, 10], [41.1667, -21, 5]]);
+    let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1000})).unwrap_err().to_string();
+    assert!(e.contains("no corner where its rounds meet could be built at this size"), "{e}");
+    assert!(!e.contains("status 1001"), "{e}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1000, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!(applied > 2.0 && applied < 10.0, "{out}");
+    // Each round takes at most its square corner less the ball's quarter disc, (1 - π/4) r², along
+    // its edge: the front top edge 41.17 long, the front upright 10, and the arc's top edge a
+    // quarter of the 21 mm wall (the material lies outside the wall, so at most (21 + r) / 21 of
+    // the arc's length); the corner they meet in is counted twice over.
+    let removed = before - volume(&mut s);
+    let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
+    assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
+}

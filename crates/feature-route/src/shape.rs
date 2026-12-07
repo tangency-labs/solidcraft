@@ -200,19 +200,55 @@ impl Shape {
             }
         }
         let mut best: Option<Contact> = None;
-        for (k, &(first, a0, a1, sa)) in segments.iter().enumerate() {
-            for &(second, b0, b1, sb) in segments.iter().skip(k + 1) {
-                if sb - sa <= 2.0 * diameter {
-                    continue;
-                }
-                let (distance, at) = segment_distance(a0, a1, b0, b1);
-                if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
-                    best = Some(Contact { first, second, distance_mm: distance, at });
-                }
+        for (k, m) in near_pairs(&segments, diameter) {
+            let (first, a0, a1, sa) = segments[k];
+            let (second, b0, b1, sb) = segments[m];
+            if sb - sa <= 2.0 * diameter {
+                continue;
+            }
+            #[cfg(test)]
+            PREDICATE_CALLS.with(|c| c.set(c.get() + 1));
+            let (distance, at) = segment_distance(a0, a1, b0, b1);
+            if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
+                best = Some(Contact { first, second, distance_mm: distance, at });
             }
         }
         best
     }
+}
+
+#[cfg(test)]
+thread_local!(static PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The pairs `(k, m)`, `k < m`, in that order, whose segments' boxes lie within `reach` of each
+/// other on all three axes (a pair of segments nearer than `reach` always does): the only pairs
+/// [`Shape::closest_contact`] need test. Every pair when a coordinate is not finite or huge.
+fn near_pairs(segments: &[((usize, usize), Vec3, Vec3, f64)], reach: f64) -> Vec<(usize, usize)> {
+    let n = segments.len();
+    let boxes: Vec<([f64; 3], [f64; 3])> =
+        segments.iter().map(|&(_, a, b, _)| ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)])).collect();
+    let size = boxes.iter().flat_map(|(lo, hi)| lo.iter().chain(hi)).fold(reach, |m, v| m.max(v.abs()));
+    if !(size < 1e150) || segments.iter().any(|s| !s.1.is_finite() || !s.2.is_finite()) {
+        return (0..n).flat_map(|k| (k + 1..n).map(move |m| (k, m))).collect();
+    }
+    let pad = reach + 1e-9 * (1.0 + size);
+    let extent = |a: usize| boxes.iter().fold((f64::MAX, f64::MIN), |(l, h), (lo, hi)| (l.min(lo[a]), h.max(hi[a])));
+    let axis = (0..3).max_by(|&a, &b| (extent(a).1 - extent(a).0).total_cmp(&(extent(b).1 - extent(b).0))).unwrap_or(0);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| boxes[i].0[axis].total_cmp(&boxes[j].0[axis]));
+    let mut pairs = Vec::new();
+    for (p, &i) in order.iter().enumerate() {
+        for &j in &order[p + 1..] {
+            if boxes[j].0[axis] > boxes[i].1[axis] + pad {
+                break;
+            }
+            if (0..3).all(|a| boxes[j].0[a] <= boxes[i].1[a] + pad && boxes[i].0[a] <= boxes[j].1[a] + pad) {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
 }
 
 /// Lengths for each span of a cable cut to `cut`, laid through `points` at the pose it was
@@ -1403,3 +1439,7 @@ mod tests {
         assert!(solved.tightest().is_none(), "{:?}", solved.bends());
     }
 }
+
+#[cfg(test)]
+#[path = "shape_contact_tests.rs"]
+mod contact_tests;

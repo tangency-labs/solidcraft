@@ -1,6 +1,6 @@
 //! Stable path chains and all-quad sweeps for editable network pipes.
 use super::{Cage, MAX_FACES, MAX_POINTS, Result, bad};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod build;

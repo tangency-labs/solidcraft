@@ -149,6 +149,60 @@ python/
   bench/             the experiment below
 ```
 
+### Export a named face selection to STEP
+
+Select the exterior faces of the air box, save them as a Named Selection called `outer`, and
+save the design. Run this example from the directory containing `airbox.sc`. Replace the
+body names with the placed body names in your design.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import solidcraft as sc
+
+group = "outer"
+bodies = ["Air", "Magnet", "Steel"]
+output = Path("airbox.step")
+
+with sc.headless("airbox.sc") as design:
+    placed = design.call("inspect.measure", names_only=True)
+    missing = sorted(set(bodies) - {body["name"] for body in placed["bodies"]})
+    if missing:
+        raise ValueError(f"Unknown placed body names {', '.join(missing)}.")
+
+    restored = design.call("named_selection.apply", selection=group)
+    if restored["skipped"] or not restored["selected"]:
+        raise ValueError(f"{group!r} has missing faces or is empty. Update the selection.")
+
+    selection = design.call("selection.get", detail=True)
+    if selection.get("detail_limit") is not None:
+        raise ValueError(f"{group!r} exceeds the selection detail limit.")
+
+    face_names = {}
+    for item in selection["items"]:
+        if item["type"] != "face" or not item.get("name"):
+            raise ValueError(f"{group!r} must contain only CAD faces with persistent names.")
+        body = item["body"]
+        if body not in bodies:
+            raise ValueError(f"Add {body!r} to the list of bodies to export.")
+        face_names.setdefault(body, {})[item["name"]] = group
+
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        candidate = Path(temp_dir) / output.name
+        result = design.call("file.export_step", path=str(candidate), bodies=bodies, face_names=face_names)
+        if skipped := result.get("skipped"):
+            raise ValueError(f"STEP export skipped {', '.join(skipped)}.")
+        candidate.replace(output)
+```
+
+The headless session resolves the saved faces without changing the selection in the desktop app.
+The explicit body list writes a flat STEP file and includes the magnet and steel even though their
+faces are outside the saved selection. Each selected face gets the STEP name `outer`, which
+Netgen can use as a boundary name. The example checks the placed body names before exporting.
+It stages the STEP file in a temporary directory and replaces `airbox.step` only after a complete
+export. If STEP skips a mesh body, the example reports the body's name and discards the temporary file.
+
 ### Transport
 
 The client is an MCP client of `solidcraft-cli mcp`, the same server agents use, over stdio. There

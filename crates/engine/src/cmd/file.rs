@@ -388,7 +388,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .params(concat!(
             "slicer: id or name from file.slicers, or a program the user added under Custom…; ",
-            "bodies?: [names] (default: the selected bodies); ",
+            "bodies?: [names] (default: the selected bodies; in a 3MF, two or more bodies of one placed component are one object with parts, so the slicer keeps them where they are to each other, laid as one on the print face of its one body that has one); ",
             "wait?: block|return|no (default block: a slicer that drops a file at a cold start is started alone and the call waits up to 10 s for it to be ready, then sends; return: start it and answer {starting}; no: send now); ",
             "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open); ",
             "format?: 3mf|stl|3mf-tagged|step (default 3mf, in millimetres; a 3MF that can't be written goes as STL; step: the bodies as exact B-rep with their colours, which the slicer meshes itself, for slicers that read STEP); ",
@@ -3979,8 +3979,33 @@ pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: 
         triangles: mesh.triangles.iter().flatten().copied().collect(),
         color: doc.body_color(body),
         corner_normals: mesh.triangles.iter().flatten().filter_map(|&i| mesh.normals.get(i as usize)).flat_map(|n| [n.x, n.y, n.z]).collect(),
-        fan_diagonals: Default::default(),
+        fan_diagonals: fan_diagonal_data(body, mesh),
     }
+}
+
+/// The body's fan diagonals as vertex indices into `mesh`, which is not the welded index space
+/// the kernel's marks name: a display mesh repeats every welded vertex at each of its triangle
+/// corners (a flatten's copy is one such). Each mark names two welded vertices; a corner of
+/// `mesh` holding exactly those coordinates is the mark's end there. One corner per end is
+/// enough: reopening welds a mesh by exact coordinates, so the pair converges onto the welded
+/// vertices it named (#26924).
+fn fan_diagonal_data(body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> std::sync::Arc<[u32]> {
+    let Some(marks) = body.body.fan_diagonals().filter(|m| !m.is_empty()) else { return Default::default() };
+    let Some((welded, _)) = body.body.triangle_mesh() else { return Default::default() };
+    let mut corner: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::with_capacity(mesh.positions.len());
+    for (k, p) in mesh.positions.iter().enumerate() {
+        let Ok(k) = u32::try_from(k) else { continue };
+        corner.entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).or_insert(k);
+    }
+    let end = |v: u32| welded.get(v as usize).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).and_then(|key| corner.get(&key).copied());
+    let mut out = Vec::with_capacity(marks.len().saturating_mul(2));
+    for &[a, b] in marks {
+        if let (Some(i), Some(j)) = (end(a), end(b)) {
+            out.push(i.min(j));
+            out.push(i.max(j));
+        }
+    }
+    out.into()
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6179,6 +6204,59 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #27495: the bodies sent to a slicer together from one placed component are one 3MF object
+    /// with parts, so the slicer keeps a floating body where it is; each was an object of its own,
+    /// which a slicer drops onto the bed. A print face on one of them lays the whole object. A body
+    /// sent alone, the design's own bodies and an STL are written as before.
+    #[test]
+    fn bodies_sent_to_a_slicer_from_one_component_are_one_object_with_parts() {
+        // Each object's name, with the X and Z it spans.
+        let read = |bytes: &[u8]| -> Vec<(String, [f64; 2], [f64; 2])> {
+            let (objects, _) = solidcraft_io::read_3mf(bytes).unwrap();
+            let span = |v: Vec<f64>| [v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max)];
+            objects
+                .iter()
+                .map(|o| (o.name.clone(), span(o.positions.iter().map(|p| p.x).collect()), span(o.positions.iter().map(|p| p.z).collect())))
+                .collect()
+        };
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-30, 0, 0], "body_name": "Loose"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let [base, bar] = <[String; 2]>::try_from(members).expect("two bodies");
+        let all = ["Loose".to_string(), base.clone(), bar.clone()];
+        let cmd = "file.send_to_slicer";
+
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let objects = read(&sent.bytes);
+        assert_eq!(objects.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
+        // The object reaches from Base's foot to Bar's top: Bar is still where it floats.
+        assert!(near(objects[1].2, [0., 16.]), "{objects:?}");
+        assert!(sent.laid.bodies.is_empty() && sent.laid.warnings.is_empty(), "{:?}", sent.laid);
+
+        // One body of the component alone is an object of its own, as before.
+        let alone = read(&easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::ThreeMf).unwrap().bytes);
+        assert_eq!(alone.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), [bar.as_str()]);
+        // An STL has no parts and is still written.
+        let stl = easyprint::export_bodies(&s, cmd, &all, Format::StlBinary).unwrap();
+        assert_eq!((stl.ext, stl.fell_back), ("stl", false));
+
+        // A print face on Base (its +X side) lays the object, Bar with it: Base's 20 mm length
+        // stands up from Z = 0, and the object is as wide as it was high.
+        s.execute("body.print_face", &json!({"body": base, "point": [20, 10, 5]})).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        assert_eq!(sent.laid.bodies, std::slice::from_ref(&base), "{:?}", sent.laid.warnings);
+        let objects = read(&sent.bytes);
+        assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
+        assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
+    }
+
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.
     fn glb_json(bytes: &[u8]) -> Value {
         let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
@@ -7893,6 +7971,34 @@ Shape { geometry Box { size 2 2 2 } }",
             let cold = Session::new(solidcraft_io::read_design(&bytes).unwrap());
             assert_eq!(display(&cold), expected);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A body's mesh repeats every welded vertex at each of its triangle corners, so the marks
+    /// the kernel keeps (welded indices) are not indices into it: `mesh_data` translates each
+    /// mark's ends to the corners holding exactly those coordinates. A triangle face ahead of
+    /// the quad pushes the quad's fan past the first triangle, so the diagonal's ends sit at
+    /// split corners 0 and 5 while the welded mark names 0 and 4: passing the mark's indices
+    /// through would pair A (0, 0, 0) with D (2, 0, 0) instead of E (2, 1, 0) (#26924).
+    #[test]
+    fn mesh_data_pairs_each_fan_diagonal_with_the_vertices_it_names() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-obj-fan-diagonals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("fan.obj");
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 2 0 0\nv 2 1 0\nv 3 0 0\nf 1 2 3\nf 1 4 5 6\n").unwrap();
+        let mut session = Session::default();
+        session.execute("file.insert_mesh", &json!({"path":obj})).unwrap();
+        let state = session.model.state();
+        let body = &state.bodies[0];
+        let mesh = body.mesh();
+        let data = mesh_data(&session.doc, body, &mesh);
+        assert_eq!(data.fan_diagonals.len(), 2, "the quad's one fan diagonal, as a pair");
+        let (i, j) = (data.fan_diagonals[0] as usize, data.fan_diagonals[1] as usize);
+        assert!(i < j, "a pair names its ends in index order");
+        let at = |k: usize| (mesh.positions[k].x, mesh.positions[k].y, mesh.positions[k].z);
+        let ends = [at(i), at(j)];
+        assert!(ends.contains(&(0.0, 0.0, 0.0)), "one end is the quad's first corner A, got {ends:?}");
+        assert!(ends.contains(&(2.0, 1.0, 0.0)), "the other end is its third corner E, got {ends:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

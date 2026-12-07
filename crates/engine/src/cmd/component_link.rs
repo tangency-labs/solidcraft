@@ -55,9 +55,19 @@ pub(super) mod robot_links;
 mod relink_tests;
 
 #[cfg(test)]
+#[path = "component_link_reads_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod reads_tests;
+
+#[cfg(test)]
 #[path = "component_link_tree_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tree_tests;
+
+#[cfg(test)]
+#[path = "component_link_materials_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod materials_tests;
 
 const INSERT_DESIGN_CONTRACT: TypedContract<InsertDesignParams> = TypedContract::new();
 const UPDATE_LINKS_CONTRACT: TypedContract<UpdateLinksParams> = TypedContract::new();
@@ -2917,6 +2927,18 @@ fn linked_stem(name: &str) -> &str {
     stem
 }
 
+/// Whether this thread reads evaluations and occurrences as an update did before #27260, for the
+/// tests that compare the two. Never outside tests.
+#[cfg(test)]
+fn old_link_reads() -> bool {
+    reads_tests::old_paths()
+}
+
+#[cfg(not(test))]
+fn old_link_reads() -> bool {
+    false
+}
+
 fn is_linked_copy(name: &str) -> bool {
     linked_stem(name) != name
 }
@@ -2962,6 +2984,17 @@ fn link_inherited_linked_copies(doc: &Document) -> std::collections::HashSet<Str
         .collect()
 }
 
+/// Whether `m` is an auto-generated `(linked N)` material the design no longer references and a
+/// link held before (`candidates`).
+fn unreferenced_linked_copy(
+    m: &UserMaterial,
+    candidates: &std::collections::HashSet<String>,
+    referenced: &std::collections::HashSet<String>,
+) -> bool {
+    let lower = m.name.to_ascii_lowercase();
+    is_linked_copy(&m.name) && candidates.contains(&lower) && !referenced.contains(&lower)
+}
+
 /// Remove unreferenced auto-generated `(linked N)` materials whose provenance is established via
 /// `candidates` (lowercased names previously held by a link's `inherited` snapshots). User-created
 /// materials — even if named with a `(linked N)` suffix — are never removed.
@@ -2971,28 +3004,16 @@ pub(super) fn prune_unused_linked_materials(doc: &mut Document, candidates: &std
     }
     let referenced = referenced_materials(doc);
     let before = doc.user_materials.len();
-    doc.user_materials.retain(|m| {
-        let lower = m.name.to_ascii_lowercase();
-        !(is_linked_copy(&m.name) && candidates.contains(&lower) && !referenced.contains(&lower))
-    });
+    doc.user_materials.retain(|m| !unreferenced_linked_copy(m, candidates, &referenced));
     doc.user_materials.len() != before
 }
 
-/// Merge identical link-proven `(linked N)` material copies sharing the exact same stem onto a
-/// single canonical `(linked N)` entry, remap body assignments / link snapshots / material
-/// configuration cells, and prune unreferenced link-proven `(linked N)` copies (#21651).
-///
-/// Only materials with established link provenance (referenced by `doc.links[*].inherited`, or
-/// unreferenced exact stem+property duplicates of such a link-proven copy) are touched; user-created
-/// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
-/// left intact.
-fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
-    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
-    // design without one has nothing to do, and the walk over every body's material that
-    // `referenced_materials` makes would run once per link for nothing.
-    if !has_linked_material_copy(doc) {
-        return Ok(false);
-    }
+/// Which of the design's `(linked N)` material copies [`consolidate_and_prune_linked_materials`]
+/// merges onto another (by position in `user_materials`), and where each one's name, and
+/// fingerprints, go (by lowercased name). Reads the design only.
+type LinkedCopyRemap = (Vec<bool>, std::collections::HashMap<String, (String, Option<String>, Option<String>)>);
+
+fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
     let proven = link_inherited_linked_copies(doc);
     let referenced = referenced_materials(doc);
     // First pick one canonical link-proven `(linked N)` entry per (exact linked_stem, properties).
@@ -3034,6 +3055,77 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
         remap.insert(lower, (canon.name.clone(), Some(dup_fp), Some(canon_fp)));
         removed[i] = true;
     }
+    Ok((removed, remap))
+}
+
+/// Whether [`consolidate_and_prune_linked_materials`] would change `doc`: some copy to merge, or
+/// some copy to prune. Reads the design only, so a design it would not change is not written
+/// (and not copied, while an undo step holds it).
+fn linked_materials_need_consolidation(doc: &Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    #[cfg(test)]
+    materials_tests::count(|c| c.consolidation_reads += 1);
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
+    if !linked_copy_remap(doc)?.1.is_empty() {
+        return Ok(true);
+    }
+    // Nothing merged, so the prune sees the design as it is.
+    if prune_candidates.is_empty() {
+        return Ok(false);
+    }
+    let referenced = referenced_materials(doc);
+    Ok(doc.user_materials.iter().any(|m| unreferenced_linked_copy(m, prune_candidates, &referenced)))
+}
+
+/// Whether this thread consolidates linked materials as an update did before #27260, for the tests
+/// that compare the two. Never outside tests.
+#[cfg(test)]
+fn old_consolidation() -> bool {
+    materials_tests::old_paths()
+}
+
+#[cfg(not(test))]
+fn old_consolidation() -> bool {
+    false
+}
+
+/// [`consolidate_and_prune_linked_materials`] on the session's design, which is written (and
+/// copied, when an undo step holds it) only when it changes: a link that took nothing new leaves
+/// the refresh it follows valid (`Session::doc_mut` forgets the session's caches).
+fn consolidate_session_linked_materials(s: &mut Session, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    if !has_linked_material_copy(&s.doc) {
+        return Ok(false);
+    }
+    if old_consolidation() {
+        #[cfg(test)]
+        materials_tests::count(|c| c.consolidation_writes += 1);
+        return consolidate_and_prune_linked_materials(s.doc_mut(), prune_candidates);
+    }
+    if !linked_materials_need_consolidation(&s.doc, prune_candidates)? {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    materials_tests::count(|c| c.consolidation_writes += 1);
+    consolidate_and_prune_linked_materials(s.doc_mut(), prune_candidates)
+}
+
+/// Merge identical link-proven `(linked N)` material copies sharing the exact same stem onto a
+/// single canonical `(linked N)` entry, remap body assignments / link snapshots / material
+/// configuration cells, and prune unreferenced link-proven `(linked N)` copies (#21651).
+///
+/// Only materials with established link provenance (referenced by `doc.links[*].inherited`, or
+/// unreferenced exact stem+property duplicates of such a link-proven copy) are touched; user-created
+/// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
+/// left intact.
+fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
+    // design without one has nothing to do, and the walk over every body's material that
+    // `referenced_materials` makes would run once per link for nothing.
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
+    let (removed, remap) = linked_copy_remap(doc)?;
     if !remap.is_empty() {
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
@@ -3279,13 +3371,31 @@ fn hide_hidden_sources(s: &mut Session, feature: u64, sources: &[SourcePropertie
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
+    inherit_properties_after(s, component, sources, &mut false)
+}
+
+/// [`inherit_properties`] for the links of one update, one after the other. `settled` tells
+/// whether the design is as the link before left it: that link ended by consolidating the linked
+/// materials, so the consolidation this one starts with has nothing left to do (it finds no copy
+/// to merge, and prunes only the copies the links hold, which are referenced by being held).
+/// It is set once this link has ended the same way.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
     let mut prune_candidates = link_inherited_linked_copies(&s.doc);
     // A write forgets the session's caches (`Session::doc_mut`), so the design is written only
     // where its content changes: a link that took nothing new leaves the refresh it follows valid.
-    let mut changed = if has_linked_material_copy(&s.doc) { consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)? } else { false };
+    let mut changed = if *settled && !old_consolidation() {
+        false
+    } else {
+        let start = consolidate_session_linked_materials(s, &prune_candidates)?;
+        #[cfg(test)]
+        if *settled && start {
+            materials_tests::count(|c| c.settled_start_changes += 1);
+        }
+        start
+    };
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let body_slots = linked_body_slots(s, link.feature);
@@ -3355,9 +3465,8 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     {
         link.inherited = inherited;
     }
-    if has_linked_material_copy(&s.doc) {
-        changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
-    }
+    changed |= consolidate_session_linked_materials(s, &prune_candidates)?;
+    *settled = true;
     Ok(changed)
 }
 
@@ -4329,16 +4438,19 @@ fn apply_evaluated_link(
     // The same bodies, their faces named for the first time (a link made before names were
     // kept): nothing a reference finds changes. Names the design gave other faces since do.
     let changed = !same || kept.is_some_and(|k| !k.is_empty()) || took;
+    // The design's occurrences, read once for the three lookups below: nothing changes them
+    // between the first and the last.
+    let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
     // Joints on faces told apart only by a positional tie number, and where they were, so a
     // shift this update gives them is said instead of passing unnoticed.
-    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints(ctx.s, comp, link.feature) };
+    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature) };
     if !same {
-        for name in numbered_references(ctx.s, comp, link.feature) {
+        for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to faces of {cname} by their place in the linked file, which this update can change: check it, and pick its faces again so it follows them by name"
             ));
         }
-        for name in tie_numbered_origin_references(ctx.s, comp, link.feature) {
+        for name in tie_numbered_origin_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to a positional tie-numbered face of {cname}, which can shift when sibling faces are added or removed: check it, and pick its face again"
             ));
@@ -4714,6 +4826,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
     let mut needs_first_refresh = false;
     let mut tree_queue: Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
+    // How many links still to come read each evaluation: the last of them takes it, the others
+    // copy it.
+    let mut readers: std::collections::HashMap<UpdateSourceKey, usize> = std::collections::HashMap::new();
+    for key in eval_keys.iter().flatten() {
+        *readers.entry(key.clone()).or_insert(0) += 1;
+    }
+    // The imports of the evaluations taken, held to the end of the update as their map held them.
+    let mut held_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
 
     for (slot, target) in targets.into_iter().enumerate() {
         if solidcraft_doc::progress::cancelled() {
@@ -4847,6 +4967,12 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
             TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, before } => {
                 solidcraft_doc::progress::item(Some((&cname, slot, count)));
+                // Counted before any way out, so the last link to read its evaluation is known.
+                let mut last_reader = false;
+                if let Some(left) = eval_keys[slot].as_ref().and_then(|key| readers.get_mut(key)) {
+                    *left = left.saturating_sub(1);
+                    last_reader = *left == 0 && !old_link_reads();
+                }
                 if let Some(error) = unfitted[slot].take() {
                     // It keeps its bodies and the digest of the file it last read, so a later
                     // update reads the design again.
@@ -4915,8 +5041,25 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     structure: false,
                     joints: false,
                 });
-                let (eval_file, eval) = match evaluated.get(&source_key) {
-                    Some(Ok((eval_file, eval))) => (eval_file, eval.clone()),
+                // No link after this one reads the evaluation: it takes it instead of a copy.
+                let found = if last_reader {
+                    let found = evaluated.remove(&source_key);
+                    if let Some(Ok((_, eval))) = &found {
+                        held_imports.push(eval.import.clone());
+                    }
+                    found
+                } else {
+                    evaluated.get(&source_key).map(|found| match found {
+                        Ok((eval_file, eval)) => {
+                            #[cfg(test)]
+                            reads_tests::count(|c| c.eval_clones += 1);
+                            Ok((eval_file.clone(), eval.clone()))
+                        }
+                        Err(e) => Err(e.clone()),
+                    })
+                };
+                let (eval_file, eval) = match found {
+                    Some(Ok((eval_file, eval))) => (eval_file, eval),
                     Some(Err(e)) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -4933,8 +5076,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(cmd, format!("{cname}: {error}")));
                     }
                 };
-                if absolute(&file) != absolute(eval_file)
-                    && read_was_remembered(eval_file, configuration, link.step_names.as_deref(), step_mode, bytes_hash)
+                if absolute(&file) != absolute(&eval_file)
+                    && read_was_remembered(&eval_file, configuration, link.step_names.as_deref(), step_mode, bytes_hash)
                 {
                     remember_read_parts(
                         &file,
@@ -4991,10 +5134,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rebind_modified_doc = false;
     if !rebind_queue.is_empty() {
         let mut doc = (*s.doc).clone();
-        for (slot, feature, before) in rebind_queue {
-            if let (Some(before), Some(after)) = (before, s.model.result(feature).map(|r| r.state.clone())) {
-                link_warnings[slot].extend(doc.rebind_linked_faces(feature, &before, &after));
-            }
+        let queued: Vec<(usize, u64, std::sync::Arc<solidcraft_doc::ModelState>, std::sync::Arc<solidcraft_doc::ModelState>)> = rebind_queue
+            .into_iter()
+            .filter_map(|(slot, feature, before)| Some((slot, feature, before?, s.model.result(feature).map(|r| r.state.clone())?)))
+            .collect();
+        let links: Vec<(u64, &solidcraft_doc::ModelState, &solidcraft_doc::ModelState)> =
+            queued.iter().map(|(_, feature, before, after)| (*feature, &**before, &**after)).collect();
+        for ((slot, ..), notes) in queued.iter().zip(doc.rebind_linked_faces_batch(&links)) {
+            link_warnings[*slot].extend(notes);
         }
         if doc != *s.doc {
             s.set_doc(doc);
@@ -5014,6 +5161,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
 
     let doc_after_rebind = s.doc.clone();
     let (mut updated, mut unchanged): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut settled = false;
     for entry in post_entries {
         match entry {
             PostRefreshEntry::Done { cname, updated: is_updated } => {
@@ -5024,7 +5172,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
-                let changed = inherit_properties(s, comp, &properties)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
+                let changed =
+                    inherit_properties_after(s, comp, &properties, &mut settled)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
                 } else {
@@ -5132,13 +5281,43 @@ fn set_link_meshes(s: &mut Session, comp: u64, link: u64, name: &str, file: &str
     }
 }
 
+/// The components the design's occurrences are of, by occurrence id, so the joints on a linked
+/// component are found without reading every occurrence for each joint (an update makes one for
+/// each link it changes; the design's occurrences do not change while one link is applied).
+struct OccurrenceComponents(std::collections::HashMap<u64, Vec<u64>>);
+
+impl OccurrenceComponents {
+    fn of(doc: &Document) -> Self {
+        #[cfg(test)]
+        reads_tests::count(|c| c.occurrence_scans += 1);
+        let mut by_id: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for occurrence in &doc.occurrences {
+            by_id.entry(occurrence.id).or_default().push(occurrence.component);
+        }
+        Self(by_id)
+    }
+}
+
+/// Whether the occurrence `part` is one of a component within `comp`: `index` answers, or one
+/// read of the design's occurrences when there is none.
+fn part_within(s: &Session, index: Option<&OccurrenceComponents>, part: u64, comp: u64) -> bool {
+    match index {
+        Some(index) => index.0.get(&part).is_some_and(|components| components.iter().any(|c| s.doc.component_within(*c, comp))),
+        None => {
+            #[cfg(test)]
+            reads_tests::count(|c| c.occurrence_scans += 1);
+            s.doc.occurrences.iter().any(|x| x.id == part && s.doc.component_within(x.component, comp))
+        }
+    }
+}
+
 /// The joints and joint origins on occurrences of `comp` that name its linked faces by their
 /// place in the file (`F<feature>:face:<k>`, made before the design's own names were kept), which
 /// an update can give to another face.
-fn numbered_references(s: &Session, comp: u64, feature: u64) -> Vec<String> {
+fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<String> {
     let numbered = format!("F{feature}:face:");
     let on = |o: &solidcraft_doc::joints::JointOrigin| {
-        s.doc.occurrences.iter().any(|x| x.id == o.part() && s.doc.component_within(x.component, comp))
+        part_within(s, index, o.part(), comp)
             && o.snap.face_names().iter().any(|n| n.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK).starts_with(&numbered))
     };
     let joints = s.doc.assembly.joints.iter().filter(|j| on(&j.a) || on(&j.b)).map(|j| format!("joint {}", j.name));
@@ -5158,10 +5337,17 @@ struct TieNumberedJointSide {
 
 /// Snapshot every joint side on occurrences of `comp` that references a positional tie-numbered
 /// linked face of `feature`, together with its resolved origin frame before the update.
+#[cfg(test)]
 fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
+    snapshot_tie_numbered_joints_in(s, None, comp, feature)
+}
+
+/// The snapshot of the joint sides on a tie-numbered face of `feature` before the update, with
+/// the design's occurrences read once already (`index`), or read for each side when there is none.
+fn snapshot_tie_numbered_joints_in(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
     let st = s.model.state();
     let tie_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<String> {
-        if !s.doc.occurrences.iter().any(|x| x.id == o.part() && s.doc.component_within(x.component, comp)) {
+        if !part_within(s, index, o.part(), comp) {
             return None;
         }
         o.snap.face_names().into_iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)).cloned()
@@ -5180,13 +5366,13 @@ fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<Tie
 
 /// Named joint origins on occurrences of `comp` that reference a positional tie-numbered linked
 /// face of `feature`.
-fn tie_numbered_origin_references(s: &Session, comp: u64, feature: u64) -> Vec<String> {
+fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<String> {
     s.doc
         .assembly
         .origins
         .iter()
         .filter(|o| {
-            s.doc.occurrences.iter().any(|x| x.id == o.origin.part() && s.doc.component_within(x.component, comp))
+            part_within(s, index, o.origin.part(), comp)
                 && o.origin.snap.face_names().iter().any(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature))
         })
         .map(|o| format!("joint origin {}", o.name))

@@ -29,7 +29,7 @@ fn door(level: ParamCheck) -> Session {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<PlayParams>(), &["quiet", "step", "study"]);
+    assert_keys(input_schema_for::<PlayParams>(), &["preview", "quiet", "step", "study"]);
     assert_keys(input_schema_for::<ExportParams>(), &["path", "samples", "study"]);
 }
 
@@ -65,6 +65,7 @@ fn strict_keeps_todays_errors() {
 fn the_contracts_refuse_what_the_handlers_ignore() {
     for (id, p, key) in [
         ("motion.play", json!({"study": "Swing", "step": 5, "quiet": "yes"}), "quiet"),
+        ("motion.play", json!({"study": "Swing", "step": 5, "preview": "yes"}), "preview"),
         ("motion.export", json!({"study": "Swing", "samples": 2, "path": 5}), "path"),
     ] {
         assert!(door(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
@@ -85,6 +86,7 @@ fn the_schemas_take_what_the_handlers_take() {
     for (id, schema, p) in [
         ("motion.play", &play, json!({"study": "Swing", "step": 5})),
         ("motion.play", &play, json!({"study": study_id, "step": 2.5, "quiet": true})),
+        ("motion.play", &play, json!({"study": "Swing", "step": 5, "preview": true})),
         ("motion.play", &play, json!({"study": "Swing", "step": -3})),
         ("motion.play", &play, json!({"study": "Swing", "step": 1e6})),
         ("motion.play", &play, json!({"study": "Swing", "step": "5"})),
@@ -127,6 +129,9 @@ fn play_and_export_reply_with_their_schemas() {
     assert_eq!((&r["stopped_by_contact"], &r["stopped_by_loop"], &r["unmoved"]), (&json!(null), &json!(null), &json!([])), "{r}");
     let r = run("motion.play", json!({"study": "Swing", "step": 10, "quiet": true}), played);
     assert_eq!(r["positions"].as_array().map(|p| p.iter().map(|x| x["occurrence"].clone()).collect::<Vec<_>>()), Some(vec![json!("Door:1")]), "{r}");
+    // A previewed step only shows the pose: it moved, and lists no positions.
+    let r = run("motion.play", json!({"study": "Swing", "step": 5, "preview": true}), played);
+    assert_eq!((&r["moved"], r["positions"].as_array().map(Vec::len)), (&json!(true), Some(0)), "{r}");
     let samples = run("motion.export", json!({"study": "Swing", "samples": 3}), exported);
     assert_eq!((&samples["study"], &samples["steps"]), (&json!("Swing"), &json!(10)), "{samples}");
     assert_eq!(

@@ -331,6 +331,17 @@ fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
 }
 
+#[test]
+fn a_flush_joint_round_a_bend_is_refused() {
+    // T347: the weld's path is the run's straight chord, which round a bend would cut inside the
+    // seam: a flush joint carrying an arc is refused.
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let mut bend = found_at([&a, &b], [3.0, 15.0, 0.0]);
+    bend.arc = Some(solidcraft_kernel::RunArc { centre: [3.0, 15.0, -13.0], axis: [1.0, 0.0, 0.0], radius: 13.0, sweep: FRAC_PI_2 });
+    let got = edge_weld_found([&a, &b], &bend, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
+}
+
 /// T344: a concave face dips its depth in the middle and stands `FLUSH_MARK` thick there: along a
 /// line, along a line and an arc (its section is symmetric about the path, so Pappus holds), and
 /// round a corner, where it wraps as a convex cap does; a depth of zero is refused.

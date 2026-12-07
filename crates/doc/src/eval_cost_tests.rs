@@ -6459,8 +6459,8 @@ fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
     assert_eq!(model.result(fillet).and_then(|r| r.error.clone()), None);
 }
 
-/// A round refused because it would cut through a thin wall into the hollow behind it names
-/// the radius at which it opens directly without searching (#10849; the kernel rig's 1668 case).
+/// A round refused because it would cut through a thin wall into the hollow behind it names,
+/// without searching, a radius solidcore built it at (#10849; the kernel rig's 1668 case).
 /// A 104 x 64 x 42 box hollowed 2 mm from the inside, open at the bottom: an R7 round of the
 /// outer top edge at (32, 42) has its centre at (32 - r, 42 - r), and its arc uncovers the
 /// hollow's corner (30, 40) where sqrt2 (r - 2) = r, r = 4 + 2 sqrt2 = 6.828427.
@@ -6497,8 +6497,10 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
     let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
-    assert!(error.contains("into the hollow at (0.000, 30.000, 40.000) and open the part"), "{error}");
-    assert!(error.contains("the largest radius that fits is 6.828"), "{error}");
+    // solidcore's own refusal (the adapter's hollow check is gone), naming the radius its
+    // estimate built at, 6.818444, just under the 4 + 2√2 the wall opens at
+    assert!(error.contains("the blend would break through a wall into the hollow behind it"), "{error}");
+    assert!(error.contains("it builds at a radius of 6.818"), "{error}");
     assert_eq!(work.blends, 1, "{work:?}");
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }

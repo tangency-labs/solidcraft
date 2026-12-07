@@ -9,11 +9,12 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{
-    offset_faces, offset_sheet, offset_solid, shell, thicken, thicken_closed, transform_face,
+    offset_faces, offset_sheet, offset_solid, shell, shell_with, thicken, thicken_closed,
+    transform_face,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
-use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
+use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
 fn all_fixes() {
@@ -5317,6 +5318,85 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
 }
 
+/// #27907: [`dome`] cut by the plane x = 0 and then by the plane z = 10, thickened 1, 2, 3.2
+/// and 5 inwards (the report's four-section sheet failed at 2, 3.2 and 5; this dome at 1).
+/// The two planes do not meet on the dome (x = 0 crosses it at its top and bottom, z = 10 at
+/// its two sides), so with the seam they leave five faces, and each thickens to its own
+/// four-sided shell piece: twenty faces, one closed solid that SMLib's full check takes. It is
+/// the uncut dome's wall: the cuts lie in the dome's one surface and move no point of it, so
+/// the two solids differ only by where their edges lie within their tolerances, and their
+/// volumes by no more than the largest edge tolerance times the wall's area. The side walls
+/// of two neighbouring pieces are tangent along the ruling they share, which the merge finds
+/// as a boundary of both; at one end of one such ruling the curvatures gave no direction, and
+/// that refusal failed the thicken with a bare status.
+#[test]
+fn a_closed_loft_cut_by_two_planes_thickens_as_the_uncut_one() {
+    all_fixes();
+    let whole = dome();
+    let once = cut_dome(&whole);
+    let z10 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 10.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-300.0, 300.0], [-10.0, 250.0]],
+    };
+    let (cut, _) = crate::split::split_faces(&once, &order(&once), &[0, 1, 2], &[z10])
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.counts().unwrap()[0], 5);
+    let area = whole.area(1e-8).unwrap();
+    for wall in [1.0, 2.0, 3.2, 5.0] {
+        let (whole, cut) = (whole.copy().unwrap(), cut.copy().unwrap());
+        thicken(&whole, -wall, false).unwrap();
+        thicken(&cut, -wall, false).unwrap();
+        assert_eq!(cut.counts().unwrap()[0], 20, "wall {wall}");
+        assert!(cut.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = cut.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "the cut dome, wall {wall}: {}",
+            report.text
+        );
+        let (uncut, parts) = (volume(&whole), volume(&cut));
+        let tolerance = largest_edge_tolerance(&whole).max(largest_edge_tolerance(&cut));
+        let bound = tolerance * area;
+        assert!(
+            (parts - uncut).abs() <= bound,
+            "wall {wall}: {parts} vs {uncut}, bound {bound}"
+        );
+    }
+}
+
+/// #27907's own sheet, as SolidCraft hands it to the thicken: the loft through the report's
+/// three sections (y = -2, 66 and 240, each a closed spline of 40 control points), cut by the
+/// planes x = 0 and z = 10 into five faces. Thickened 3.2 inwards it is one closed solid of
+/// twenty faces (sixteen in SolidCraft, which counts the seam's pieces together) that SMLib's
+/// full check takes; it failed with the status 1001. Its volume is the uncut sheet's wall's,
+/// 769465.5, as the report gives it from the sheet that is not cut (the cuts lie in the one
+/// surface and move no point of it); 3 and 3.3 inwards built before and keep their volumes,
+/// 722070.5 and 793128.3. Each within 0.05, half the last digit the report gives.
+#[test]
+fn the_reports_cut_cover_thickens_at_3_2_as_at_3_and_3_3() {
+    all_fixes();
+    let sheet = include_bytes!("../../tests/data/issue_27907_cut_cover_sheet_from_the_app.smb");
+    for (wall, expected) in [(3.2, 769_465.5), (3.0, 722_070.5), (3.3, 793_128.3)] {
+        let cover = Body::from_smb(sheet.to_vec(), false).unwrap();
+        assert_eq!(cover.counts().unwrap()[0], 5);
+        thicken(&cover, -wall, false).unwrap();
+        assert_eq!(cover.counts().unwrap()[0], 20, "wall {wall}");
+        assert!(cover.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = cover.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        let v = volume(&cover);
+        assert!(
+            (v - expected).abs() < 0.05,
+            "wall {wall}: {v} vs {expected}"
+        );
+    }
+}
+
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with
 /// the largest that works), a vertex moved past an edge's other end; others as the kernel's.
 #[test]
@@ -5955,6 +6035,11 @@ fn an_inside_out_body_is_refused() {
     let o = order(&b);
     let before = b.to_smb(false).unwrap();
     assert_eq!(shell(&b, &o, &[], -15.0), Err(Error::Argument));
+    // the proved contract named: still refused (the plain contract takes orientation as given)
+    assert_eq!(
+        shell_with(&b, &o, &[], -15.0, Contract::Proved),
+        Err(Error::Argument)
+    );
     assert_eq!(offset_faces(&b, &o, &[0], -2.0), Err(Error::Argument));
     assert_eq!(b.to_smb(false).unwrap(), before);
 }

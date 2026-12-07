@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.annotations_hide_welds": "Hide weld symbols",
+    "ui.annotations_show_welds": "Show weld symbols",
+    "ui.annotations_welds": "Weld Symbols"
+  },
+  "ar": {
+    "ui.annotations_hide_welds": "إخفاء رموز اللحام",
+    "ui.annotations_show_welds": "إظهار رموز اللحام",
+    "ui.annotations_welds": "رموز اللحام"
+  },
+  "he": {
+    "ui.annotations_hide_welds": "הסתרת סמלי ריתוך",
+    "ui.annotations_show_welds": "הצגת סמלי ריתוך",
+    "ui.annotations_welds": "סמלי ריתוך"
+  },
+  "ja": {
+    "ui.annotations_hide_welds": "溶接記号を非表示",
+    "ui.annotations_show_welds": "溶接記号を表示",
+    "ui.annotations_welds": "溶接記号"
+  },
+  "vi": {
+    "ui.annotations_hide_welds": "Ẩn ký hiệu hàn",
+    "ui.annotations_show_welds": "Hiện ký hiệu hàn",
+    "ui.annotations_welds": "Ký hiệu hàn"
+  },
+  "zh": {
+    "ui.annotations_hide_welds": "隐藏焊接符号",
+    "ui.annotations_show_welds": "显示焊接符号",
+    "ui.annotations_welds": "焊接符号"
+  }
+}

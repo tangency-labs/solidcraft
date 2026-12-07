@@ -31,6 +31,7 @@ use crate::eval::Frame;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::Bounded;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2, EFF_ZERO};
@@ -1296,7 +1297,7 @@ impl Seg2 {
             return false;
         };
         let controls = [p0, p1, p2, p3];
-        let mut hull = crate::geom::extent2d::Extent2d::new();
+        let mut hull = Extent2d::new();
         for p in controls {
             hull.add_point(p);
         }
@@ -2605,6 +2606,44 @@ pub fn ray_chord_parameter(
     let d = b - a;
     let ratio = (at - a).dot(d) / d.dot(d);
     ratio.is_finite().then_some(ratio)
+}
+
+/// Pad the narrow axis of a backing plane when a transverse outer edge spans
+/// that axis and its endpoint tolerance zones are distinct. The caller keeps
+/// the original bounds as the face's trim domain.
+#[must_use]
+pub fn plane_support_bounds(
+    frame: &Frame,
+    mut bounds: Extent2d,
+    outer: &[Point3],
+    seam_tol: f64,
+    endpoint_zone: f64,
+    coincidence_tol: f64,
+) -> Extent2d {
+    let u_is_narrow = bounds.x_length() < bounds.y_length();
+    let width = bounds.x_length().min(bounds.y_length());
+    if width <= seam_tol
+        && outer
+            .iter()
+            .zip(outer.iter().cycle().skip(1))
+            .any(|(&a, &b)| {
+                let delta = to_local(frame, b) - to_local(frame, a);
+                let (across, along) = if u_is_narrow {
+                    (delta.x.abs(), delta.y.abs())
+                } else {
+                    (delta.y.abs(), delta.x.abs())
+                };
+                across > along && across > 2. * endpoint_zone && width - across <= coincidence_tol
+            })
+    {
+        let margin = if u_is_narrow {
+            Vec2::new(seam_tol, 0.)
+        } else {
+            Vec2::new(0., seam_tol)
+        };
+        bounds.expand_absolute_vec(margin);
+    }
+    bounds
 }
 
 /// `q`'s height above `frame`: `(q - o).n`.

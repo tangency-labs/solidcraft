@@ -18,46 +18,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep as Record;
 use solidcraft_smlib::CheckLevel;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// When SMLib's full check of a result runs during a model evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Validation {
-    /// After every sweep, boolean and blend: a step whose result fails the check fails the
-    /// feature there (how every evaluation checked before the mode existed).
-    EachStep,
-    /// Once per feature: the steps inside a feature are not checked, and each body the feature
-    /// makes or changes is checked before it is kept, so a feature that makes a body the check
-    /// refuses still fails, with the check's reason.
-    #[default]
-    EachFeature,
-    /// Never (experimental): a body the check would refuse is kept.
-    Off,
-}
-
-impl Validation {
-    pub const ALL: [Validation; 3] = [Validation::EachStep, Validation::EachFeature, Validation::Off];
-
-    /// The mode's name: `each_step`, `each_feature` or `off` (as it is saved and sent).
-    pub fn id(self) -> &'static str {
-        match self {
-            Validation::EachStep => "each_step",
-            Validation::EachFeature => "each_feature",
-            Validation::Off => "off",
-        }
-    }
-
-    /// The mode named `id` ([`Validation::id`]), `None` for anything else.
-    pub fn parse(id: &str) -> Option<Validation> {
-        Validation::ALL.into_iter().find(|v| v.id() == id)
-    }
-}
+/// When a kernel's full check of a result runs during a model evaluation: kernel-api's value.
+pub use solidcraft_kernel_api::validation::Validation;
 
 /// One feature's work under a mode, shared with the worker threads it starts.
 #[derive(Debug)]

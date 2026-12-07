@@ -80,6 +80,34 @@ Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_ord
 order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
 3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
 
+## STEP import: periodic-seam completion skips enclosing-shell ray tests (2026-12-07)
+
+The previous change removed `put_enclosing_shells_first` from `from_record_enclosing_first` when
+building the final SMLib body, but `solidcore_ops::pcurve::complete_periodic_seams_noted` still
+converted each imported record via `solidcore_convert::brep::to_kernel`, which ran
+`put_enclosing_shells_first` again on every solid with voids. Neither periodic-seam completion nor
+`to_record` reads a region's shell list order (`to_record` derives each region's outer shell
+topologically via face-use mates from the infinite region), and the temporary kernel body is
+discarded immediately after `to_record`.
+
+`solidcore_convert::brep::to_kernel_enclosing_first` now constructs the temporary kernel body
+without re-running `put_enclosing_shells_first`, and `complete_periodic_seams_noted` calls it.
+Measured on `release` builds (3 runs each, Windows 11, 24 threads) via
+`solidcraft_kernel_solidcore::step_import_shared` against `upstream/main` (`1014683ca1`):
+
+| Model | Bodies | Before median (range) | After median (range) | Delta |
+|---|---:|---:|---:|---:|
+| Assembly A (25 bodies; one 3,774-face part with 33 voids) | 25 | 16,005 ms (15,942–16,967) | 9,120 ms (9,088–9,832) | -43.0% (1.76×) |
+| Assembly B (28 bodies; voided parts) | 28 | 7,830 ms (7,808–8,242) | 6,228 ms (6,226–6,379) | -20.5% (1.26×) |
+| Assembly C (53 bodies) | 53 | 4,071 ms (4,059–4,205) | 3,903 ms (3,894–4,279) | -4.1% |
+| A4Tv2 assembly (262 bodies; includes a 954-face part with 5 voids) | 262 | 47,331 ms (44,166–47,624) | 46,305 ms (43,558–49,063) | -2.2% |
+| Assembly D (34 bodies, no voids) | 34 | 12,002 ms (11,779–12,108) | 12,008 ms (11,807–12,147) | +0.05% |
+| Part E (1 body, no voids) | 1 | 3,149 ms (3,103–3,840) | 3,176 ms (3,121–3,866) | +0.9% |
+
+All 80 in-repo STEP corpus files (`tests/kernel-cases/import`, `tests/step-conformance`,
+`tests/step-regressions`, `tests/synthetic-step/step`, `solidcore-step/tests/fixtures`) produced
+identical body and warning counts (80/80 ok, 89 bodies, 85 warnings, 0 diffs).
+
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
 A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to

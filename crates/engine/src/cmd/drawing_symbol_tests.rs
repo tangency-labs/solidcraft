@@ -465,3 +465,180 @@ fn random_placements_are_kept_or_refused() {
     }
     assert!(kept > 10 && refusals > 10, "{kept} kept, {refusals} refused");
 }
+
+// Placements on paper: what `drawing.scene` and the files written from it draw for each.
+
+/// An L of two visible lines, 10 mm each way from its insertion point.
+fn corner() -> Value {
+    json!([{"stroke": {"line": "visible", "path": [line([0.0, 0.0], [10.0, 0.0]), line([10.0, 0.0], [10.0, 10.0])]}}])
+}
+
+/// The straight lines the placed symbols of `drawing.scene` for `sheet` draw, in order, each as its two ends.
+fn drawn_lines(s: &mut Session, sheet: &str) -> Vec<[[f64; 2]; 2]> {
+    let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+    // The reply keeps to its published schema, whatever kinds of group the sheet holds.
+    let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    let mut lines = Vec::new();
+    for group in reply["scene"]["groups"].as_array().unwrap().iter().filter(|group| group["kind"] == "placed_symbol") {
+        for item in group["items"].as_array().unwrap() {
+            let path: Vec<cad_values::Seg2> = serde_json::from_value(item["path"].clone()).unwrap();
+            for seg in path {
+                let cad_values::Seg2::Line { a, b } = seg else { panic!("a line expected: {seg:?}") };
+                lines.push([[a.x, a.y], [b.x, b.y]]);
+            }
+        }
+    }
+    lines
+}
+
+fn near(got: &[[[f64; 2]; 2]], want: &[[[f64; 2]; 2]]) {
+    assert_eq!(got.len(), want.len(), "{got:?} against {want:?}");
+    for (got, want) in got.iter().flatten().flatten().zip(want.iter().flatten().flatten()) {
+        assert!((got - want).abs() < 1e-9, "{got:?} against {want:?}");
+    }
+}
+
+/// A symbol placed on a sheet draws its pieces at the placement's place: the L of the report, at
+/// (60, 250), is two lines from (60, 250) to (70, 250) and on to (70, 260), the line the piece names.
+#[test]
+fn a_placed_symbol_is_drawn_where_it_is_placed() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250]}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [70.0, 250.0]], [[70.0, 250.0], [70.0, 260.0]]]);
+
+    // Its line is the visible line of the sheet's group, and the drawing's other objects are still there.
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let groups = scene["scene"]["groups"].as_array().unwrap();
+    let group = groups.iter().find(|group| group["kind"] == "placed_symbol").unwrap();
+    assert_eq!(group["items"][0]["width_mm"], json!(0.5), "{group}");
+    assert!(group["items"][0].get("pattern").is_none(), "{group}");
+    assert!(groups.iter().any(|group| group["kind"] == "drawing_border"));
+
+    // A changed definition changes the placement, and deleting the placement takes it off the sheet.
+    let hidden = json!([{"stroke": {"line": "hidden", "path": [line([0.0, 0.0], [10.0, 0.0])]}}]);
+    run(&mut s, EDIT, json!({"symbol": symbol, "set": {"pieces": hidden}}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [70.0, 250.0]]]);
+    let placement = s.drawing("test").unwrap().placed_symbols.iter().next().unwrap().id;
+    run(&mut s, PLACED_DELETE, json!({"placement": ids::encode(placement)}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[]);
+}
+
+/// A turn is about the insertion point, counter-clockwise, and a scale is about it too. With a scale
+/// of 2 the L's ends are (0, 0), (20, 0), (20, 20) from its insertion point. Turned 90 degrees,
+/// (x, y) becomes (-y, x): (0, 0), (0, 20), (-20, 20). Placed at (60, 250) they are (60, 250),
+/// (60, 270), (40, 270). A line keeps its width however it is scaled.
+#[test]
+fn a_placed_symbol_is_turned_and_scaled_about_its_insertion_point() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250], "angle": 90, "scale": 2}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [60.0, 270.0]], [[60.0, 270.0], [40.0, 270.0]]]);
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["kind"] == "placed_symbol").unwrap().clone();
+    assert_eq!(group["items"][0]["width_mm"], json!(0.5), "{group}");
+}
+
+/// A symbol on a view is placed from the view's centre, so it is drawn where the view's centre is
+/// and moves with the view.
+#[test]
+fn a_symbol_placed_on_a_view_is_drawn_from_the_views_centre() {
+    let (mut s, view, _, _) = viewed();
+    let corner = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": corner, "anchor": {"view": ids::encode(view)}, "at": [10, 5]}));
+    let centre = s.drawing("test").unwrap().view_centre(view).unwrap();
+    let (x, y) = (centre.x + 10.0, centre.y + 5.0);
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[x, y], [x + 10.0, y]], [[x + 10.0, y], [x + 10.0, y + 10.0]]]);
+}
+
+/// The files written from the sheet hold the L's lines where the scene draws them. The L at
+/// (60, 250) runs to (70, 250) and on to (70, 260). A sheet is 297 mm high, and an SVG's y runs down
+/// from its top, so its points are (60, 47), (70, 47), (70, 37); a DXF's y runs up, as the sheet's does;
+/// a PDF's page is in points (1 mm is 72/25.4 of them) under a scale that makes its content mm, so its
+/// path is `60 250 m 70 250 l 70 260 l` in the sheet's own numbers.
+#[test]
+fn a_placed_symbol_is_in_the_files_written_from_the_sheet() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    let export = |s: &mut Session, format: &str| {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let folder = crate::tests::Folder::new(&format!("drawing-symbol-export-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let path = folder.path(&format!("sheet.{format}"));
+        run(s, "drawing.export", json!({"sheet": "Sheet 1", "format": format, "path": path}));
+        std::fs::read(&path).unwrap()
+    };
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).to_string();
+    assert!(!text(export(&mut s, "svg")).contains("M60 47L70 47L70 37"), "nothing is placed yet");
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250]}));
+
+    let svg = text(export(&mut s, "svg"));
+    assert!(svg.contains("M60 47L70 47L70 37"), "{svg}");
+
+    let dxf = text(export(&mut s, "dxf"));
+    let words: Vec<&str> = dxf.lines().map(str::trim).collect();
+    let vertices: Vec<(f64, f64)> =
+        words.windows(4).filter(|w| w[0] == "10" && w[2] == "20").filter_map(|w| Some((w[1].parse().ok()?, w[3].parse().ok()?))).collect();
+    let at = vertices.iter().position(|v| *v == (60.0, 250.0)).unwrap_or_else(|| panic!("{dxf}"));
+    assert_eq!(vertices[at..at + 3], [(60.0, 250.0), (70.0, 250.0), (70.0, 260.0)], "{dxf}");
+
+    let pdf = export(&mut s, "pdf");
+    let mut content = String::new();
+    let mut from = 0;
+    while let Some(found) = pdf[from..].windows(7).position(|w| w == b"stream\n") {
+        let start = from + found + 7;
+        let Some(len) = pdf[start..].windows(9).position(|w| w == b"endstream") else { break };
+        let mut out = String::new();
+        if std::io::Read::read_to_string(&mut flate2::read::ZlibDecoder::new(&pdf[start..start + len]), &mut out).is_ok() {
+            content.push_str(&out);
+        }
+        from = start + len + 9;
+    }
+    assert!(content.contains("60 250 m") && content.contains("70 250 l") && content.contains("70 260 l"), "{content}");
+}
+
+/// A text piece is set as a note's text is, with its fields read and its prompts answered. The piece
+/// at (4, 0) left aligned, its capitals 2.5 mm: placed at (60, 250) turned 90 degrees and scaled 2, its
+/// place is (4, 0) -> (0, 4) -> (0, 8) -> (60, 258), its capitals 5 mm and its line runs up the sheet
+/// (angle 90). A note's box is level with its place, so the line's baseline is half a capital to
+/// the left of it: its origin is (60 + 2.5, 258).
+#[test]
+fn a_placed_symbols_text_is_drawn_turned_and_scaled() {
+    let mut s = drawing();
+    let pieces = json!([{"text": {"at": [4, 0], "content": [{"text": "Rev "}, {"field": {"source": "prompt", "key": "rev"}}], "cap_mm": 2.5}}]);
+    let symbol = run(&mut s, DEFINE, json!({"name": "revision", "pieces": pieces}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250], "angle": 90, "scale": 2, "answers": {"rev": "C"}}));
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &scene), "{scene}");
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["kind"] == "placed_symbol").expect("a group").clone();
+    let runs: Vec<&Value> = group["items"].as_array().unwrap().iter().filter(|item| item["kind"] == "text").collect();
+    let said: String = runs.iter().map(|run| run["text"].as_str().unwrap()).collect();
+    assert_eq!(said, "Rev C", "{group}");
+    let first = runs[0];
+    assert!((first["angle"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{first}");
+    let (x, y) = (first["origin"][0].as_f64().unwrap(), first["origin"][1].as_f64().unwrap());
+    assert!((x - 62.5).abs() < 1e-6 && (y - 258.0).abs() < 1e-6, "{first}");
+    assert!(scene["scene"]["fonts"].as_array().is_some_and(|fonts| !fonts.is_empty()), "{scene}");
+    // A symbol of text alone is drawn, and a changed answer changes what it says.
+    let placement = s.drawing("test").unwrap().placed_symbols.iter().next().unwrap().id;
+    run(&mut s, PLACED_EDIT, json!({"placement": ids::encode(placement), "set": {"answers": {"rev": "D"}}}));
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["kind"] == "placed_symbol").expect("a group").clone();
+    let said: String =
+        group["items"].as_array().unwrap().iter().filter(|item| item["kind"] == "text").map(|run| run["text"].as_str().unwrap()).collect();
+    assert_eq!(said, "Rev D", "{group}");
+}
+
+/// A placement the scene can't draw (here its lines would reach past the paper scene's limit of
+/// 100 000 mm: 5 000 mm at scale 100 is 500 000) is named by Check Drawing as failed.
+#[test]
+fn check_drawing_names_a_placed_symbol_the_sheet_cannot_draw() {
+    let mut s = drawing();
+    let long = json!([{"stroke": {"line": "visible", "path": [line([0.0, 0.0], [5000.0, 0.0])]}}]);
+    let symbol = run(&mut s, DEFINE, json!({"name": "long", "pieces": long}))["symbol"].clone();
+    let placed = place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250], "scale": 100}));
+    let reply = run(&mut s, "drawing.check", json!({}));
+    let found = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed" && f["object"]["kind"] == "symbol");
+    assert_eq!(found.map(|f| f["object"]["id"].clone()), Some(placed["placement"].clone()), "{reply}");
+}

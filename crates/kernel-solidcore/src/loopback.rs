@@ -180,6 +180,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::backend::Solidcore.primitive(p))
     }
 
+    fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: crate::BoolOp) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        let made = crate::backend::Solidcore.boolean(Self::own(a)?, Self::own(b)?, op);
+        Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -1633,6 +1639,44 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+    }
+
+    /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
+    /// from the operands as the model holds them (the loopback runs them on its own forms, which
+    /// know nothing the model set after): the planar roles of certified boxes through a join and
+    /// a cut, and a body cut by a tool apart from it kept whole, its construction sources and all.
+    /// A cut that takes nothing more though its tool meets the body is the kernel's result, to the
+    /// bit, as solidcore's is.
+    #[test]
+    fn a_registered_kernels_booleans_carry_the_operands_roles() {
+        let v = Vec3::new;
+        let make = || {
+            let a = crate::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap();
+            let b = crate::box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap();
+            let far = crate::box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0)).unwrap();
+            let flush = crate::box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).unwrap().with_box_certificate(3).unwrap();
+            let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
+            let cut = crate::boolean(&a, &b, crate::BoolOp::Cut).unwrap().unwrap();
+            let apart = crate::boolean(&a, &far, crate::BoolOp::Cut).unwrap().unwrap();
+            let ribbed = crate::boolean(&a, &flush, crate::BoolOp::Union).unwrap().unwrap();
+            // Cut again by its own tool: nothing more goes, and the kernel's result is the
+            // kernel's (its edges made again), not the body as it was.
+            let again = crate::boolean(&cut, &b, crate::BoolOp::Cut).unwrap().unwrap();
+            [joined, cut, apart, ribbed, again]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        for (what, got, want) in ["join", "cut", "cut apart", "join flush", "cut again"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x))
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!(got.record(), want.record(), "{what}: solidcore's shape, to the bit");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+            assert_eq!(got.regularization_protected, want.regularization_protected, "{what}");
+            assert_eq!(got.split_keep(), want.split_keep(), "{what}");
+        }
+        assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
+        assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
     }
 
     /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and

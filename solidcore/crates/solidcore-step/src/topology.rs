@@ -408,6 +408,16 @@ fn fine_read_holds(fine: &Brep, shortest: f64) -> bool {
     fine.edges.iter().all(|e| e.tolerance < shortest)
 }
 
+/// Whether a solid read as its file states takes in every edge's gap: no edge there is held
+/// wider than the stated tolerance. Only then does going back to the stated read make its
+/// tolerances one again; an edge whose gap is wider than the stated tolerance keeps that gap in
+/// both reads, and the stated read only loses the edges shorter than it (issue #6591: gaps up to
+/// 1.473e-2 mm in a file stating 0.01 mm, beside an edge of 2.671e-3 mm that the stated read
+/// leaves with a loop SMLib's check calls wrongly oriented).
+fn stated_read_takes_in_every_gap(stated_read: &Brep, stated: f64) -> bool {
+    stated_read.edges.iter().all(|e| e.tolerance <= stated)
+}
+
 /// The shortest distance between the two vertices of an edge, infinite when there is none.
 fn shortest_edge(brep: &Brep) -> f64 {
     let mut shortest = f64::INFINITY;
@@ -476,8 +486,10 @@ fn read_with<'a>(
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
     // `shortest` (measured directly via 3D surface projection, independent of pcurve fitting
     // error), no finer pcurve tolerance can reduce its gap below `shortest`, so `fine_read_holds`
-    // is guaranteed to fail.
-    if let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, shortest) {
+    // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
+    if stated_read_takes_in_every_gap(&first.brep, stated)
+        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, shortest)
+    {
         let mut solid = first;
         solid.notes.push(format!(
             "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its shortest edge), so it is read as stated"
@@ -489,7 +501,7 @@ fn read_with<'a>(
     *budget = before;
     match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, shortest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;

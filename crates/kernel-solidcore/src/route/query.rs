@@ -4,11 +4,10 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::{OpKind, Queries};
+use solidcraft_kernel_api::Queries;
 
 pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
 
-use super::{Which, which};
 use crate::backend::Solidcore;
 
 /// A record ready for exact queries, in the kernel's own form. This build holds solidcore only,
@@ -28,9 +27,7 @@ impl std::fmt::Debug for Query<'_> {
 
 /// The kernel that answers queries.
 fn kernel() -> Solidcore {
-    match which(OpKind::Query) {
-        Which::Solidcore => Solidcore,
-    }
+    Solidcore
 }
 
 impl<'a> Query<'a> {

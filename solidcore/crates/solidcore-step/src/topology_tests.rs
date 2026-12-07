@@ -7439,6 +7439,12 @@ fn a_finer_read_holds_only_while_no_edge_gap_reaches_the_shortest_edge() {
 /// the corner at (10, 0, 0) written `gap` above where its three edges' LINEs and the bottom's
 /// PLANE put it.
 fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Exchange {
+    hair_step(step, gap, 0.0, uncertainty)
+}
+
+/// [`hair_step_with_a_corner_off`], its bottom PLANE written `lift` above the four LINEs and
+/// vertices that bound it, as [`cube_with_its_top_plane_lifted`] lifts its top.
+fn hair_step(step: f64, gap: f64, lift: f64, uncertainty: f64) -> p21::Exchange {
     let h = 10.0 + step;
     let corners: [V; 12] = [
         [0.0, 0.0, 0.0],
@@ -7461,7 +7467,7 @@ fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Ex
     let vertices: Vec<u64> = corners.iter().enumerate().map(|(i, &p)| w.vertex(if i == 1 { [p[0], p[1], gap] } else { p })).collect();
     let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
     let mut faces = Vec::new();
-    for cycle in cycles {
+    for (f, cycle) in cycles.into_iter().enumerate() {
         let mut oes = Vec::new();
         for (k, &a) in cycle.iter().enumerate() {
             let z = cycle[(k + 1) % cycle.len()];
@@ -7473,7 +7479,8 @@ fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Ex
         let x = sub3(q, p);
         let normal = crate::geom::cross(x, sub3(r, q));
         let bound = w.bound(&oes, true, true);
-        let plane = w.plane(p, normal, x);
+        let origin = if f == 0 { [p[0], p[1], p[2] + lift] } else { p };
+        let plane = w.plane(origin, normal, x);
         faces.push(w.face(&[bound], plane, true));
     }
     let shell = closed_shell(&mut w, &faces);
@@ -7507,6 +7514,42 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     for (gap, uncertainty) in [(2.6e-4, 1e-3), (1.3e-4, 5e-4)] {
         assert!(!check(gap, uncertainty).is_valid(), "{gap} {uncertainty}");
     }
+}
+
+/// Issue #6591: a solid read finer for its short edges goes back to the tolerance its file
+/// states only where that read takes in every edge's gap. The hair step's riser is 3e-4 mm in a
+/// file stating 1e-3 mm, read at 7.5e-5 mm; its bottom PLANE lies `lift` above its four edges,
+/// which hold three times that (`SURFACE_GAP_MARGIN`) in either read, at least the riser. At a
+/// lift of 2e-4 mm (6e-4 mm, under the stated 1e-3 mm) the stated read takes those gaps in, and
+/// is kept (#18848). At 4e-4 mm (1.2e-3 mm) the stated read holds them as wide as the finer one
+/// does and would only lose the riser, so the finer read stays, and the kernel's check passes it.
+#[test]
+fn a_finer_read_is_given_up_only_for_a_stated_read_that_takes_in_every_gap() {
+    let read = |lift: f64| one_solid(&hair_step(3e-4, 0.0, lift, 1e-3));
+    let s = read(2e-4);
+    assert!(s.notes.iter().any(|n| n.ends_with("so it is read as stated")), "{:?}", s.notes);
+    let s = read(4e-4);
+    // Trusted, so the kernel's healer leaves the tolerances as the reader made them.
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(s.notes.iter().any(|n| n.ends_with("read at 7.500e-5 mm")), "{:?}\n{report}", s.notes);
+    assert!(report.is_valid(), "{report}");
+}
+
+/// Issue #27097: where the stated read takes in every edge's gap, a finer read that an edge's own
+/// gap would undo is not tried. The hair step's riser is 3e-4 mm in a file stating 1e-3 mm; its
+/// bottom PLANE lies 3.2e-4 mm above its four edges, which the stated read holds at the stated
+/// 1e-3 mm (three times the lift, 9.6e-4 mm, is under it). Their LINEs lie 3.2e-4 mm off that
+/// PLANE, more than the riser, so no finer read could hold them under it: the stated read stays,
+/// with the finer one at 7.5e-5 mm skipped.
+#[test]
+fn a_finer_read_an_edge_gap_undoes_is_skipped_where_the_stated_read_takes_in_every_gap() {
+    let s = one_solid(&hair_step(3e-4, 0.0, 3.2e-4, 1e-3));
+    assert!(
+        s.notes.iter().any(|n| n.contains("skipping the finer read at 7.500e-5 mm because an edge lies 3.200e-4 mm off its face")),
+        "{:?}",
+        s.notes
+    );
 }
 
 /// A 10 mm cube as a file stating `uncertainty`, its top face's PLANE written `lift` above the
