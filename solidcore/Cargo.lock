@@ -48,6 +48,7 @@ name = "cad-geom"
 version = "0.1.0"
 dependencies = [
  "cad-values",
+ "serde",
 ]
 
 [[package]]

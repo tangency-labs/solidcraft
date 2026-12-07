@@ -1,0 +1,256 @@
+//! The value types placement maths answers with, shared by kernels and the applications on them:
+//! a unit vector ([`UnitVec3`]) and an axis-aligned box ([`Aabb3`]) over `cad-values`' points.
+//! They moved here unchanged from the application's maths and geometry crates, which re-export
+//! them under their own paths, so a kernel's interface can name them without naming either.
+//! Their arithmetic is the one those crates ran, operation for operation (`len` is the square
+//! root of the summed squares, `normalized` divides by it above `EPS`), so values are
+//! bit-identical.
+
+use std::ops::{Add, Deref, Mul, Neg, Sub};
+
+use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
+
+/// The smallest length a vector made unit may have: the application's maths' `EPS`.
+const EPS: f64 = 1e-9;
+
+/// `v`'s length: the square root of its summed squares, as the application's `Vec3Geom::len`.
+fn len(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+/// `v` scaled to length 1 when its length is above [`EPS`] and finite, as the application's
+/// `Vec3Geom::normalized`.
+fn normalized(v: Vec3) -> Option<Vec3> {
+    let l = len(v);
+    (l > EPS && l.is_finite()).then(|| v / l)
+}
+
+/// The smaller of each coordinate.
+fn min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
+}
+
+/// The larger of each coordinate.
+fn max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
+}
+
+/// A unit vector: length 1 up to rounding. Made only from a vector with a length
+/// ([`UnitVec3::new`]), so a function taking one need not normalise it or handle a zero vector
+/// again. It reads as the [`Vec3`] it holds (`d.dot(v)`, `*d`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(into = "Vec3", try_from = "Vec3")]
+pub struct UnitVec3(Vec3);
+
+impl UnitVec3 {
+    /// The x axis.
+    pub const X: UnitVec3 = UnitVec3(Vec3::X);
+    /// The y axis.
+    pub const Y: UnitVec3 = UnitVec3(Vec3::Y);
+    /// The z axis.
+    pub const Z: UnitVec3 = UnitVec3(Vec3::Z);
+
+    /// `v` scaled to length 1; `None` when it has no length (or is not finite).
+    pub fn new(v: Vec3) -> Option<UnitVec3> {
+        normalized(v).map(UnitVec3)
+    }
+    /// `v` as it is when its length is 1 within a few roundings (a unit vector another kernel
+    /// gave, kept bit for bit), else `v` scaled to length 1 ([`UnitVec3::new`]); `None` when it
+    /// has no length (or is not finite).
+    pub fn from_unit(v: Vec3) -> Option<UnitVec3> {
+        let finite = v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if finite && (v.x * v.x + v.y * v.y + v.z * v.z - 1.0).abs() <= 8.0 * f64::EPSILON {
+            Some(UnitVec3(v))
+        } else {
+            UnitVec3::new(v)
+        }
+    }
+
+    /// The vector it holds.
+    pub fn vec(self) -> Vec3 {
+        self.0
+    }
+}
+
+impl Deref for UnitVec3 {
+    type Target = Vec3;
+    fn deref(&self) -> &Vec3 {
+        &self.0
+    }
+}
+
+impl From<UnitVec3> for Vec3 {
+    fn from(d: UnitVec3) -> Vec3 {
+        d.0
+    }
+}
+
+impl TryFrom<Vec3> for UnitVec3 {
+    type Error = &'static str;
+    fn try_from(v: Vec3) -> Result<UnitVec3, Self::Error> {
+        UnitVec3::new(v).ok_or("a unit vector needs a finite vector with a length")
+    }
+}
+
+impl From<&UnitVec3> for Vec3 {
+    fn from(d: &UnitVec3) -> Vec3 {
+        d.0
+    }
+}
+
+impl Neg for UnitVec3 {
+    type Output = UnitVec3;
+    fn neg(self) -> UnitVec3 {
+        UnitVec3(-self.0)
+    }
+}
+
+/// `+` and `-` with a [`Vec3`] or another unit vector, giving a [`Vec3`].
+macro_rules! sum_ops {
+    ($($l:ty, $r:ty);*) => {$(
+        impl Add<$r> for $l {
+            type Output = Vec3;
+            fn add(self, o: $r) -> Vec3 {
+                Vec3::from(self) + Vec3::from(o)
+            }
+        }
+        impl Sub<$r> for $l {
+            type Output = Vec3;
+            fn sub(self, o: $r) -> Vec3 {
+                Vec3::from(self) - Vec3::from(o)
+            }
+        }
+    )*};
+}
+sum_ops!(UnitVec3, Vec3; Vec3, UnitVec3; UnitVec3, UnitVec3);
+
+impl Mul<f64> for UnitVec3 {
+    type Output = Vec3;
+    fn mul(self, s: f64) -> Vec3 {
+        self.0 * s
+    }
+}
+
+/// Axis-aligned bounding box.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Aabb3 {
+    /// The least corner.
+    pub min: Vec3,
+    /// The greatest corner.
+    pub max: Vec3,
+}
+
+impl Default for Aabb3 {
+    fn default() -> Self {
+        Aabb3::EMPTY
+    }
+}
+
+impl Aabb3 {
+    /// The box of no points: every coordinate's least above its greatest.
+    pub const EMPTY: Aabb3 = Aabb3 {
+        min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
+    /// Whether it holds no point.
+    pub fn is_empty(&self) -> bool {
+        !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
+    }
+    /// Grows it to hold `p`, a finite point (one that is not finite is skipped).
+    pub fn add(&mut self, p: Vec3) {
+        if p.is_finite() {
+            self.min = min(self.min, p);
+            self.max = max(self.max, p);
+        }
+    }
+    /// The box holding both.
+    #[must_use]
+    pub fn union(&self, o: &Aabb3) -> Aabb3 {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
+        Aabb3 {
+            min: min(self.min, o.min),
+            max: max(self.max, o.max),
+        }
+    }
+    /// Its centre; the origin for an empty box.
+    pub fn center(&self) -> Vec3 {
+        if self.is_empty() {
+            Vec3::ZERO
+        } else {
+            (self.min + self.max) * 0.5
+        }
+    }
+    /// Its extent along each axis; zero for an empty box.
+    pub fn size(&self) -> Vec3 {
+        if self.is_empty() {
+            Vec3::ZERO
+        } else {
+            self.max - self.min
+        }
+    }
+    /// The length of its diagonal.
+    pub fn diagonal(&self) -> f64 {
+        len(self.size())
+    }
+    /// The box grown by `by` on every side; an empty box stays empty.
+    #[must_use]
+    pub fn inflated(&self, by: f64) -> Aabb3 {
+        if self.is_empty() {
+            return *self;
+        }
+        let d = Vec3::new(by, by, by);
+        Aabb3 {
+            min: self.min - d,
+            max: self.max + d,
+        }
+    }
+    /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.x >= self.min.x
+            && p.y >= self.min.y
+            && p.z >= self.min.z
+            && p.x <= self.max.x
+            && p.y <= self.max.y
+            && p.z <= self.max.z
+    }
+    /// The box both hold: empty when they do not meet.
+    #[must_use]
+    pub fn intersection(&self, o: &Aabb3) -> Aabb3 {
+        Aabb3 {
+            min: max(self.min, o.min),
+            max: min(self.max, o.max),
+        }
+    }
+    /// Whether the two boxes share a point (never when either is empty).
+    pub fn meets(&self, o: &Aabb3) -> bool {
+        self.min.x <= o.max.x
+            && o.min.x <= self.max.x
+            && self.min.y <= o.max.y
+            && o.min.y <= self.max.y
+            && self.min.z <= o.max.z
+            && o.min.z <= self.max.z
+    }
+}
+
+/// The box around the finite points (non-finite ones are skipped, as [`Aabb3::add`] does).
+impl FromIterator<Vec3> for Aabb3 {
+    fn from_iter<I: IntoIterator<Item = Vec3>>(points: I) -> Aabb3 {
+        let mut b = Aabb3::EMPTY;
+        b.extend(points);
+        b
+    }
+}
+
+impl Extend<Vec3> for Aabb3 {
+    fn extend<I: IntoIterator<Item = Vec3>>(&mut self, points: I) {
+        for p in points {
+            self.add(p);
+        }
+    }
+}
