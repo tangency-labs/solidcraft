@@ -951,7 +951,7 @@ fn built_sheet(
     let filled = fills.iter().map(|record| (record.id, draw_fill(drawing, record, regions.get(&record.sketch))));
     assembly.add_fills(filled);
     assembly.add_sketches(sketched, |view| view_turn(drawing, view));
-    assembly.add_symbols(&symbols_on(drawing, sheet));
+    assembly.add_symbols(&symbols_on(drawing, sheet), &texts);
     let fills = std::mem::take(&mut assembly.fills);
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
@@ -2072,7 +2072,9 @@ fn sheet_note_preview(copy: &Session, d: &Drawing, sheet: u64, id: u64) -> Resul
 fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait: bool) -> (Vec<SheetText>, bool) {
     let on: Vec<&Arc<Note>> = d.notes.iter().filter(|note| note.anchor == Anchor::Sheet(sheet)).collect();
     let tags: Vec<_> = d.revisions.tags().iter().filter(|tag| tag.sheet == sheet).collect();
-    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty()) else {
+    // The placed symbols with a text, each with what its texts say there.
+    let lettered: Vec<SymbolMark> = symbols_on(d, sheet).into_iter().filter(|mark| mark.symbol.texts().next().is_some()).collect();
+    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty() || !lettered.is_empty()) else {
         return (Vec::new(), false);
     };
     let line_mm = sheet_note_line_mm(d, at);
@@ -2082,11 +2084,20 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
         pending |= paper.pending;
         SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why }
     };
-    let mut texts = Vec::with_capacity(on.len() + tags.len());
+    let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
         let state = s.model.state();
         let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
         texts.extend(on.iter().zip(read).map(|(note, text)| set(note.id, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, &fonts))));
+    }
+    // Each placement's texts read the sheet's fields as a note's do and its prompts from its own answers.
+    for mark in &lettered {
+        let state = s.model.state();
+        let read = title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, mark.symbol.texts(), |values| {
+            let values = solidcraft_doc::drawing::fields::Values { answers: Some(&mark.placed.answers), ..*values };
+            mark.symbol.texts().map(|content| values.text(content)).collect::<Vec<String>>()
+        });
+        texts.push(set(mark.placed.id, symbol::text_group(&mark.placed, &mark.symbol, &read, &fonts)));
     }
     for tag in tags {
         let shows = crate::drawing_revision_paper::shows(&d.revisions, tag);
@@ -2437,7 +2448,8 @@ impl Assembly {
     /// Adds `texts`, the sheet's own notes and revision tags, after the views' dimensions and notes.
     /// One that would take the scene past a paper scene's limits is left out and says why.
     fn add_sheet_texts(&mut self, texts: &[SheetText]) {
-        for one in texts {
+        // A placed symbol's text is drawn with the symbol ([`Assembly::add_symbols`]).
+        for one in texts.iter().filter(|one| one.group.kind != ObjectKind::PlacedSymbol) {
             let mut why = one.why.clone();
             let kind = one.group.kind;
             let drawn = !left_blank(&one.group, why.as_deref())
@@ -2685,7 +2697,7 @@ impl Assembly {
     /// Adds the placed `symbols` after the sketches: a sheet's as they are, a view's moved to its
     /// view's centre, as its dimensions are. One whose view isn't in the scene, or that would take
     /// the scene past a paper scene's limits, is left out and says why.
-    fn add_symbols(&mut self, symbols: &[SymbolMark]) {
+    fn add_symbols(&mut self, symbols: &[SymbolMark], texts: &[SheetText]) {
         for mark in symbols {
             let (object, view) = (mark.placed.id, mark.placed.anchor.view());
             let failure = |reason: String| AnnotationFailure { object, view: view.unwrap_or_default(), kind: ObjectKind::PlacedSymbol, reason };
@@ -2706,11 +2718,20 @@ impl Assembly {
                     continue;
                 }
             };
+            let mut group = group;
+            let mut fonts = Vec::new();
+            if let Some(text) = texts.iter().find(|text| text.object == object && text.group.kind == ObjectKind::PlacedSymbol) {
+                group.items.extend(moved(&text.group, origin).items);
+                fonts.extend(text.fonts.iter().cloned());
+                if let Some(why) = &text.why {
+                    self.annotation_failures.push(failure(why.clone()));
+                }
+            }
             if group.items.is_empty() {
                 continue;
             }
             let of = if view.is_some() { DrawnFor::View } else { DrawnFor::Sheet };
-            match self.admit(&group, &[], of, || group.clone()) {
+            match self.admit(&group, &fonts, of, || group.clone()) {
                 Ok(_) => {}
                 Err(LeftOut::TooManyRecords) => {
                     self.annotation_failures.push(failure(format!("with its lines the sheet exceeds the {MAX_RECORDS} record budget")));
@@ -3980,7 +4001,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let filled = fills.iter().filter_map(|record| cache.fills.get(&record.id).map(|entry| (record.id, &entry.drawn)));
                 assembly.add_fills(filled);
                 assembly.add_sketches(sketched, |view| view_turn(&d, view));
-                assembly.add_symbols(&inputs.symbols);
+                assembly.add_symbols(&inputs.symbols, &notes);
                 let fills = std::mem::take(&mut assembly.fills);
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);

@@ -28,7 +28,8 @@ pub struct SheetSceneParams {
 /// (object and source: the placement), then each view's strokes (object: the view), then each
 /// dimension's lines and arrowheads (object: the dimension), each note of a view (object: the
 /// note), each view's label, balloons, centre marks and centre lines, then parts lists and revision
-/// tables, sheet notes and revision tags, sheet fills and sketches, and the title block.
+/// tables, sheet notes and revision tags, sheet fills and sketches, placed symbols (object: the
+/// placement), and the title block.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub struct SheetPaperScene(pub solidcraft_geom::paper::Scene);
@@ -54,6 +55,7 @@ impl JsonSchema for SheetPaperScene {
                 ObjectKind::RevisionTable,
                 ObjectKind::Fill,
                 ObjectKind::Sketch,
+                ObjectKind::PlacedSymbol,
                 ObjectKind::RevisionTag,
                 ObjectKind::TitleBlock,
             ],
