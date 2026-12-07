@@ -2,9 +2,9 @@
 //! sketch projects, whose knots need not be evenly spaced and whose weights need not be 1. A
 //! control spline without them is the clamped uniform B-spline over its points.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::bspline::{self, HPoint};
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{Result, SketchError};
 

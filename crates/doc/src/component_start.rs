@@ -1,4 +1,4 @@
-//! Which feature started a component: the Extrude whose Operation reads New Component.
+//! Which feature started a component: the Extrude, Revolve, Sweep or Loft whose Operation reads New Component.
 //!
 //! The feature records it (`Feature::started_component`), so a component made by hand is never
 //! taken for one, and steps added before the Extrude don't change the answer.
@@ -15,7 +15,10 @@ impl Document {
             && made.started_component == component
             && matches!(
                 made.kind,
-                FeatureKind::Extrude { operation: Operation::NewBody, .. } | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+                FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                    | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+                    | FeatureKind::Sweep { operation: Operation::NewBody, .. }
+                    | FeatureKind::Loft { operation: Operation::NewBody, .. }
             )
             && !self.links.contains_key(&component)
             && self.components.iter().any(|c| c.id == component))
