@@ -6625,10 +6625,10 @@ fn a_tangent_arc_can_end_on_an_existing_point() {
     let start = format!("{line}.end");
     let target = format!("{far}.start");
     let sk = sketch(&s);
-    let preview = crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(20.0, 20.0)).expect("an arc");
+    let preview = crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(20.0, 20.0), false).expect("an arc");
     assert_eq!(preview.curves.len(), 1);
     assert!(preview.center(0).unwrap().dist(Vec2::new(10.0, 12.5)) < 1e-9, "{:?}", preview.center(0));
-    assert!(crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(30.0, 0.0)).is_none(), "straight ahead there is no arc");
+    assert!(crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(30.0, 0.0), false).is_none(), "straight ahead there is no arc");
 
     let points = sk.points.len();
     let r = run(&mut s, "sketch.arc.tangent", json!({"start": start, "curve": line, "end": target}));
@@ -6655,6 +6655,61 @@ fn a_tangent_arc_can_end_on_an_existing_point() {
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": "nowhere"})).is_err());
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": format!("{down}.end")})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// `reverse` makes the opposite tangent arc: it leaves the line's end going back along the line,
+/// as the Line tool's press and drag back across the point draws it. A line (0,0)-(10,0) and an
+/// end at (0,10): both arcs are on the circle about (10,10) of radius 10 (the one through both
+/// points with its centre square above the line's end). Going on along +X it is the long way
+/// round, three quarters; going back along -X it is the quarter turning up to (0,10).
+#[test]
+fn a_reversed_tangent_arc_leaves_back_along_the_curve() {
+    let sweep = |sk: &solidcraft_sketch::Sketch, arc: &str| {
+        let i = sk.curve_index(arc).unwrap();
+        let CurveKind::Arc { c, a, b } = sk.curves[i].kind else { panic!("not an arc") };
+        let (c, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+        let ang = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+        (ang(b) - ang(a)).rem_euclid(std::f64::consts::TAU)
+    };
+    for (reverse, quarters) in [(false, 3.0), (true, 1.0)] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+        let start = format!("{line}.end");
+        let preview = crate::cmd::tangent_arc_preview(&sketch(&s), &line, &start, Vec2::new(0.0, 10.0), reverse).expect("an arc");
+        let r = run(&mut s, "sketch.arc.tangent", json!({"start": start, "curve": line, "end": [0, 10], "reverse": reverse}));
+        let arc = ids(&r["curves"])[0].clone();
+        let sk = sketch(&s);
+        let ai = sk.curve_index(&arc).unwrap();
+        assert!(sk.center(ai).unwrap().dist(Vec2::new(10.0, 10.0)) < 1e-6, "reverse {reverse}: {:?}", sk.center(ai));
+        assert!(close(sk.radius(ai).unwrap(), 10.0));
+        assert!(close(sweep(&sk, &arc), quarters * std::f64::consts::FRAC_PI_2), "reverse {reverse}: sweep {}", sweep(&sk, &arc));
+        // As drawn, it starts on the line's own end. (Named by id: a clockwise arc stores its ends
+        // the other way round, and its new end point carries the stored start's name.)
+        let CurveKind::Arc { a, b, .. } = sk.curves[ai].kind else { panic!("not an arc") };
+        let drawn_start = if sk.curves[ai].reversed { b } else { a };
+        assert_eq!(Some(drawn_start), sk.resolve_point(&start), "reverse {reverse}: it starts on the line's end");
+        assert!(sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Tangent { .. })), "tangent to the line");
+        // The preview is the arc the command draws.
+        let p0 = preview.curves.first().unwrap();
+        assert_eq!(p0.reversed, sk.curves[ai].reversed, "reverse {reverse}");
+        assert!(close(sweep(&preview, &p0.id), quarters * std::f64::consts::FRAC_PI_2));
+    }
+    // Which way a drag toward a place goes: on past the line's end, or back across it.
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let end = format!("{line}.end");
+    assert_eq!(crate::cmd::tangent_arc_goes_back(&sketch(&s), &line, &end, Vec2::new(12.0, 3.0)), Some(false));
+    assert_eq!(crate::cmd::tangent_arc_goes_back(&sketch(&s), &line, &end, Vec2::new(8.0, 3.0)), Some(true));
+    assert_eq!(
+        crate::cmd::tangent_arc_goes_back(&sketch(&s), &line, &format!("{line}.start"), Vec2::new(-2.0, 3.0)),
+        Some(false),
+        "from the start the line leaves along -X"
+    );
+    assert_eq!(crate::cmd::tangent_arc_goes_back(&sketch(&s), &line, "origin", Vec2::new(8.0, 3.0)), None);
+    // Straight back along the line there is no arc either.
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    assert!(crate::cmd::tangent_arc_preview(&sketch(&s), &line, &format!("{line}.end"), Vec2::new(-5.0, 0.0), true).is_none());
 }
 
 /// Where a circle of radius `r1` at the origin meets a circle of radius `r2` at `(-d, 0)`,

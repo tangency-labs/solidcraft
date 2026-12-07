@@ -1,0 +1,17 @@
+[
+  {"note": "Line tool: a press on the chain's last point that drags draws a tangent arc to where it is let go; the tool stays the Line tool and the next click is a line from the arc's end. A plain click keeps drawing lines."},
+  {"start": "sketch.create"},
+  {"click": {"plane": "XY"}},
+  {"call": "ui.view", "params": {"view": "top"}},
+  {"start": "sketch.line"},
+  {"click": {"sketch": [-60, 0]}},
+  {"click": {"sketch": [0, 0]}},
+  {"expect": {"sketch_curves": {"own": 1}, "tool": "sketch.line"}},
+  {"drag": [{"sketch": [0, 0]}, {"sketch": [30, 30]}], "steps": 10},
+  {"expect": {"sketch_curves": {"own": 2}, "tool": "sketch.line"}},
+  {"click": {"sketch": [30, 80]}},
+  {"expect": {"sketch_curves": {"own": 3}, "tool": "sketch.line"}},
+  {"key": "Escape"},
+  {"key": "Escape"},
+  {"expect": {"tool": null}}
+]

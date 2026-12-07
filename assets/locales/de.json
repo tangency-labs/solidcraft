@@ -6818,7 +6818,7 @@
   "sketch.hint.erase_ink": "Zum Radieren auf Striche klicken oder darüber ziehen. Zum Weiterzeichnen eine Farbe auswählen.",
   "sketch.hint.extend": "Verlängern: Eine Kurve nahe dem zu verlängernden Ende anklicken (Umschalt: Zwei Kurven anklicken, um beide bis zu ihrem Schnittpunkt zu verlängern)",
   "sketch.hint.fallback": "In die Skizze klicken",
-  "sketch.hint.line": "Linie: Punkte anklicken; Rechtsklick oder Esc zum Beenden",
+  "sketch.hint.line": "Linie: Punkte anklicken; vom letzten Punkt ziehen für einen Tangentialbogen; Rechtsklick oder Esc zum Beenden",
   "sketch.hint.line3d": "3D-Linie: Punkte im Raum anklicken; Rechtsklick oder Esc zum Beenden (Punkte dürfen außerhalb der Skizzenebene liegen)",
   "sketch.hint.open_done": "Öffnen abgeschlossen",
   "sketch.hint.point3d": "3D-Punkt: Die Position des 3D-Punkts anklicken",

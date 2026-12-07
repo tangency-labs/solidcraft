@@ -236,7 +236,7 @@ fn issues(id: &str, p: Value) -> Vec<String> {
 #[test]
 fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidpointLineParams>(), &["construction", "end", "mid", "sketch"]);
-    assert_keys(input_schema_for::<ArcTangentParams>(), &["curve", "end", "sketch", "start"]);
+    assert_keys(input_schema_for::<ArcTangentParams>(), &["curve", "end", "reverse", "sketch", "start"]);
     assert_keys(input_schema_for::<TwoTangentCircleParams>(), &["curves", "diameter", "near", "radius", "sketch"]);
     assert_keys(input_schema_for::<ThreeTangentCircleParams>(), &["curves", "near", "sketch"]);
     assert_keys(input_schema_for::<SlotCenterPointParams>(), &["center", "connect", "end", "sketch", "width"]);
