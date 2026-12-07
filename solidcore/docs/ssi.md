@@ -347,7 +347,7 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the two boundaries share is returned as a curve, typed (coincident, tangent or crossing) from
    its two end points; an end where the normals are parallel and no direction can be read from
    the curvatures counts as a point of a tangent curve, because the curve through it is already
-   known (solidcraft#27907).
+   known.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
    when the curve is open and starts along a boundary. A solution on the seam of a closed
