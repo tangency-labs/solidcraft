@@ -51,6 +51,13 @@ pub struct BoxParams {
     /// How the box combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the box doesn't meet). Ignored when
     /// `participants` lists bodies.
@@ -427,6 +434,13 @@ pub struct CylinderParams {
     /// How the cylinder combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the cylinder doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -458,6 +472,13 @@ pub struct SphereParams {
     /// How the sphere combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the sphere doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -502,6 +523,13 @@ pub struct WedgeParams {
     /// How the wedge combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -534,6 +562,13 @@ pub struct TorusParams {
     /// How the torus combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the torus doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -591,6 +626,13 @@ pub struct ConeParams {
     /// How the cone combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the cone doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -633,6 +675,13 @@ pub struct PipeParams {
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else every body in the active component (an intersect removes
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
@@ -722,6 +771,11 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
+    /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
+    /// saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -772,6 +826,11 @@ pub struct SurfaceSweepParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
+    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// span, as surface sweeps saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -2511,7 +2570,7 @@ pub struct FeatureResult {
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
     /// elsewhere), or `null`.
     pub warning: Option<String>,
-    /// The component an extrude or revolve made with `operation: new_component`. Left out otherwise.
+    /// The component a feature made with `operation: new_component`. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
     /// A join that split pieces into bodies of their own because they touch the others only along

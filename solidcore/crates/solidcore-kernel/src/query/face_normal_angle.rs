@@ -20,8 +20,9 @@
 //! the UV domain's centre and the middles of the UV trim curves of the face's edge uses that
 //! the surface puts inside the ball; where the uv came from does not matter, only that its
 //! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
-//! plane needs no ball and any point of it decides the sense. A cylindrical face whose ball
-//! reaches its axis can still be bounded by its exact surface net over the proved UV box.
+//! plane needs no ball and any point of it decides the sense. On a cylinder the ball may
+//! give a loose bound or reach the axis. The exact surface net over the proved UV box can
+//! tighten the bound or supply one where the ball could not.
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -126,6 +127,20 @@ fn interval(
         // back inside a ball, so the surface there can be two sheets facing apart, and one
         // point's outward normal does not decide the sense of the rest
         SurfaceKind::SurfOfRevolution(_) => Ok(None),
+        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 => {
+            let ball = native_failure(closed_form_interval(k, b, f, fu, surface, d))?.flatten();
+            let trimmed = native_failure(net_interval(k, b, f, fu, surface, d))?
+                .flatten()
+                .filter(|&[lo, hi]| lo > 0.0 || hi < core::f64::consts::PI);
+            Ok(match (ball, trimmed) {
+                (Some([ball_lo, ball_hi]), Some([trim_lo, trim_hi])) => {
+                    let lo = ball_lo.max(trim_lo);
+                    let hi = ball_hi.min(trim_hi);
+                    (lo <= hi).then_some([lo, hi])
+                }
+                (ball, trimmed) => ball.or(trimmed),
+            })
+        }
         _ => closed_form_interval(k, b, f, fu, surface, d),
     }
 }
@@ -159,10 +174,6 @@ fn closed_form_interval(
         (centre, bx.max_distance_to_point(centre) * (1.0 + gamma(4)))
     };
     let Some(cone) = surface.normal_cone_in_ball(centre, radius) else {
-        if matches!(surface.kind(), SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0) {
-            let range = net_interval(k, b, f, fu, surface, d)?;
-            return Ok(range.filter(|&[lo, hi]| lo > 0.0 || hi < core::f64::consts::PI));
-        }
         return Ok(None);
     };
     // the sense: the outward normal at a point of the surface inside the ball (anywhere on

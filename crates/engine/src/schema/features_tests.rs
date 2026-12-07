@@ -45,10 +45,12 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "center",
+            "component_name",
             "corner",
             "height",
             "length",
             "name",
+            "new_component",
             "operation",
             "participants",
             "targets",
@@ -140,9 +142,11 @@ fn schemas_and_the_key_check_agree() {
             "base",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "height",
             "name",
+            "new_component",
             "operation",
             "participants",
             "radius",
@@ -152,11 +156,37 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<SphereParams>(),
-        &["all_bodies_touched", "body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "component_name",
+            "diameter",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "radius",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<TorusParams>(),
-        &["all_bodies_touched", "body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "component_name",
+            "major",
+            "minor",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<ConeParams>(),
@@ -166,9 +196,11 @@ fn schemas_and_the_key_check_agree() {
             "base",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "height",
             "name",
+            "new_component",
             "operation",
             "participants",
             "radius",
@@ -184,8 +216,10 @@ fn schemas_and_the_key_check_agree() {
             "all_bodies_touched",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "name",
+            "new_component",
             "operation",
             "participants",
             "path",
@@ -609,6 +643,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "sketch",
         "targets",
         "touching",
+        "whole_curves",
     ];
     solid.extend(shape);
     solid.sort_unstable();
@@ -627,6 +662,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "profiles",
         "sketch",
         "stays_surface",
+        "whole_curves",
     ];
     surface.extend(shape);
     surface.sort_unstable();
