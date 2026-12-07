@@ -60,12 +60,21 @@ jobs:
           cargo test -p solidcore --release --test geometry --
           --ignored max_solve_branches_tiny_torus::
 
+      # tangency-labs/solidcraft#25105: the two rounds along the 6.4 m shoulder
+      # (fillet_sheets_long_run) take 5 minutes or more each even optimised, so they run here
+      # instead of on every pull request.
+      - name: Fillets along a long shoulder
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --profile goldens -p solidcore-ops --test ops --
+          --ignored fillet_sheets_long_run::
+
       # Owner-approved (2026-10-27): the SolidCraft whole-corpus harness checks (every
-      # case reaches a verdict; every deferral names a plan unit) take minutes even
+      # case reaches a verdict; every deferral names a registered unit) take minutes even
       # optimised, so they run here instead of on every pull request.
       - name: SolidCraft corpus harness checks
         if: ${{ !cancelled() }}
         run: >-
           cargo test --profile goldens -p goldens --lib -- --ignored --exact
           solidcraft::tests::every_case_reaches_a_verdict_without_a_harness_error
-          solidcraft::tests::deferrals_name_a_plan_unit
+          solidcraft::tests::deferrals_name_a_registered_unit

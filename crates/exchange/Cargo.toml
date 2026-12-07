@@ -9,8 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cad-values = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -21,3 +21,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 # The contract test reads the tagged 3MF's face tags straight from its model part.
 zip = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]

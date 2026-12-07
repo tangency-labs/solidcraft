@@ -21,6 +21,7 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::screw::screw_sweep;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::brep::validation::{
@@ -399,6 +400,144 @@ fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() 
         refused,
         "the tight plate on the second kernel"
     );
+}
+
+/// A square tooth screw-swept two turns about z, as a modelled thread's or a coil's wall is
+/// made: its walls keep their sweep definition beside their nets.
+fn coil() -> Brep {
+    let rz = [(4.0, 0.0), (4.4, 0.0), (4.4, 0.4), (4.0, 0.4)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ((ar, az), (br, bz)) = (rz[i], rz[(i + 1) % 4]);
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, az), Point3::new(br, 0.0, bz)).unwrap(),
+            )
+        })
+        .collect();
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    screw_sweep(
+        &mut k,
+        &profile,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        2.0,
+        1e-4,
+    )
+    .unwrap()
+}
+
+/// A screw-swept body checked clean, then the same body again: every face, edge and vertex is
+/// clean the second time, its swept walls too, and the check says what the full check says.
+/// A wall's surface keeps its sweep definition, which had no content digest, so the walls and
+/// everything beside them were tested in full after every operation on a threaded body
+/// (#11615: each later hole 40 times slower on a plate with four modelled threads).
+#[test]
+fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
+    let b = coil();
+    let swept = b
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            solidcore::topology::face::p2::surface(&b, f)
+                .unwrap()
+                .is_some_and(|s| s.procedural_sweep().is_some())
+        })
+        .count();
+    assert!(swept > 0, "the coil has walls with a sweep definition");
+    let want = full(&coil);
+    assert!(want.is_empty(), "the coil is valid: {want:?}");
+    let mut k = Kernel::default();
+    assert_eq!(on(&mut k, &coil), want, "first check");
+    assert_eq!(on(&mut k, &coil), want, "second check");
+    let clean = k.check_memo.borrow().last_clean();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    assert_eq!(
+        clean, all,
+        "faces, edges and vertices clean the second time"
+    );
+}
+
+/// The check lines at `level` of a fresh body from `make`: in full (memo off) when `k` is
+/// `None`, else on `k` with its memo.
+fn at(k: Option<&mut Kernel>, make: &dyn Fn() -> Brep, level: CheckLevel) -> Vec<String> {
+    let mut b = make();
+    let out = match k {
+        Some(k) => check_brep(k, &mut b, level),
+        None => check_brep_full(&mut Kernel::default(), &mut b, level, ValidityScope::Body),
+    };
+    match out {
+        Ok(check) => check.lines(),
+        Err(e) => vec![format!("error: {e}")],
+    }
+}
+
+/// A level-2 check that passes leaves the body clean for a level-0 check (every level-0 test
+/// runs at level 2 with the same predicate), which then reports what the full level-0 check
+/// reports and skips every face, edge and vertex; a level-0 pass leaves nothing clean for
+/// level 2, whose tests are more.
+#[test]
+fn a_level_2_pass_is_clean_at_level_0_and_not_the_other_way() {
+    let make = || plate(3);
+    let b = make();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    let want0 = at(None, &make, CheckLevel::Level0);
+    let want2 = at(None, &make, CheckLevel::Level2);
+    assert!(want2.is_empty(), "the plate is valid: {want2:?}");
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        all,
+        "level 0 after level 2"
+    );
+
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        [0, 0, 0],
+        "level 2 after level 0"
+    );
+}
+
+/// Every vendored body checked at level 2 and then at level 0 on one kernel reports at level 0
+/// what the full level-0 check reports.
+#[test]
+fn every_vendored_body_checks_the_same_at_level_0_after_level_2() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut read = 0;
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_none() {
+                continue;
+            }
+            read += 1;
+            let make = || read_smb(bytes.clone()).unwrap();
+            let want = at(None, &make, CheckLevel::Level0);
+            let mut k = Kernel::default();
+            let _ = at(Some(&mut k), &make, CheckLevel::Level2);
+            assert_eq!(
+                at(Some(&mut k), &make, CheckLevel::Level0),
+                want,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert!(read >= 20, "only {read} bodies read");
 }
 
 #[test]

@@ -9,6 +9,30 @@ use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
 #[test]
+fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
+    let mut h = crate::scenario::Harness::new();
+    let slots = ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "visual_style", "display"];
+    let old = json!({"pick_bodies":true, "preferences":{"navigation_bar":{"slots":slots,"edge":"top"}}});
+    h.app.load_prefs(&old.to_string());
+    assert_eq!(
+        h.app.preferences.navigation_bar.slots,
+        ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+    );
+    assert_eq!(h.app.preferences.navigation_bar.edge, NavigationEdge::Top);
+    assert_eq!(h.app.ui.pick_mode, solidcraft_engine::PickMode::Bodies);
+
+    h.app.preferences.navigation_bar.remove(8).unwrap();
+    let saved = h.app.prefs();
+    h.app.load_prefs(&saved);
+    assert_eq!(h.app.preferences.navigation_bar.slots, slots);
+
+    let mut custom = old;
+    custom["preferences"]["navigation_bar"]["slots"] = json!(["home", "fit"]);
+    h.app.load_prefs(&custom.to_string());
+    assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
+}
+
+#[test]
 fn selection_mode_icons_resolve_to_real_masters() {
     crate::navigation_slots::install();
     assert_eq!(SELECTION_MODE_ICONS.len(), 6);

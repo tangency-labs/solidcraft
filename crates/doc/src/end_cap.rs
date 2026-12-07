@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, BoolOp};
 
@@ -57,17 +57,39 @@ pub fn member(doc: &Document, st: &ModelState, plane: &PlaneRef) -> Result<Membe
 }
 
 /// The direction of `member`'s line, start to end.
-pub fn member_axis(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcore_record::Vec3> {
+pub fn member_axis(doc: &Document, st: &ModelState, member: &Member) -> Result<cad_values::Vec3> {
     let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
     let (section, ..) = crate::eval::frame_member::member_section(doc, &doc.evaluation_values(), source, st, &member.line)?;
     Ok(section.normal())
 }
 
+/// [`member_axis`] of each of `lines` of the Frame Member feature `source`, one answer each: the
+/// frame laid out once rather than once per member.
+pub fn member_axes(doc: &Document, st: &ModelState, source: &crate::Feature, lines: &[&str]) -> Vec<Result<cad_values::Vec3>> {
+    let vals = doc.evaluation_values();
+    crate::eval::frame_member::member_axes(doc, &vals, source, st, lines)
+}
+
 /// The point `member` turns about, halfway along its line (the centre of its profile's bounding
 /// box), in its component's frame as [`member_axis`] is.
-pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<solidcore_record::Vec3> {
+pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<cad_values::Vec3> {
     let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
     crate::eval::frame_member::member_pivot(doc, &doc.evaluation_values(), source, st, &member.line)
+}
+
+/// A point inside planar face `index` of `body`, decided on the face by the kernel: its first
+/// edge's middle, moved a little across the edge onto whichever side the face lies. Each failed
+/// round tries a quarter as far, for a narrow face. The kernel's frame on the face's normal and
+/// that edge ([`kernel::affine::frame_axes`]) gives the way across: its x is edge × normal.
+pub fn face_inside_point(body: &kernel::Body, index: usize) -> Option<cad_values::Vec3> {
+    let normal = body.planar_face(index)?.normal();
+    let edge = body.face_edge_polylines(index).into_iter().next()?;
+    let (a, b) = (*edge.first()?, *edge.get(1)?);
+    let [x, _] = kernel::affine::frame_axes(normal.into(), (b - a).into()).ok()?;
+    let across = -cad_values::Vec3::from(x);
+    let mid = (a + b) / 2.0;
+    std::iter::successors(Some((body.size() * 1e-3).max(1e-4)), |s| Some(s * 0.25).filter(|s| *s >= 1e-5))
+        .find_map(|step| [across, -across].iter().find_map(|d| body.point_lies_on_face(index, mid + *d * step, step * 0.5).ok().flatten()))
 }
 
 fn length(v: f64, what: &str, min: f64) -> Result<f64> {

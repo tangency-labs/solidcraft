@@ -30,7 +30,7 @@
 //! miss it. The inertia tensor about the centre of mass (world axes, `component.properties` of the
 //! root, per body) tells it from material moved inside the body: a mirror or a turn keeps the
 //! tensor's invariants (trace, sum of the principal 2 x 2 minors, determinant) within a relative
-//! 1e-6 (the tensor comes from the body's mesh) and changes the tensor itself or the centre of mass
+//! 1e-6 (a mesh body's tensor comes from its triangles) and changes the tensor itself or the centre of mass
 //! measured from the middle of the bounding box (the tensor by at least 1e-4 of its trace; the
 //! centre only when the box keeps its sizes and the centre's offset keeps its components' sizes,
 //! as a turn or mirror of the box onto itself does). Material moved inside a body (a hole that a
@@ -63,8 +63,8 @@ pub(crate) const REL_TOL: f64 = 1e-9;
 /// Absolute floor of every comparison: mm³, g, mm² or mm.
 pub(crate) const ABS_TOL: f64 = 1e-9;
 
-/// Relative tolerance on the inertia invariants and on the tensor's own entries (the tensor comes
-/// from the body's mesh, not from the exact B-rep).
+/// Relative tolerance on the inertia invariants and on the tensor's own entries (a mesh body's
+/// tensor comes from its triangles; a B-rep body's is integrated on its exact surfaces).
 const TENSOR_TOL: f64 = 1e-6;
 /// How far an entry of the tensor must move, as a share of the trace, to count as turned or mirrored.
 const MOVED_TOL: f64 = 1e-4;
@@ -522,8 +522,8 @@ fn bodies_section(old: &[Body], new: &[Body]) -> (Value, bool) {
     (section, any)
 }
 
-/// The `features` section: those in error now that were not before, and those that no longer are.
-fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> (Value, bool) {
+/// The features in error in `new` that were not in `old`, or were not there, each with its reason.
+fn newly_in_error(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> Vec<Value> {
     let mut broken = Vec::new();
     for (id, f) in new {
         let Some(error) = &f.error else { continue };
@@ -533,6 +533,34 @@ fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) 
         }
         broken.push(json!({"id": id, "name": f.name, "type": f.kind, "error": error, "new_feature": was.is_none()}));
     }
+    broken
+}
+
+/// Every feature's error, read before and after a batch so that a batch whose steps all went
+/// through still tells a feature it left failing (#24349). One `document.inspect` with the timeline
+/// in summary and no body (nothing measured). `None` when the design could not be read: no
+/// feature is then reported.
+pub(crate) struct Failures(Option<BTreeMap<u64, Feature>>);
+
+impl Failures {
+    pub(crate) fn read(b: &mut dyn Backend) -> Failures {
+        let listed = b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false}));
+        Failures(listed.ok().filter(|d| d["timeline"].is_array()).map(|d| features_of(&d)))
+    }
+
+    /// The features that fail in `after` and did not fail here, or were not here (`new_feature`):
+    /// `[{id, name, type, error, new_feature}]`.
+    pub(crate) fn newly_failing(&self, after: &Failures) -> Vec<Value> {
+        match (&self.0, &after.0) {
+            (Some(old), Some(new)) => newly_in_error(old, new),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The `features` section: those in error now that were not before, and those that no longer are.
+fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> (Value, bool) {
+    let broken = newly_in_error(old, new);
     let fixed: Vec<Value> = old
         .iter()
         .filter(|(id, f)| f.error.is_some() && new.get(*id).is_some_and(|n| n.error.is_none()))

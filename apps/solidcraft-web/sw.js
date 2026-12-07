@@ -51,6 +51,9 @@ const PAGE_LOADING_MS = 10 * 60 * 1000;
 
 const url = (file) => new URL(file, self.registration.scope).href;
 const has = (name, entry) => caches.match(url(entry), { cacheName: name }).then(Boolean);
+/** A kept build holds its whole app: COMPLETE, or kept by an earlier worker that left the separate
+ * Forms worker's files for later ("build-usable"); this build has none. */
+const whole = async (name) => (await has(name, COMPLETE)) || has(name, "build-usable");
 
 /** Run `fn` while using the cache `name`: it isn't deleted meanwhile. */
 const using = (name, fn) => navigator.locks.request(name, { mode: "shared" }, fn);
@@ -141,7 +144,7 @@ async function inUse() {
 async function sweep() {
   for (const name of await caches.keys()) {
     if (!name.startsWith(CACHE_PREFIX) || name === CACHE) continue;
-    await drop(name, async () => !(await has(name, COMPLETE)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
+    await drop(name, async () => !(await whole(name)) || ((await has(name, RETIRED)) && !(await inUse()).has(name)));
   }
 }
 
@@ -245,26 +248,22 @@ async function launchOrKept(event) {
   return page;
 }
 
-/** A page's files come from the build it started, else the network. */
+/** A page's files (and its workers') come from the build it started, else the network. */
 async function asset(event) {
   const build = await startedBy(event.clientId).catch(() => null);
+  // A dedicated worker a page starts (the Forms compute worker, which runs the page's own wasm) gets
+  // its files from the page's build too.
+  if (event.request.destination === "worker" && event.resultingClientId && build) await started(event.resultingClientId, build).catch(() => {});
   const options = { cacheName: build, ignoreSearch: true };
   if (build && build !== NETWORK) {
     const kept = await caches.match(event.request, options);
     if (kept) return kept;
   }
-  // Imports by a dedicated worker can arrive without a page's build record.
-  // All three assets share a content digest, so a complete retained build
-  // can answer for that exact bundle without mixing glue and Wasm.
-  const prefix = url("workers/");
-  const workerFile = event.request.url.startsWith(prefix) && event.request.url.slice(prefix.length).split(/[?#]/)[0];
-  if (workerFile && /^[a-f0-9]{64}\/solidcraft-compute-worker(?:_loader\.js|\.js|_bg\.wasm)$/.test(workerFile)) {
-    for (const name of await caches.keys()) {
-      if (name === build || !name.startsWith(CACHE_PREFIX) || !(await has(name, COMPLETE))) continue;
-      const part = await caches.match(event.request, { cacheName: name, ignoreSearch: true });
-      if (part) return part;
-    }
-    return fetch(event.request);
+  // A worker whose page isn't known (a browser that doesn't say which worker a worker script
+  // starts): this service worker's build's copy, else the network. The app's script is named after
+  // its contents, so its copy is the page's own.
+  if (!build && (await self.clients.get(event.clientId).catch(() => null))?.type === "worker") {
+    return (await caches.match(event.request, { cacheName: CACHE, ignoreSearch: true })) || fetch(event.request);
   }
   // A page whose build is not known, or whose build's copy is gone, would get another build's files
   // (a mixed page that never starts). It fails visibly instead: reloading starts a whole build.

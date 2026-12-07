@@ -1,6 +1,6 @@
 use crate::vec::{Bounds, Vec3Ops};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// Column-major 4×4 matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -872,10 +872,18 @@ impl Camera {
     /// and swings Z to the side. Turning right round has no shortest way, so it turns about the
     /// screen's up axis. With `square`, for a view along a world axis, the picture then turns
     /// to the nearest quarter turn that lays a world axis across the screen; a halfway tie takes
-    /// the first of X, Y, Z, −X, −Y, −Z in the up-axis frame. Unchanged for a direction that
-    /// isn't finite and nonzero.
+    /// the first of X, Y, Z, −X, −Y, −Z in the up-axis frame. An upright view, looking neither
+    /// straight up nor down, stays upright unless it turns to straight up or down: the shortest
+    /// turn would roll it on the way to a side that faces between the axes. Unchanged for a
+    /// direction that isn't finite and nonzero.
     pub fn turned_to(&self, back: Vec3, square: bool) -> Camera {
         let Some(back) = back.normalized() else { return *self };
+        let level = |c: f64| 1.0 - c.abs() > 1e-9;
+        let roll = self.roll.rem_euclid(std::f64::consts::TAU);
+        let upright = roll < 1e-9 || std::f64::consts::TAU - roll < 1e-9;
+        if upright && level(self.pitch.sin()) && level(self.to_frame(back).z) {
+            return self.looking_from(back);
+        }
         let (right, up, old_back) = self.basis();
         // The new direction in screen coordinates; the turn is about their cross product.
         let (x, y, z) = (back.dot(right), back.dot(up), back.dot(old_back));
@@ -1604,6 +1612,13 @@ mod tests {
         use std::f64::consts::{FRAC_PI_2, PI};
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let frame = |c: &Camera| c.basis();
+        // With a design frame of its own, upright means along its top (here the world's X): the
+        // world's Z is a side there, and the view stays upright turning to it.
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let framed = Camera { frame: Some(own), yaw: 0.6, pitch: 0.5, roll: 0.0, ..Camera::default() };
+        let to = framed.turned_to(Vec3::Z, false);
+        let (_, up, back) = frame(&to);
+        assert!(near(back, Vec3::Z) && near(up, Vec3::X), "{up:?} {back:?}");
         // The issue's case: Top, then X. Y stays up the screen and Z points left.
         let front = Camera { yaw: 0.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
         let top = Camera { pitch: FRAC_PI_2, ..front };
@@ -1646,6 +1661,10 @@ mod tests {
                         assert!((pivot.dot(r) - pivot.dot(r0)).abs() < 1e-9 && (pivot.dot(u) - pivot.dot(u0)).abs() < 1e-9, "{msg}");
                     }
                     // A slanted direction: the turn's axis keeps its place and the tilt is exact.
+                    // (An upright side view stays upright instead, below.)
+                    if roll == 0.0 && pitch == 0.0 {
+                        continue;
+                    }
                     for dir in [Vec3::new(1.0, 1.0, 1.0), Vec3::new(0.0, 0.3, -0.9), Vec3::new(-0.2, 0.7, 0.1)] {
                         let to = cam.turned_to(dir, false);
                         let (r, u, b) = frame(&to);
@@ -1655,6 +1674,16 @@ mod tests {
                         assert!((pivot.dot(r) - pivot.dot(r0)).abs() < 1e-9 && (pivot.dot(u) - pivot.dot(u0)).abs() < 1e-9, "{dir:?} from {cam:?}");
                     }
                 }
+            }
+        }
+        // An upright view stays upright on a side facing between the axes (a navigator face or
+        // a slanted one), and looks along it.
+        for up in [UpAxis::Z, UpAxis::Y] {
+            let from = Camera { up, ..iso };
+            for dir in [Vec3::new(0.5, -0.866, 0.0), Vec3::new(-0.8, 0.1, 0.6), Vec3::new(1.0, 1.0, 1.0)] {
+                let dir = up.from_frame(dir.normalized().unwrap());
+                let to = from.turned_to(dir, false);
+                assert!(to.roll == 0.0 && near(to.back(), dir), "{dir:?}: {to:?}");
             }
         }
         // Nothing to look from leaves the camera alone.

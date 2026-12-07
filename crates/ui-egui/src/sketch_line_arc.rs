@@ -3,9 +3,9 @@
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
 //! out gets the true answer; [`LineChain`] is what makes it part of the chain.
 
+use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
 
@@ -42,6 +42,11 @@ pub struct LineChain {
 }
 
 impl LineChain {
+    /// The chain has drawn a segment since it started.
+    pub fn drawn(&self) -> bool {
+        self.curve.is_some()
+    }
+
     /// Curve `id`, drawn from `start`, now ends the chain, with the pointer still on its end.
     pub fn placed(&mut self, id: &str, start: (Vec2, Option<String>)) {
         let mut back = std::mem::take(&mut self.back);

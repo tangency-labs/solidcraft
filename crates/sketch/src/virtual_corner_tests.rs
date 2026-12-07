@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use crate::{Constraint, ConstraintKind, CurveKind, Sketch};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 fn point(sk: &mut Sketch, x: f64, y: f64) -> usize {
     sk.add_point(Vec2::new(x, y), None).unwrap()
@@ -67,6 +67,9 @@ fn curve_centres_and_spline_interior_points_are_used_and_invalid_incidence_is_sa
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     assert!(sk.virtual_corners().is_empty());

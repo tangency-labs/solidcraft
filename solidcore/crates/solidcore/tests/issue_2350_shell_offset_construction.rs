@@ -222,6 +222,7 @@ fn parabola_fold_is_refused_naming_its_apex_radius() {
             face,
             distance,
             largest,
+            ..
         }) = failure.reason
         else {
             panic!("t11 towards the centre: {err:?}");
@@ -244,6 +245,65 @@ fn parabola_fold_is_refused_naming_its_apex_radius() {
         );
         assert!(!err.to_string().contains("1001"), "{err}");
     }
+}
+
+/// Two disjoint parabolic strips in one sheet, of heights `heights`: the first at z 0 to 20,
+/// the second at z 40 to 60. Each is the quadratic Bezier with control points (-10, 0),
+/// (0, 2 h), (10, 0), swept 20 along z: y = h (1 - x^2 / 100), whose apex radius is 50 / h.
+fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    for (i, h) in heights.into_iter().enumerate() {
+        let z0 = 40.0 * i as f64;
+        let pts = [(-10.0, 0.0), (0.0, 2.0 * h), (10.0, 0.0)];
+        let pw: Vec<Vec<CPoint>> = pts
+            .iter()
+            .map(|&(x, y)| {
+                vec![
+                    CPoint::new(x, y, z0, 1.0),
+                    CPoint::new(x, y, z0 + 20.0, 1.0),
+                ]
+            })
+            .collect();
+        let uk = [0., 0., 0., 1., 1., 1.];
+        let s = Surface::from(
+            BSplineSurface::from_data(2, 1, 2, 1, uk.len() - 1, 3, &pw, &uk, &[0., 0., 1., 1.])
+                .unwrap(),
+        );
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(k, &mut b, Some(s), &d, &mut fenv).unwrap();
+    }
+    b.refresh_cached_topology();
+    b
+}
+
+/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
+/// must be under, a true bound however loose, without searching the other faces for a smaller
+/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
+/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
+/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+#[test]
+fn a_fold_names_the_first_folding_faces_bound() {
+    let mut k = Kernel::default();
+    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
+    let faces = sheet.face_list().to_vec();
+    assert_eq!(faces.len(), 2);
+    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+        err.failure().map(|f| &f.reason)
+    else {
+        panic!("t11 towards the centres: {err:?}");
+    };
+    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+    assert_eq!(face, faces[0]);
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
@@ -468,10 +528,11 @@ fn shell_keeps_a_ribs_cavity_when_an_opposing_face_is_open() {
 /// #18239, #22783: a 2 x 2 x 2 square boss on a 20 x 20 x 10 block, shelled closed. At a wall
 /// of 1 the boss's opposite sides' offsets meet on one plane (half its width): what the boss
 /// would hold of the cavity has no volume, so the boss stays solid and the cavity is the
-/// block's alone, 18 x 18 x 8. A wall 5e-8 thinner leaves the boss a cavity 1e-7 wide, within
-/// the body's tolerance of nothing, which is refused as walls meeting across it, naming 1,
-/// the largest wall that fits (not as a radius of curvature, which a flat face has none of).
-/// At 0.9 it builds: the block's cavity (18.2 x 18.2 x 8.2) and the boss's (0.2 x 0.2 x 2).
+/// block's alone, 18 x 18 x 8. A wall 5e-8 thinner would leave the boss a cavity 1e-7 wide:
+/// within the body's tolerance, the tolerance by which its walls are found meeting, so no
+/// solid can be built there and the boss stays solid as at 1 (#25011): the cavity is the
+/// block's alone, (20 - 2t)^2 (10 - 2t). At 0.9 it builds: the block's cavity
+/// (18.2 x 18.2 x 8.2) and the boss's (0.2 x 0.2 x 2).
 #[test]
 fn square_boss_inset_by_half_its_width_stays_solid() {
     use offset_fixture::shell;
@@ -493,24 +554,17 @@ fn square_boss_inset_by_half_its_width_stays_solid() {
     let wall = 1.0 - 5e-8;
     let mut k = Kernel::default();
     let boss = part(&mut k);
-    let err = shell(&mut k, boss, -wall, &[]).unwrap_err();
-    let Some(&Reason::Offset(OffsetFailure::WallsMeetAcross { face, largest, .. })) =
-        err.failure().map(|f| &f.reason)
-    else {
-        panic!("wall {wall}: not walls meeting across the boss: {err}");
-    };
-    assert!((largest - 1.0).abs() <= 1e-9, "{largest}");
-    assert_eq!(err.kind(), ErrorKind::OffsetCollapses);
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "{}: the offset of face {} by {wall} vanishes: the wall reaches half the width \
-             between two opposite faces (the largest wall that fits is {largest})",
-            err.operation(),
-            face.index()
-        )
+    // the cavity it would leave, 2 (1 - wall), lies within the body's tolerance
+    assert!(
+        2.0 * (1.0 - wall) <= boss.tolerance(),
+        "{}",
+        boss.tolerance()
     );
-    assert!(!err.to_string().contains("curvature"), "{err}");
+    let mut b = shell(&mut k, boss, -wall, &[]).unwrap();
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    let want = 4008.0 - (20.0 - 2.0 * wall) * (20.0 - 2.0 * wall) * (10.0 - 2.0 * wall);
+    let got = volume(&k, &mut b).unwrap();
+    assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
     let mut k = Kernel::default();
     let boss = part(&mut k);
     let mut b = shell(&mut k, boss, -0.9, &[]).unwrap();
@@ -518,6 +572,218 @@ fn square_boss_inset_by_half_its_width_stays_solid() {
     let want = 4008.0 - (18.2 * 18.2 * 8.2 + 0.2 * 0.2 * 2.0);
     let got = volume(&k, &mut b).unwrap();
     assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
+}
+
+/// The volume of the box `[-a, a] x [-b, b] x [-c, c]` intersected with the ball of radius `r`,
+/// both about the origin: each slice at height `z` is the rectangle cut by the disc of radius
+/// `rho = sqrt(r^2 - z^2)`, of area `4 int_0^min(a, rho) min(b, sqrt(rho^2 - x^2)) dx`, closed
+/// by `int sqrt(rho^2 - x^2) dx = x sqrt(rho^2 - x^2) / 2 + rho^2 asin(x / rho) / 2`, and the
+/// slices are summed by Simpson's rule over `n` steps.
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn box_ball_volume(a: f64, b: f64, c: f64, r: f64, n: usize) -> f64 {
+    use solidcore::math::det;
+    let slice = |z: f64| {
+        let rho2 = r * r - z * z;
+        if rho2 <= 0.0 {
+            return 0.0;
+        }
+        let rho = rho2.sqrt();
+        let f = |x: f64| {
+            x * (rho2 - x * x).max(0.0).sqrt() / 2.0 + rho2 * det::asin((x / rho).min(1.0)) / 2.0
+        };
+        let top = a.min(rho);
+        if rho <= b {
+            return 4.0 * f(top);
+        }
+        let xb = (rho2 - b * b).sqrt();
+        if top <= xb {
+            4.0 * b * top
+        } else {
+            4.0 * (b * xb + f(top) - f(xb))
+        }
+    };
+    let lo = -c.min(r);
+    let hi = c.min(r);
+    let h = (hi - lo) / n as f64;
+    let mut sum = slice(lo) + slice(hi);
+    for i in 1..n {
+        sum += slice(lo + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
+/// #25013: the 60 x 40 x 25 block intersected with a ball of radius 35.75 about its centre (a
+/// convex body: the block with its vertical edges and corners shaved), shelled closed at `t`.
+/// The points at least `t` inside a convex body are the block inset by `t` intersected with the
+/// ball of radius 35.75 - `t`, and the mitred offset is that set (every edge of the body is
+/// convex), so the shell is the difference of the two boxes-in-balls ([`box_ball_volume`]).
+/// From 0.7917 the inset sides meet again across the ball's band at mid-height; the shell was
+/// refused from there (0.795) on. At 0.5 it built, 4714.624022 mm³, which checks the quadrature.
+#[test]
+fn a_block_rounded_by_a_ball_shells_to_its_inset() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    let r = 35.75;
+    let outer = box_ball_volume(30.0, 20.0, 12.5, r, 200_000);
+    let want = |t: f64| outer - box_ball_volume(30.0 - t, 20.0 - t, 12.5 - t, r - t, 200_000);
+    assert!((want(0.5) - 4714.624022).abs() < 1e-5, "{}", want(0.5));
+    for t in [0.5, 0.8, 2.4, 3.0] {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 12.5), r).unwrap();
+        let body = boolean_intersection(&mut k, block, ball).unwrap();
+        let mut b = shell(&mut k, body, -t, &[]).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        let got = volume(&k, &mut b).unwrap();
+        let want = want(t);
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "wall {t}: {got} vs {want}"
+        );
+    }
+}
+
+/// #25012: a 4.8 mm cube centred on the top of a cylinder of radius `r` and height `h`, shelled
+/// closed at `t`. At a wall over half the cube's width every point of the cube lies within the
+/// wall of its sides, so it holds no cavity and the cavity is the cylinder's alone, the
+/// cylinder inset by the wall: pi (r^2 h - (r - t)^2 (h - 2t)) + 4.8^3. The issue's sizes that
+/// were refused (30 x 60 at 2.5, 3 and 4; 30 x 30 and 31 x 62 at 3) with two that built
+/// (20 x 40 and 30 x 50 at 3), all against that closed form.
+#[test]
+fn a_cube_on_a_cylinder_thinner_than_twice_the_wall_stays_solid() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    let cases = [
+        (30.0, 60.0, 3.0),
+        (30.0, 60.0, 2.5),
+        (30.0, 60.0, 4.0),
+        (30.0, 30.0, 3.0),
+        (31.0, 62.0, 3.0),
+        (20.0, 40.0, 3.0),
+        (30.0, 50.0, 3.0),
+    ];
+    for (r, h, t) in cases {
+        let mut k = Kernel::default();
+        let cylinder = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, h).unwrap();
+        let cube = create_box(&mut k, Point3::new(-2.4, -2.4, h), 4.8, 4.8, 4.8).unwrap();
+        let body = boolean_union(&mut k, cylinder, cube).unwrap();
+        let mut b = shell(&mut k, body, -t, &[])
+            .unwrap_or_else(|e| panic!("cylinder {r} x {h}, wall {t}: {e}"));
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        let want = std::f64::consts::PI * (r * r * h - (r - t) * (r - t) * (h - 2.0 * t))
+            + 4.8 * 4.8 * 4.8;
+        let got = volume(&k, &mut b).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "cylinder {r} x {h}, wall {t}: {got} vs {want}"
+        );
+    }
+}
+
+/// #25010: a stepped boss, two 2 x 2 bosses side by side on a 20 x 20 x 10 block, one `high`
+/// tall at y in [-2, 0] and one `low` tall at y in [0, 2], shelled closed. The boss is not
+/// convex (its lower top meets the step at a concave edge), but every face of it, and the
+/// block's top, faces along x or runs along it. From a wall of half the boss's width (1) on,
+/// every point of it lies within the wall of its x = -1 or x = 1 side, so it holds no cavity
+/// and the cavity is the block's alone: (20 - 2t)^2 (10 - 2t). Below half, at 0.9, the boss
+/// keeps its mitred cavity, 0.2 wide in x, from the block's (z = 9.1) to 0.9 under each top,
+/// y in [-1.1, 1.1] up to `low - 0.9` and the strip y in [-1.1, -0.9] (0.9 clear of the step)
+/// on up to `high - 0.9`.
+#[test]
+fn stepped_boss_inset_by_half_its_width_stays_solid() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let part = |k: &mut Kernel, high: f64, low: f64| {
+        let block = create_box(k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let a = create_box(k, Point3::new(-1.0, -2.0, 10.0), 2.0, 2.0, high).unwrap();
+        let b = create_box(k, Point3::new(-1.0, 0.0, 10.0), 2.0, 2.0, low).unwrap();
+        let block = boolean_union(k, block, a).unwrap();
+        boolean_union(k, block, b).unwrap()
+    };
+    // the corpus's pads differ by 1e-5 in height, the issue's by a fifth of their width
+    for (high, low) in [(2.0, 1.6), (2.000_01, 2.0)] {
+        let solid = 4000.0 + 4.0 * (high + low);
+        for t in [1.0, 1.2, 1.5] {
+            let mut k = Kernel::default();
+            let body = part(&mut k, high, low);
+            let mut b = shell(&mut k, body, -t, &[])
+                .unwrap_or_else(|e| panic!("pads {high}/{low}, wall {t}: {e}"));
+            assert!(brep_is_manifold_solid(&b).unwrap());
+            let want = solid - (20.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - 2.0 * t);
+            let got = volume(&k, &mut b).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-8 * want,
+                "pads {high}/{low}, wall {t}: {got} vs {want}"
+            );
+        }
+        let t = 0.9;
+        let mut k = Kernel::default();
+        let body = part(&mut k, high, low);
+        let mut b = shell(&mut k, body, -t, &[]).unwrap();
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        // from z = 10 - t to 10 + low - t, and the strip on to 10 + high - t
+        let boss = 0.2 * (2.2 * low + 0.2 * (high - low));
+        let want = solid - (18.2 * 18.2 * 8.2 + boss);
+        let got = volume(&k, &mut b).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "pads {high}/{low}, wall {t}: {got} vs {want}"
+        );
+    }
+}
+
+/// #25011: the issue's 60 x 40 x 25 block with a 4.8 mm cube on top, turned about its
+/// vertical axis by `angle` degrees about its centre at x = `at`, shelled closed at 2.4 mm,
+/// half the cube's width. Turning the cube does not change its width: its two pairs of
+/// opposite sides inset onto one plane each and it holds no cavity, as unturned (#22783), so
+/// the cavity is the block's alone, 55.2 x 35.2 x 20.2, and the shell 60110.592 - 39249.408 =
+/// 20861.184 mm³ wherever the cube stands. The turn rounds the cube's sides, so their insets
+/// miss each other by a rounding step, one way or the other according to where it stands.
+#[test]
+fn turned_square_boss_inset_by_half_its_width_stays_solid_wherever_it_stands() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+    let want = 60_110.592 - 55.2 * 35.2 * 20.2;
+    let mut cases: Vec<(f64, f64)> = [0.0, 1.0, 2.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0]
+        .into_iter()
+        .map(|at| (at, 45.0))
+        .collect();
+    cases.extend(
+        [10.0, 30.0, 60.0, 90.0]
+            .into_iter()
+            .map(|angle| (0.0, angle)),
+    );
+    for (at, angle) in cases {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0).unwrap();
+        let mut pad = create_box(&mut k, Point3::new(at - 2.4, -2.4, 25.0), 4.8, 4.8, 4.8).unwrap();
+        api_rotate(
+            &mut k,
+            Some(TransformObject::Brep(&mut pad)),
+            Point3::new(at, 0.0, 25.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            angle,
+        )
+        .unwrap();
+        let body = boolean_union(&mut k, block, pad).unwrap();
+        let mut b = shell(&mut k, body, -2.4, &[])
+            .unwrap_or_else(|e| panic!("cube at x = {at} turned {angle}°: {e}"));
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        let got = volume(&k, &mut b).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "cube at x = {at} turned {angle}°: {got} vs {want}"
+        );
+    }
 }
 
 /// A 200 x 200 x 40 block (z -40..0) with a blind hole of radius 25 about (50, 25) from its

@@ -92,11 +92,6 @@ topology.brep_mirror	mat0049	record	816	trim	0
 topology.brep_mirror	mat0049	record	883	trim	0
 topology.brep_mirror	mat0059	record	639	trim	0
 topology.brep_mirror	mat0059	record	640	trim	0
-topology.brep_mirror	mat0076	record	1002	trim	0
-topology.brep_mirror	mat0076	record	1003	trim	0
-topology.brep_mirror	mat0076	record	994	trim	0
-topology.brep_mirror	mat0076	record	995	trim	0
-topology.brep_mirror	mat0076	record	998	trim	0
 blend.fillet_executive_p3	issue_2176_tabbed_plate_disc_wall_r0_5	mass_properties	3	integration	0
 blend.fillet_executive_p3	issue_2176_tabbed_plate_disc_wall_r0_5	mass_properties	10	integration	0
 blend.fillet_executive_p3	issue_2176_tabbed_plate_disc_wall_r0_5	mass_properties	11	integration	0

@@ -4,8 +4,9 @@
 
 use std::f64::consts::TAU;
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
 
@@ -164,11 +165,7 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
 }
 
 /// The body's own volume is its exact πr²h, not the display mesh's (#9086).
-///
-/// The volume of a body is still measured on a tessellation of it: the exact volume of a
-/// body is measured on its surfaces, which is a follow-up to the faces' own areas.
 #[test]
-#[ignore = "the body's volume still comes from a tessellation: the exact volume of a body is a follow-up (#9086)"]
 fn a_cylinders_volume_is_its_exact_value() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
@@ -178,11 +175,7 @@ fn a_cylinders_volume_is_its_exact_value() {
 }
 
 /// The body's bounding box is its exact one: the tessellation's runs inside a curve (#9086).
-///
-/// The box of a body is still measured on a tessellation of it: the exact box of a body is
-/// measured on its surfaces, which is a follow-up to the faces' own areas.
 #[test]
-#[ignore = "the body's box still comes from a tessellation: the exact box of a body is a follow-up (#9086)"]
 fn a_cylinders_bounding_box_is_its_exact_one() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
@@ -379,4 +372,29 @@ fn model_faces_lists_a_sliced_spheres_faces_at_their_exact_areas() {
     let total: f64 = areas.iter().sum();
     let want = curved + std::f64::consts::PI * (2500.0 - 156.25) + std::f64::consts::PI * 2500.0;
     assert!((total - want).abs() <= want * 1e-6, "the faces add up to {want}: {r}");
+}
+
+/// #2666: extend a cylindrical strip around its circumference, rather than along its
+/// axis or into a tangent run-off. The extra 5 mm of arc subtends 0.5 rad at radius 10.
+#[test]
+fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    let a = 10.0 / 2.0_f64.sqrt();
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [0, 10], "through": [a, a]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": ["a1"], "distance": 20, "body_name": "Strip"}));
+    run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[0, 10, 10]], "distance": 5, "mode": "natural"}));
+    let r = run(&mut s, "inspect.measure", json!({}));
+    let b = &r["bodies"][0];
+    assert_eq!(r["body_count"], 1, "{r}");
+    assert_eq!(b["closed"], false, "{r}");
+    assert_eq!(b["face_types"]["cylinder"], 1, "{r}");
+    assert!(close(&b["area_mm2"], (10.0 * TAU / 4.0 + 5.0) * 20.0, 1e-5), "{r}");
+    assert!(close(&b["bbox"]["min"][0], -10.0 * 0.5_f64.sin(), 1e-6), "{r}");
+    assert!(close(&b["bbox"]["min"][2], 0.0, 1e-6), "{r}");
+    assert!(close(&b["bbox"]["max"][2], 20.0, 1e-6), "{r}");
+    let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));
+    let r = measure(&mut s, vec![face]);
+    assert!(close(&r["items"][0]["radius"], 10.0, 1e-6), "{r}");
 }

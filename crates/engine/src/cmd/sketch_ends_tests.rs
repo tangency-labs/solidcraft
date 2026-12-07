@@ -1,7 +1,8 @@
 //! `sketch.loose_ends` and `sketch.loose_ends.tie`: ends that touch nothing or only touch by
 //! position, and tying them so the profile stays closed when the sketch changes.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

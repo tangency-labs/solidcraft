@@ -11,13 +11,25 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes (solidcraft-cadmpeg's `cadir`, which
+# needs solidcore-cadir). Not a default: the app roots turn it on, the kernel stub build leaves it
+# out; io's own tests turn it on through the dev-dependency below.
+cadir = ["solidcraft-cadmpeg/cadir"]
 # Tests only: preserve frozen legacy DXF byte/error baselines during migration.
 dxf-legacy-baseline-tests = []
+# Tests only: simulate a Document Portal runtime directory for an export.
+test-support = []
 # Tests only: trust a model cache even when the build has no git commit.
 trust-unknown-source = []
 
 [dependencies]
-solidcore-record = { workspace = true }
+cad-values = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
@@ -41,10 +53,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
-# FreeCAD and Rhino import (pure Rust, so the browser build has it too).
-cadmpeg-core = { workspace = true }
-cadmpeg-ir = { workspace = true }
-cadmpeg-registry = { workspace = true }
+# FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
+solidcraft-cadmpeg = { workspace = true }
 # Sheet PNGs (src/paper/png.rs).
 png = { workspace = true }
 tiny-skia = { workspace = true }
@@ -86,6 +96,8 @@ sysinfo = { workspace = true }
 trash = "5.2.9"
 
 [dev-dependencies]
+# The native CAD tests read and write exact shapes (`cadir` above).
+solidcraft-cadmpeg = { workspace = true, features = ["cadir"] }
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }
 # Provenance tests sign with a software OpenPGP key, so they need no GnuPG or smartcard.

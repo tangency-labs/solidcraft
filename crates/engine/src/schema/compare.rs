@@ -42,6 +42,24 @@ pub struct CompareParams {
     pub max_regions: Option<f64>,
     #[serde(default)]
     pub color: Option<CompareColor>,
+    /// Measure each region's volume, centre and box exactly, on the cuts a − b and b − a (default
+    /// true). false skips the cuts: the regions and deviations, found from the surfaces, are given
+    /// and the regions' volumes are not measured. Each cut is stopped after 30 s or at its work
+    /// budget, for bodies whose surfaces lie almost on each other.
+    #[serde(default, deserialize_with = "measure_regions")]
+    pub measure_regions: Option<bool>,
+}
+
+/// The handler's message for a `measure_regions` that is not a boolean.
+pub(crate) const MEASURE_REGIONS_MESSAGE: &str = "`measure_regions` must be true or false";
+
+/// `measure_regions`, with the handler's message for anything but a boolean; `null` is none.
+fn measure_regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(MEASURE_REGIONS_MESSAGE))),
+    }
 }
 
 /// A body name, with the handler's message for anything else; `null` is none.
@@ -158,7 +176,8 @@ pub struct Comparison {
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
     /// What makes the comparison less certain: a body whose surface doesn't enclose what it
-    /// measures, a cut that couldn't be made, a body that encloses no volume.
+    /// measures, a cut that couldn't be made or was stopped (after 30 s or at its work budget), a
+    /// body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,
@@ -226,12 +245,14 @@ pub struct Region {
     /// The body that has the material.
     pub material_of: String,
     /// Its volume (mm³), measured exactly on the pieces of the cut on its side (a − b or b − a)
-    /// that lie there; `null` when it isn't measured, never an estimate.
+    /// that lie there, or estimated by sampling (`measured_by: "sampled"`) if that cut failed,
+    /// ran past its work budget, or timed out; `null` when it isn't measured.
     pub volume_mm3: Option<f64>,
-    /// `boolean` when the volume, centre and box were measured on the cut, else `not measured`.
+    /// `boolean` when measured on the cut, `sampled` when estimated from mesh line sampling after
+    /// a cut failure/limit, else `not measured`.
     pub measured_by: MeasuredBy,
-    /// Why it isn't measured (the cut couldn't be made, a body encloses no volume, no piece fell
-    /// here); `null` when it is.
+    /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
+    /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
     pub not_measured: Option<String>,
     /// Its surface on both bodies (mm²).
     pub area_mm2: f64,
@@ -241,7 +262,7 @@ pub struct Region {
     pub max_deviation_mm: f64,
     /// Where that is.
     pub at: [f64; 3],
-    /// Its centre of volume, measured with the volume; `null` when it isn't measured.
+    /// Its centre of volume, measured or sampled with the volume; `null` when it isn't measured.
     pub center: Option<[f64; 3]>,
     /// The measured pieces' box, or the box the region was found in when it isn't measured.
     pub bbox: Bounds,
@@ -259,6 +280,10 @@ pub enum MeasuredBy {
     /// Exactly, on the pieces of the cut that lie there.
     #[serde(rename = "boolean")]
     Boolean,
+    /// Estimated from line sampling through the region's box (when the exact cut failed, ran past
+    /// its work budget, or timed out).
+    #[serde(rename = "sampled")]
+    Sampled,
     /// Not at all: see `not_measured`.
     #[serde(rename = "not measured")]
     NotMeasured,

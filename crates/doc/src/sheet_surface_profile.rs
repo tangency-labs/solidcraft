@@ -22,8 +22,8 @@
 //! blank's, which is how every bend's end is settled, not a part of this feature. Past the
 //! tangent line the profile may taper, step and hold holes as it likes.
 
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Joint, JointKind, Rigid3, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
+use solidcraft_feature_sheet_metal::prelude::*;
+use solidcraft_feature_sheet_metal::{Joint, JointKind, Rigid3, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
 use solidcraft_geom::prelude::*;
 
 use crate::sheet::{HeightFrom, WHOLE_EDGE};
@@ -89,7 +89,7 @@ impl SurfaceSheet {
         let JointKind::Bend(bend) = &joint.kind else { return None };
         let place = panel_place(self, panel).ok()?;
         let region = &self.sheet.panels.get(panel)?.region;
-        // The frame in the panel's chart, on its outer face, is solidcore's: this carries it into
+        // The frame in the panel's chart, on its outer face, is feature-sheet-metal's: this carries it into
         // the body's coordinates where the sheet's joints fold the panel.
         let f = profile_frame(&joint.b, bend.toward_material, bend.angle, self.sheet.thickness, &region.outer);
         let plane = Plane::new(place.point(f.origin.extend(f.depth)), place.vector(f.x.extend(0.0)), place.vector(f.y.extend(0.0)))?;

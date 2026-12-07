@@ -5,8 +5,8 @@ struct U {
     screen: vec4<f32>, // viewport width, height (px), one past the last motion slot that moves (0: none), silhouettes on (1)
     clip: array<vec4<f32>, 6>, // section planes: normal, d each, the first ones (zero normal: unused)
     cap: vec4<f32>,    // colour of the inside of cut bodies
-    ana: vec4<f32>,    // surface analysis: mode (1 zebra, 2 draft, 3 curvature, 6 values), parameter
-    pull: vec4<f32>,   // draft pull direction
+    ana: vec4<f32>,    // surface analysis: mode and parameters
+    pull: vec4<f32>,   // analysis direction
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
@@ -352,6 +352,14 @@ fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return c;
 }
 
+/// `fs_solid_flat` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    let c = solid_whole(t, front);
+    return c;
+}
+
 @fragment
 fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
@@ -415,6 +423,13 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, front);
+    return c;
+}
+
+/// `fs_solid` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = solid_whole(i, front);
     return c;
 }
 
@@ -570,11 +585,29 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
+/// that defers shading until it knows which fragment is nearest (Apple's hidden surface removal)
+/// can't do so for a shader that may discard, and then shades every face under a pixel that
+/// passes the depth test when drawn, back faces too, since these pipelines cull none.
+fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
+    let k = curvature(i);
+    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let fw = fwidth(ndv);
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        return analysis(i, k);
+        if (u.ana.x < 6.5 || overhanging(i)) {
+            return analysis(i, k);
+        }
     }
     // Every shown body is selected: an exact copy of what the highlight pipeline's one-body tint
     // computes (`fs_hl_selected`: `lit_color(i, 1.0, vec4(u.sel.rgb, i.c.a), false)`), so the two
@@ -776,8 +809,22 @@ fn curvature(i: TOut) -> f32 {
     return max(kx, ky);
 }
 
-/// Surface analysis colours: zebra stripes, draft angle bands, curvature map (`k`: the
-/// surface's curvature here, worked out by the caller).
+/// Whether the outward surface slopes past the overhang limit and lies above the plate.
+fn overhanging(i: TOut) -> bool {
+    let direction = u.pull.xyz;
+    let outward = normalize(i.n);
+    let down = -dot(outward, direction);
+    let along_plate = length(cross(outward, direction));
+    // sin(actual angle - limit), with a few f32 ULPs for a normal exactly at the limit.
+    let excess = down * u.ana.z - along_plate * u.ana.y;
+    // Compare the projected point and the plate after rounding to f32 in world coordinates.
+    // Only coordinates contributing to the projection matter, even for a far-off model.
+    let plate = u.ana.w;
+    let slack = max(1e-4, 4.7683716e-7 * (dot(abs(i.wp), abs(direction)) + abs(plate)));
+    return excess > 4.7683716e-7 && dot(i.wp, direction) - plate > slack;
+}
+
+/// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
 fn analysis(i: TOut, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
     var n = normalize(i.n);
@@ -798,6 +845,18 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         // frame to frame while the view turned (#2153). Straight ahead is white.
         let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x < 2.5 || u.ana.x > 6.5) {
+        var c = u.ana_c[1].rgb;
+        // Only over-limit pixels enter this branch for the overhang mode.
+        var bad = true;
+        if (u.ana.x < 2.5) {
+            let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
+            if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
+            bad = a <= -u.ana.y;
+        }
+        if (bad) { c = stripe(i, u.ana_c[2].rgb); }
+        return out_color(vec4<f32>(c * lit, 1.0));
     }
     if (u.ana.x > 5.5) {
         // By the vertices' values, `ana.y` (flat) to `ana.z` (tight); a face without values by
@@ -839,13 +898,6 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         }
         return out_color(vec4<f32>(min(c, vec3<f32>(1.0)), 1.0));
     }
-    if (u.ana.x < 2.5) {
-        let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
-        var c = u.ana_c[1].rgb;
-        if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
-        if (a <= -u.ana.y) { c = stripe(i, u.ana_c[2].rgb); }
-        return out_color(vec4<f32>(c * lit, 1.0));
-    }
     // Curvature from how fast the normal turns across the pixel.
     let t = clamp(k * u.ana.y, 0.0, 1.0);
     return out_color(vec4<f32>(ramp(t) * lit, 1.0));
@@ -856,7 +908,7 @@ fn ramp(t: f32) -> vec3<f32> {
     return select(mix(u.ana_c[6].rgb, u.ana_c[7].rgb, t * 2.0 - 1.0), mix(u.ana_c[5].rgb, u.ana_c[6].rgb, t * 2.0), t < 0.5);
 }
 
-/// A "bad" analysis face (negative draft, blocked): with the stripes on (colour vision modes), the
+/// A "bad" analysis face (negative draft, overhang, blocked): with the stripes on (colour vision modes), the
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }

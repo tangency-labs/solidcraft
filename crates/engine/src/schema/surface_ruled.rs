@@ -12,7 +12,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 // `Vec3Geom::len`, which a direction's check measures as the handler does.
 use solidcraft_geom::prelude::*;
 

@@ -35,11 +35,11 @@ fn too_long(name: &str) -> bool {
     name.len() > if is_path(name) { MAX_FONT_PATH } else { MAX_FONT_NAME }
 }
 
-/// Asked before a font file named by its path is read. A design names such files, and an
+/// Asked before any font candidate is probed or read. A design names such files, and an
 /// agent's folders (`vfs::PathScope`) live above this crate; the first check set stays.
 static FILE_CHECK: OnceLock<fn(&Path) -> std::result::Result<(), String>> = OnceLock::new();
 
-/// Set the check [`font_data`] runs on a font file's path before reading it.
+/// Set the check run on font paths before probing or reading them.
 pub fn set_font_file_check(check: fn(&Path) -> std::result::Result<(), String>) {
     let _ = FILE_CHECK.set(check);
 }
@@ -120,7 +120,27 @@ pub fn font_file_path(name: &str) -> Option<PathBuf> {
 /// be slanted instead. A variable face without a bold face of its own is set to Bold on its
 /// weight axis. A bold style the font does not have is an error (bold is not made up).
 pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<(FontData, bool)> {
+    font_data_styled_in(name, bold, italic, font_dirs)
+}
+
+fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
+    // An explicit request for the built-in family's bold style can use the
+    // installed family. Keep unstyled and unnamed text on the embedded font, so
+    // a design builds the same on every machine.
+    if bold
+        && !trimmed.is_empty()
+        && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY)
+        && let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), DEFAULT_FONT_FAMILY, bold, italic)?
+    {
+        if face_bold {
+            return Ok((data, italic && !face_italic));
+        }
+        if let Some(weight) = variable_bold(&data) {
+            data.weight = Some(weight);
+            return Ok((data, italic && !face_italic));
+        }
+    }
     let installed = !(trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) || is_path(trimmed));
     if !installed || !(bold || italic) {
         let mut data = font_data(name)?;
@@ -137,14 +157,19 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
             } else {
                 format!("the font file `{trimmed}`")
             };
-            return Err(SketchError::Invalid(format!("{which} has no bold face: choose an installed font, or its bold file")));
+            let hint = if trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) {
+                "choose an installed font, for example Liberation Sans Bold if installed, or its bold file"
+            } else {
+                "choose an installed font, or its bold file"
+            };
+            return Err(SketchError::Invalid(format!("{which} has no bold face: {hint}")));
         }
         return Ok((data, italic && !face_italic));
     }
     if trimmed.len() > MAX_FONT_NAME {
         return Err(SketchError::Invalid("the font name is too long".into()));
     }
-    let Some((mut data, face_bold, face_italic)) = find_style_in(&font_dirs(), trimmed, bold, italic)? else {
+    let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), trimmed, bold, italic)? else {
         return Err(SketchError::Invalid(format!("unknown font `{trimmed}`: not an installed font family, and not a .ttf/.otf file path")));
     };
     if bold && !face_bold {
@@ -153,11 +178,31 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
     Ok((data, italic && !face_italic))
 }
 
+/// Why a saved text's requested face could not be loaded and what would replace it.
+#[derive(Debug)]
+pub struct SavedFontNote {
+    reason: String,
+    substitution: String,
+}
+
+impl SavedFontNote {
+    /// The original lookup failure, independent of what happens to the outlines.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for SavedFontNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.substitution)
+    }
+}
+
 /// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
 /// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
 /// (the regular face of its font, else the built-in font in the text's slant) and the note says
 /// so. The text keeps the font it names, so it is set in it again where that font is installed.
-pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<String>)> {
+pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<SavedFontNote>)> {
     let first = match font_data_styled(name, bold, italic) {
         Ok(found) => return Ok((found, None)),
         Err(e) => e,
@@ -166,10 +211,12 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
     let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
     let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
     if bold && let Ok(regular) = font_data_styled(name, false, italic) {
-        return Ok((regular, Some(format!("{which} has no bold face here: the text is set in its regular face"))));
+        let note = SavedFontNote { reason: format!("{which} has no bold face here"), substitution: "the text is set in its regular face".into() };
+        return Ok((regular, Some(note)));
     }
     let fallback = font_data_styled(None, false, italic)?;
-    Ok((fallback, Some(format!("{first}; the text is set in the built-in font until {which} is installed"))))
+    let note = SavedFontNote { reason: first.to_string(), substitution: format!("the text is set in the built-in font until {which} is installed") };
+    Ok((fallback, Some(note)))
 }
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
@@ -199,8 +246,8 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
         let stem = p.file_stem().map(|s| normalize(&s.to_string_lossy())).unwrap_or_default();
         stem.len() >= 3 && (stem.contains(&want) || want.contains(&stem))
     });
+    let mut best: Option<(u32, PathBuf, u32, bool, bool)> = None;
     for group in [likely, rest] {
-        let mut best: Option<(u32, PathBuf, u32, bool, bool)> = None;
         for path in group {
             for face in face_names(path).iter() {
                 let score = face.score(&want, bold, italic);
@@ -212,10 +259,14 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
                 break;
             }
         }
-        if let Some((_, path, index, face_bold, face_italic)) = best {
-            let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
-            return Ok(Some((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic)));
+        // Search other filenames until every requested style is satisfied.
+        if best.as_ref().is_some_and(|b| (!bold || b.3) && (!italic || b.4)) {
+            break;
         }
+    }
+    if let Some((_, path, index, face_bold, face_italic)) = best {
+        let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
+        return Ok(Some((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic)));
     }
     Ok(None)
 }
@@ -269,6 +320,9 @@ struct FaceTable {
 /// large font costs a few small reads, not its whole size.
 fn face_tables(path: &Path, tag: &[u8; 4], largest: u32) -> Vec<FaceTable> {
     use std::io::{Read, Seek, SeekFrom};
+    if check_font_file(path).is_err() {
+        return Vec::new();
+    }
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
     let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
         file.seek(SeekFrom::Start(offset)).ok()?;
@@ -372,6 +426,9 @@ impl FaceNames {
 /// The faces' names of a font file, read once per process (a lookup that finds nothing reads
 /// every installed font once, not on every try).
 fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
+    if check_font_file(path).is_err() {
+        return Arc::new(Vec::new());
+    }
     static NAMES: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<FaceNames>>>>> = OnceLock::new();
     let cache = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(c) = cache.lock()
@@ -660,6 +717,10 @@ fn read_registry_font_files() -> Vec<PathBuf> {
 /// TrueType/OpenType files under `dirs`, including explicitly named registry files (bounded in depth and count): in `dirs`' order, and sorted
 /// within each folder, so the result doesn't depend on how the system lists a folder.
 fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    font_files_checked(dirs, check_font_file, Path::is_file)
+}
+
+fn font_files_checked(dirs: &[PathBuf], check: impl Fn(&Path) -> std::result::Result<(), String>, is_file: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut todo: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
@@ -669,13 +730,16 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         #[cfg(target_os = "linux")]
         if depth == 0 && dir == config {
             let remaining = MAX_FONT_FILES - out.len();
-            out.extend(fontconfig_files().iter().filter(|p| seen.insert((*p).clone())).take(remaining).cloned());
+            out.extend(fontconfig_files().iter().filter(|p| check(p).is_ok() && seen.insert((*p).clone())).take(remaining).cloned());
             if out.len() == MAX_FONT_FILES {
                 return out;
             }
             continue;
         }
-        if dir.is_file() {
+        if check(&dir).is_err() {
+            continue;
+        }
+        if is_file(&dir) {
             if has_font_extension(&dir.to_string_lossy()) && seen.insert(dir.clone()) {
                 out.push(dir);
                 if out.len() >= MAX_FONT_FILES {
@@ -688,6 +752,9 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         let (mut files, mut sub) = (Vec::new(), Vec::new());
         for e in entries.flatten() {
             let path = e.path();
+            if check(&path).is_err() {
+                continue;
+            }
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 if depth < MAX_DIR_DEPTH {
@@ -713,8 +780,13 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+fn check_font_file(path: &Path) -> std::result::Result<(), String> {
+    FILE_CHECK.get().map_or(Ok(()), |check| check(path))
+}
+
 /// A font file's bytes (bounded in size).
 fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
+    check_font_file(path)?;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".into());
@@ -727,6 +799,7 @@ fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
 
 /// A font file's bytes, from the cache when it was read before.
 fn read_font(path: &Path) -> std::result::Result<Arc<Vec<u8>>, String> {
+    check_font_file(path)?;
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(c) = cache.lock()
@@ -838,6 +911,79 @@ mod tests {
         assert!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_NAME))).is_some());
         assert_eq!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_PATH))), None);
         assert_eq!(font_file_path(&"a".repeat(MAX_FONT_NAME + 1)), None);
+    }
+
+    #[test]
+    fn explicitly_named_liberation_sans_can_use_its_installed_bold_face() {
+        // A temporary font fixture with the embedded family's names and a
+        // bold style flag. Its outlines are immaterial to font selection.
+        let root = std::env::temp_dir().join(format!("solidcraft-liberation-bold-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let regular_dir = root.join("regular");
+        std::fs::create_dir_all(&regular_dir).unwrap();
+        std::fs::write(regular_dir.join("LiberationSans-Regular.ttf"), DEFAULT_FONT).unwrap();
+        let file = root.join("CustomBold.ttf");
+        let mut bytes = DEFAULT_FONT.to_vec();
+        let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        let os2 = (0..table_count).map(|i| 12 + 16 * i).find(|&i| bytes.get(i..i + 4) == Some(b"OS/2")).unwrap();
+        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
+        let flags = (u16::from_be_bytes(bytes[selection..selection + 2].try_into().unwrap()) | (1 << 5)) & !(1 << 6);
+        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
+        assert!(ttf_parser::Face::parse(&bytes, 0).unwrap().is_bold());
+        std::fs::write(&file, &bytes).unwrap();
+
+        let dirs = || vec![regular_dir.clone(), root.clone()];
+        let (data, slanted) = font_data_styled_in(Some("Liberation Sans"), true, false, dirs).unwrap();
+        assert_eq!(data.path(), Some(file.as_path()));
+        assert!(!slanted);
+        assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
+        assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
+        for name in [None, Some(""), Some("  ")] {
+            assert!(font_data_styled_in(name, true, false, dirs).is_err());
+        }
+        let missing = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).err().unwrap();
+        assert!(missing.to_string().contains("Liberation Sans Bold"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn installed_bold_italic_searches_unrelated_filenames() {
+        let root = std::env::temp_dir().join(format!("solidcraft-bold-italic-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut bytes = DEFAULT_FONT.to_vec();
+        let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        let os2 = (0..table_count).map(|i| 12 + 16 * i).find(|&i| bytes.get(i..i + 4) == Some(b"OS/2")).unwrap();
+        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
+        let flags = (u16::from_be_bytes(bytes[selection..selection + 2].try_into().unwrap()) | (1 << 5)) & !(1 << 6);
+        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
+        std::fs::write(root.join("LiberationSans-Bold.ttf"), &bytes).unwrap();
+        bytes[selection..selection + 2].copy_from_slice(&(flags | 1).to_be_bytes());
+        let italic_file = root.join("Unrelated.ttf");
+        std::fs::write(&italic_file, &bytes).unwrap();
+        {
+            let (data, slanted) = font_data_styled_in(Some("Liberation Sans"), true, true, || vec![root.clone()]).unwrap();
+            assert_eq!(data.path(), Some(italic_file.as_path()));
+            assert!(!slanted);
+            let face = ttf_parser::Face::parse(data.bytes(), data.index).unwrap();
+            assert!(face.is_bold() && face.is_italic());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_network_font_candidates_are_refused_before_probing() {
+        let candidates = [PathBuf::from(r"\\server\fonts\Face.ttf"), PathBuf::from("//server/fonts/Face.ttf")];
+        let checked = std::cell::RefCell::new(Vec::new());
+        let files = font_files_checked(
+            &candidates,
+            |path| {
+                checked.borrow_mut().push(path.to_path_buf());
+                Err("network access refused".into())
+            },
+            |_| panic!("a refused candidate must never be probed"),
+        );
+        assert!(files.is_empty());
+        assert_eq!(*checked.borrow(), candidates);
     }
 
     #[test]

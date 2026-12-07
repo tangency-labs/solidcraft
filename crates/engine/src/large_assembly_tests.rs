@@ -6,8 +6,8 @@
 //! The test keeps it small. The benchmark times the open phases at any size:
 //! `SOLIDCRAFT_BENCH_PARTS=400 cargo test --release -p solidcraft-engine bench_generated_assembly -- --ignored --nocapture`
 
-use serde_json::json;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::BodyName;
 use solidcraft_doc::{Document, FeatureKind, Operation, mat_inverse, point_expr, rigid};
 
@@ -36,6 +36,7 @@ fn generated_assembly(parts: usize) -> Document {
             height: mm(6.0),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         made.push((i, doc.add_feature(block, Some(&format!("Plate {i}"))).unwrap()));
         for (k, x) in [2.0, 9.0, 16.0].into_iter().enumerate() {

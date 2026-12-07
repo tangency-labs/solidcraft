@@ -205,6 +205,13 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("floor", "floor(x)"),
     ("ceil", "ceil(x)"),
     ("round", "round(x)"),
+    ("if", "if(condition, then, else): `then` when the condition is not 0 (both branches are evaluated)"),
+    ("lt", "lt(a, b): 1 when a < b, else 0 (same units)"),
+    ("le", "le(a, b): 1 when a <= b, else 0"),
+    ("gt", "gt(a, b): 1 when a > b, else 0"),
+    ("ge", "ge(a, b): 1 when a >= b, else 0"),
+    ("eq", "eq(a, b): 1 when a equals b (relative tolerance 1e-9), else 0"),
+    ("ne", "ne(a, b): 1 when a differs from b, else 0"),
     ("exp", "exp(x)"),
     ("sinh", "sinh(x)"),
     ("cosh", "cosh(x)"),
@@ -241,7 +248,7 @@ pub fn unit_info(u: &str) -> Option<(Kind, f64)> {
 /// The spelling `UNITS` lists a unit under. The micro prefix is typed as the micro sign (U+00B5,
 /// what the Option key gives on a Mac) or as the Greek letter mu (U+03BC, what a Greek layout and
 /// most text on the web use): both are a micrometre.
-fn canonical_unit(name: &str) -> &str {
+pub(crate) fn canonical_unit(name: &str) -> &str {
     if name == "\u{3bc}m" { "\u{b5}m" } else { name }
 }
 
@@ -489,7 +496,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     if s.len() > MAX_LEN {
         return Err(DocError::Expr("expression too long".into()));
     }
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    // Each character as the grammar reads it ([`ascii_form`]), at its byte offset in `s`: the
+    // spans still point into the text as typed.
+    let cs: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (b, ascii_form(c))).collect();
     let at = |i: usize| cs.get(i).map(|x| x.0).unwrap_or(s.len());
     let mut i = 0;
     let mut out = Vec::new();
@@ -551,7 +560,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t = s.get(at(st)..at(i)).unwrap_or_default();
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -618,6 +627,19 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         }
     }
     Ok(out)
+}
+
+/// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
+/// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
+/// parentheses, and the ideographic space. Any other character, letters included, stays as it
+/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+fn ascii_form(c: char) -> char {
+    match c {
+        // The full-width block mirrors ASCII 0xFEE0 higher.
+        '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// Whether the innermost open parenthesis is a function call's.
@@ -792,6 +814,31 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     rename_where(s, old, new, is_reference)
+}
+
+/// Render a diagnostic formula with its parameter names replaced. A definition or point
+/// member has additional user text, and an unknown function name is not safe to share.
+pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
+    if definition(s).is_some() {
+        return None;
+    }
+    let spans = lex_spans(s).ok()?;
+    let tokens: Vec<_> = spans.iter().map(|(token, _, _)| token.clone()).collect();
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    for (index, (token, start, end)) in spans.iter().enumerate() {
+        let Tok::Id(name) = token else { continue };
+        if is_member_part(&tokens, index) || (is_call(&tokens, index) && reserved_kind(name) != Some("function")) {
+            return None;
+        }
+        if is_reference(&tokens, index, name) {
+            result.push_str(s.get(last..*start)?);
+            result.push_str(&replace(name));
+            last = *end;
+        }
+    }
+    result.push_str(s.get(last..)?);
+    Some(result)
 }
 
 /// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
@@ -1184,7 +1231,7 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     }
     let n = e.v;
     let k = if (n - n.round()).abs() < 1e-12 && n.abs() < 16.0 { n.round() as i8 } else { 0 };
-    if !base.unitless() && k == 0 {
+    if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
     Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
@@ -1341,6 +1388,32 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let (a, b) = two()?;
             modulo(a, b, d)?
         }
+        "if" => {
+            let [c, then, otherwise] = args else { return Err(DocError::Expr("`if` needs three values: if(condition, then, else)".into())) };
+            let condition = num(*c)?;
+            let (x, y) = same(*then, *otherwise)?;
+            if !x.same_dims(&y) {
+                return Err(DocError::Expr("`if` needs `then` and `else` with the same units".into()));
+            }
+            if condition != 0.0 { x } else { y }
+        }
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let (a, b) = two()?;
+            let (a, b) = same(a, b)?;
+            if !a.same_dims(&b) {
+                return Err(DocError::Expr(format!("`{f}` needs two values with the same units")));
+            }
+            let equal = (a.v - b.v).abs() <= 1e-9 * a.v.abs().max(b.v.abs()).max(1.0);
+            let yes = match f {
+                "lt" => a.v < b.v && !equal,
+                "le" => a.v < b.v || equal,
+                "gt" => a.v > b.v && !equal,
+                "ge" => a.v > b.v || equal,
+                "eq" => equal,
+                _ => !equal,
+            };
+            Value::num(if yes { 1.0 } else { 0.0 })
+        }
         "min" | "max" => {
             let Some(first) = args.first().copied() else { return Err(DocError::Expr(format!("`{f}` needs arguments"))) };
             let mut acc = first;
@@ -1379,6 +1452,17 @@ pub fn eval_count(s: &str, vals: &BTreeMap<String, Value>) -> Result<f64, DocErr
 /// units (mm, degrees, grams…).
 pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
     eval_with_defaults(s, lookup, Defaults::default())
+}
+
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
 }
 
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):
@@ -1669,6 +1753,19 @@ mod tests {
     }
 
     #[test]
+    fn if_picks_a_branch_and_comparisons_give_one_or_zero() {
+        assert_eq!(ev("if(1, 5, 7)", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("if(0, 5, 7)", Kind::Unitless).unwrap(), 7.0);
+        assert_eq!(ev("if(gt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 1.0);
+        assert_eq!(ev("if(lt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 2.0);
+        assert_eq!(ev("lt(1 cm, 11 mm) + ge(10 mm, 1 cm) + eq(0.1 + 0.2, 0.3) + ne(1, 2)", Kind::Unitless).unwrap(), 4.0);
+        assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
+        for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
+            assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_decimal_comma_outside_parentheses() {
         // #1347: a comma between digits is a decimal comma where it cannot separate arguments.
         assert_eq!(ev("2,5", Kind::Unitless).unwrap(), 2.5);
@@ -1704,6 +1801,27 @@ mod tests {
         // Function arguments are still separated by commas.
         assert_eq!(ev("max(1,5)", Kind::Unitless).unwrap(), 5.0);
         assert_eq!(ev("max(,5; 2)", Kind::Unitless).ok(), None, "inside parentheses a comma is a separator");
+    }
+
+    #[test]
+    fn full_width_digits_and_operators_read_as_ascii() {
+        // #25525: Japanese, Chinese and Korean input methods type full-width digits and symbols.
+        assert_eq!(ev("５", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("１２．５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("１２，５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("（１＋２）＊３", Kind::Unitless).unwrap(), 9.0);
+        assert_eq!(ev("width／２－１", Kind::Length).unwrap(), 19.0);
+        assert_eq!(ev("２＾３ ％ ５", Kind::Unitless).unwrap(), 3.0);
+        assert_eq!(ev("max（１，２）", Kind::Unitless).unwrap(), 2.0);
+        assert_eq!(ev("２　１／８ in", Kind::Length).unwrap(), 2.125 * 25.4);
+        assert!((ev("１e３ mm", Kind::Length).unwrap() - 1000.0).abs() < 1e-9);
+        assert!(is_bare_number("－１２．５"));
+        assert!(is_literal("１２．５ mm"));
+        // Names and units keep their rules: full-width letters are no unit, and a full-width
+        // digit in a name stays the name's, kept as typed when the expression is renamed.
+        assert!(ev("５ ｍｍ", Kind::Length).is_err());
+        assert_eq!(references("w１＋１"), vec!["w１".to_string()]);
+        assert_eq!(rename_reference("width＋１．５", "width", "w"), "w＋１．５");
     }
 
     #[test]
@@ -1774,6 +1892,33 @@ mod tests {
         // Unchanged: a unit alone, and a unit after a parenthesis.
         assert_eq!(ev("width / mm", Kind::Unitless).unwrap(), 40.0);
         assert_eq!(ev("(10 / 2) mm", Kind::Length).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn a_zero_exponent_cancels_every_unit() {
+        let lookup = |n: &str| match n {
+            "width" => Ok(Value::length(40.0)),
+            "count" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        for expression in [
+            "(2 mm)^0",
+            "(2 deg)^0",
+            "(2 kg)^0",
+            "(2 mm^2)^0",
+            "(2 mm^3)^0",
+            "(2 kg / (1 mm)^3)^0",
+            "pow(2 mm, 0)",
+            "pow(2 kg, -0)",
+            "width^(count - 3)",
+            "2 mm^0",
+        ] {
+            let expected = if expression == "2 mm^0" { 2.0 } else { 1.0 };
+            assert_eq!(eval_with(expression, &lookup).unwrap(), Value::num(expected), "{expression}");
+        }
+        for expression in ["width^0.5", "width^1e-13", "width^-1e-13", "width^16", "width^-16", "width^(1/0)"] {
+            assert!(eval_with(expression, &lookup).is_err(), "{expression}");
+        }
     }
 
     #[test]

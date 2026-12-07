@@ -1,7 +1,7 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::io::Read;
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 
 use super::*;

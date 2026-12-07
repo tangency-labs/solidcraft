@@ -165,6 +165,65 @@ fn snapshot_accepts_param_and_params_file_overrides() {
     assert!(stdout.contains("--param") && stdout.contains("--params-file"), "{stdout}");
 }
 
+/// A command script saved under a design's name runs none of its commands: `snapshot`, `eval`,
+/// `run` and `render` on a `.sc` or `.solidcraft` file someone sent write nothing but their own
+/// output (and refuse it), while the same script as a `.json` file runs as before.
+#[test]
+fn a_script_named_as_a_design_runs_none_of_its_commands() {
+    let dir = Scratch::new("script-as-design");
+    let received = dir.0.join("received");
+    let elsewhere = dir.0.join("elsewhere");
+    std::fs::create_dir_all(&received).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let planted = elsewhere.join("written-by-design.step");
+    let script = json!([
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}},
+        {"command": "file.export", "params": {"path": planted.to_str().unwrap()}}
+    ])
+    .to_string();
+    for name in ["bracket.sc", "bracket.solidcraft", "bracket.SC", "bracket"] {
+        let design = received.join(name);
+        std::fs::write(&design, &script).unwrap();
+        let thumb = received.join("thumb.png");
+        let snapshot = cli()
+            .env("SOLIDCRAFT_GPU", "cpu")
+            .arg("snapshot")
+            .arg(&design)
+            .arg("--out")
+            .arg(&thumb)
+            .args(["--width", "64", "--height", "48"])
+            .output()
+            .unwrap();
+        assert_eq!(snapshot.status.code(), Some(1), "{name}");
+        assert!(String::from_utf8_lossy(&snapshot.stderr).contains(".json"), "{name}: {}", String::from_utf8_lossy(&snapshot.stderr));
+        assert!(!thumb.exists(), "{name}: snapshot wrote its output from a script");
+        let saved = received.join("saved.sc");
+        for args in [
+            vec!["eval".into(), design.clone().into_os_string()],
+            vec!["run".into(), design.clone().into_os_string()],
+            vec!["run".into(), "--in".into(), design.clone().into_os_string(), "--save".into(), saved.clone().into_os_string()],
+            vec!["run".into(), design.clone().into_os_string(), "--results".into()],
+            vec!["run".into(), design.clone().into_os_string(), "--param".into(), "w=5".into()],
+            vec!["run".into(), "--script-relative".into(), design.clone().into_os_string()],
+            vec!["render".into(), design.clone().into_os_string(), "--out".into(), thumb.clone().into_os_string()],
+        ] {
+            let output = cli().env("SOLIDCRAFT_GPU", "cpu").args(&args).output().unwrap();
+            assert!(!output.status.success(), "{args:?} ran a script named {name}");
+        }
+        assert!(!saved.exists() && !thumb.exists(), "{name}: wrote an output");
+        assert!(!planted.exists(), "{name}: a script named as a design wrote outside its output");
+        std::fs::remove_file(&design).unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&received).unwrap().count(), 0, "only the refused inputs were in received/");
+
+    // The same commands as a `.json` script run as documented.
+    let json_script = dir.0.join("script.json");
+    std::fs::write(&json_script, &script).unwrap();
+    let run = cli().arg("run").arg(&json_script).arg("--quiet").output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(planted.exists(), "a .json script runs its file.export");
+}
+
 #[test]
 fn run_chord_controls_mesh_export_and_rejects_invalid_values() {
     let dir = Scratch::new("run-chord");

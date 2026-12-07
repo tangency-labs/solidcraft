@@ -1,7 +1,8 @@
 //! `sketch.spline.fit_tolerance`: one spline through as few of a contour's many points as keep
 //! every point within a tolerance (#20048).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 use solidcraft_sketch::{CurveKind, Sketch};
 

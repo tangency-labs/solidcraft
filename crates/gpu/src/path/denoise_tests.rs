@@ -1,8 +1,8 @@
 use super::super::{Executor, JobOptions, Task, open_headless};
 use super::*;
-use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::MeshGeom;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{CancelToken, ImageRequest, ImageWork, TaskPoll},
@@ -381,6 +381,83 @@ fn gpu_atrous_matches_f64_with_firefly_line_and_material_boundary() {
     assert!(actual[6 * 13 + 10][0] > 254.0, "a supported bright line must survive");
     assert!(actual[material_boundary][0] > 511.0, "incompatible guide support must preserve the material highlight");
     assert!(actual[optical_glint][0] > 1023.0, "a single optical glint with matching guides must survive");
+}
+// #27163: the 5x5 neighbourhood, exact f32 values, of the pixel that stopped the
+// issue's bamboo render after 2 samples. Per pixel: raw accumulated radiance (2
+// samples, coverage 2), then the guides' albedo and body, normal and depth,
+// position and footprint. The centre is black. Most of its weight is its own, so
+// the running mean's share `weight / total` for it is 1 in exact arithmetic, and
+// WGSL division (2.5 ulp) gave just above 1 on NVIDIA: the mean of the lit
+// neighbours before it went a rounding error below zero.
+#[rustfmt::skip]
+const BLACK_LEAF_PIXEL: [[f32; 15]; 25] = [
+    [0.025882186, 0.07436484, 0.0033640182, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.6209281, -0.2488945, 0.7433033, 5729.2036, 186.71263, -74.8446, 278.96472, 8.861252],
+    [0.17538458, 0.28458822, 0.069804884, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.8809547, 0.24897853, 0.40240335, 5693.7983, 220.0048, -86.45521, 288.19815, 8.806491],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.5929522, 0.71616375, 0.3681266, 5695.3057, 223.62805, -78.280914, 287.8049, 8.808823],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.5332739, 0.785025, 0.31520578, 5649.6987, 265.006, -95.534386, 299.69928, 8.738283],
+    [0.019983893, 0.04845925, 0.006535631, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.7726324, -0.1556535, -0.61547625, 5735.719, 200.9451, -41.685856, 277.26532, 8.871329],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.98108673, -0.03757048, 0.18988729, 5690.8086, 219.75098, -96.84715, 280.56918, 8.801867],
+    [0.19580095, 0.31664363, 0.07943392, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.15013745, 0.22235417, 0.9633366, 5713.8784, 206.06416, -77.10154, 274.51846, 8.837548],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.111882806, -0.98721945, -0.11348988, 5627.489, 280.17752, -116.21069, 297.17636, 8.703931],
+    [0.17242767, 0.27955136, 0.06896246, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.6249732, -0.20660709, 0.75280935, 5723.7515, 207.85497, -56.997948, 271.92902, 8.852819],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.056468315, -0.9809074, -0.18609689, 5603.0615, 309.27267, -114.867874, 303.58282, 8.66615],
+    [0.17839545, 0.28230795, 0.08103889, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.8460581, -0.03384794, 0.5320152, 5620.125, 278.6904, -136.11806, 290.8033, 8.692542],
+    [0.075277954, 0.12092678, 0.031674463, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.82578754, -0.01894695, 0.56366307, 5624.3813, 280.0455, -126.56625, 289.68073, 8.699125],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.6366076, 0.6815175, 0.36092198, 5672.117, 246.56325, -93.61247, 277.09006, 8.772957],
+    [0.13804202, 0.21367218, 0.07042573, 0.15896083, 0.2541521, 0.04231141, 4.0, -0.30751213, -0.936511, -0.16847403, 5708.799, 222.01202, -66.49691, 267.4155, 8.829692],
+    [0.21066065, 0.2825668, 0.10609146, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.674326, -0.23679781, 0.69943637, 5714.635, 222.18996, -55.96037, 265.87628, 8.838718],
+    [0.0053571435, 0.019193633, 0.00035128172, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.951643, -0.099229865, 0.29073864, 5619.5176, 281.3259, -137.85254, 282.6601, 8.691603],
+    [0.2697538, 0.43121886, 0.11646495, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.94122344, -0.11836285, 0.31636786, 5623.2334, 283.11465, -128.59262, 281.67444, 8.69735],
+    [0.20269644, 0.32890195, 0.085751094, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.927756, -0.085876554, 0.36317205, 5627.191, 284.7171, -119.19324, 280.62476, 8.70347],
+    [0.17230837, 0.27680972, 0.07248347, 0.15896083, 0.2541521, 0.04231141, 3.0, 0.73736495, -0.6670121, 0.10671335, 5830.0913, 127.14076, -2.5488954, 226.8098, 9.017293],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.32357433, 0.31030974, 0.8938722, 5708.4775, 229.29518, -60.720284, 259.06525, 8.829195],
+    [0.17353012, 0.28188646, 0.06863626, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.08660547, -0.9946238, 0.05677129, 5645.8267, 262.3646, -125.189026, 267.3398, 8.732294],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.5048338, -0.8373922, -0.2095641, 5681.749, 238.36516, -98.627556, 257.75906, 8.787855],
+    [0.19639082, 0.31711572, 0.08034801, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.77818793, -0.06207125, 0.6249564, 5713.52, 217.75037, -74.20445, 249.28558, 8.836994],
+    [0.0, 0.0, 0.0, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.7588659, 0.6324288, 0.15542325, 5706.8027, 227.9714, -70.43581, 251.07727, 8.826605],
+    [0.114762045, 0.20759337, 0.063242815, 0.15896083, 0.2541521, 0.04231141, 4.0, 0.8008187, -0.33015057, -0.4996899, 5783.3066, 171.69371, -21.739407, 230.67308, 8.944932],
+];
+#[test]
+fn gpu_atrous_keeps_a_black_pixel_among_lit_leaves_non_negative() {
+    let Some(context) = context() else {
+        return;
+    };
+    let samples = 2;
+    let bytes: Vec<u8> = BLACK_LEAF_PIXEL.iter().flat_map(|p| [p[0], p[1], p[2], samples as f32]).flat_map(f32::to_le_bytes).collect();
+    let guides: Vec<Guide> = BLACK_LEAF_PIXEL
+        .iter()
+        .map(|p| {
+            let v = |i: usize| [p[i], p[i + 1], p[i + 2], p[i + 3]].map(f64::from);
+            [v(3), v(7), v(11), [0.0; 4], [0.0; 4], [0.0; 4]]
+        })
+        .collect();
+    let input: Vec<[f64; 4]> =
+        BLACK_LEAF_PIXEL.iter().map(|p| [p[0], p[1], p[2], samples as f32].map(|x| f64::from(x) / f64::from(samples))).collect();
+    let device = &context.device;
+    let make = |label, bytes: &[u8]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        })
+    };
+    let raw = make("denoise black leaf raw", &bytes);
+    let dummy = make("denoise unused geometry", &[0; 64]);
+    let options = JobOptions { denoise_settings: solidcraft_render::job::DenoiseSettings { passes: 1, ..Default::default() }, ..Default::default() };
+    let mut task = Task::new(context.clone(), plane(), request(5), options, CancelToken::default()).unwrap();
+    task.sample = samples;
+    let filter = Resources::new(&context, &task.uniform, [&dummy, &dummy, &dummy, &dummy, &dummy], &raw, bytes.len() as u64, false).unwrap();
+    let guide_bytes: Vec<u8> = guides.iter().flatten().flatten().flat_map(|x| (*x as f32).to_le_bytes()).collect();
+    context.queue.write_buffer(&filter._guides, 0, &guide_bytes);
+    filter.run_filter(&task, false).unwrap();
+    // The readback refuses a negative or nonfinite value, as the render did.
+    let actual = task.read_linear_buffer(filter.output(1)).unwrap();
+    let expected = reference(5, &input, &guides, 1);
+    for (a, b) in actual.iter().zip(&expected) {
+        for (x, y) in a[..3].iter().zip(&b[..3]) {
+            assert!((f64::from(*x) - *y).abs() < 2e-5 * y.abs().max(1.0), "{a:?} vs {b:?}");
+        }
+    }
 }
 #[test]
 fn gpu_optical_filter_preserves_edges_on_the_same_reflected_body() {

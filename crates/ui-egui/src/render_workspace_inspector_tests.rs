@@ -47,7 +47,7 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
     setups::save(&mut h.app).unwrap();
     let name = h.app.render_workspace.view.name.clone();
     super::super::shot::choose_aspect(&mut h.app, &name, 0).unwrap();
-    h.app.cam.target = solidcore_record::Vec3::new(-18.0, 125.5, -18.0);
+    h.app.cam.target = cad_values::Vec3::new(-18.0, 125.5, -18.0);
     let ctx = crate::fonts::test_context();
     let mut textures = std::collections::HashMap::new();
     for width in [350.0, 320.0] {
@@ -2011,6 +2011,44 @@ fn a_size_the_cpu_profile_refuses_names_the_profile_that_renders_it() {
     cpu::validate_progressive_image(&h.app).unwrap();
 }
 
+/// #23754: the workspace refuses a fixed CPU draft that asks for more camera samples than its
+/// profile publishes, in the very words the engine refuses with, and the size lists mark the
+/// presets those samples cannot render. Neither the profile nor the samples are switched.
+#[test]
+fn samples_over_the_cpu_camera_envelope_are_refused_in_the_words_the_engine_uses() {
+    use solidcraft_engine::render::job::CpuBudget;
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    h.frames(3);
+    h.app.render_workspace.view.draft.width = 2400;
+    h.app.render_workspace.view.draft.height = 1600;
+    h.app.render_workspace.view.raytrace.primary_samples = 16;
+    h.frames(3);
+    let reason = cpu::validate_progressive_image(&h.app).unwrap_err();
+    assert_eq!(reason, CpuBudget::Compact.validate_camera_sample_total(2400, 1600, 16).unwrap_err().to_string());
+    assert!(reason.contains("admits at most 16777216 camera samples: width x height x primary samples is 61440000"), "{reason}");
+    assert!(reason.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{reason}");
+    // The size lists agree: a preset the chosen samples cannot render names the profile that can.
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))).as_deref(), Some("1080p · needs Studio"));
+    assert_eq!(cpu::profile_for_size(&h.app, 2400, 1600), Some(CpuBudget::Studio));
+    assert_eq!(h.app.render_workspace.view.raytrace.budget, CpuBudget::Compact, "a hint does not change the profile");
+    assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 16, "nothing is resampled");
+    assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (2400, 1600));
+
+    // The profile that admits the draft renders it without a word, and the lists stop marking.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Studio;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+    // So does the same size back inside the envelope on the compact profile.
+    h.app.render_workspace.view.raytrace.budget = CpuBudget::Compact;
+    h.app.render_workspace.view.raytrace.primary_samples = 4;
+    h.frames(3);
+    cpu::validate_progressive_image(&h.app).unwrap();
+    assert_eq!(size_mark(&h.app, "1080p", Some((1920, 1080))), None);
+}
+
 #[test]
 fn shots_strip_render_submits_the_current_job_request() {
     let mut h = fixture();
@@ -2049,7 +2087,7 @@ fn browser_shot_remove_keeps_confirmation_and_rejects_stale_actions() {
 #[test]
 fn appearance_inspector_targets_and_chain_follow_body_face_and_component() {
     use super::selection_appearance::{chains, inspected_look, targets};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part"})).unwrap();
@@ -2190,7 +2228,7 @@ fn appearance_inspector_finish_presets_mixed_set_all_and_clear_use_existing_assi
 
 #[test]
 fn appearance_inspector_real_controls_switch_targets_inspect_chain_and_edit_finish() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Subject"],"appearance":"ABS - Red"})).unwrap();
@@ -2518,7 +2556,7 @@ fn appearance_inspector_shared_picker_has_no_outer_hex_editor_and_keeps_mixed_va
 
 #[test]
 fn appearance_inspector_component_and_face_overrides_remove_to_material_from_real_controls() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1440,"height":1000}));
@@ -2775,7 +2813,7 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
         assert_eq!(h.app.session.doc.to_json(), before);
         assert!(h.app.render_workspace.view.materials.bindings.is_empty(), "opening never installs temporary bindings");
     }
-    for selection in [Sel::Face { body: "Subject".into(), index: 0, point: solidcore_record::Vec3::ZERO }, Sel::Body { name: "Subject".into() }] {
+    for selection in [Sel::Face { body: "Subject".into(), index: 0, point: cad_values::Vec3::ZERO }, Sel::Body { name: "Subject".into() }] {
         h.app.session.selection = vec![selection];
         {
             let selection = super::super::object_selection(&h.app);

@@ -116,6 +116,20 @@ close a loop becomes an `<equality>` constraint between the bodies of its two si
 | Ball | one `connect` at its centre |
 | Any other | left out, with a warning |
 
+## Linked sub-assemblies, pose and report
+
+- `expand_linked: true` expands linked child documents as for the URDF
+  ([Linked sub-assemblies](urdf.md#linked-sub-assemblies)): joints, limits, actuators, motion
+  links (as `joint` constraints, per child) and mass overrides, named by the occurrence path
+  and sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). Off by default; the output is then
+  unchanged.
+- `pose` is `current` (default) or `reference`. `reference` places the model with every joint at
+  zero (motion links applied, limits respected) instead of at the saved values, and `ref` follows.
+  A loop constraint (`weld`, `connect`) still holds the pose the design has now, so with `pose:
+  reference` the export warns that the loop is not closed at zero.
+- With `expand_linked` or `pose` the reply carries a `report` with `expanded`, `skipped` (with
+  reasons) and `welded`; without them it has none.
+
 ## Not covered
 
 - Sensors, velocity limits, and actuators other than a torque or force `motor` (position or velocity servos), or on ball joints.

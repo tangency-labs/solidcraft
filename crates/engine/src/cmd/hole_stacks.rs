@@ -1,7 +1,7 @@
 //! Hole stacks: the places a rivet, bolt or pin can pass through two or more touching bodies
 //! (`inspect.hole_stacks`). Each body's bores — its round holes and obround slots, with the
 //! wall extents a countersink or chamfer extends — and the stacks across them come from the
-//! kernel through [`solidcraft_kernel::hole_stacks`], read from the exact faces of the bodies'
+//! kernel through [`solidcraft_feature_holes::hole_stacks_route::hole_stacks`], read from the exact faces of the bodies'
 //! records; this is the command layer: names, parameters, the standard-parts exclusion and
 //! the caps.
 
@@ -93,7 +93,7 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     // Standard parts already placed (a washer's or nut's hole) are not part of the assembly's
     // stacks unless asked for by name.
     let mut names: Vec<String> = Vec::new();
-    let mut records: Vec<&solidcore_record::brep::Brep> = Vec::new();
+    let mut records: Vec<&solidcraft_kernel::api::record::brep::Brep> = Vec::new();
     for b in &st.bodies {
         let take = if o.bodies.is_empty() { !s.doc.parts.contains_key(&s.doc.model_body_component(b)) } else { o.bodies.contains(&b.name) };
         if take {
@@ -104,16 +104,21 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     if records.len() > MAX_BODIES {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `bodies`)")));
     }
-    let out = solidcraft_kernel::hole_stacks(
+    let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(
         &records,
-        &solidcore_record::hole_stacks::Options { touching: o.touching, axis_tolerance: o.axis_tolerance, slots: o.slots, diameters: o.diameters },
+        &solidcraft_feature_holes::hole_stacks_data::Options {
+            touching: o.touching,
+            axis_tolerance: o.axis_tolerance,
+            slots: o.slots,
+            diameters: o.diameters,
+        },
     )
     .map_err(|e| bad(cmd, e.to_string()))?;
     let name = |i: usize| names.get(i).map(String::as_str).unwrap_or_default();
     // Millimetres to a nanometre (and no negative zero): readable output, far finer than any fit.
     let round = |x: f64| (x * 1e6).round() / 1e6 + 0.0;
-    let round3 = |v: solidcore_record::Vec3| [round(v.x), round(v.y), round(v.z)];
-    let slot = |s: solidcore_record::hole_stacks::Slot| SlotOut { length_mm: round(s.length), along: round3(s.along) };
+    let round3 = |v: cad_values::Vec3| [round(v.x), round(v.y), round(v.z)];
+    let slot = |s: solidcraft_feature_holes::hole_stacks_data::Slot| SlotOut { length_mm: round(s.length), along: round3(s.along) };
     let stacks = out
         .stacks
         .iter()

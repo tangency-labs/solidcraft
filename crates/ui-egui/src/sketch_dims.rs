@@ -6,9 +6,9 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
@@ -141,6 +141,14 @@ fn arc_through(s: Vec2, e: Vec2, h: Vec2, radius: Option<f64>, sweep: Option<f64
     arcs::arc_third_point(s.into(), e.into(), h.into(), radius, sweep).map(Vec2::from)
 }
 
+/// The shared modifier or a size typed while it was held keeps a rectangle square. Two typed
+/// sides define their own rectangle, so no Equal constraint should compete with them.
+pub(crate) fn square_rectangle(t: &Tool) -> bool {
+    (t.square || crate::tool_modifiers::square_rectangle())
+        && matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point")
+        && !(has_locked(t, "Width") && has_locked(t, "Height"))
+}
+
 /// The next point the tool would place for the cursor at `h`, honouring locked values.
 pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
     if let Some(at) = construction_offset_at(app, t, h) {
@@ -159,13 +167,21 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
             let ang = lk("Angle").unwrap_or_else(|| v.angle());
             a + Vec2::from_angle(ang) * half
         }
-        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded", 1) => {
-            let d = h - a;
-            Vec2::new(a.x + lk("Width").map_or(d.x, |w| w * sign(d.x)), a.y + lk("Height").map_or(d.y, |hh| hh * sign(d.y)))
+        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded" | "sketch.rectangle.center", 1) => {
+            solidcraft_engine::kernel::affine::rectangle_corner(
+                [a.x, a.y],
+                [h.x, h.y],
+                t.cmd == "sketch.rectangle.center",
+                square_rectangle(t),
+                lk("Width"),
+                lk("Height"),
+            )
+            .map_or(h, |[x, y]| Vec2::new(x, y))
         }
-        ("sketch.rectangle.center", 1) => {
-            let d = h - a;
-            Vec2::new(a.x + lk("Width").map_or(d.x, |w| w * 0.5 * sign(d.x)), a.y + lk("Height").map_or(d.y, |hh| hh * 0.5 * sign(d.y)))
+        ("sketch.rectangle.three_point", 2) if square_rectangle(t) => {
+            let first = t.pts.first().map_or(a, |p| p.0);
+            solidcraft_engine::kernel::affine::rectangle_three_point([first.x, first.y], [a.x, a.y], [h.x, h.y], true)
+                .map_or(h, |corners| Vec2::new(corners[2][0], corners[2][1]))
         }
         // The edge's end: its box is the whole edge, centred on the first point.
         ("sketch.rectangle.edge_center", 1) => {
@@ -239,6 +255,10 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
     if t.dims.iter().any(|b| b.locked && !construction_length(t, b)) {
         return (effective(app, t, p.0), None);
     }
+    if square_rectangle(t) {
+        let point = effective(app, t, p.0);
+        return if point == p.0 { p.clone() } else { (point, None) };
+    }
     // A line snapped through a circle's centre stays on that radial line. The axis snap would
     // pull a near-horizontal diameter off the centre.
     if line
@@ -265,6 +285,14 @@ fn construction_length(t: &Tool, b: &DimBox) -> bool {
 /// The id of the `i`th value box of the tool being drawn.
 pub(crate) fn box_id(i: usize) -> egui::Id {
     egui::Id::unique(("sc_dim", i))
+}
+
+/// Whether the active tool has an unlocked live value box focused (typing replaces its
+/// cursor-driven preview). Design Undo/Redo must reach the model rather than `TextEdit`'s empty
+/// local history.
+pub(crate) fn unlocked_box_focused(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(t) = app.tool.as_ref() else { return false };
+    (0..t.dims.len()).any(|i| !t.dims[i].locked && ctx.memory(|m| m.has_focus(box_id(i))))
 }
 
 /// Where the preview and the value boxes put the tool's next point for the hover `p`: for a
@@ -667,6 +695,7 @@ pub fn reset(t: &mut Tool) {
     t.dim_history.clear();
     t.dims_stage = usize::MAX;
     t.dims_focus = false;
+    t.square = false;
 }
 
 /// After a draw-drag press that only placed the first point, a short release (or one that lands
@@ -816,6 +845,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         return;
     }
     let Some(mut t) = app.tool.take() else { return };
+    // Undo/Redo triggered outside the viewport (for example the Undo button) still leaves a line
+    // or tangent arc chain pointing at the removed curve's end until `rejoin` updates `pts`.
+    crate::sketch_line_arc::rejoin(app, &mut t);
     // A pick whose curve the Undo button took away goes before the boxes are decided (#23086).
     if crate::sketch_tools::drop_gone_picks(app, &mut t) {
         app.set_tool_hint(crate::tools::hint(t.cmd));
@@ -1044,7 +1076,11 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             let mut x = start.x;
             // Letters and grey values centred on the boxes' height.
             let mid = start.y + (crate::ui_kit::placement_field_content_size(ui, "0") + field_frame.total_margin().sum()).y * 0.5;
-            for (k, (axis, label, value)) in roles.into_iter().enumerate() {
+            // Keep editable dimension fields, but hide passive coordinates when disabled.
+            let show_passive = app.preferences.sketch_cursor_coordinates;
+            for (k, (axis, label, value)) in
+                roles.into_iter().filter(|(_, label, _)| show_passive || t.dims.iter().any(|b| b.label == *label)).enumerate()
+            {
                 if k > 0 {
                     x += tk.space_8;
                 }
@@ -1067,11 +1103,27 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                 }
             }
         } else {
-            let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
-            crate::scenario::publish_rect("viewport:readout", shown);
+            if app.preferences.sketch_cursor_coordinates {
+                let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
+                crate::scenario::publish_rect("viewport:readout", shown);
+            }
             quiet = true;
         }
     }
+    // Restore keyboard focus to the primary box if a stage > 0 tool lost focus without a dialog,
+    // menu, or another widget claiming it (for example after Undo, a toolbar button, or Enter on
+    // an invalid expression).
+    let unclaimed_stage_focus = !t.pts.is_empty()
+        && !t.dims.is_empty()
+        && source.is_none()
+        && ui.ctx().memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !crate::ui_kit::Menu::any_open(ui.ctx())
+        && app.dialog.is_none()
+        && !app.ui.palette_open
+        && !app.prefs_window.shell.open
+        && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+    let focus = focus || unclaimed_stage_focus;
     for (i, b) in t.dims.iter_mut().enumerate() {
         if quiet {
             continue;
@@ -1131,6 +1183,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                         // cleared box is the infinite length again (#17052).
                         b.value = text.replace(INFINITE, "");
                         b.locked = true;
+                        if matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
+                            t.square = true;
+                        }
                     }
                     if focus && i == 0 {
                         r.request_focus();
@@ -1138,7 +1193,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                     // `Response::has_focus` is false while the window is not the focused one, which
                     // would drop a script's Enter (`ui.key`) sent from another window.
                     any_focused |= ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || focus;
-                    if has_focus && ui.is_sizing_pass() {
+                    // A newly activated field receives focus inside this sizing pass too.
+                    // Preserve that request until the area becomes visible.
+                    if (has_focus || (focus && i == 0)) && ui.is_sizing_pass() {
                         ui.ctx().data_mut(|d| d.insert_temp(refocus, Some(id)));
                     }
                 });

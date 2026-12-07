@@ -1,7 +1,8 @@
 //! Tests for `inspect.hole_stacks`: holes that line up through touching bodies. The expected
 //! values are derived by hand from each fixture's geometry.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -135,6 +136,28 @@ fn a_hole_in_one_plate_is_lone() {
     assert!(close(lone[0]["d_mm"].as_f64().unwrap_or(0.0), 4.2) && close(lone[0]["depth_mm"].as_f64().unwrap_or(0.0), 4.0), "{r}");
     let at: Vec<f64> = lone[0]["at"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
     assert!(close(at[0], 10.0) && close(at[1], 10.0) && close(at[2], 4.0), "{r}");
+}
+
+/// A hole a keyway interrupts is a lone hole, and so is one that breaks out of the plate's edge
+/// but keeps more than half a turn of wall and 0.1 rad more (at x = 1.5 the edge cuts the Ø4 wall
+/// where cos = -3/4, leaving 277 degrees). A half hole on the far edge is a notch, not a hole.
+#[test]
+fn a_keyway_hole_and_an_edge_breakout_are_lone_but_a_notch_is_not() {
+    let mut s = Session::default();
+    plate(&mut s, "Plate", 0.0, 4.0, None);
+    for x in [20.0, 1.5, 40.0] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 15, -1], "radius": 2, "height": 6, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner": [19.5, 15, -1], "length": 1, "width": 4, "height": 6, "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.hole_stacks", json!({}));
+    let lone = r["lone"].as_array().cloned().unwrap_or_default();
+    assert_eq!(lone.len(), 2, "{r}");
+    for x in [20.0, 1.5] {
+        assert!(
+            lone.iter().any(|h| close(h["at"][0].as_f64().unwrap_or(0.0), x) && close(h["d_mm"].as_f64().unwrap_or(0.0), 4.0)),
+            "no Ø4 at x = {x}: {r}"
+        );
+    }
 }
 
 #[test]

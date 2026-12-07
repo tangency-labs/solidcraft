@@ -6,7 +6,8 @@
 
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -104,6 +105,17 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     let elliptic = 10.0 * PI * (40.0 * C + root_integral());
     assert!((stretched.volume - elliptic).abs() < 2e-3 * elliptic, "stretched {} vs {elliptic}", stretched.volume);
     assert!((stretched.bbox.max.y - 10.0).abs() < 1e-3, "{:?}", stretched.bbox);
+}
+
+/// A loft that follows a rail takes no end angle or strength (#16528): it is refused with the
+/// sentence that says what to change, and nothing is built.
+#[test]
+fn a_railed_loft_refuses_an_end_angle() {
+    let mut s = setup();
+    let rail = json!([{"sketch": "Rail", "curves": ["arc"]}]);
+    let e = loft(&mut s, "Vase", json!({"rails": rail, "leave": [{"angle": 10}, null]})).unwrap_err();
+    assert!(e.contains("takes no end angle or strength: remove the rails"), "{e}");
+    assert!(s.model.state().bodies.is_empty());
 }
 
 /// A sheet lofted between the two lines with the arc rail from one end: the lines between grow
@@ -401,3 +413,148 @@ fn a_fuselage_lofted_along_four_rails_can_be_shelled() {
 /// The fuselage: ellipses at x = 30, 150 and 380 and fit-point rails along its top, bottom and
 /// both sides.
 const FUSELAGE: &str = r#"[{"command":"sketch.create","params":{"name":"S0","plane":{"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,0.0],"major":[22,0.0],"minor_radius":20.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"S1","plane":{"origin":[150,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,5.0],"major":[40,5.0],"minor_radius":40.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"S2","plane":{"origin":[380,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,5.0],"major":[10,5.0],"minor_radius":10.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RT","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,20],[80,42],[150,45],[260,35],[380,15]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RB","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,-20],[90,-38],[150,-35],[270,-15],[380,-5]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RS","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,22.0],[90,40],[150,39.68626966596886],[260,26],[380,8.660254037844386]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RS2","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,-22.0],[90,-40],[150,-39.68626966596886],[260,-26],[380,-8.660254037844386]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"solid.loft","params":{"sections":[{"sketch":"S0"},{"sketch":"S1"},{"sketch":"S2"}],"body_name":"Fuselage","rails":[{"sketch":"RT","curves":["s1"]},{"sketch":"RB","curves":["s1"]},{"sketch":"RS","curves":["s1"]},{"sketch":"RS2","curves":["s1"]}]}}]"#;
+
+/// To [`setup`]'s sketches, [`setup`]'s arc rail drawn as two pieces in two sketches (#15267):
+/// `LowerRail` on XZ the arc's lower half `lower`, from (10, 0, 0) to its widest point
+/// (15, 0, 20), and `UpperRail` on XZ the upper half `upper` on to (10, 0, 40) (each through its
+/// point of the arc at z = 10 or 30, x = C + √(R² − 10²)); and `Away` on XZ the line `apart` at
+/// x = 20, which meets neither.
+fn split_rail(s: &mut Session) {
+    let x = C + (R * R - 100.0).sqrt();
+    for (name, id, start, end, through) in
+        [("LowerRail", "lower", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("UpperRail", "upper", [15.0, -20.0], [10.0, -40.0], [x, -30.0])]
+    {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": name}));
+        run(s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through, "id": id}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Away"}));
+    run(s, "sketch.line", json!({"points": [[20, -20], [20, -40]], "ids": ["apart"]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// One rail made of the arc's two halves from two sketches (#15267) shapes the loft as the
+/// whole arc drawn in one sketch does: the arc's solid of revolution, π∫r² dz, named the same.
+/// The piece of the rail's own sketch saves as its id and the other as `{sketch, curve}`; the
+/// loft reopens the same, and the pieces may be listed either way round.
+#[test]
+fn a_rail_of_curves_from_two_sketches_shapes_a_loft_as_one_sketchs_rail_does() {
+    let mut s = setup();
+    split_rail(&mut s);
+    loft(&mut s, "Whole", json!({"rails": [{"sketch": "Rail", "curves": ["arc"]}]})).unwrap();
+    let rail = json!([{"sketch": "LowerRail", "curves": ["lower", {"sketch": "UpperRail", "curve": "upper"}]}]);
+    loft(&mut s, "Split", json!({"rails": rail, "name": "Chained"})).unwrap();
+    let volume = PI * (40.0 * C * C + 2.0 * C * root_integral() + 40.0 * R * R - 2.0 * 8000.0 / 3.0);
+    let m = measure(&s, "Split");
+    assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
+    assert!((m.volume - measure(&s, "Whole").volume).abs() < 1e-3 * volume, "split {} vs whole", m.volume);
+    assert!((m.bbox.max.x - 15.0).abs() < 1e-2, "{:?}", m.bbox);
+    assert_eq!(face_names(&mut s, "Whole"), face_names(&mut s, "Split"));
+
+    let saved = s.doc.to_json();
+    let upper = s.doc.features.iter().find(|f| f.name == "UpperRail").unwrap().id;
+    let v: Value = serde_json::from_str(&saved).unwrap();
+    let chained = v["features"].as_array().unwrap().iter().find(|f| f["name"] == "Chained").unwrap();
+    assert_eq!(chained["rails"][0]["curves"], json!(["lower", {"sketch": upper, "curve": "upper"}]), "{chained}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert!((measure(&reopened, "Split").volume - m.volume).abs() < 1e-9 * volume);
+
+    let backwards = json!([{"sketch": "UpperRail", "curves": ["upper", {"sketch": "LowerRail", "curve": "lower"}]}]);
+    loft(&mut s, "Backwards", json!({"rails": backwards})).unwrap();
+    assert!((measure(&s, "Backwards").volume - m.volume).abs() < 1e-6 * volume);
+}
+
+/// A surface loft follows the same two-sketch rail (#15267) as the whole arc: area 2∫r dz.
+#[test]
+fn a_surface_loft_follows_a_rail_of_curves_from_two_sketches() {
+    let mut s = setup();
+    split_rail(&mut s);
+    let rail = json!([{"sketch": "UpperRail", "curves": [{"sketch": "LowerRail", "curve": "lower"}, "upper"]}]);
+    run(
+        &mut s,
+        "surface.loft",
+        json!({"sections": [{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}], "rails": rail, "body_name": "Sail"}),
+    );
+    let m = measure(&s, "Sail");
+    let area = 2.0 * (40.0 * C + root_integral());
+    assert!((m.area - area).abs() < 2e-3 * area, "area {} vs {area}", m.area);
+}
+
+/// A rail's pieces from other sketches are refused when they do not join the rest end to end,
+/// name no sketch or curve, or a sketch that is not there; the design is left as it was.
+#[test]
+fn a_rail_of_pieces_that_do_not_meet_is_refused() {
+    let mut s = setup();
+    split_rail(&mut s);
+    let before = s.doc.features.len();
+    for curves in [
+        json!(["lower", {"sketch": "Away", "curve": "apart"}]),
+        json!(["lower", {"sketch": "UpperRail"}]),
+        json!(["lower", {"curve": "upper"}]),
+        json!(["lower", {"sketch": "Nowhere", "curve": "upper"}]),
+        json!(["lower", {"sketch": "UpperRail", "curve": "nope"}]),
+        json!(["lower", 7]),
+    ] {
+        let rails = json!([{"sketch": "LowerRail", "curves": curves}]);
+        assert!(loft(&mut s, "Bad", json!({"rails": rails})).is_err(), "{curves}");
+    }
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
+/// point spline, the middle and the stern fit point splines), along two rails, as the design was
+/// saved. The app tells the kernel which spans come from one sketch curve, and the surface loft
+/// is one face; it was three, meeting at 10.5° and 16.7°.
+#[test]
+fn a_hull_through_one_spline_a_section_is_one_face() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
+}
+
+/// Three ellipses along a straight rail and a spline rail, the third on a plane tilted 25° about
+/// the straight rail's end (the shape of T-3530's surface loft, #25934): from the second section
+/// to the third the straight rail runs only 4 mm. Each ellipse is one run of one curve (#17014),
+/// and with the sections' spacing along the loft measured at that run's start alone, the plain
+/// loft between the stations rose past the third section at the straight rail, whose stations
+/// there "turned back". Measured at the matched pieces, the loft builds through its runs, as a
+/// sheet and as a solid. Both pass through every section: from x = 0 (the straight rail, the
+/// ellipses' near ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
+#[test]
+fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
+    let mut s = Session::default();
+    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    for (name, z, x_dir, half, minor) in
+        [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]
+    {
+        let major = 2.0 * half;
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0.0, 0.0, z], "x_dir": x_dir, "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [half, 0.0], "major": [major, 0.0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Seen from −Y, x along X and y up Z: the spline through the ellipses' far ends, the line
+    // through their near ends.
+    let far = [100.0 * c, 204.0 + 100.0 * sn];
+    run(&mut s, "sketch.create", json!({"name": "Rails", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[70.0, 0.0], [74.9, 55.7], [90.0, 200.0], far]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 204]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = |body: &str| {
+        json!({
+            "sections": [{"sketch": "E1"}, {"sketch": "E2"}, {"sketch": "E3"}],
+            "rails": [{"sketch": "Rails", "curves": ["s1"]}, {"sketch": "Rails", "curves": ["l1"]}],
+            "body_name": body,
+        })
+    };
+    run(&mut s, "surface.loft", p("Sheet"));
+    let mut solid = p("Solid");
+    solid.as_object_mut().unwrap().insert("operation".into(), json!("new"));
+    run(&mut s, "solid.loft", solid);
+    for body in ["Sheet", "Solid"] {
+        let m = measure(&s, body);
+        assert!(m.bbox.min.x.abs() < 0.05 && m.bbox.min.z.abs() < 0.05, "{body}: {:?}", m.bbox);
+        assert!(m.bbox.max.x > far[0] - 0.05 && m.bbox.max.z > far[1] - 0.05, "{body}: {:?}", m.bbox);
+    }
+    assert!(measure(&s, "Solid").volume > 0.0);
+}

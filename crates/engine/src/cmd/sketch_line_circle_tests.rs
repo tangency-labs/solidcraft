@@ -2,9 +2,10 @@
 //! a line and a circle or arc measures the gap to the edge (or how far the edge reaches past a
 //! line that cuts it), drives it, follows its parameter, and survives undo and reopening.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::Session;
 
