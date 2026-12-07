@@ -826,6 +826,7 @@ view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_
 weld.create                       a weld graphic record, no geometry: crates/engine/src/tests.rs and crates/ui-egui/src/dialogs_weld_tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
+weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
