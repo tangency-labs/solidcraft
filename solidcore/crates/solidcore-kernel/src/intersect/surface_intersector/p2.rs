@@ -65,6 +65,13 @@
 //!   point, and their trims end on the degenerate boundary, before
 //!   `StepBackFromSingularity` places the singular parameter along the curve's tangent
 //!   (part 1).
+//! - **An end of a grazing curve that cannot be classified (not upstream,
+//!   solidcraft#27907).** `DoBoundaryPlaneTest` types a shared boundary curve from the
+//!   types of its two ends and ignores the status of their `ComputePointValues`. Here an
+//!   end the singularity handling refuses as a tangent contact it cannot trace through
+//!   counts as a point of a tangent curve (`SurfaceIntersector::grazing_end_type`): the
+//!   curve is already found, so the refusal no longer fails the whole intersection. Any
+//!   other error is passed on.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -434,19 +441,18 @@ impl SurfaceIntersector<'_> {
                                 )
                             };
 
-                            // get endPoint SurfaceValues (statuses ignored)
-                            let mut start_pnt = TsectPnt::new();
-                            let mut end_pnt = TsectPnt::new();
-                            self.compute_point_values(k, [s0, s1], &mut start_pnt, None, None)?;
-                            self.compute_point_values(k, [e0, e1], &mut end_pnt, None, None)?;
+                            // get endPoint SurfaceValues (upstream ignores the statuses;
+                            // see `grazing_end_type`)
+                            let start_type = self.grazing_end_type(k, [s0, s1])?;
+                            let end_type = self.grazing_end_type(k, [e0, e1])?;
 
                             // classify IntersectionCurve from its endPoint classifications
-                            let ty = if start_pnt.point_type == IntersectionPointType::Coincidence
-                                && end_pnt.point_type == IntersectionPointType::Coincidence
+                            let ty = if start_type == IntersectionPointType::Coincidence
+                                && end_type == IntersectionPointType::Coincidence
                             {
                                 TsectCurveType::Coincident
-                            } else if start_pnt.point_type >= IntersectionPointType::TangentCurve
-                                && end_pnt.point_type >= IntersectionPointType::TangentCurve
+                            } else if start_type >= IntersectionPointType::TangentCurve
+                                && end_type >= IntersectionPointType::TangentCurve
                             {
                                 TsectCurveType::Tangent
                             } else {
@@ -470,6 +476,33 @@ impl SurfaceIntersector<'_> {
         // no pair of surface natural boundaries were found to be grazing
         let _ = OP_BPT;
         Ok(BoundaryPlaneTestResult::Unknown)
+    }
+
+    /// The type of the point at `uv_values`, an end of a boundary curve that
+    /// [`SurfaceIntersector::do_boundary_plane_test`] found lying on both surfaces
+    /// ([`SurfaceIntersector::compute_point_values`] with no previous point). Not upstream
+    /// (solidcraft#27907): an end where the normals are parallel and the singularity
+    /// handling finds no direction to pursue ([`IntersectFailure::Tangent`]) is a point of
+    /// a tangent curve. That refusal says a curve cannot be traced through the contact,
+    /// and none is traced here: the curve through the point is the boundary the two
+    /// surfaces share, and they are tangent at this point of it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::compute_point_values`] but that refusal.
+    fn grazing_end_type(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+    ) -> Result<IntersectionPointType> {
+        let mut point = TsectPnt::new();
+        match self.compute_point_values(k, uv_values, &mut point, None, None) {
+            Ok(()) => Ok(point.point_type),
+            Err(e) if e.intersect_failure() == Some(&IntersectFailure::Tangent) => {
+                Ok(IntersectionPointType::TangentCurve)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Evaluates the intersection point at the UV points `uv_values` into `point`
