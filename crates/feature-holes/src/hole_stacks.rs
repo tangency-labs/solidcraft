@@ -8,9 +8,10 @@
 //! partial walls of one radius and extent whose openings face each other across a gap are the
 //! ends of an obround slot; a countersink or a chamfer that opens out of a wall's end is a
 //! coaxial `Cone` face whose narrow rim is the wall's own circle, and the wall's extent runs on
-//! through it. Axes, radii and rims come from the faces' analytic data, extents from the faces'
-//! `v` domains held to the `v` their loops' pcurves' control points bound (the height along the
-//! axis, the analytic surfaces' own parameter), the rest from
+//! through it. A cylinder with two whole circular rims gets its axial extent from the
+//! rim planes, even when the face's NURBS swaps U and V. Other extents use the faces'
+//! `v` domains held to the `v` their loops' pcurves' control points bound. Axes, radii
+//! and rims come from the faces' analytic data, the rest from
 //! the boundary edges' evaluated ends and middles. Nothing here meshes the body, and no `u`
 //! parameter or edge interval value is read for its own meaning: an interval only says where
 //! an edge's points are.
@@ -32,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Face, Frame, Loop, Shell, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
@@ -233,7 +234,7 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     for (face, (f, forward)) in record.faces.iter().zip(forward).enumerate() {
         match &f.surface {
             Surface::Cylinder { frame, radius } if material_outside(forward) => {
-                if let Some(w) = wall(face, f, frame, *radius, &edges) {
+                if let Some(w) = wall(face, f, frame, *radius, &record.edges, &edges) {
                     walls.push(w);
                 }
             }
@@ -549,17 +550,17 @@ impl Mates {
 /// one diameter, with an opening between them), or a piece of a hole a keyway or notch
 /// interrupts (any other partial wall; it counts only with its neighbours, see [`KEYWAY_OVER`]).
 /// `None` when its sides or rim cannot be read.
-fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
+fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let (point, axis) = frame_axis(frame)?;
-    let t = frame_extent(f)?;
     let x = Vec3::from(frame.x_axis);
     let y = Vec3::from(frame.y_axis);
     // The edges of the face's loops, each with how many times this face uses it.
     let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
+    let t = circular_rim_extent(&uses, raw_edges, point, axis, radius).or_else(|| frame_extent(f))?;
     let mut sides = Vec::new();
     let mut rim = None;
     for (e, n) in &uses {
@@ -630,6 +631,42 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec
     Some(whole(covered, false, Some(-radial)))
 }
 
+/// For a wall bounded by one seam and two whole circular rims, project the two
+/// circle centres onto the axis. The face domain is in NURBS parameters and may
+/// put its angular coordinate in V (an extruded washer's bore does).
+fn circular_rim_extent(uses: &BTreeMap<usize, usize>, edges: &[Edge], point: Vec3, axis: Vec3, radius: f64) -> Option<[f64; 2]> {
+    if uses.len() != 3 || uses.values().filter(|&&n| n == 2).count() != 1 {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (&i, &n) in uses {
+        if n == 2 {
+            continue;
+        }
+        if n != 1 {
+            return None;
+        }
+        let edge = edges.get(i)?;
+        let Curve::Circle { frame, radius: rim_radius } = &edge.curve else { return None };
+        let (centre, normal) = frame_axis(frame)?;
+        let delta = centre - point;
+        let z = delta.dot(axis);
+        if !z.is_finite()
+            || !rim_radius.is_finite()
+            || (rim_radius - radius).abs() > NEAR
+            || (delta - axis * z).len() > NEAR
+            || normal.cross(axis).len() > NEAR
+            || edge.vertices[0] != edge.vertices[1]
+        {
+            return None;
+        }
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    (lo < hi).then_some([lo, hi])
+}
+
 /// The frame's axis: its origin, on the axis, and its unit z.
 pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
     let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).normalized()?;
@@ -637,7 +674,7 @@ pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
     (point.is_finite() && axis.is_finite()).then_some((point, axis))
 }
 
-/// The face's extent along its surface's axis: the `v` span of its loops. The `v` domain is a
+/// The conventional axial extent fallback: the `v` span of the face's loops. The `v` domain is a
 /// rectangle around the loops, and a body rebuilt later in a design's timeline can hold it
 /// looser than the face's own boundary, so the loops' pcurves' control points bound it too
 /// (a spline or rational spline lies within its control points' `v`, held inside the domain):

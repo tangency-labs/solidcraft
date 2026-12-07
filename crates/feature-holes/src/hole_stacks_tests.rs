@@ -59,6 +59,28 @@ fn round_hole() -> Brep {
     shelled(vec![seam, bottom, top], vec![face])
 }
 
+#[test]
+fn circular_rims_give_depth_in_either_face_parameter_order() {
+    let mut record = round_hole();
+    for swapped in [false, true] {
+        let holes = bores(&record).unwrap();
+        assert_eq!(holes.len(), 1, "{holes:?}");
+        assert_eq!(holes[0].t, [0.0, 2.0], "swapped={swapped}: {holes:?}");
+        let f = &mut record.faces[0];
+        f.domain.swap(0, 1);
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for edge in edges {
+                if let Curve2::Spline { points, .. } = &mut edge.pcurve {
+                    for point in points {
+                        point.swap(0, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A record of one obround slot: two half-cylinder ends, Ø6 and 3 mm thick, their centres 6 mm
 /// apart along +y, so the slot is 12 mm long overall. The end at the origin bulges −y, the end
 /// at (0, 6, 0) bulges +y.
