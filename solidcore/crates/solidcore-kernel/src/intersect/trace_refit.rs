@@ -294,7 +294,7 @@ fn fit_family(
     let Some((first, _)) = sources.first() else {
         return Ok(Err(TraceSkip::KnotsDiffer));
     };
-    let (p, knots) = (first.degree(), first.knots().to_vec());
+    let (p, knots, before) = (first.degree(), first.knots().to_vec(), first.cpts().len());
     if sources
         .iter()
         .any(|(c, _)| c.degree() != p || c.knots() != knots.as_slice())
@@ -390,7 +390,7 @@ fn fit_family(
     Ok(Ok(TraceRefit {
         curves: out,
         bounds,
-        before: first.cpts().len(),
+        before,
         after,
     }))
 }
