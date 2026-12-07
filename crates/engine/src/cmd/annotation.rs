@@ -735,12 +735,12 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
 }
 
 /// A plane dimension's text: its measured number (mm, or degrees for an angle; Ø for a diameter,
-/// R for a radius), then its tolerance.
+/// R for a radius), then its tolerance as the view shows it.
 fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
-    use solidcraft_sketch::{ConstraintKind, DimensionTolerance};
+    use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
-    let shown = if angle { value.to_degrees() } else { value };
-    let number = format!("{}", (shown * 1e4).round() / 1e4);
+    let deg = move |v: f64| if angle { v.to_degrees() } else { v };
+    let number = format!("{}", (deg(value) * 1e4).round() / 1e4);
     let prefix = match c.kind {
         ConstraintKind::Diameter { .. } => "Ø",
         ConstraintKind::Radius { .. } => "R",
@@ -748,14 +748,6 @@ fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
     };
     let unit = if angle { "°" } else { "" };
     let count = c.count.map(|n| format!("{n}× ")).unwrap_or_default();
-    let deg = |v: f64| if angle { v.to_degrees() } else { v };
-    let round = |v: f64| (deg(v) * 1e4).round() / 1e4;
-    let tolerance = match &c.tolerance {
-        None => String::new(),
-        Some(DimensionTolerance::PlusMinus { plus, minus }) if plus == minus => format!(" ±{}", round(*plus)),
-        Some(DimensionTolerance::PlusMinus { plus, minus }) => format!(" +{}/-{}", round(*plus), round(*minus)),
-        Some(DimensionTolerance::Limits { upper, lower }) => return format!("{count}{prefix}{}/{}{unit}", round(*upper), round(*lower)),
-        Some(DimensionTolerance::Fit { fit }) => format!(" {fit}"),
-    };
+    let tolerance = c.tolerance.as_ref().map(|t| t.suffix(deg)).unwrap_or_default();
     format!("{count}{prefix}{number}{unit}{tolerance}")
 }

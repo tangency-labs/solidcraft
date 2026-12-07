@@ -16,6 +16,12 @@ pub(crate) use solidcraft_kernel_api::asked::bypassed;
 pub(crate) use solidcraft_kernel_api::asked::{fallbacks, with};
 use solidcraft_kernel_api::{BackendError, HeldKernel};
 
+/// The kernel registered for the whole program, whatever a thread set with `with`: its name and
+/// version, for what a report records ([`solidcraft_kernel_api::asked::registered`]).
+pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<String>)> {
+    solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
+}
+
 /// The active kernel's name ([`solidcraft_kernel_api::asked::active`]).
 pub(crate) fn active_backend() -> Option<solidcraft_kernel_api::BackendId> {
     solidcraft_kernel_api::asked::active().map(|k| k.backend())
@@ -48,5 +54,27 @@ pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Res
 pub(crate) fn fell_back(what: &str) {
     if solidcraft_kernel_api::asked::fell_back(what) {
         log::info!("fell back to solidcore: {what}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report names the route: "all solidcore" when nothing else makes bodies, with
+    /// solidcore's version, and a registered kernel by name and version (or "unknown").
+    #[test]
+    fn a_report_names_the_kernels_route() {
+        let route = crate::kernel_route();
+        assert_eq!(route.versions.get("solidcore").map(String::as_str), Some(env!("CARGO_PKG_VERSION")));
+        if crate::active_backend() == "solidcore" && registered().is_none() {
+            assert_eq!(route.route, "all solidcore");
+            assert_eq!(route.line(), format!("Kernel: all solidcore (solidcore {})", env!("CARGO_PKG_VERSION")));
+        }
+        assert_eq!(
+            serde_json::to_value(&route).unwrap(),
+            serde_json::json!({"route": route.route, "versions": route.versions}),
+            "a report's JSON names the route and the versions"
+        );
     }
 }
