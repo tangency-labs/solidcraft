@@ -1774,51 +1774,11 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
     let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = match rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into())) {
-        Ok(form) => form,
-        // A record solidcore-ops' own import refuses (a plane whose axes a shear left skew): the
-        // same walk on the body's SMLib form, whose import reads such a face as its spline.
-        Err(refused) => return chain_on_smlib(&rec.body, seeds, &passed_over, angles).map_err(|_| refused),
-    };
+    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
     let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
-}
-
-/// [`chain_of`] on `body`'s SMLib form ([`solidcraft_smlib::Brep::tangent_chain_with`]): the record's
-/// edges `seeds` and `passed` taken to the form's by its numbering, the chain's back to the
-/// record's, each once, in the order they joined. An error where the form numbers no edge of
-/// the record's.
-fn chain_on_smlib(body: &Body, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<Vec<usize>> {
-    let (brep, order) = crate::native::smlib_body_ordered(body)?;
-    let unnumbered = || KernelError::Invalid("the body's SMLib form does not number its record's edges".into());
-    let order = order.ok_or_else(unnumbered)?;
-    let identity = order.edges.is_empty() && order.pieces.is_empty();
-    let native = |e: usize| {
-        if identity {
-            return Some(e);
-        }
-        order.pieces.iter().find(|p| p.canonical == e).map(|p| p.edge).or_else(|| order.edges.iter().position(|&r| r == e))
-    };
-    let record = |m: usize| {
-        if identity {
-            return Some(m);
-        }
-        order.pieces.iter().find(|p| p.edge == m).map(|p| p.canonical).or_else(|| order.edges.get(m).copied())
-    };
-    let seeds: Vec<usize> = seeds.iter().map(|&e| native(e)).collect::<Option<_>>().ok_or_else(unnumbered)?;
-    let passed: Vec<usize> = passed.iter().filter_map(|&e| native(e)).collect();
-    let (members, _) = brep.tangent_chain_with(&seeds, &passed, angles).map_err(|e| KernelError::smlib("tangent chain", e))?;
-    let mut chain = Vec::with_capacity(members.len());
-    let mut seen = BTreeSet::new();
-    for m in members {
-        let e = record(m).ok_or_else(unnumbered)?;
-        if seen.insert(e) {
-            chain.push(e);
-        }
-    }
-    Ok(chain)
 }
 
 /// Whether edges `a` and `b` lie between the same two faces.

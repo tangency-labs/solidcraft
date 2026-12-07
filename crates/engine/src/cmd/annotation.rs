@@ -65,14 +65,14 @@ const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_ADD, "Add Annotation Plane", crate::checked!("annotation.plane.add", plane_add))
-        .icon("new").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
+        .icon("plane").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id → removed, with its dimensions, frames and datums, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+        .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
@@ -246,7 +246,10 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let mut after = s.doc.annotations.clone();
     after.planes.retain(|other| other.id != id);
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
-    s.doc_mut().annotations = after;
+    let doc = s.doc_mut();
+    doc.annotations = after;
+    // The notes on it go with it, as its frames and datums do.
+    doc.notes.retain(|note| note.plane != Some(id));
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
 
