@@ -1164,7 +1164,6 @@ pub(crate) struct Hit {
     pub(crate) eye_at: Option<Pos2>,
     pub(crate) eye_rect: Option<Rect>,
     pub(crate) radio_at: Option<Pos2>,
-    pub(crate) icon_badge_clicked: bool,
     /// The trailing actions clicked, by target.
     pub(crate) actions: Vec<String>,
     pub(crate) dropped: Option<Dropped>,
@@ -1220,7 +1219,6 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
-        icon_badge_clicked: out.icon_badge_clicked,
         ..Default::default()
     };
     for event in out.events {
@@ -2253,7 +2251,6 @@ fn component_rows_inner(
         radio: Some(active),
         badges,
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
-        icon_badge_interactive: link.as_ref().is_some_and(|link| link.state == crate::browser_links::LinkState::Changed),
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,
@@ -2273,9 +2270,6 @@ fn component_rows_inner(
                 || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id)))
     };
     let r = node_row(rows, Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() }, row);
-    if r.icon_badge_clicked && link.as_ref().is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
-        let _ = app.run("component.update_links", json!({"component": id}));
-    }
     if let (Some(resp), Some(link)) = (&r.resp, &link) {
         resp.clone().backing_on_hover_ui(|ui| {
             ui.label(link.tooltip());
@@ -2471,7 +2465,6 @@ fn occurrence_rows_inner(
         radio: Some(active),
         badges,
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
-        icon_badge_interactive: link.as_ref().is_some_and(|link| link.state == crate::browser_links::LinkState::Changed),
         emphasis,
         mark: if selected { Mark::Here } else { acts.lit.placement(&app.session.doc, path, placement.component) },
         status: cache.defects.get(&placement.component).map(|_| Status::Warning),
@@ -2497,9 +2490,6 @@ fn occurrence_rows_inner(
         Spec { key, item: true, drag: Some(DRAG_PLACEMENTS), drops: panel::Drops { before: true, into: true }, accept: Some(&accept) },
         row,
     );
-    if r.icon_badge_clicked && link.as_ref().is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
-        let _ = app.run("component.update_links", json!({"component": component}));
-    }
     if occurrence_reveal(app).is_some_and(|target| target == path)
         && let Some(rect) = r.rect
         && crate::semantic_content::scroll_acknowledged(rows.ui(), rect)

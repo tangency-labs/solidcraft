@@ -2602,14 +2602,6 @@ fn browser_link_update_from_changed_row() {
     assert_eq!(reply["ok"], true, "{reply}");
     link_answer(&mut h);
     assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
-    source.execute("component.create", &json!({"name": "Another part"})).unwrap();
-    source.execute("file.save", &json!({"path": part})).unwrap();
-    h.app.synthetic.push(egui::Event::WindowFocused(true));
-    link_answer(&mut h);
-    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Changed);
-    h.step(&json!({"click":{"handle":format!("link_badge:{name}")}})).unwrap();
-    link_answer(&mut h);
-    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
     assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
 }
 
