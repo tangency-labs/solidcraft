@@ -25,6 +25,10 @@ fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
+/// What splits a body (a plane, a face, a sheet, curves swept), over the stub's body: kernel-api's
+/// split tool, as the solidcore build names it over solidcore's.
+pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
+
 /// A body another kernel holds. The stub makes none itself. Its faces, edges and vertices are
 /// numbered once, in the record's canonical order, from the topology its kernel gives
 /// ([`solidcraft_kernel_api::topology::canonical`], the solidcore build's walk), so an index means

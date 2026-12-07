@@ -57,6 +57,12 @@ pub mod held_kernel;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+/// kernel-api's fit words (a blend's size notes) and a sketch segment's record curve, in every
+/// build: the same items the solidcore adapter re-exports.
+pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 #[cfg(feature = "solidcore")]
 pub mod nets;
