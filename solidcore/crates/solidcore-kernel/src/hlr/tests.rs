@@ -8042,7 +8042,7 @@ fn a_net_with_one_row_turned_differently_is_no_revolution() {
             .collect()
     };
     let (o, a) = (Vec3::new(0., 0., 0.), Vec3::new(0., 0., 1.));
-    let one_turn = |rows: &[Vec<[f64; 4]>]| surface::one_turn(rows, o, a, 1e-9 * 30., 1e-9);
+    let one_turn = |rows: &[Vec<[f64; 4]>]| surface::one_turn(rows, o, a);
     assert!(one_turn(&rows(&|_, _, q| q)));
     // Row 1 run at another speed round the same circle.
     let faster = rows(&|m, k, q| {
@@ -8064,4 +8064,227 @@ fn a_net_with_one_row_turned_differently_is_no_revolution() {
         }
     });
     assert!(!one_turn(&turned));
+    // Off by far less than the 1e-9 the check once allowed, but by more than the rounding: one
+    // weight 1e-10 heavier (its point kept), and one control 1e-11 of the net's size aside.
+    let heavier = rows(&|m, k, q| {
+        if (m, k) == (1, 1) {
+            q.map(|x| x * (1. + 1e-10))
+        } else {
+            q
+        }
+    });
+    assert!(!one_turn(&heavier));
+    let aside = rows(&|m, k, [x, y, z, w]| {
+        if (m, k) == (2, 3) {
+            [x, y, z + 30e-11 * w, w]
+        } else {
+            [x, y, z, w]
+        }
+    });
+    assert!(!one_turn(&aside));
+}
+
+/// A profile is the silhouette turned only when it lies in its meridian half-plane to the
+/// rounding: a line turned about the axis is, a line whose ends lie in planes 5e-7 apart on a
+/// 1e6 long profile is not, though that is within 1e-12 of its size (#27334 review).
+#[test]
+fn a_profile_leaving_its_meridian_by_more_than_the_rounding_is_not_turned_as_the_silhouette() {
+    use super::curve::C3;
+    let rev = |a: Vec3, b: Vec3| {
+        surface::Rev::new(
+            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            None,
+            C3::Line { a, b },
+            [0., std::f64::consts::TAU],
+        )
+        .unwrap()
+    };
+    let (c, s) = (det::cos(0.3), det::sin(0.3));
+    let turned = |x: f64, z: f64| Vec3::new(x * c, x * s, z);
+    assert!(rev(turned(5., 0.), turned(20., 1e6))
+        .meridian_angle()
+        .is_some());
+    assert!(rev(Vec3::new(5e-7, 0., 0.), Vec3::new(0., 1e-6, 1e6))
+        .meridian_angle()
+        .is_none());
+}
+
+/// A tube whose side is the cubic B-spline `profile` (radius, height) on `knots` turned a whole
+/// turn about Z as one rational patch, bounded by the circles at the profile's two ends and the
+/// seam. `quarter` turns it a quarter turn instead (from +X to +Y), bounded by the profile there.
+fn spline_tube(profile: &[[f64; 2]], knots: &[f64], quarter: bool) -> Brep {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring: Vec<(f64, f64, f64)> = if quarter {
+        vec![(1., 0., 1.), (1., 1., h), (0., 1., 1.)]
+    } else {
+        let quarter = std::f64::consts::FRAC_PI_4;
+        (0..9)
+            .map(|k| {
+                let (stretch, w) = if k % 2 == 1 {
+                    (std::f64::consts::SQRT_2, h)
+                } else {
+                    (1., 1.)
+                };
+                let a = quarter * k as f64;
+                (stretch * det::cos(a), stretch * det::sin(a), w)
+            })
+            .collect()
+    };
+    let homogeneous: Vec<Vec<[f64; 4]>> = ring
+        .iter()
+        .map(|&(cx, cy, w)| {
+            profile
+                .iter()
+                .map(|&[rho, z]| [cx * rho * w, cy * rho * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let ring_knots = if quarter {
+        vec![0., 0., 0., 1., 1., 1.]
+    } else {
+        vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.]
+    };
+    let side = |turn: fn([f64; 3]) -> [f64; 3]| Curve::Spline {
+        knots: knots.to_vec(),
+        points: profile.iter().map(|&[rho, z]| turn([rho, 0., z])).collect(),
+    };
+    // The profile's own ends, where its knots leave it (they need not be its end controls).
+    let curve = curve::spline(
+        knots,
+        profile.iter().map(|&[rho, z]| [rho, 0., z, 1.]).collect(),
+    )
+    .unwrap();
+    let [t0, t1] = curve.domain();
+    let (p0, p1) = (curve.at(t0), curve.at(t1));
+    let surface = Surface::RationalSpline {
+        u_knots: ring_knots,
+        v_knots: knots.to_vec(),
+        homogeneous,
+    };
+    let (vertices, edges, loops) = if quarter {
+        let turn = |p: [f64; 3]| [-p[1], p[0], p[2]];
+        let at = |p: Vec3, turned: bool| {
+            if turned {
+                [0., p.x, p.z]
+            } else {
+                [p.x, 0., p.z]
+            }
+        };
+        let arc = |p: Vec3, v: [u32; 2]| Edge {
+            vertices: v,
+            curve: Curve::CircleArc {
+                frame: frame_at([0., 0., p.z]),
+                radius: p.x,
+                angle: [0., std::f64::consts::FRAC_PI_2],
+            },
+        };
+        (
+            vec![at(p0, false), at(p1, false), at(p0, true), at(p1, true)],
+            vec![
+                Edge {
+                    vertices: [0, 1],
+                    curve: side(|p| p),
+                },
+                Edge {
+                    vertices: [2, 3],
+                    curve: side(turn),
+                },
+                arc(p0, [0, 2]),
+                arc(p1, [1, 3]),
+            ],
+            vec![uses(2, true), uses(1, true), uses(3, false), uses(0, false)],
+        )
+    } else {
+        (
+            vec![[p0.x, 0., p0.z], [p1.x, 0., p1.z]],
+            vec![
+                circle([0., 0., p0.z], p0.x, 0),
+                circle([0., 0., p1.z], p1.x, 1),
+                Edge {
+                    vertices: [0, 1],
+                    curve: side(|p| p),
+                },
+            ],
+            vec![uses(0, true), uses(2, true), uses(1, false), uses(2, false)],
+        )
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces: vec![Face {
+                loops: vec![loops],
+                surface,
+                forward: true,
+            }],
+        }],
+    }
+}
+
+/// A revolved spline whose profile's knots are not clamped: its silhouettes are still traced
+/// along the profile, but not exported as splines, as `SilhouetteSpline::knots` is clamped
+/// (#27334 review).
+#[test]
+fn a_revolved_spline_with_unclamped_knots_traces_its_outline_but_exports_no_spline() {
+    let profile = [[10., -10.], [12., 0.], [14., 10.], [12., 20.], [10., 30.]];
+    let knots = [0., 1., 2., 3., 4., 5., 6., 7., 8.];
+    let def = prepare(&spline_tube(&profile, &knots, false), &Options::default()).unwrap();
+    assert_eq!(def.report.freeform_faces, vec![0], "{:?}", def.report);
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let sils = silhouettes(&def, &identity(0, [0.; 3]), &view, &opts).unwrap();
+    assert_eq!(sils.len(), 2, "{sils:?}");
+    let curve = curve::spline(
+        &knots,
+        profile.iter().map(|&[rho, z]| [rho, 0., z, 1.]).collect(),
+    )
+    .unwrap();
+    let [t0, t1] = curve.domain();
+    let on: Vec<Vec3> = (0..=4000)
+        .map(|i| curve.at(t0 + (t1 - t0) * f64::from(i) / 4000.))
+        .collect();
+    for s in &sils {
+        assert!(s.spline.is_none(), "{:?}", s.spline);
+        assert!(s.points.len() > 100, "{}", s.points.len());
+        for p in &s.points {
+            // On the profile (turned to either side), to the sampling of `on`.
+            let near = on
+                .iter()
+                .map(|q| det::hypot(q.x - p[0].abs(), q.z - p[1]))
+                .fold(f64::MAX, f64::min);
+            assert!(near <= 1e-2, "{p:?} {near}");
+        }
+    }
+}
+
+/// A revolved spline patch turned a quarter turn is charted as a revolution, but bounded by its
+/// own control hull, not by the whole turn's box: left out as free-form, it leaves a bar
+/// behind the empty three quarters certainly visible (#27334 review).
+#[test]
+fn a_quarter_turn_spline_patch_leaves_out_only_its_own_box() {
+    let profile = [[10., 0.], [12., 10.], [12., 20.], [10., 30.]];
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let patch = prepare(&spline_tube(&profile, &knots, true), &Options::default()).unwrap();
+    assert_eq!(patch.report.freeform_faces, vec![0], "{:?}", patch.report);
+    // A bar below the opposite quarter (x, y < 0), seen from above: inside the whole turn's
+    // box, outside the quarter's.
+    let bar = prepare(
+        &cuboid([-11., -11., -5.], [-3., -3., -3.]),
+        &Options::default(),
+    )
+    .unwrap();
+    let view = View::new(Vec3::new(0.01, 0.02, -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [patch, bar];
+    let scene = [identity(0, [0.; 3]), identity(1, [0.; 3])];
+    let d = hidden_lines(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    assert_eq!(d.unsupported.len(), 1, "{:?}", d.unsupported);
+    let top: Vec<Visibility> = [2, 3, 6, 7]
+        .iter()
+        .flat_map(|&e| edge_line(&d, 1, e).pieces.iter().map(|p| p.visibility))
+        .collect();
+    assert!(top.iter().all(|v| *v == Visibility::Visible), "{top:?}");
 }
