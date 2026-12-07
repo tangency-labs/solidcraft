@@ -234,6 +234,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "tab_slot",
             json!({"type": "tab_slot", "tab_plates": [], "slot_plates": [], "next_plate_key": 3, "count": "tab_slot.count", "spacing": "tab_slot.spacing", "tab_width": "tab_slot.tab_width", "end_distance": "tab_slot.end_distance", "clearance": "tab_slot.clearance", "thickness_clearance": "tab_slot.thickness_clearance", "protrusion": "tab_slot.protrusion", "seed": "tab_slot.seed", "width_jitter": "tab_slot.width_jitter", "tip_chamfer": "tab_slot.tip_chamfer", "relief": "dogbone", "bit_diameter": "tab_slot.bit_diameter"}),
         ),
+        ("gears", json!({"type": "gears", "params": {"module": "gears.module"}, "sketches": [1, 2]})),
         ("sheet_base", json!({"type": "sheet_base", "sketch": 1, "profiles": {"type": "all"}})),
         ("sheet_contour", json!({"type": "sheet_contour", "sketch": 1, "curves": ["l1"], "distance": "contour.distance"})),
         (
@@ -418,6 +419,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"tab_plates": [{"key": 1, "body": "B", "near": o}], "slot_plates": [{"key": 2, "body": "B"}], "sheet_picks": [{"kind": "joint", "key": 3, "name": "J"}]})
         }
         "combine" => json!({"target": "B", "tools": ["B"]}),
+        "gears" => json!({"targets": ["B"], "keep_out_cuts": ["B"]}),
         "pattern_rectangular" | "pattern_circular" | "pattern_path" | "mirror" => json!({"bodies": ["B"]}),
         "hole_simple" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"points": {"sketch": 3, "ids": ["p"]}}),
         "loft" => json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"],

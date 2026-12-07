@@ -167,6 +167,10 @@ cell_grid
   remap_bodies: targets[0]
 tab_slot
   remap_bodies: slot_plates[0].body, tab_plates[0].body
+gears
+  sketches: [1, 2]
+  remap_refs: sketches[0], sketches[1]
+  remap_bodies: keep_out_cuts[0], targets[0]
 sheet_base
   sketches: [1]
   remap_refs: sketch

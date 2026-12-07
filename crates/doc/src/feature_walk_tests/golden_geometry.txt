@@ -172,6 +172,7 @@ cell_grid
   placement: cell_grid.x, cell_grid.y, cell_grid.z
 tab_slot
   moves: tab_plates[0].near[0], tab_plates[0].near[1], tab_plates[0].near[2]
+gears
 sheet_base
   profiles: 1 all
 sheet_contour

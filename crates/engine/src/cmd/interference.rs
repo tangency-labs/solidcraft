@@ -315,10 +315,21 @@ fn check_pair(
     should_stop: impl Fn() -> bool,
 ) -> Outcome {
     let threshold = 1e-9 * size.max(1.0).powi(3);
+    // Each shared part measured, with whether it is a phantom ([`phantom`]): the overlap that
+    // comes back is told by its volume. A part measured without its body (the reframed retry) is
+    // kept as found.
+    let phantoms = std::cell::RefCell::new(Vec::<(f64, bool)>::new());
+    let measure = |shared: &Body| -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
+        let m = solidcraft_kernel::measure_mass(shared)?;
+        if m.volume > threshold {
+            phantoms.borrow_mut().push((m.volume, phantom(a, b, shared, &m.bbox)));
+        }
+        Ok(m)
+    };
     let m = match measure_overlap(
         a,
         b,
-        solidcraft_kernel::measure_mass,
+        measure,
         |m| (m.volume > threshold).then(|| impossible_overlap_cached(m, (a_idx, a), (b_idx, b), masses)).flatten(),
         |v| v > threshold,
         true,
@@ -328,7 +339,7 @@ fn check_pair(
         OverlapOutcome::Unchecked { reason, .. } => return Outcome::Unchecked(reason),
         OverlapOutcome::Measured(m) => m,
     };
-    if m.volume > threshold {
+    if m.volume > threshold && !phantoms.borrow().iter().any(|&(v, p)| p && v == m.volume) {
         return Outcome::Hit(Overlap {
             a: na.clone(),
             b: nb.clone(),
@@ -414,7 +425,7 @@ pub(crate) fn measure_overlap(
 ) -> OverlapOutcome {
     let intersect = |mode, swapped: bool| {
         let (first, second) = if swapped { (b, a) } else { (a, b) };
-        solidcraft_kernel::validating(mode, || solidcraft_kernel::boolean(first, second, solidcraft_kernel::BoolOp::Intersect)).0
+        solidcraft_kernel::validating(mode, || shared_part(first, second)).0
     };
     let at = match (a.exact_bounds(), b.exact_bounds()) {
         (Ok(ea), Ok(eb)) => {
@@ -805,6 +816,98 @@ fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb
         return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
     }
     None
+}
+
+/// Points on a grid through a shared part's box, per side.
+const PROBE_GRID: usize = 7;
+
+/// Whether the part a boolean found `a` and `b` to share is a phantom: none of its inside is in
+/// both. Where faces of the two touch along a line or lie on each other (two gears' flanks
+/// tangent at one angle of their turn), the boolean can classify a whole region wrongly and give
+/// back a piece of one body (a tooth) as shared. Points on a grid through the part's box that
+/// lie inside the part are checked against both bodies themselves: a real overlap has its inside
+/// in both. A part too thin for the grid to find a point inside, or one whose points can't be
+/// classified, is kept as found.
+fn phantom(a: &Body, b: &Body, shared: &Body, bbox: &Aabb3) -> bool {
+    let (lo, size) = (bbox.min, bbox.size());
+    let at = |i: usize| (i as f64 + 0.5) / PROBE_GRID as f64;
+    let grid: Vec<solidcore_record::Vec3> = (0..PROBE_GRID.pow(3))
+        .map(|k| {
+            let (i, j, l) = (k % PROBE_GRID, (k / PROBE_GRID) % PROBE_GRID, k / (PROBE_GRID * PROBE_GRID));
+            solidcore_record::Vec3::new(lo.x + size.x * at(i), lo.y + size.y * at(j), lo.z + size.z * at(l))
+        })
+        .collect();
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let Ok(in_part) = shared.classify_points(&grid) else { return false };
+    let inside: Vec<solidcore_record::Vec3> = grid.iter().zip(in_part).filter(|(_, c)| *c == Inside).map(|(p, _)| *p).collect();
+    if inside.is_empty() {
+        return false;
+    }
+    let (Ok(in_a), Ok(in_b)) = (a.classify_points(&inside), b.classify_points(&inside)) else { return false };
+    !in_a.iter().zip(&in_b).any(|(x, y)| *x != Outside && *y != Outside)
+}
+
+/// The part `a` and `b` share, exactly (`None`: nothing). Two copies of one solid in one place
+/// (a design built twice over) share all of it: the copy itself, with no boolean, which on
+/// coincident faces takes minutes. Otherwise each body is first cut down to the box where their
+/// boxes overlap, so the boolean of two meshed gears works on the few teeth near the mesh rather
+/// than on every tooth (the shared part lies in that box, so it is the same part); where a cut
+/// can't be made, the whole bodies are intersected.
+fn shared_part(a: &Body, b: &Body) -> solidcraft_kernel::Result<Option<Body>> {
+    use solidcraft_kernel::BoolOp::Intersect;
+    if !a.is_mesh() && (std::ptr::eq(a.record(), b.record()) || a.record() == b.record()) {
+        return Ok(Some(a.clone()));
+    }
+    match clipped_to_overlap(a, b) {
+        Some(None) => return Ok(None),
+        Some(Some((ca, cb))) => {
+            if let Ok(shared) = solidcraft_kernel::boolean(&ca, &cb, Intersect) {
+                return Ok(shared);
+            }
+        }
+        None => {}
+    }
+    solidcraft_kernel::boolean(a, b, Intersect)
+}
+
+/// `a` and `b` each cut to the box where their exact boxes overlap, grown a little so its faces
+/// stay clear of theirs: `Some(None)` when a cut leaves nothing (they share nothing), `None` when
+/// the box keeps most of both (cutting saves nothing) or a cut fails.
+fn clipped_to_overlap(a: &Body, b: &Body) -> Option<Option<(Body, Body)>> {
+    let (ba, bb) = (a.exact_bounds().ok()?, b.exact_bounds().ok()?);
+    if ba.is_empty() || bb.is_empty() {
+        return None;
+    }
+    let margin = (1e-3 * a.size().max(b.size())).max(1e-3) + 4.0 * a.record().tolerance.max(b.record().tolerance);
+    let o = ba.intersection(&bb).inflated(margin);
+    if o.is_empty() {
+        return None;
+    }
+    let volume = |x: &Aabb3| {
+        let s = x.size();
+        s.x.max(0.0) * s.y.max(0.0) * s.z.max(0.0)
+    };
+    // The share of a body's own box the cut keeps, at most.
+    let kept = |bx: &Aabb3| volume(&o.intersection(bx)) / volume(bx).max(f64::MIN_POSITIVE);
+    if kept(&ba).min(kept(&bb)) > 0.5 {
+        return None;
+    }
+    let tool = solidcraft_kernel::box_solid(o.min, o.max).ok()?;
+    let cut = |x: &Body, bx: &Aabb3| -> Option<Option<Body>> {
+        if o.contains(bx.min) && o.contains(bx.max) {
+            return Some(Some(x.clone()));
+        }
+        // A piece is only intersected with the other, never kept or measured: SMLib's full check of
+        // it (on a gear cluster of a thousand faces, minutes) is left out. The intersection of the
+        // pieces is checked as any boolean is.
+        let (piece, _) = solidcraft_kernel::validating(solidcraft_kernel::Validation::Off, || {
+            solidcraft_kernel::boolean(x, &tool, solidcraft_kernel::BoolOp::Intersect)
+        });
+        piece.ok()
+    };
+    let ca = cut(a, &ba)?;
+    let cb = cut(b, &bb)?;
+    Some(ca.zip(cb))
 }
 
 /// Each job's answer (in pair order, with the pair's names; `None`: not finished within

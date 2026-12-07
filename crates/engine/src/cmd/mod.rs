@@ -72,6 +72,12 @@ mod face;
 mod fastener_rationalize;
 mod features;
 mod features_more;
+mod gear;
+pub(crate) use gear::install_gears_feature;
+pub use gear::{
+    GearSketch, follow_sketches as gear_follow_sketches, params_of as gear_params_of, selected_set as gear_selected_set, sets as gear_sets,
+    sketch_entities as gear_sketch, spec_of as gear_spec_of,
+};
 mod hole_stacks;
 mod holes;
 mod join_pieces;
@@ -742,6 +748,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(cam::COMMANDS.iter());
+    v.extend(gear::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());

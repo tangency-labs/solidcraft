@@ -88,6 +88,7 @@ pub use cmd::Addition;
 pub use cmd::CommandInfo;
 pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
+pub use cmd::GearSketch;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::OpenSteps;
@@ -98,6 +99,11 @@ pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
 pub use cmd::find_command;
+pub use cmd::gear_params_of;
+pub use cmd::gear_selected_set;
+pub use cmd::gear_sets;
+pub use cmd::gear_sketch;
+pub use cmd::gear_spec_of;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
@@ -1601,6 +1607,8 @@ impl Session {
     pub fn opened_validating(mut doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
+        // Gears features are planned by the Gear Generator's reading of the design.
+        cmd::install_gears_feature();
         // The session keeps what is hidden (an undo step of its own); the design file carries it.
         let visibility = std::mem::take(&mut doc.visibility);
         // Likewise the choice to save without linked bodies: the session keeps it.
@@ -1695,6 +1703,7 @@ impl Session {
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
     /// folds kept which side stays has each fold's side settled first ([`Self::with_fold_sides`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
+        cmd::install_gears_feature();
         let (doc, model) = Self::with_fold_sides(doc, model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
@@ -4146,6 +4155,21 @@ impl Session {
                 Err(e)
             }
         };
+        // Gear sets made from a sketch follow it: a command that left their sketch reading
+        // differently (a dimension or parameter changed, an edit finished) regenerates them in
+        // place, inside this command and so in its undo step (`gear::follow_sketches`).
+        let result = match result {
+            Ok(mut v) if outermost && (changed || spec.id == "sketch.finish") && self.replacements == replacements && follows_sketches(spec.id) => {
+                let followed = cmd::gear_follow_sketches(self);
+                if !followed.is_empty()
+                    && let Some(o) = v.as_object_mut()
+                {
+                    o.insert("gears_followed".into(), Value::Array(followed));
+                }
+                Ok(v)
+            }
+            r => r,
+        };
         // Refresh/pinning preserve the authored state just committed. A failure
         // restored its immutable snapshot and pre-call token; saves keep their token.
         self.refreshed_doc = None;
@@ -5545,6 +5569,13 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
 
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit
 /// changes in it (as opposed to geometry it projects or links from upstream).
+/// Whether a gear set should follow its sketch after command `id`: not after the Gear
+/// Generator's own commands (they read the sketch themselves), nor after Undo and Redo (which
+/// bring back a set and its sketch together), nor after opening, starting or recovering a design.
+fn follows_sketches(id: &str) -> bool {
+    !(id.starts_with("gear.") || matches!(id, "edit.undo" | "edit.redo") || id.starts_with("file."))
+}
+
 fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, f64> {
     let mut values: std::collections::BTreeMap<_, _> = sk
         .constraints

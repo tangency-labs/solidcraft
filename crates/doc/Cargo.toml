@@ -27,6 +27,7 @@ solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
+solidcraft-gear = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }
