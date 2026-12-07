@@ -8462,6 +8462,35 @@ fn a_consistent_solid_facing_out_is_kept_on_its_volume_estimate() {
     assert_eq!(crate::kernel::solid_faces_out(&lid.brep, 0), Ok(true));
 }
 
+/// #24948 with #21738: a solid the file writes inside out (a cube given through an
+/// ORIENTED_CLOSED_SHELL `.F.`, and the curved spline-lid block written facing in) is still read
+/// facing out. Its sides as written have a negative volume estimate, so the estimate never keeps
+/// them; the certified check proves them inward and they are turned.
+#[test]
+fn an_inside_out_solid_is_still_turned_with_the_volume_estimate_first() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let oriented = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{oriented})"));
+    let cube = one_solid(&w.file(&[solid]));
+    let lid = one_solid(&spline_lid_block_with_orientation(1_000, false));
+    for (name, s) in [("cube", cube), ("spline lid", lid)] {
+        assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{name}: {:?}", s.notes);
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+        assert!(volume > flux / 16.0, "{name} read: {volume} {flux}");
+        // its sides as the file wrote them
+        let mut written = s.brep.clone();
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+        assert!(volume < -flux / 16.0, "{name} as written: {volume} {flux}");
+        assert_eq!(crate::kernel::solid_faces_out(&written, 0), Ok(false), "{name}");
+    }
+}
+
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners
 /// rounded at `round` (0 for sharp), written as some writers write a step they find too shallow
 /// to matter: the pocket's side walls left out, its floor (the plane z = 10 − depth) bounded by
