@@ -436,6 +436,14 @@ pub fn wall_and_plane_round(
     let Some((run, ta, tb)) = cf.run(cf.to2(rw0), cf.to2(rw1), tol) else {
         return Ok(None);
     };
+    // the traced rail lies on that run all the way, not only at its ends: a rail that runs
+    // round a closed profile and on past its start (its extension wraps across the seam) ends
+    // just past where it began, and the run between its two ends is not the one it covers
+    // (19684: a rail of 10.4 round a loop of 8.8 ran from 0.171 to 0.185). Its inner points
+    // then lie off the run, and the closed form declines: the traced build builds it
+    if !rail_on_run(&cf, rail_w, [c0, c1], [ta, tb], tol)? {
+        return Ok(None);
+    }
     let pieces = &run;
     let Some(first) = pieces.first() else {
         return Ok(None);
@@ -656,6 +664,33 @@ pub fn wall_and_plane_round(
     *uv1 = u1;
     *center = new_centre;
     Ok(Some(Surface::from(blend)))
+}
+
+/// How many inner points of a traced rail [`rail_on_run`] checks.
+const RUN_SAMPLES: u32 = 9;
+
+/// Whether the traced rail `rail` over `[c0, c1]` lies on the profile's run `[ta, tb]`: each of
+/// [`RUN_SAMPLES`] inner points of it within `reach` of the profile, at a profile parameter in
+/// the run (give or take a hundredth of the run's length, the samples being well inside it).
+fn rail_on_run(
+    cf: &ClosedForm,
+    rail: &BSplineCurve,
+    [c0, c1]: [f64; 2],
+    [ta, tb]: [f64; 2],
+    reach: f64,
+) -> Result<bool> {
+    let slack = 0.01 * (tb - ta);
+    for i in 1..=RUN_SAMPLES {
+        let f = f64::from(i) / f64::from(RUN_SAMPLES + 1);
+        let x = rail.evaluate_point(c0 + (c1 - c0) * f)?;
+        let Some((t, d)) = nearest_on_pieces(&cf.profile, cf.to2(x)) else {
+            return Ok(false);
+        };
+        if !(d <= reach && t >= ta - slack && t <= tb + slack) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `x` is above zero (false for NaN).

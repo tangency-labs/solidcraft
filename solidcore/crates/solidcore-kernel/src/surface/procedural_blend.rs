@@ -1619,11 +1619,37 @@ impl ProceduralBlend {
             }
             _ => row,
         };
-        let h = match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
-            Ok(h) => h,
-            Err(e) if passes(&e) => return Err(e),
-            Err(_) => return Ok(None),
+        // A curve on the row's own knots (the build makes the rail the row: the same knots, its
+        // points the row's up to the rounding of forming them) is within the largest distance
+        // of their control points at every parameter: `C - R = sum N_i (P_i - Q_i)`, the basis
+        // functions nonnegative and summing to one. Each distance is formed from coordinate
+        // differences, squares, a sum and a root: within `gamma(4)` of itself. Otherwise their
+        // certified Hausdorff distance, whose rounding terms grow with the degree and the
+        // knots' size (a quintic rail 45 mm long: 3.5e-11 for points 1.8e-15 apart).
+        let shared = c.degree() == row.degree()
+            && c.knots() == row.knots()
+            && c.cpts().len() == row.cpts().len();
+        let h = if shared {
+            let mut most = 0.0_f64;
+            for (a, b) in c.cpts().iter().zip(row.cpts()) {
+                let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
+                let d = det::sqrt(dx * dx + dy * dy + dz * dz);
+                if !d.is_finite() {
+                    return Ok(None);
+                }
+                most = most.max(d);
+            }
+            most * (1.0 + gamma(4))
+        } else {
+            match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
+                Ok(h) => h,
+                Err(e) if passes(&e) => return Err(e),
+                Err(_) => return Ok(None),
+            }
         };
+        if !h.is_finite() {
+            return Ok(None);
+        }
         // a coordinate rounded once moves its point by at most sqrt(3) gamma_1 of the largest
         let rounding = 2.0 * gamma(1) * divided;
         let d = (self.def.bound + h + rounding) * (1.0 + gamma(3));
