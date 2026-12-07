@@ -1081,10 +1081,98 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     h.frames(3);
     click(&mut h, "eye:Deburr all edges…");
     assert!(!h.app.session.doc.notes[0].hidden, "its row's eye shows it again");
-    assert!(crate::model_annotations::notes_shown(&h.app));
+    assert!(crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]));
     click(&mut h, "eye:Notes");
-    assert!(!crate::model_annotations::notes_shown(&h.app), "the Notes eye hides them all");
+    assert!(!crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]), "the Notes eye hides them all");
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
+/// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
+/// plane, not in Notes; hiding the plane hides it; deleting the plane deletes it, one undo step.
+#[test]
+fn a_note_written_in_annotate_mode_lies_on_its_plane() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}, "name": "Front notes"})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.begin", json!({"plane": plane})).unwrap();
+    let draft = crate::model_notes::Draft { anchor: Some([40.0, 0.0, 15.0]), text: "Break sharp edges".into(), ..Default::default() };
+    let cmds = crate::model_notes::commands(&h.app, &draft, &[]).unwrap();
+    assert_eq!(cmds[0].1["plane"], json!(plane), "on the mode's plane");
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let loose = h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"].as_u64().unwrap();
+    let note = &h.app.session.doc.notes[0];
+    assert_eq!((note.component, note.plane), (0, Some(plane)));
+    h.frames(3);
+    let rows = crate::browser::drawn_rows();
+    let at = |label: &str| rows.iter().find(|r| r.0 == label).map(|r| r.1.min.y).unwrap_or_else(|| panic!("{label} in {rows:?}"));
+    assert!(at("Front notes") < at("Break sharp edges") && at("Break sharp edges") < at("Notes"), "under its plane, before Notes: {rows:?}");
+    assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
+    // Hiding the plane hides its note; the loose one stays.
+    h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
+    let shown =
+        |h: &Harness, id: u64| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let first = h.app.session.doc.notes[0].id;
+    assert!(!shown(&h, first) && shown(&h, loose));
+    // Deleting the plane takes its note, one step that Undo brings back.
+    h.app.run("annotation.plane.delete", json!({"plane": plane})).unwrap();
+    assert_eq!(h.app.session.doc.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [loose]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.notes.len(), 2);
+}
+
+/// RFC 0025 §6.2: dragging a frame's or datum's box moves it on its plane, with the shared drag
+/// (`dim_view`'s, as a plane dimension's text moves): one undo step for the whole drag, and a click
+/// still opens it in its tool.
+#[test]
+fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [40, -10]})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    let rect = crate::model_annotations::drawn_rect(datum).expect("the datum's box is drawn");
+    let (from, to) = (rect.center(), rect.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let at = h.app.session.doc.annotations.planes[0].datums[0].at;
+    assert!(at[0] > 45.0 && (at[1] + 10.0).abs() < 1e-6, "moved along the plane's x only: {at:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert!(h.app.dialog.is_none(), "a drag opens no tool");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
+}
+
+/// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own
+/// record, and listed under Weld Symbols in the root's Annotations folder; that group's eye hides
+/// them all, one undo step.
+#[test]
+fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+    let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
+    assert!(crate::scenario::handle_at("row:Weld Symbols").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:W1").is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Weld Symbols");
+    h.frames(2);
+    assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
