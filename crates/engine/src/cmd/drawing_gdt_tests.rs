@@ -438,7 +438,7 @@ fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_ce
 /// undo step each; a kind the folder doesn't have, or a deeper key, is refused.
 #[test]
 fn the_annotations_type_filter_hides_one_kind_by_its_key() {
-    let mut s = Session::new();
+    let mut s = Session::new(solidcraft_doc::Document::default());
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/frames"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/frames"));
     assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
