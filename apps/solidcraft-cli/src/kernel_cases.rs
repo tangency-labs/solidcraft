@@ -97,6 +97,15 @@ impl MeshTally {
     }
 }
 
+/// The profiler is one switch for the whole process. Tests that run in parallel threads take this
+/// lock around any use of it (a case's recording here, a `read_session` that must not see it on),
+/// so one test never reads the switch while another has it on.
+#[cfg(test)]
+pub(crate) fn profiler_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The work a case's commands did, as the profiler counted it: `spans`, how many times each span
 /// ran (`"<category> <name>"`), and `calls`, those counts summed per category (`solidcore` is
 /// every call into the kernel). Unlike a time, a count does not depend on the machine or how busy
@@ -803,6 +812,8 @@ fn check_case_in(
     s.set_validation(validation);
     // The commands' work as the profiler counts it (see `work`); recording costs one span per
     // kernel call, well under the run's timing noise.
+    #[cfg(test)]
+    let profiler = profiler_lock();
     let recording = solidcraft_engine::profile::enabled();
     solidcraft_engine::profile::set_enabled(true);
     let mark = solidcraft_engine::profile::mark();
@@ -838,6 +849,8 @@ fn check_case_in(
     // Grading is not the commands' work: recording stops here unless it was on before the case.
     let spent = mark.report();
     solidcraft_engine::profile::set_enabled(recording);
+    #[cfg(test)]
+    drop(profiler);
     if let Some(w) = work(&spent) {
         out["work"] = w;
     }
@@ -903,10 +916,19 @@ fn check_case_in(
     // The largest edge or vertex tolerance the results carry (mm): the gap their kernel had to
     // declare, the comparison table's accuracy measure (`docs/design/kernel-layer.md` §8).
     let mut worst_tolerance = 0.0f64;
+    // The largest gap the shared check measures in the results (mm), whatever they declare: the
+    // table's measured accuracy. `None` once a result cannot be measured.
+    let mut worst_gap = Some(0.0f64);
     for b in &world.bodies {
         let record = b.body.record();
         let declared = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
         worst_tolerance = declared.filter(|t| t.is_finite()).fold(worst_tolerance, f64::max);
+        if !b.body.is_mesh() {
+            worst_gap = match solidcraft_engine::kernel::largest_gap(&b.body) {
+                Ok(gap) => worst_gap.map(|w| gap.map_or(w, |g| if g.is_nan() { f64::INFINITY } else { w.max(g) })),
+                Err(_) => None,
+            };
+        }
         for f in &record.faces {
             kinds.insert(surface_word(&f.surface));
             // A blend's or a sweep's net is its NURBS form: the spline check reads its degrees there.
@@ -1090,6 +1112,7 @@ fn check_case_in(
     out["status"] = json!(if c.pass { "pass" } else { "fail" });
     out["checks"] = json!(c.list);
     out["worst_tolerance"] = json!(worst_tolerance);
+    out["worst_gap"] = json!(worst_gap);
     out
 }
 

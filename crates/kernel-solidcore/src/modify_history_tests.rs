@@ -835,6 +835,25 @@ mod smlib {
         }
     }
 
+    /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
+    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
+    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    #[test]
+    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+        use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let failure = SmError::RefusedWithDiagnostic {
+            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
+            diagnostic: "offset::…".into(),
+        };
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
+        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits"), "{e}");
+    }
+
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
     fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
@@ -999,6 +1018,20 @@ mod smlib {
                 assert!(!e.contains("shell_brep") && !e.contains("status") && !e.contains("1001"), "{e}");
             }
         }
+    }
+
+    /// A fold refusal is refused at once only where the kernel bounds it under the wall: a
+    /// fold with no bound, or any other refusal, goes on to the thinner walls.
+    #[test]
+    fn only_a_bounded_fold_skips_the_thinner_walls() {
+        use crate::offset_backend::fold_bound;
+        use solidcraft_smlib::Error as SmError;
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.67), at: Some([1.0, 2.0, 3.0]) }, 3.0), Some(0.67));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.0), at: None }, 3.0), Some(0.0));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: None, at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(3.5), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(f64::NAN), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::NotSolid, 3.0), None);
     }
 
     #[test]

@@ -323,10 +323,9 @@ fn picked(cuts: &[Boundary], u: f64, closed: bool, n: f64) -> ([Option<Boundary>
 /// without changing the geometry, including the weights of rational quadratic spans.
 fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<usize>, construction: bool, cmd: &str) -> Result<usize> {
     let first = segs.first().ok_or_else(|| bad(cmd, "empty spline piece"))?;
-    let mut pts = vec![match start {
-        Some(p) => p,
-        None => sk.add_point(first.start(), None)?,
-    }];
+    // The spans' control points, joined at knots held as many times as the degree (a Bézier
+    // spline): the curve exactly.
+    let mut at = vec![first.start()];
     let mut weights = vec![1.0];
     let mut knots = vec![0.0];
     let mut degree = 0;
@@ -343,14 +342,10 @@ fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
         }
         degree = inner.len() + 1;
         for q in inner {
-            pts.push(sk.add_point(q, None)?);
+            at.push(q);
             weights.push(w);
         }
-        let to = if k + 1 == segs.len() { end } else { None };
-        pts.push(match to {
-            Some(p) => p,
-            None => sk.add_point(seg.end(), None)?,
-        });
+        at.push(seg.end());
         weights.push(1.0);
         knots.extend(std::iter::repeat_n(k as f64, degree));
     }
@@ -358,15 +353,53 @@ fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
     if weights.iter().all(|w| *w == 1.0) {
         weights.clear();
     }
+    // Where the spans run on smoothly (a fit spline's pieces, a control spline's spans), their
+    // joints come out: the same curve on as few control points as its smoothness allows, within
+    // rounding of the size of the sketch ([`compact`]).
+    if weights.is_empty() && segs.len() > 1 {
+        (at, knots) = compact(&at, degree, knots);
+    }
+    let last = at.len().saturating_sub(1);
+    let mut pts = Vec::with_capacity(at.len());
+    for (i, q) in at.iter().enumerate() {
+        let given = if i == 0 {
+            start
+        } else if i == last {
+            end
+        } else {
+            None
+        };
+        pts.push(match given {
+            Some(p) => p,
+            None => sk.add_point(*q, None)?,
+        });
+    }
     let degree = degree as u8;
     let nurbs = Nurbs { knots, weights };
     nurbs.check(pts.len(), degree)?;
-    let nurbs = (segs.len() > 1 || !nurbs.weights.is_empty()).then_some(nurbs);
+    let spans = nurbs.knots.windows(2).filter(|w| matches!(w, [a, b] if a < b)).count();
+    let nurbs = (spans > 1 || !nurbs.weights.is_empty()).then_some(nurbs);
     let c = sk.add_curve(CurveKind::Spline { pts, degree, control: true, periodic: false, handles: Vec::new(), nurbs }, None)?;
     if let Some(curve) = sk.curves.get_mut(c) {
         curve.construction = construction;
     }
     Ok(c)
+}
+
+/// The unweighted Bézier spline of control points `at` (each span `degree + 1` of them, sharing
+/// its ends) joined by the kernel with its smooth joints taken out
+/// ([`solidcraft_kernel::curves::join_bezier_pieces`]), the moves' certified bounds within 1e-9 of
+/// the sketch's size: exact but for rounding. As it was (on `knots`) where the kernel refuses.
+fn compact(at: &[Vec2], degree: usize, knots: Vec<f64>) -> (Vec<Vec2>, Vec<f64>) {
+    let size = at.iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
+    let pieces: Vec<Vec<[f64; 2]>> =
+        if degree == 0 { Vec::new() } else { at.windows(degree + 1).step_by(degree).map(|w| w.iter().map(|q| [q.x, q.y]).collect()).collect() };
+    match solidcraft_kernel::curves::join_bezier_pieces(&pieces, 1e-9 * size) {
+        Ok(RecordCurve::Spline { knots, points }) if !pieces.is_empty() && points.len() <= at.len() => {
+            (points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), knots)
+        }
+        _ => (at.to_vec(), knots),
+    }
 }
 
 /// What Trim's hover keeps of a free-form curve while the sketch is unchanged: the cuts are the

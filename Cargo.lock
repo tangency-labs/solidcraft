@@ -6774,6 +6774,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
+ "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-solidcore",
 ]
@@ -6782,6 +6783,7 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "serde",
  "serde_json",
@@ -6966,6 +6968,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
@@ -7156,7 +7159,6 @@ dependencies = [
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",
