@@ -5,7 +5,7 @@ use crate::{DocError, Result, kernel};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::fill_iso::{CapSupport, QuadCapPiece, quad_cap_support};
 use solidcraft_geom::subdivision::hierarchy::QuadCapRim;
-use solidcraft_kernel::topology::TopoLoop;
+use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
