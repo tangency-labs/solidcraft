@@ -2,5 +2,25 @@
   "en": {
     "sdf_export.gravity": "Gravity on the links",
     "sdf_export.gravity_help": "Off by default: Gazebo leaves each link where its joints hold it. Tick it for a model whose parts fall and settle under gravity."
+  },
+  "ar": {
+    "sdf_export.gravity": "الجاذبية على الوصلات",
+    "sdf_export.gravity_help": "معطّلة افتراضيًا: يترك Gazebo كل وصلة حيث تثبّتها مفاصلها. فعّلها لنموذج تسقط أجزاؤه وتستقر تحت تأثير الجاذبية."
+  },
+  "he": {
+    "sdf_export.gravity": "כבידה על החוליות",
+    "sdf_export.gravity_help": "כבויה כברירת מחדל: Gazebo משאיר כל חוליה במקום שבו המפרקים שלה מחזיקים אותה. סמנו אותה עבור מודל שחלקיו נופלים ומתייצבים תחת כבידה."
+  },
+  "ja": {
+    "sdf_export.gravity": "リンクに重力をかける",
+    "sdf_export.gravity_help": "既定ではオフです。Gazebo は各リンクをジョイントが保持する位置にそのまま置きます。部品が重力で落ちて落ち着くモデルにするには、チェックを入れてください。"
+  },
+  "vi": {
+    "sdf_export.gravity": "Trọng lực lên các khâu",
+    "sdf_export.gravity_help": "Tắt theo mặc định: Gazebo giữ mỗi khâu ở nơi các khớp của nó giữ. Hãy đánh dấu cho mô hình có các bộ phận rơi xuống và ổn định dưới tác dụng của trọng lực."
+  },
+  "zh": {
+    "sdf_export.gravity": "连杆受重力",
+    "sdf_export.gravity_help": "默认关闭：Gazebo 会让每个连杆停留在其关节所固定的位置。勾选后，模型的零件会在重力作用下下落并静止。"
   }
 }
