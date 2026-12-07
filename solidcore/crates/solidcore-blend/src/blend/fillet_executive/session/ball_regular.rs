@@ -872,7 +872,16 @@ fn ball_section_solved(
     let mut guesses = [Point2::UNDEF; 2];
     let mut dropped = seeded;
     if seeded {
-        seed_guesses(k, target, &mut *ops, &bases, &domains, point, &mut guesses, &mut dropped)?;
+        seed_guesses(
+            k,
+            target,
+            &mut *ops,
+            &bases,
+            &domains,
+            point,
+            &mut guesses,
+            &mut dropped,
+        )?;
     }
     // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
     // base across its seam, as a contact just past the seam lies on the same surface, where the

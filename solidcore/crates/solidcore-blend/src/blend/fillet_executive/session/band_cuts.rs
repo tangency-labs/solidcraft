@@ -559,9 +559,7 @@ fn section_points(
     from_near: bool,
 ) -> Result<Option<(TsectPnt, [Point3; 3])>> {
     let solved = match (from_near, near) {
-        (false, _) => {
-            ball_section_at(k, target, solver, edge_curve, t, near, SeamDomain::Wrapped)?
-        }
+        (false, _) => ball_section_at(k, target, solver, edge_curve, t, near, SeamDomain::Wrapped)?,
         (true, Some(g)) => {
             ball_section_from(k, target, solver, edge_curve, t, g, SeamDomain::Wrapped)?
         }
@@ -1019,7 +1017,8 @@ impl ConcaveFill {
         }
         let ivl = edge::interval(target, edge_id)?;
         let t = ivl.evaluate(0.5);
-        let Some((_, [centre, rail0, rail1])) = section_points(k, target, solver, &curve, t, None, false)?
+        let Some((_, [centre, rail0, rail1])) =
+            section_points(k, target, solver, &curve, t, None, false)?
         else {
             return Ok(None);
         };
@@ -1604,7 +1603,8 @@ fn band_with_events(
         }
     }
     let t = ivl.evaluate(0.5);
-    let Some((_, [centre, rail1, rail2])) = section_points(k, target, solver, curve, t, None, false)?
+    let Some((_, [centre, rail1, rail2])) =
+        section_points(k, target, solver, curve, t, None, false)?
     else {
         return Ok(None);
     };
@@ -2278,17 +2278,7 @@ pub(crate) fn band_cut_of(
             let mut tr = 0.5 * radius;
             while tr > 1.0e-6 * radius {
                 let judged = keeps_material_nearest(
-                    k,
-                    target,
-                    cache,
-                    solver,
-                    curve,
-                    chord,
-                    own,
-                    t,
-                    tr,
-                    crossings,
-                    &mut at,
+                    k, target, cache, solver, curve, chord, own, t, tr, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = tr;
@@ -2302,17 +2292,7 @@ pub(crate) fn band_cut_of(
             while i < BISECTIONS && lo > 0.0 {
                 let mid = 0.5 * (lo + hi);
                 let judged = keeps_material_nearest(
-                    k,
-                    target,
-                    cache,
-                    solver,
-                    curve,
-                    chord,
-                    own,
-                    t,
-                    mid,
-                    crossings,
-                    &mut at,
+                    k, target, cache, solver, curve, chord, own, t, mid, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = mid;
