@@ -14,8 +14,8 @@
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Mat, apply_point, mat_inverse};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::snap::{SnapKind, snap_points_from};
+use solidcraft_viewport::point_snap::{SnapPoint, snap_points};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -72,7 +72,7 @@ pub struct Point {
     pub axis: Option<Vec3>,
 }
 
-/// What a drag snaps with: the grabbed face's points in the dragged placement's own coordinates,
+/// What a drag snaps with: the dragged part's points in its placement's own coordinates,
 /// and the other parts' points in the world.
 #[derive(Clone, Debug, Default)]
 pub struct Points {
@@ -94,7 +94,7 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> Vec<Point>
     let face = Sel::Face { body: body.to_string(), index, point: on };
     snap_points_from(&app.session, &face)
         .into_iter()
-        .map(|(p, from)| Point { at: p.at, kind: p.kind, axis: from.normal.filter(|_| p.kind == SnapKind::Centre).and_then(|n| n.normalized()) })
+        .map(|(p, from)| Point { at: p.at, kind: p.kind, axis: from.normal.filter(|_| p.kind == SnapKind::Centre) })
         .collect()
 }
 
@@ -131,51 +131,20 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
 }
 
 /// The snap for a frame that would move the dragged placement (now at `world`) by `delta`, seen
-/// through `proj` looking along `view`: the target nearest on screen within [`REACH`], counting
-/// how far it lies in depth from the dragged point as screen distance too, so a point behind the
-/// one in view does not pull the part through the model. Points snap before axes.
+/// through `proj` looking along `view`: the kinds the snap bar has on, picked on screen by
+/// `solidcraft_viewport::point_snap` within [`REACH`].
 pub fn snap(points: &Points, kinds: Kinds, proj: &Proj, view: Vec3, world: &Mat, delta: Vec3) -> Option<Snapped> {
     if !kinds.any() || points.own.is_empty() {
         return None;
     }
-    let view = view.normalized()?;
-    // The targets on screen, by x, so each dragged point looks only at those in reach.
-    let mut shown: Vec<(egui::Pos2, &Point)> =
-        points.targets.iter().filter(|t| kinds.takes(t.kind)).filter_map(|t| Some((proj.to_screen(t.at)?, t))).collect();
-    shown.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-    let mut best: Option<(f32, Snapped)> = None;
     let origin = apply_point(world, Vec3::ZERO);
-    for own in &points.own {
-        let now = apply_point(world, own.at);
-        let moved = now + delta;
-        let Some(screen) = proj.to_screen(moved) else { continue };
-        // Screen points per model unit at the dragged point, to weigh depth against the screen.
-        let Some(side) = proj.to_screen(moved + view.any_perp()) else { continue };
-        let scale = screen.distance(side);
-        let depth = |q: Vec3| ((q - moved).dot(view).abs() as f32) * scale;
-        if kinds.takes(own.kind) {
-            let from = shown.partition_point(|(p, _)| p.x < screen.x - REACH);
-            for (p, t) in shown[from..].iter().take_while(|(p, _)| p.x <= screen.x + REACH) {
-                let d = p.distance(screen);
-                if d <= REACH {
-                    consider(d + depth(t.at), Snapped { delta: t.at - now, at: t.at, kind: t.kind }, &mut best);
-                }
-            }
-        }
-        if best.is_some() || !kinds.axes {
-            continue;
-        }
-        // A centre onto the axis of another part's round edge or face, when the two are parallel.
-        let Some(axis) = own.axis.map(|a| apply_point(world, a) - origin).and_then(|a| a.normalized()) else { continue };
-        for t in &points.targets {
-            let Some(other) = t.axis.filter(|b| b.dot(axis).abs() >= 1.0 - 1e-6) else { continue };
-            let on = t.at + other * (moved - t.at).dot(other);
-            let Some(d) = proj.to_screen(on).map(|p| p.distance(screen)).filter(|d| *d <= REACH) else { continue };
-            // An axis is a weaker pull than a point: it only wins where no point is near.
-            consider(d + depth(on) + REACH, Snapped { delta: on - now, at: on, kind: SnapKind::Centre }, &mut best);
-        }
-    }
-    best.map(|(_, s)| s)
+    let taking = |p: &Point, at: Vec3, axis: Option<Vec3>| SnapPoint { at, point: kinds.takes(p.kind), axis: axis.filter(|_| kinds.axes) };
+    let moving: Vec<SnapPoint> =
+        points.own.iter().map(|p| taking(p, apply_point(world, p.at), p.axis.map(|a| apply_point(world, a) - origin))).collect();
+    let fixed: Vec<SnapPoint> = points.targets.iter().map(|p| taking(p, p.at, p.axis)).collect();
+    let found = snap_points(&moving, &fixed, delta, view, REACH, |p| proj.to_screen(p).map(|s| (s.x, s.y)))?;
+    let kind = if found.on_axis { SnapKind::Centre } else { points.targets.get(found.to)?.kind };
+    Some(Snapped { delta: found.delta, at: found.at, kind })
 }
 
 /// Whether the snap bar shows: in Assemble mode, with no sketch open.
@@ -218,11 +187,4 @@ pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     k.middles ^= middles;
     k.corners ^= corners;
     k.axes ^= axes;
-}
-
-/// Keep `s` when it scores below the best so far.
-fn consider(score: f32, s: Snapped, best: &mut Option<(f32, Snapped)>) {
-    if best.as_ref().is_none_or(|(b, _)| score < *b) {
-        *best = Some((score, s));
-    }
 }
