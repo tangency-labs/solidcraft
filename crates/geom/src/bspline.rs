@@ -11,8 +11,8 @@
 //! Input is hostile: every constructor checks finiteness and sizes and returns
 //! [`SplineError`] instead of panicking; no function here indexes with an unchecked number.
 
-pub use cad_geom::bezier::{HPoint, bezier_point};
 use cad_geom::bezier::split as subdivide;
+pub use cad_geom::bezier::{HPoint, bezier_point};
 pub use cad_nurbs::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
 
 use cad_values::Vec3;
