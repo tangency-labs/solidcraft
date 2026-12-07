@@ -4922,7 +4922,7 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     let d = h.app.dialog.as_mut().unwrap();
     assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
     assert_eq!(d.inputs[0].items, component);
-    assert_eq!(d.inputs[1].accept, crate::selection::PLANES, "a component's mirror plane is not a face");
+    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
     d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
     // What Join was set to for bodies is not sent with components.
     d.extra.insert("combine".into(), json!(true));
@@ -4937,7 +4937,6 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     mirror_object_type(&mut h, "Bodies");
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, bodies);
-    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
     let commands = apply_commands(&h.app, d).unwrap();
     assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
 }

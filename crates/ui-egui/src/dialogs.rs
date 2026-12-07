@@ -4548,7 +4548,6 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         inp.items = next;
         d.active = 0;
         d.error = None;
-        crate::pattern_components::mirror_plane_input(d);
     }
     if components && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);

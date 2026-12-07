@@ -4,7 +4,7 @@
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, pick_depth};
-use crate::selection::{BODIES, OCCURRENCES, PLANAR_FACES, PLANES};
+use crate::selection::{BODIES, OCCURRENCES};
 use crate::tool_form::Field;
 use solidcraft_engine::{Sel, Session};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -127,20 +127,6 @@ pub(crate) fn as_placements(s: &Session, objects: &[Sel]) -> Vec<Sel> {
     out
 }
 
-/// Mirrored components follow an origin or construction plane: Mirror's plane input takes a
-/// planar face only for bodies and features.
-pub(crate) fn mirror_plane_input(d: &mut Dialog) {
-    if !matches!(d.kind, Kind::Mirror) {
-        return;
-    }
-    let components = d.inputs.first().is_some_and(|i| i.accept == OCCURRENCES);
-    let Some(plane) = d.inputs.get_mut(1) else { return };
-    plane.accept = if components { PLANES } else { PLANES | PLANAR_FACES };
-    if components {
-        plane.items.retain(|x| !matches!(x, Sel::Face { .. }));
-    }
-}
-
 /// A new pattern or Mirror opened on components selected in the Browser takes those components: its
 /// Object Type starts as Components with them (#27872, #8400). Their bodies are kept for Bodies, so that
 /// switching to it gives what the dialog used to open with. A selection that also holds bodies,
@@ -176,5 +162,4 @@ pub(crate) fn start_with_components(d: &mut Dialog, s: &Session, preselection: &
     inp.label = "Components";
     inp.items = placements;
     d.other_objects[0] = bodies;
-    mirror_plane_input(d);
 }
