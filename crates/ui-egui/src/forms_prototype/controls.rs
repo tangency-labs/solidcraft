@@ -336,9 +336,7 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
         if fields.operation == NEW_COMPONENT {
-            ui.label(&name_label);
-            let response = ui.add(egui::TextEdit::singleline(&mut fields.component_name).hint_text(&name_hint));
-            crate::scenario::publish_target("forms_component_name", response.rect);
+            crate::ui_kit::text_row(ui, &name_label, &mut fields.component_name, &name_hint);
         } else if fields.operation != 0 {
             let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
