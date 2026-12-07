@@ -158,6 +158,16 @@ impl Curves for Solidcore {
         let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
             return Err(CurveRefused("the spline has no knots".into()));
         };
+        // Knot removal takes a clamped spline only: an unclamped one would come back as it was,
+        // every removal refused, which is not saying so.
+        let clamped = |end: &[f64], at: f64| end.len() == degree + 1 && end.iter().all(|k| *k == at);
+        if degree == 0
+            || !(lo < hi)
+            || !clamped(knots.get(..=degree).unwrap_or_default(), lo)
+            || !clamped(knots.get(knots.len().saturating_sub(degree + 1)..).unwrap_or_default(), hi)
+        {
+            return Err(CurveRefused("only a clamped spline has joints to take out".into()));
+        }
         let mut out = curve.clone();
         let mut spent = 0.0;
         for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
@@ -331,6 +341,48 @@ mod tests {
         assert_eq!(points.len(), 4);
         for (p, w) in points.iter().zip(want) {
             assert!((p[0] - w[0]).abs() < 1e-12 && (p[1] - w[1]).abs() < 1e-12, "{p:?} is not {w:?}");
+        }
+    }
+
+    /// A cubic held as two Bézier spans of (t, t³), t on 0..2, joined at t = 1 (its knot held three times).
+    fn two_spans() -> (Vec<f64>, Vec<[f64; 3]>) {
+        let third = 1.0 / 3.0;
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [third, 0.0, 0.0],
+            [2.0 * third, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [4.0 * third, 2.0, 0.0],
+            [5.0 * third, 4.0, 0.0],
+            [2.0, 8.0, 0.0],
+        ];
+        (knots, points)
+    }
+
+    /// A clamped spline loses the joint it does not need; a rational spline, an unclamped one, or
+    /// one whose knots do not fit its points is refused with a reason, never handed back as it was.
+    #[test]
+    fn without_smooth_joints_takes_a_clamped_spline_and_refuses_the_rest() {
+        let (knots, points) = two_spans();
+        let Curve::Spline { points: fewer, .. } =
+            Solidcore.without_smooth_joints(&Curve::Spline { knots: knots.clone(), points: points.clone() }, 1e-9).unwrap()
+        else {
+            panic!("a spline")
+        };
+        assert_eq!(fewer.len(), 4, "every copy of the joint comes out of one polynomial: {fewer:?}");
+        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        let rational = Curve::RationalSpline { knots: knots.clone(), homogeneous };
+        let mut unclamped = knots.clone();
+        unclamped[0] = -1.0;
+        unclamped[10] = 3.0;
+        let short = knots[..6].to_vec();
+        for (what, curve) in [
+            ("rational", rational),
+            ("unclamped", Curve::Spline { knots: unclamped, points: points.clone() }),
+            ("knots that do not fit", Curve::Spline { knots: short, points: points.clone() }),
+        ] {
+            assert!(Solidcore.without_smooth_joints(&curve, 1e-9).is_err(), "{what}");
         }
     }
 
