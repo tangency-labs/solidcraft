@@ -552,7 +552,7 @@ impl ParamMap {
             nurb.refine(&insert).ok()?
         };
         let mapped: Vec<f64> = refined.knots().iter().map(|&q| self.at(q)).collect();
-        if !mapped.windows(2).all(|w| w[0] <= w[1]) {
+        if !mapped.windows(2).all(|w| matches!(w, [a, b] if a <= b)) {
             return None;
         }
         NlCurve::new(refined.cpts().to_vec(), p, mapped).ok()
