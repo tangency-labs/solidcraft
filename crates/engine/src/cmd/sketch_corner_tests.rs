@@ -979,7 +979,8 @@ fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
         curves(&run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "connect": false})))[0].clone()
     };
     let conic = |s: &mut Session| curves(&run(s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5})))[0].clone();
-    let arc = |s: &mut Session| curves(&run(s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, 10]})))[0].clone();
+    // Drawn counter-clockwise (bulging down), so its end is at (40, 0) as the others' are.
+    let arc = |s: &mut Session| curves(&run(s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, -10]})))[0].clone();
     let cases: [(&str, fn(&mut Session) -> String, (f64, f64)); 6] = [
         ("fit", fit, (3.0, 3.0)),
         ("control", control, (2.0, 2.0)),
@@ -1035,14 +1036,15 @@ fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
 #[test]
 fn a_chamfer_cuts_a_corner_of_two_arcs_and_keeps_arc_dimensions_whole() {
     let mut s = new_sketch();
-    let a1 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "end": [0, 0], "through": [-5, -5]})))[0].clone();
-    let a2 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{a1}.end"), "end": [10, 0], "through": [5, 2]})))[0].clone();
+    // Away from the origin: a corner on it is held there, and could not go.
+    let a1 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": [90, 0], "end": [100, 0], "through": [95, -5]})))[0].clone();
+    let a2 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{a1}.end"), "end": [110, 0], "through": [105, 2]})))[0].clone();
     let before = sk(&s);
     let circle = |k: &solidcraft_sketch::Sketch, id: &str| {
         let CurveKind::Arc { c, a, .. } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is an arc") };
         (k.point(c).unwrap(), k.point(c).unwrap().dist(k.point(a).unwrap()))
     };
-    let corner = Vec2::new(0.0, 0.0);
+    let corner = Vec2::new(100.0, 0.0);
     let out = run(&mut s, "sketch.chamfer.two_distance", json!({"a": a1, "b": a2, "distance": 2, "distance2": 3}));
     let after = sk(&s);
     let line = after.curve_index(&curves(&out)[0]).unwrap();
