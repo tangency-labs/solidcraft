@@ -1111,7 +1111,7 @@ impl<'a> BrepQuery<'a> {
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
-                    b.into(),
+                    b,
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1468,7 +1468,7 @@ impl<'a> BrepQuery<'a> {
                     |b, point, options| {
                         solve_mutable_brep_point_kept(
                             k,
-                            b.into(),
+                            b,
                             &identity,
                             cache,
                             &self.face_caches,

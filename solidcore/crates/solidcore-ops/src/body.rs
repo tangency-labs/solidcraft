@@ -1649,6 +1649,10 @@ mod tests {
     /// copies the B-rep (its coincident stretch is classified by `point_3d_classify`, which
     /// leases the face's trimmed cache from its surface: a write). (On the stripped bodies
     /// rays still write on the second pass: answered and put back the same, only not cheaper.)
+    /// The same for the whole ray fire `fire_ray` runs (`ray_fire_kept`: the solve, the tie
+    /// on a shared edge and the start point's region by `local_curve_sector`), where a kept
+    /// ray that meets a face away from its edges writes nothing either; one that meets an
+    /// edge or a vertex sectors it radially, which may write.
     #[test]
     fn a_ray_lent_copy_on_write_answers_and_leaves_the_body_as_one_snapshotted_first() {
         use solidcore::query::brep::{BrepQuery, Ray};
@@ -1677,6 +1681,35 @@ mod tests {
                 RayCache::kept_with_faces(slot, k, &b, query.effective_identity().keys)?;
             let hit = query.first_face_hit_in(k, &mut b, cache, faces, ray)?;
             Ok((hit.map(|h| format!("{h:?}")), b.wrote()))
+        }
+        // the whole ray fire, as `fire_ray` runs it; and whether it met a face
+        fn fire_all(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            slot: &mut Option<RayCache>,
+            ray: Ray,
+        ) -> solidcore::Result<(Option<String>, bool)> {
+            use solidcore::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+            use solidcore::intersect::point_class::PointClassType;
+            let tol = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
+            let identity = query.effective_identity();
+            let (cache, faces) = RayCache::kept_with_faces(slot, k, &b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
+                k,
+                b.reborrow(),
+                identity.brep_id,
+                cache,
+                faces,
+                identity.keys,
+                identity.owner_of,
+                ray.origin(),
+                ray.direction(),
+                tol,
+                None,
+            )?;
+            let on_face = fired.intersection.point_class() == PointClassType::Face;
+            Ok((Some(format!("{fired:?} face {on_face}")), b.wrote()))
         }
         let mut k = Kernel::default();
         let down = [0.0, 0.0, -1.0];
@@ -1728,7 +1761,8 @@ mod tests {
         let mut wrote_some = false;
         let mut wrote_again = Vec::new();
         for (name, brep, rays) in bodies {
-            for keep in [true, false] {
+            for (all, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+                let fire = if all { fire_all } else { fire };
                 let mut cow = brep.clone_standing_for_self().unwrap();
                 let mut snap = brep.clone_standing_for_self().unwrap();
                 assert_eq!(value(&cow), value(&snap), "{name}: two copies differ");
@@ -1745,7 +1779,9 @@ mod tests {
                             |b| fire(&k, BrepEdit::new(b), &mut snap_slot, ray),
                             |_| keep,
                         );
-                        let at = format!("{name}, keep {keep}, pass {pass}, ray {o:?} {d:?}");
+                        let at = format!(
+                            "{name}, fire_ray {all}, keep {keep}, pass {pass}, ray {o:?} {d:?}"
+                        );
                         let wrote = lazy.as_ref().is_ok_and(|r| r.1);
                         wrote_some |= wrote;
                         assert_eq!(
@@ -1757,7 +1793,18 @@ mod tests {
                         if !keep {
                             assert_eq!(value(&cow), start, "{at}: not put back");
                         }
-                        if keep && pass == 1 && wrote && !along && !name.starts_with("stripped") {
+                        // (a whole ray fire that meets an edge or a vertex sectors it radially)
+                        let off_face = all
+                            && lazy.as_ref().is_ok_and(|r| {
+                                r.0.as_deref().is_some_and(|h| h.ends_with("face false"))
+                            });
+                        if keep
+                            && pass == 1
+                            && wrote
+                            && !along
+                            && !off_face
+                            && !name.starts_with("stripped")
+                        {
                             wrote_again.push(at);
                         }
                     }
