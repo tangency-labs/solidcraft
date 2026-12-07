@@ -183,21 +183,15 @@ fn a_fillet_follows_its_parts_moved_and_turned_by_a_feature() {
         let (vt, vh) = (t.volume_at(1e-9).unwrap(), h.volume_at(1e-9).unwrap());
         assert!((vt - vh).abs() <= 1e-6 * vh, "volume {vt} followed, {vh} before the move");
         let (a, b) = (t.exact_bounds().unwrap(), h.exact_bounds().unwrap());
-        let inside = |p: f64, lo: f64, hi: f64| p >= lo - 1e-6 && p <= hi + 1e-6;
-        for p in [a.min, a.max] {
-            assert!(
-                inside(p.x, tee_box.min.x, tee_box.max.x) && inside(p.y, tee_box.min.y, tee_box.max.y) && inside(p.z, tee_box.min.z, tee_box.max.z),
-                "bead {a:?} outside the moved tee {tee_box:?}"
-            );
-        }
-        let gone = (a.min.x - b.min.x).abs() + (a.min.y - b.min.y).abs() + (a.min.z - b.min.z).abs();
-        assert!(gone > 1.0, "bead {a:?} left where it was {b:?}");
+        let room = tee_box.inflated(1e-6);
+        assert!(room.contains(a.min) && room.contains(a.max), "bead {a:?} outside the moved tee {tee_box:?}");
+        assert!((a.center() - b.center()).len() > 1.0, "bead {a:?} left where it was {b:?}");
     }
 }
 
 /// T216: a move later in the timeline that lifts the web 10 mm off the plate drives the welded
-/// parts apart: the weld is not built (no bead left in the old place, none across the gap) and
-/// says why.
+/// parts apart: its picks are all found by their names, but the weld is not built (no bead left
+/// in the old place, none across the gap) and says why.
 #[test]
 fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
     let before = evaluated(tee(-4.0, 60.0)).state();
@@ -205,8 +199,10 @@ fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
     let named = saved(named);
     let web = part(&before, 2).name.clone();
     let apart = evaluated(with_move(tee(-4.0, 60.0), &[web.as_str()], ["0", "0", "10"], None)).state();
+    // the move keeps the web's face names: found, not lost
+    assert!(follow_picks(&named, &parts(&apart)).is_ok());
     let f = follow_weld(&named, &parts(&apart));
-    assert!(!matches!(f.status, WeldStatus::Built), "{:?}", f.status);
+    assert!(matches!(f.status, WeldStatus::Failed(_) | WeldStatus::NoLongerFits { .. }), "{:?}", f.status);
     assert!(f.built.is_none());
 }
 
