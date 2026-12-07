@@ -4259,6 +4259,19 @@ pub struct FaceCacheTarget<'a, O> {
     pub entities: Box<dyn Fn(O) -> Result<EntityRef>>,
 }
 
+impl<O: Copy + PartialEq> FaceCacheTarget<'_, O> {
+    fn prepare_tree(self, k: &Kernel) -> Result<SurfaceCache<O>> {
+        prepare_face_surface_cache(
+            k,
+            self.brep,
+            self.face,
+            self.surface,
+            &*self.handles,
+            &*self.entities,
+        )
+    }
+}
+
 impl<O> core::fmt::Debug for FaceCacheTarget<'_, O> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FaceCacheTarget")
@@ -4859,9 +4872,7 @@ where
             }
         }
         let cache = match geometry.face_cache_target(face) {
-            Ok(t) if get_tree => {
-                prepare_face_surface_cache(k, t.brep, t.face, t.surface, &*t.handles, &*t.entities)
-            }
+            Ok(t) if get_tree => t.prepare_tree(k),
             Ok(t) => prepare_face_surface_cache_state(
                 k,
                 t.brep,
@@ -6018,6 +6029,61 @@ impl Relations {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn face_tree_is_reused_until_the_face_changes() {
+        use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+
+        let mut k = Kernel::default();
+        let mut brep =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 3.0, 10.0)
+                .unwrap();
+        let face = brep
+            .faces()
+            .ids()
+            .find(|&face| {
+                let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+                !matches!(surface.kind(), SurfaceKind::Plane(_))
+            })
+            .unwrap();
+        let solve_surface = (1, EntityRef::Face(face));
+        let prepare = |brep: &mut Brep| {
+            FaceCacheTarget {
+                brep,
+                face,
+                surface: solve_surface,
+                handles: Box::new(|entity| Ok((0, entity))),
+                entities: Box::new(|(_, entity)| Ok(entity)),
+            }
+            .prepare_tree(&k)
+            .unwrap()
+        };
+        let mut kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        face_cache_tree(&k, &mut brep, face, &mut kept.cache).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        let initial = kept.cache.base().process_boundary_curves;
+        // A state bit distinguishes the kept tree's copy from a fresh build.
+        kept.cache.base_mut().process_boundary_curves = !initial;
+        kept.release();
+
+        let reused = prepare(&mut brep);
+        assert_eq!(reused.surface_handle(), Some(solve_surface));
+        assert_eq!(reused.face().unwrap(), Some((0, EntityRef::Face(face))));
+        assert_eq!(reused.process_boundary_curves, !initial);
+
+        brep.face(face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .mark_trim_cache_face_modified();
+        let rebuilt = prepare(&mut brep);
+        assert!(rebuilt.have_t_surface_cache && !rebuilt.face_was_modified);
+        assert_eq!(rebuilt.process_boundary_curves, initial);
+        let kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.release();
+    }
 
     #[test]
     fn trim_owner_is_found_through_the_edge_use_not_the_last_face() {
