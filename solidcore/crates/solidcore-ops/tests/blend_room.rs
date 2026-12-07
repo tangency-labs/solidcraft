@@ -559,7 +559,7 @@ fn crease_refused(holes: bool, r: f64) -> (f64, u64) {
     // the kernel's refusal alone: the one blend of its estimate a refusal then builds is not
     // the search this counts
     let refused = cancel::within(&counted, || {
-        solidcore_ops::with_estimated_sizes(|| round_the_crease(&b, r))
+        with_estimated_sizes(|| round_the_crease(&b, r))
     });
     let size = match refused {
         Err(Error::TooLarge {

@@ -10468,6 +10468,7 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 kind,
                 why,
                 builds,
+                ..
             }) if reason.is_some() => {
                 // the kernel's 2.99 (the full round less its margin), built at; with the
                 // setback 2.99 does not build at its corner, so no size is named (0)
