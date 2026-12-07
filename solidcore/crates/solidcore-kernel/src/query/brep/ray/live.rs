@@ -408,13 +408,14 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             let CacheObject::Face(face) = face else {
                 return Err(SolidError::invalid_input(OP, "expected face handle"));
             };
+            // the B-rep lent on: written only where the classification makes a lazy edit
+            // (a face's first trimmed cache, a missing UV trim)
             let mut door = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
-            let brep = door.edit()?;
             let mut pc = PointClassification::new(tolerance);
             for tol in [tolerance, tolerance * 100.0] {
-                match crate::query::face::p1::point_3d_classify(
+                match crate::query::face::p1::point_3d_classify_edit(
                     k,
-                    brep,
+                    door.reborrow(),
                     face,
                     point,
                     tol,
@@ -422,7 +423,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
                     &mut pc,
                     Point3dClassifyOptions::default(),
                 ) {
-                    Ok(()) => {
+                    Ok(_) => {
                         return Ok(
                             pc.point_class() == crate::intersect::point_class::PointClassType::Face
                         )

@@ -1644,11 +1644,11 @@ mod tests {
     /// that one does, kept and refused: on a box, the union whose rays make trims, a plate
     /// with seven blind holes, and the box and the plate with every UV trim dropped (each
     /// ray's solve makes trims, attaching each may raise tolerances and fill gap caches). Once
-    /// the trims a ray reads are made, a kept ray that does not lie along a face writes nothing
-    /// (no snapshot is taken) on the box, the union and the plate; one along a face still
-    /// copies the B-rep (its coincident stretch is classified by `point_3d_classify`, which
-    /// leases the face's trimmed cache from its surface: a write). (On the stripped bodies
-    /// rays still write on the second pass: answered and put back the same, only not cheaper.)
+    /// the trims a ray reads are made, a kept ray writes nothing (no snapshot is taken) on the
+    /// box, the union and the plate, one along a face too: its coincident stretch is
+    /// classified by `point_3d_classify`, which reuses the face's trimmed cache its surface
+    /// keeps without a write. (On the stripped bodies rays still write on the second pass:
+    /// answered and put back the same, only not cheaper.)
     /// The same for the whole ray fire `fire_ray` runs (`ray_fire_kept`: the solve, the tie
     /// on a shared edge and the start point's region by `local_curve_sector`), where a kept
     /// ray that meets a face away from its edges writes nothing either; one that meets an
@@ -1769,7 +1769,7 @@ mod tests {
                 let start = value(&cow);
                 let (mut cow_slot, mut snap_slot) = (None, None);
                 for pass in 0..2 {
-                    for &(o, d, along) in &rays {
+                    for &(o, d, _along) in &rays {
                         let ray =
                             Ray::new(Vec3::new(o[0], o[1], o[2]), Vec3::new(d[0], d[1], d[2]))
                                 .unwrap();
@@ -1798,12 +1798,7 @@ mod tests {
                             && lazy.as_ref().is_ok_and(|r| {
                                 r.0.as_deref().is_some_and(|h| h.ends_with("face false"))
                             });
-                        if keep
-                            && pass == 1
-                            && wrote
-                            && !along
-                            && !off_face
-                            && !name.starts_with("stripped")
+                        if keep && pass == 1 && wrote && !off_face && !name.starts_with("stripped")
                         {
                             wrote_again.push(at);
                         }
