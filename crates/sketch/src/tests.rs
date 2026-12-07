@@ -5447,4 +5447,11 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert!(check_annotation(DimensionRole::Normal, Some(&limits), None, false).unwrap_err().contains("upper limit"));
     assert!(check_annotation(DimensionRole::Normal, None, Some(1), false).is_err());
     assert!(check_annotation(DimensionRole::Normal, None, Some(4), false).is_ok());
+    // Each deviation is written with its own sign; both may lie above (or below) the nominal.
+    let mm = |v: f64| v;
+    assert_eq!(pm(0.05, 0.05).suffix(mm), " ±0.05");
+    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/-0.05");
+    assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
+    assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
+    assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
 }

@@ -400,6 +400,10 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
     let dims = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
     assert_eq!(dims["items"][0]["status"], "lost", "{dims}");
     assert_eq!(s.doc.annotations.planes[0].frames.len(), 1);
+    // The frame on that dimension is lost with it (its own record names only the dimension).
+    let inspected = run(&mut s, "annotation.frame.inspect", json!({"frame": frame["id"]}));
+    assert_eq!(inspected["status"], "lost", "{inspected}");
+    assert!(inspected["attention"].to_string().contains("dimension measures is gone"), "{inspected}");
     // Every step is one undo: the delete, the frame, the dimension, three datums, the plane.
     for _ in 0..7 {
         run(&mut s, "edit.undo", json!({}));

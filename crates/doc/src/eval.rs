@@ -7854,7 +7854,7 @@ fn now() -> web_time::Instant {
 ///   before any wall is built and whatever the rigor, so a certified run proves the same fold
 ///   (T-5017: 4.2 s fast and 4.2 s again certified, the same fold at the same point);
 /// - a blend whose corner's edges the kernel could not compute
-///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
+///   ([`kernel::failure::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal.
@@ -9464,7 +9464,7 @@ impl Model {
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
                                             settled = proofs_cannot_change(&e)
-                                                || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
+                                                || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }

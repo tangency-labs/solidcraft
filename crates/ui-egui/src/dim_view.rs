@@ -1043,6 +1043,9 @@ pub(crate) struct ModelDim {
     /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
     pub driven: Option<String>,
     pub text: Rect,
+    /// An annotation plane's dimension (RFC 0025): its plane, and where its text's centre is on
+    /// it. A drag moves that text.
+    pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
 }
 
 /// Remember the finished sketches' dimensions the model view drew this frame.
@@ -1456,6 +1459,9 @@ pub(crate) enum Dragged {
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
+    /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
+    /// `sketch.dimension_text` with the plane's id as the sketch.
+    Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1522,6 +1528,10 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 // One that can't go there stays where it is; the rest still move.
                 let _ = app.session.execute("sketch.dimension_text", &json!({"dimension": id, "at": [at.x, at.y]}));
             }
+            Dragged::Plane { sketch, id, .. } => {
+                let at = *from + by;
+                let _ = app.session.execute("sketch.dimension_text", &json!({"sketch": sketch, "dimension": id, "at": [at.x, at.y]}));
+            }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
         }
@@ -1541,6 +1551,30 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     }
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
     app.session.undo.truncate(drag.depth + 1);
+}
+
+/// Start dragging the text of the annotation plane dimension under `press` in the model view
+/// (true: one took the drag). The pointer's place on the plane is where it meets the plane.
+pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
+    let Some(d) = model_hit(press) else { return false };
+    let Some((plane, text)) = d.on_plane.map(|b| *b) else { return false };
+    let Some(at) = on_plane(proj, &plane, press) else { return false };
+    begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
+    true
+}
+
+/// The plane of the annotation plane dimension being dragged, if one is.
+pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
+    match dragged()? {
+        Dragged::Plane { plane, .. } => Some(plane),
+        _ => None,
+    }
+}
+
+/// Where the pointer at `p` meets `plane`, in the plane's coordinates.
+pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plane, p: Pos2) -> Option<Vec2> {
+    let (o, d) = proj.ray(p);
+    plane.intersect_ray(o, d).map(|w| plane.to_local(w))
 }
 
 pub fn drag_end() {
