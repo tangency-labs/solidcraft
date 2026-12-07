@@ -293,7 +293,12 @@ impl<'a> SurfaceToSurfaceMap<'a> {
                     self.options.map_mode == MapMode::Translate
                         || unit_normal_jet_ivl(&j, self.options.base_forward, false).is_some()
                 }),
-                Some(_) => self.enclose_box(k, body_box)?.is_some(),
+                // Along a direction only Translate is the identity on one surface: NormalToNormal
+                // turns the height along the direction onto the normal (`P + (n - d) h`).
+                Some(_) => {
+                    self.options.map_mode == MapMode::Translate
+                        && self.enclose_box(k, body_box)?.is_some()
+                }
             };
             if valid_identity {
                 return Ok(Some(identity));
