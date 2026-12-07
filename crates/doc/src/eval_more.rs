@@ -262,7 +262,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves)?
         } else {
             rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves)?
         });
@@ -755,8 +755,11 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 }
 
 /// A rib wall along the sketch normal: the curves widened to `t` in the sketch plane, run from
-/// the sketch toward the body by `depth` (or until the whole wall reaches the body).
-fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, depth: Option<f64>, flip: bool) -> Result<Traced> {
+/// the sketch toward the body by `depth` (or until the whole wall reaches the body). With
+/// `whole_curves` the band is the curves' exact pieces moved `t / 2` to each side, as a thin
+/// Extrude's wall is ([`exact_rib_band`]); otherwise, as ribs saved before keep, samples of the
+/// curves moved along their mitres.
+fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, depth: Option<f64>, flip: bool, whole_curves: bool) -> Result<Traced> {
     let pts = chain_points(ss, ids)?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
@@ -816,9 +819,23 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
             far + (t * 0.5).max(step).min(0.5 * (out - far))
         }
     };
+    let half = t / 2.0;
+    let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
+    // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
+    // curve and the side (#20622). Its ends are the extrude's caps.
+    let thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half] };
+    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
+        // The offset pieces of one free-form curve on one side are one wall; lines and arcs
+        // join as Extrude's do.
+        let owner = |x: &Seg2| owners.iter().find(|(seg, _)| seg == x || seg.reversed() == *x).and_then(|(_, k)| *k);
+        let one_curve = |s: &Seg2, t: &Seg2| owner(s).is_some_and(|k| owner(t) == Some(k));
+        let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), a, b, &one_curve)?;
+        let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
+        let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
+        return Ok(roles.tool(body, None));
+    }
     // The curves widened to `t`: each point offset by half the thickness along the miter of its
     // neighbours, both sides joined into one band.
-    let half = t / 2.0;
     let mut left = Vec::with_capacity(pts.len());
     let mut right = Vec::with_capacity(pts.len());
     for (i, p) in pts.iter().enumerate() {
@@ -841,14 +858,61 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
         lp = lp.reversed();
     }
     let region = Region2 { outer: lp, holes: Vec::new() };
-    let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), a, b)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-    // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
-    // curve and the side (#20622). Its ends are the extrude's caps.
-    let thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half] };
     let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
     Ok(roles.tool(body, None))
+}
+
+/// A rib band along the sketch normal from the curves' exact pieces: the region a thin
+/// Extrude's wall `half` to each side of the curves covers (`solidcraft_sketch::thin_wall_regions`:
+/// lines and arcs moved exactly, free-form pieces by cubics within 0.1 µm, square ends). With
+/// each segment of its outline, for a free-form one, the curve (index in `ids`) and side it runs
+/// beside, so the pieces of one curve's offset are swept as one wall. None when the curves do
+/// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
+/// the sampled band is kept then.
+fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
+    let curves = ids
+        .iter()
+        .map(|id| {
+            let ci = ss.sketch.curve_index(id)?;
+            Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut regions = solidcraft_sketch::thin_wall_regions(&curves, half, half).ok()?;
+    if regions.len() != 1 {
+        return None;
+    }
+    let region = regions.pop()?;
+    // Free-form offsets are fitted within 1e-4 mm of the exact offset: a piece whose middle lies
+    // `half` from exactly one curve, within well over that, is that curve's offset on that side.
+    let close = 1e-3_f64.max(half * 1e-6);
+    let owner = |s: &Seg2| -> Option<(usize, bool)> {
+        if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+            return None;
+        }
+        let m = s.point_at(0.5);
+        let mut found = None;
+        for (k, pieces) in curves.iter().enumerate() {
+            let near = pieces
+                .iter()
+                .map(|p| {
+                    let u = p.closest_param(m);
+                    (p.point_at(u).dist(m), p, u)
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((d, p, u)) = near else { continue };
+            if (d - half).abs() <= close {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((k, p.derivative(u).cross(m - p.point_at(u)) > 0.0));
+            }
+        }
+        found
+    };
+    let owners = region.outer.segs.iter().chain(region.holes.iter().flat_map(|h| h.segs.iter())).map(|s| (*s, owner(s))).collect();
+    Some((region, owners))
 }
 
 /// Where the material begins and ends along a ray, from where the ray crosses the bodies'

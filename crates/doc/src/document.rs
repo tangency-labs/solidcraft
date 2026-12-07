@@ -2444,8 +2444,9 @@ pub enum FeatureKind {
         extend: bool,
         /// The wall's side along its curves follows them exactly, one face per spline or
         /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
-        /// does the far side. Across the plane only: a rib along the normal keeps its sampled
-        /// outline. Ribs saved before keep a face per sample, so their stored face names resolve.
+        /// does the far side. A rib along the normal: both its sides are the curves' exact
+        /// offsets, as a thin Extrude's are. Ribs saved before keep a face per sample, so their
+        /// stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
     },
