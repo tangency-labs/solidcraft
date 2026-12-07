@@ -206,34 +206,15 @@ pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> SplineResult<Vec<f64>> {
 
 /// Ulps of the domain's magnitude a parameter may lie past a spline's domain end and still be
 /// that end ([`find_span`]): the rounding of an affine step, `a + (b − a)·s`, a few ulps at most.
-pub const DOMAIN_ROUNDING: f64 = 8.0;
+/// The kernel's own (`cad_nurbs`).
+pub use cad_nurbs::DOMAIN_ROUNDING;
 
 /// The span index `k` with `knots[k] ≤ u < knots[k+1]` among the valid spans `p ≤ k < n`
 /// (`n` control points), the last span closed at the domain end (NURBS Book A2.1). A parameter
 /// past an end of the domain by floating-point rounding only ([`DOMAIN_ROUNDING`]) is at that
 /// end: `a + (b − a)·1`, the last of a range's even steps, may round one step past `b`.
 pub fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
-    if n <= p || knots.len() != n + p + 1 || !u.is_finite() {
-        return None;
-    }
-    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-    let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
-    if u < lo - slack || u > hi + slack {
-        return None;
-    }
-    let u = u.clamp(lo, hi);
-    // The last non-empty span in [p, n−1] that starts at or before u: by bisection (the knots
-    // are sorted), and at the domain end the last non-empty span.
-    let mut k = if u >= hi {
-        n - 1
-    } else {
-        let below = knots.get(p..n)?.partition_point(|&x| x <= u);
-        p + below.checked_sub(1)?
-    };
-    while k > p && !(knots.get(k)? < knots.get(k + 1)?) {
-        k -= 1;
-    }
-    Some(k)
+    cad_nurbs::find_span(knots, p, n, u)
 }
 
 /// Insert the knot `u` once into a B-spline with degree `p`, knots and homogeneous control
@@ -550,7 +531,8 @@ impl NurbsSurface {
 
     /// The point at `(u, v)`, which must lie in the domain.
     pub fn eval(&self, u: f64, v: f64) -> SplineResult<Vec3> {
-        solidcraft_kernel_services::form_fill::rechart::point(self.degree, &self.knots, self.count, &self.ctrl, [u, v], |h| [h.x, h.y, h.z, h.w])
+        cad_nurbs::tensor::point(self.degree, &self.knots, self.count, &self.ctrl, [u, v], |h| [h.x, h.y, h.z, h.w])
+            .map(|[x, y, z]| Vec3::new(x, y, z))
             .ok_or_else(|| SplineError::Invalid(format!("the surface cannot be evaluated at ({u}, {v})")))
     }
 
@@ -931,6 +913,15 @@ pub(crate) mod tests {
         assert_eq!(find_span(&knots, 2, 3, t0 - f64::EPSILON), find_span(&knots, 2, 3, t0));
         // A parameter outside the domain by more than rounding is still none.
         assert_eq!(find_span(&knots, 2, 3, t1 + 1e-9), None);
+    }
+
+    #[test]
+    fn a_domain_whose_ends_cross_by_rounding_has_a_span_and_does_not_panic() {
+        // knots[p] one ulp above knots[n]: the domain's ends cross by less than the rounding
+        // allowed, which `f64::clamp` (min above max) used to panic on. The kernel's search,
+        // which geom now calls, clamps with max/min and answers.
+        let knots = [0.0, 1.0 + f64::EPSILON, 1.0, 2.0];
+        assert_eq!(find_span(&knots, 1, 2, 1.0), Some(1));
     }
 
     #[test]
