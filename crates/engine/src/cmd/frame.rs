@@ -10,8 +10,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Seg2, Vec2};
 use solidcraft_doc::construct::{DatumItem, GeoRef};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::frame::sizes::{self, Family};
@@ -91,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     )),
     CommandSpec::new("frame.trim", "Trim/Extend", crate::checked!("frame.trim", trim)).contract(&TRIM_CONTRACT).output(output_schema_for::<FeatureResult>).at("WELDMENTS", "MODIFY").icon("frame_trim").enabled(not_in_sketch).params(concat!(
         "members: [member…] (the members to trim or extend: each a member's body name, or {feature: the frame member feature (name or id), line: its line's id}); ",
-        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, not a member's}: the end run on past the body and coped to it (a solid cut out of the member, a surface body cutting it); a surface or body must cut across the member's whole section, the piece holding the member's middle is kept, takes no gap, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
+        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, a member's too}: the end run on past the body and coped to its real shape (a solid cut out of the member, a surface body cutting it); a surface or body must cut across the member's whole section, the piece holding the member's middle is kept, takes no gap, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
         "end?: auto|start|end (which end of each member moves; default auto: for each target the end nearer it); gap?: length expr (the weld gap between each end and its target, default 0, at most 1 m). ",
         "Each member's end that meets a target is rebuilt flat against it (a slanted face cuts it at a slant); a member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target, and two targets may not move the same end. Returns the feature and the bodies it changed"
     )),
@@ -194,6 +194,7 @@ fn plate(s: &mut Session, p: &Value) -> Result<Value> {
     // result gives them before creating a durable attachment, also for members later removed
     // by another feature. Preserve reserved names of deleted lines.
     if let Some(anchor) = super::sketch::face::anchor(&plane)
+        && s.model.state().body(&anchor.target.body).is_some_and(|b| b.feature == anchor.target.origin_feature)
         && let Some(pins) = super::browser::member_pins(s, anchor.target.origin_feature)
     {
         let source = s.doc_mut().feature_mut(anchor.target.origin_feature).ok_or_else(|| bad(cmd, "member producer disappeared"))?;
@@ -1113,8 +1114,8 @@ fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
                 let feature = feature_name(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
                 return Ok(TrimMemberRef { feature: feature.into(), line: rec.line.clone() });
             }
-            // Auto/corner members have no rebuildable-stock record. Resolve their actual
-            // member so evaluation can explain the unsupported combination explicitly.
+            // A path member has no trim record. Resolve its actual member so evaluation can
+            // explain the unsupported combination explicitly.
             let source = st
                 .body(body.trim())
                 .and_then(|b| s.doc.feature(b.feature))
@@ -1198,14 +1199,12 @@ fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc
             }
             Ok(TrimTarget::Surface { surface: solidcraft_doc::ObjectRef(g) })
         }
-        // A body, not a member, the end is coped to.
+        // A body the end is coped to: a member's too, cut to its real shape rather than butted
+        // against its side (give the member itself for that).
         Value::Object(o) if o.contains_key("body") => {
             let name = o.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`to.body` must be a body's name"))?;
             if s.model.state().body(name).is_none() {
                 return Err(bad(cmd, format!("no body `{name}`")));
-            }
-            if s.model.state().frame_member(name).is_some() {
-                return Err(bad(cmd, format!("`{name}` is a member: give it as a member (`{name}`) to butt against it")));
             }
             Ok(TrimTarget::Body { body: solidcraft_doc::BodyName(name.to_string()) })
         }

@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::*;
 use crate::WireSpace;
@@ -230,14 +230,14 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
     let mut one = sk.clone();
     let fresh = one.fresh("k").unwrap();
     assert!(!taken.contains(&fresh), "{fresh} is a 3D constraint's id ({k1}, {k2})");
-    let p = one.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let p = one.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&one.points[p].id));
     let mut batched = sk.clone();
     let mut batch = batched.batch();
-    let q = batch.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let q = batch.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&batch.sketch().points[q].id), "a batch made the 3D constraint id {}", batch.sketch().points[q].id);
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
 }
 
 #[test]
@@ -957,7 +957,7 @@ fn a_tangent_at_the_arc_s_start_from_the_line_s_end_runs_back_before_it() {
 }
 
 /// A 3D curve included from the model (a link's wire), with its exact curve.
-fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep::Curve>) -> String {
+fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcraft_kernel::api::record::brep::Curve>) -> String {
     let source = crate::LinkSource::Edge { body: "Body1".into(), at: pts[0] };
     let link = sk.add_link_with_wires(crate::LinkKind::Include, source, &[], &[pts.to_vec()]).unwrap();
     if let Some(curve) = curve {
@@ -968,7 +968,7 @@ fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep:
 
 #[test]
 fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
-    use solidcore_record::brep::{Curve, Frame};
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
     let mut sk = Sketch::new();
     // A straight model edge from (0,0,10) to (50,0,10), and a circular one of radius 20 about
     // (0,0,30) in a plane parallel to XY.
@@ -1010,10 +1010,10 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
 
 #[test]
 fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut sk = Sketch::new();
     // The sketch on a plane 10 above XY, its x along world X and y along world Y.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
     let p2 = sk.add_point(Vec2::new(5.0, 5.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), None, None, None).unwrap();
@@ -1050,7 +1050,7 @@ fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing == vec![k.clone()], "unresolved: {rep:?}");
     let n = v(1.0, 0.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2;
-    let resolved = solidcore_record::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
+    let resolved = cad_values::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
     if let Some(PlaneOf::Model(m)) = sk.wire_constraints[0].kind.plane_mut() {
         m.resolved = Some(resolved);
     }
@@ -1078,8 +1078,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
     let err = sk.add_wire_constraint(WireConstraintKind::Fix { p: s, at: Vec3::ZERO, exprs: None }).unwrap_err().to_string();
     assert!(err.contains("only those can be fixed"), "{err}");
     // A curve fixed in the world cannot lean on the sketch's 2D geometry.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
-    let p2 = sk.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let p2 = sk.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let w = sk.add_drawn_wire_in(&[v(2.0, 2.0, 2.0)], WireSpace::World).unwrap();
     let held = WireConstraintKind::Coincident { a: sk.wire_point(&w).unwrap(), b: sk.point_operand(&p2).unwrap() };
@@ -1090,8 +1090,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
 #[test]
 fn a_rejected_anchor_keeps_its_dependent_group_but_valid_groups_still_commit() {
     let mut sk = Sketch::new();
-    sk.frame = crate::model::SketchFrame(Some(solidcore_record::Plane::XY));
-    let reference = sk.add_point(solidcore_record::Vec2::new(0.0, 0.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let reference = sk.add_point(cad_values::Vec2::new(0.0, 0.0), None).unwrap();
     let reference_id = sk.points[reference].id.clone();
     let a = sk.add_drawn_wire_in(&[Vec3::ZERO], WireSpace::Component).unwrap();
     let b = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
@@ -1125,7 +1125,7 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
         source: crate::LinkSource::Plane { name: "Shelf".into() },
         face_name: None,
         resolved_face: None,
-        resolved: Some(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
+        resolved: Some(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
     }));
     let kind = WireConstraintKind::OnPlane { p: p.clone(), plane };
     let error = sk.add_wire_constraint(kind.clone()).unwrap_err().to_string();
@@ -1151,7 +1151,7 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
             source: crate::LinkSource::Face { body: "Body1".into(), at },
             face_name: Some(name.into()),
             resolved_face: Some(if name == "top" { 0 } else { 1 }),
-            resolved: Some(solidcore_record::Plane::XY),
+            resolved: Some(cad_values::Plane::XY),
         }))
     };
     sk.add_wire_dimension(
@@ -1175,4 +1175,186 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
     .unwrap();
     assert!(matches!(&sk.wire_constraints[0].kind.model_plane().unwrap().source,
         crate::LinkSource::Face { at, .. } if *at == v(1.0,2.0,0.0)));
+}
+
+/// Build a perturbed 3D staircase of `segments` joined lines starting at the fixed origin,
+/// cycling along +X, +Y, +Z with length 10 mm each (`3 * segments` free unknowns, 0 DOF).
+/// Constraints are added in a coprime stride order (valid when `segments` is not a multiple of
+/// 37) so the variable numbering is non-sequential, as in interactive 3D sketches.
+fn staircase_chain(segments: usize) -> (Sketch, Vec<String>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        if m == 0 {
+            p
+        } else {
+            let f = m as f64;
+            p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+        }
+    };
+    let expected: Vec<Vec3> = (0..=segments).map(target).collect();
+    let mut sk = Sketch::new();
+    let mut ids = Vec::with_capacity(segments);
+    for i in 0..segments {
+        let id = line(&mut sk, init(i), init(i + 1));
+        if i > 0 {
+            let a = sk.wire_point(&format!("{}.end", ids[i - 1])).unwrap();
+            let b = sk.wire_point(&format!("{id}.start")).unwrap();
+            sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap();
+        }
+        ids.push(id);
+    }
+    let origin = sk.wire_point(&format!("{}.start", ids[0])).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: origin, at: Vec3::ZERO, exprs: None }).unwrap();
+    for k in 0..segments {
+        let i = (k * 37) % segments;
+        let id = &ids[i];
+        sk.add_wire_constraint(WireConstraintKind::AlongAxis { line: id.clone(), axis: AXES[i % 3] }).unwrap();
+        let a = sk.wire_point(&format!("{id}.start")).unwrap();
+        let b = sk.wire_point(&format!("{id}.end")).unwrap();
+        sk.add_wire_dimension(WireConstraintKind::Distance { a, b, value: 10.0 }, None, false).unwrap();
+    }
+    (sk, ids, expected)
+}
+
+/// Build the raw LM `WireConstraintKind`s, initial vector `x0`, and expected point positions for
+/// the same perturbed 3D staircase of `segments` segments, with unknowns permuted by stride 37.
+fn staircase_lm_problem(segments: usize) -> (Vec<WireConstraintKind>, Vec<f64>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        let f = m as f64;
+        p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+    };
+    let expected: Vec<Vec3> = (1..=segments).map(target).collect();
+    let mut x0 = vec![0.0; 3 * segments];
+    for i in 0..segments {
+        let var = (i * 37) % segments;
+        let coords = xyz(init(i + 1));
+        x0[3 * var..3 * var + 3].copy_from_slice(&coords);
+    }
+    let dummy = WirePoint { wire: String::new(), index: 0 };
+    let mut kinds = Vec::with_capacity(2 * segments);
+    for i in 0..segments {
+        kinds.push(WireConstraintKind::AlongAxis { line: String::new(), axis: AXES[i % 3] });
+        kinds.push(WireConstraintKind::Distance { a: dummy.clone(), b: dummy.clone(), value: 10.0 });
+    }
+    (kinds, x0, expected)
+}
+
+fn staircase_blocks(kinds: &[WireConstraintKind], segments: usize) -> Vec<Block<'_>> {
+    kinds
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, pair)| {
+            let p0 = if i == 0 { Pt::At(Vec3::ZERO) } else { Pt::Var(((i - 1) * 37) % segments) };
+            let p1 = Pt::Var((i * 37) % segments);
+            [Block::new("axis", &pair[0], vec![p0, p1]), Block::new("dist", &pair[1], vec![p0, p1])]
+        })
+        .collect()
+}
+
+#[test]
+fn sparse_3d_wire_chain_matches_dense_across_threshold() {
+    // Both below (n = 30 < 64, dense) and above (n = 90 >= 64, sparse) SPARSE_MIN_VARS.
+    for segments in [10usize, 30usize] {
+        let (mut sk, ids, expected) = staircase_chain(segments);
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "segments={segments}: {rep:?}");
+        assert_eq!(rep.dof, 0, "segments={segments}");
+        for (i, id) in ids.iter().enumerate() {
+            assert!(close(at(&sk, &format!("{id}.start")), expected[i]), "seg {i} start");
+            assert!(close(at(&sk, &format!("{id}.end")), expected[i + 1]), "seg {i} end");
+        }
+    }
+    // Direct A/B parity on n = 90: sparse Cholesky matches dense coordinates and uses far fewer FLOPs.
+    let segments = 30;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    for (i, want) in expected.iter().enumerate() {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        assert!(pd.dist(ps) < 1e-9, "dense vs sparse mismatch at {i}: {pd:?} vs {ps:?}");
+    }
+    assert!(sparse_work < dense_work / 10.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+    // Exercise the `hold` (drag) path above SPARSE_MIN_VARS (n = 90): leave the last length free.
+    let (mut sk, ids, expected) = staircase_chain(30);
+    let last_id = ids[29].clone();
+    sk.wire_constraints.retain(|c| !matches!(&c.kind, WireConstraintKind::Distance { a, .. } if a.wire == last_id));
+    let dragged = sk.wire_point(&format!("{last_id}.end")).unwrap();
+    let w = sk.wire_index(&last_id).unwrap();
+    let pulled = expected[30] + v(0.0, 0.0, 5.0);
+    sk.wires[w].fit[1] = pulled;
+    let rep = sk.solve_wires(Some(&dragged));
+    assert!(rep.ok, "held sparse solve failed: {rep:?}");
+    assert_eq!(rep.dof, 1);
+    assert!(close(at(&sk, &format!("{last_id}.end")), pulled), "{:?} != {pulled:?}", at(&sk, &format!("{last_id}.end")));
+}
+
+#[test]
+#[ignore = "A+B benchmark comparing dense vs sparse Cholesky on a 150-point 3D wire chain (n = 450)"]
+fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
+    use std::time::Instant;
+
+    let segments = 150;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+
+    let t_dense = Instant::now();
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3;
+
+    let t_sparse = Instant::now();
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    let sparse_ms = t_sparse.elapsed().as_secs_f64() * 1e3;
+
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    let max_diff = expected.iter().enumerate().fold(0.0_f64, |acc, (i, want)| {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        acc.max(pd.dist(ps))
+    });
+    assert!(max_diff < 1e-8, "dense vs sparse max_diff={max_diff:e}");
+    assert!(sparse_work < dense_work / 50.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+
+    let (mut sk, ids, sk_expected) = staircase_chain(segments);
+    let t_e2e = Instant::now();
+    let rep = sk.solve_wires_with(None, false);
+    let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1e3;
+    assert!(rep.ok, "{rep:?}");
+    for (i, id) in ids.iter().enumerate() {
+        assert!(close(at(&sk, &format!("{id}.end")), sk_expected[i + 1]), "e2e seg {i} end");
+    }
+
+    println!(
+        "3D wire LM {segments}-point chain (n={n}): dense={dense_ms:.2} ms (work={dense_work:.0} ops) | sparse={sparse_ms:.2} ms (work={sparse_work:.0} ops) | speedup={:.1}x | max_diff={max_diff:.2e} | solve_wires_with(count=false)={e2e_ms:.2} ms",
+        dense_ms / sparse_ms.max(1e-9),
+    );
 }

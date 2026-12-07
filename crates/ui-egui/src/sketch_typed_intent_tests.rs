@@ -1,7 +1,7 @@
 //! Keyboard-authored intent must survive stage transitions and later model edits.
 use crate::scenario::Harness;
+use cad_values::Vec2;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
 
@@ -228,8 +228,8 @@ fn edge_polygon_takes_a_typed_side_length_and_side_count() {
     assert!(sides.iter().all(|l| (l - 12.0).abs() < 1e-6), "{sides:?}");
     // The first side runs from the first click towards the cursor.
     let CurveKind::Line { a, b } = sketch.curves[0].kind else { panic!("expected the first side") };
-    assert!(sketch.points[a].pos.dist(solidcore_record::Vec2::new(0.0, 0.0)) < 1e-6);
-    assert!(sketch.points[b].pos.dist(solidcore_record::Vec2::new(12.0, 0.0)) < 1e-6);
+    assert!(sketch.points[a].pos.dist(cad_values::Vec2::new(0.0, 0.0)) < 1e-6);
+    assert!(sketch.points[b].pos.dist(cad_values::Vec2::new(12.0, 0.0)) < 1e-6);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn the_arc_end_pick_snaps_to_a_point_under_the_value_box() {
         h.app.run("sketch.construction", json!({"curves":["l1"]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 60.0;
-        h.app.cam.target = solidcore_record::Vec3::new(0.0, 5.0, 0.0);
+        h.app.cam.target = cad_values::Vec3::new(0.0, 5.0, 0.0);
         h.settle();
         h.step(&json!({"start":command})).unwrap();
         for p in picks {
@@ -343,7 +343,7 @@ fn a_center_point_arc_takes_three_clicks_without_enter() {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 60.0;
-        h.app.cam.target = solidcore_record::Vec3::new(0.0, 0.0, 0.0);
+        h.app.cam.target = cad_values::Vec3::new(0.0, 0.0, 0.0);
         h.settle();
         h.step(&json!({"start":"sketch.arc.center_point"})).unwrap();
         h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();

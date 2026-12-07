@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 
@@ -30,7 +31,22 @@ thread_local! {
     static PIXELS: RefCell<HashMap<u64, Cached>> = RefCell::new(HashMap::new());
     /// egui textures for the CPU path, by canvas id, with the version they hold.
     static TEX: RefCell<HashMap<u64, (u64, TextureHandle)>> = RefCell::new(HashMap::new());
+    /// The trace mask has its own texture namespace and lifetime, independent of saved canvases.
+    static TRACE_TEX: RefCell<Option<(u64, u64, TextureHandle, egui::Context)>> = const { RefCell::new(None) };
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The part of each canvas its face shows ([`cover`]), by canvas id.
+    static COVER: RefCell<HashMap<u64, CachedCover>> = RefCell::new(HashMap::new());
+}
+
+/// The part of a canvas on a face that the face shows, in image coordinates (`None`: all of it).
+type Cover = Option<Arc<Vec<[[f32; 2]; 3]>>>;
+
+/// A canvas's [`Cover`] with what it was worked out from: the model (kept, so its allocation is
+/// not reused for another) and the canvas's placement.
+struct CachedCover {
+    state: Arc<solidcraft_engine::doc::ModelState>,
+    placed: Canvas,
+    cover: Cover,
 }
 
 // Codec features are unified across crates. Enabling bounded HDR preparation must
@@ -68,12 +84,47 @@ fn forget_removed(app: &SolveApp) {
     let doc = &app.session.doc;
     PIXELS.with(|m| m.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
+    COVER.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
+    let tracing = app.tree.canvas_panel.as_ref().is_some_and(|p| {
+        p.trace
+            && !app.session.folder_hidden(crate::browser::CANVASES)
+            && doc.canvases.iter().any(|c| c.id == p.canvas && c.visible && c.opacity > 0.0)
+    });
+    if !tracing {
+        TRACE_TEX.with(|t| *t.borrow_mut() = None);
+    }
 }
 
-/// Canvas `c` is drawn: shown, in play at the timeline's position, and not hidden by an Isolate.
-/// An Isolate leaves only what was picked, so with the other parts set to Hidden the images go
-/// too, all but the one whose canvas panel is open and a decal on a face of a body still shown
-/// (#24879).
+/// The part of canvas `c` its face shows, a hole cut after it left out (#25562): the face's
+/// region in image coordinates ([`solidcraft_engine::doc::Document::canvas_face_cover`]),
+/// worked out again only when the model or the canvas's placement changes. `None` for a canvas
+/// on any other plane: all of it shows.
+fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelState>) -> Cover {
+    // The placement without the picture, which the cover does not depend on.
+    let placed = Canvas { data: Default::default(), ..c.clone() };
+    COVER.with(|m| {
+        if let Some(cached) = m.borrow().get(&c.id)
+            && Arc::ptr_eq(&cached.state, state)
+            && cached.placed == placed
+        {
+            return cached.cover.clone();
+        }
+        let doc = &app.session.doc;
+        let (vals, _) = doc.param_values();
+        let cover =
+            doc.canvas_face_cover(&vals, c, state).map(|tris| Arc::new(tris.into_iter().map(|t| t.map(|p| p.map(|x| x as f32))).collect::<Vec<_>>()));
+        m.borrow_mut().insert(c.id, CachedCover { state: state.clone(), placed, cover: cover.clone() });
+        cover
+    })
+}
+
+/// Whether the view draws no faces (Wireframe), so no picture on a face either (#25562).
+fn faces_hidden(app: &SolveApp) -> bool {
+    app.ui.visual_style == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index()
+}
+
+/// Canvas `c` is drawn at its first placement (used by unit tests for root bodies/canvases).
+#[cfg(test)]
 fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     use solidcraft_engine::schema::view_navigation::IsolateShow;
     if !c.visible || app.session.doc.canvas_rolled_back(c) {
@@ -81,7 +132,13 @@ fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     }
     let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
-    !isolated || edited || face_body(app, c).is_some_and(|body| app.session.body_visible(&body))
+    edited
+        || match face_body(app, c) {
+            Some(body) if c.on_face() => !faces_hidden(app) && app.session.body_visible(&body),
+            // A picture on a plane offset from a face is a reference: only an Isolate hides it.
+            Some(body) => !isolated || app.session.body_visible(&body),
+            None => !isolated,
+        }
 }
 
 /// The body whose face canvas `c` lies on, found the way its plane is: by the face's anchor, or
@@ -108,24 +165,107 @@ fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
     }
 }
 
-/// The visible canvases as GPU quads.
-pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
-    forget_removed(app);
+/// Every visible placement of every drawn canvas or decal: `(canvas, world_corners, cover)`.
+///
+/// A canvas or decal belonging to a component is drawn at every active visible occurrence of that
+/// component (including copies, patterns, nested subassemblies, pending moves and exploded views),
+/// not only its first occurrence (#25030). Hidden occurrences hide their decals; under an Isolate
+/// that hides other parts (#24879), a decal stays on placements whose body is still shown.
+///
+/// A picture on a face is part of its body's look (#25562): it shows only the part of the face
+/// there is (`cover`), hides with its body, and is not drawn in Wireframe, which draws no faces.
+/// A picture on any other plane is a reference and stays. The one being edited stays in sight.
+fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
+    use solidcraft_engine::doc::{WorldNames, apply_point, is_identity};
+    use solidcraft_engine::schema::view_navigation::IsolateShow;
+
     let doc = &app.session.doc;
     if doc.canvases.is_empty() || app.session.folder_hidden(crate::browser::CANVASES) {
         return Vec::new();
     }
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
-    doc.canvases
-        .iter()
-        .filter(|c| c.opacity > 0.0 && drawn(app, c))
-        .filter_map(|c| {
-            // An anchored canvas follows its sketch's points.
-            let corners = doc.canvas_corners(&vals, c, &state).ok()?;
-            let (version, size, rgba) = pixels(c)?;
+    let placed = app.session.placed_document();
+    let placements = placed.placements();
+    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let world_names = std::cell::OnceCell::new();
+    let names = || world_names.get_or_init(|| WorldNames::new(&placed, &state));
+    let owned: Option<Vec<(u64, String)>> =
+        isolated.then(|| placed.model_body_components(&state).into_iter().zip(state.bodies.iter().map(|b| b.name.clone())).collect());
+
+    let mut out = Vec::new();
+    for c in &doc.canvases {
+        if !c.visible || doc.canvas_rolled_back(c) {
+            continue;
+        }
+        // An anchored canvas follows its sketch's points in the sketch's component frame.
+        let Ok((owner, local)) = doc.canvas_local_corners(&vals, c, &state) else { continue };
+        let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
+        let face_own = face_body(app, c);
+        // On the face itself, not on a plane offset from it, the picture is part of the body's look.
+        let decal = face_own.is_some() && c.on_face();
+        if decal && faces_hidden(app) && !edited {
+            continue;
+        }
+        // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
+        // edit stays in sight.
+        let shown = if decal { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
+        let face_own = face_own.filter(|_| decal || isolated);
+
+        for (comp, path, m) in &placements {
+            if *comp != owner {
+                continue;
+            }
+            if !path.is_empty() && !app.session.occurrence_visible(path) {
+                continue;
+            }
+            let kept = edited
+                || match (&face_own, &owned) {
+                    (Some(own_body), _) => app.session.body_visible(&names().name(own_body, owner, path)),
+                    // A linked part's decal sits on a fixed plane in the part's own frame rather
+                    // than a face anchor; under an Isolate, keep it on placements that still have
+                    // a visible body.
+                    (None, Some(owned)) => {
+                        owner != 0
+                            && placements.iter().any(|(bc, bpath, _)| {
+                                bpath.starts_with(path)
+                                    && owned
+                                        .iter()
+                                        .any(|(body_comp, name)| *body_comp == *bc && app.session.body_visible(&names().name(name, *bc, bpath)))
+                            })
+                    }
+                    (None, None) => true,
+                };
+            if !kept {
+                continue;
+            }
+            let corners = if is_identity(m) { local } else { local.map(|p| apply_point(m, p)) };
+            out.push((c, corners, shown.clone()));
+        }
+    }
+    out
+}
+
+/// The visible canvases as GPU quads.
+pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
+    forget_removed(app);
+    placed_canvases(app)
+        .into_iter()
+        .filter(|(c, _, _)| c.opacity > 0.0)
+        .flat_map(|(c, corners, region)| {
+            let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
+            let region = placed_cover(corners, &region);
             let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-            Some(GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32 })
+            let image = GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32, region: region.clone() };
+            // Keep the mask next to its reference image so later images retain their draw order;
+            // it covers the same part of the picture.
+            let overlay = crate::browser_canvas::trace_overlay(app, c.id).map(|mut overlay| {
+                overlay.corners = corners;
+                overlay.region = region;
+                overlay
+            });
+            std::iter::once(image).chain(overlay).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -147,57 +287,182 @@ fn texture(ctx: &egui::Context, c: &Canvas) -> Option<TextureId> {
     })
 }
 
+fn trace_texture(ctx: &egui::Context, image: &GpuImage) -> TextureId {
+    TRACE_TEX.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((id, version, texture, owner)) = cache.as_mut()
+            && *id == image.id
+            && *owner == *ctx
+        {
+            if *version != image.version {
+                texture.set(
+                    egui::ColorImage::from_rgba_unmultiplied([image.size[0] as usize, image.size[1] as usize], &image.rgba),
+                    egui::TextureOptions::LINEAR,
+                );
+                *version = image.version;
+            }
+            return texture.id();
+        }
+        let texture = ctx.load_texture(
+            "sc_canvas_trace",
+            egui::ColorImage::from_rgba_unmultiplied([image.size[0] as usize, image.size[1] as usize], &image.rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        *cache = Some((image.id, image.version, texture, ctx.clone()));
+        id
+    })
+}
+
+/// The point at image coordinates `(s, t)` of a picture whose bottom-left, bottom-right and
+/// top-left corners are these.
+fn picture_point(bl: Vec3, br: Vec3, tl: Vec3) -> impl Fn(f64, f64) -> [f64; 3] {
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
+    move |s, t| solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t)
+}
+
+/// A cover's triangles placed on a picture with these corners, each corner `[x, y, z, s, t]`.
+fn placed_cover(corners: [Vec3; 4], cover: &Cover) -> Option<Arc<Vec<[[f32; 5]; 3]>>> {
+    let [bl, br, _, tl] = corners;
+    let at = picture_point(bl, br, tl);
+    let tris = cover.as_deref()?;
+    Some(Arc::new(
+        tris.iter()
+            .map(|tri| {
+                tri.map(|[s, t]| {
+                    let [x, y, z] = at(f64::from(s), f64::from(t));
+                    [x as f32, y as f32, z as f32, s, t]
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// Both the picture and its mask use the same subdivided mesh and UV orientation: the whole
+/// quad, or the part of it its face shows (`region`, in image coordinates, #25562).
+fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: Option<&[[[f32; 2]; 3]]>, texture: TextureId, opacity: f32) {
+    let [bl, br, _, tl] = corners;
+    let at = picture_point(bl, br, tl);
+    let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    // The point of the picture at image coordinates (s, t), on the screen.
+    let vertex = |s: f64, t: f64| {
+        let [x, y, z] = at(s, t);
+        proj.to_screen(Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
+    };
+    let mut mesh = Mesh::with_texture(texture);
+    // Behind the camera: skip rather than draw a torn image.
+    let ok = match region {
+        None => grid(&mut mesh, vertex),
+        Some(tris) => cover_mesh(&mut mesh, tris, vertex),
+    };
+    if ok {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
 /// CPU viewport only: the images over the rendered model.
 pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     if app.viewport.gpu.is_some() {
         return;
     }
     forget_removed(app);
-    let doc = &app.session.doc;
-    if doc.canvases.is_empty() || app.session.folder_hidden(crate::browser::CANVASES) {
-        return;
-    }
-    let (vals, _) = doc.param_values();
-    let state = app.session.model.state();
-    for c in doc.canvases.iter().filter(|c| drawn(app, c)) {
-        let Ok([bl, br, _, tl]) = doc.canvas_corners(&vals, c, &state) else { continue };
+    for (c, corners, region) in placed_canvases(app) {
         let Some(tex) = texture(ui.ctx(), c) else { continue };
-        let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
-        let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
-        let tint = Color32::from_white_alpha((c.opacity.clamp(0.0, 1.0) * 255.0) as u8);
-        let mut mesh = Mesh::with_texture(tex);
-        let mut ok = true;
-        for j in 0..=CELLS {
-            for i in 0..=CELLS {
-                let (s, t) = (i as f64 / CELLS as f64, j as f64 / CELLS as f64);
-                // The point on the image's quad, from the kernel.
-                let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
-                let Some(q) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)) else {
-                    ok = false;
-                    continue;
-                };
-                mesh.vertices.push(egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint });
-            }
+        paint_quad(painter, proj, corners, region.as_deref().map(Vec::as_slice), tex, c.opacity as f32);
+        if let Some(image) = crate::browser_canvas::trace_overlay(app, c.id) {
+            let tex = trace_texture(ui.ctx(), &image);
+            paint_quad(painter, proj, corners, region.as_deref().map(Vec::as_slice), tex, image.opacity);
         }
-        // Behind the camera: skip rather than draw a torn image.
-        if !ok {
-            continue;
-        }
-        let w = (CELLS + 1) as u32;
-        for j in 0..CELLS as u32 {
-            for i in 0..CELLS as u32 {
-                let a = j * w + i;
-                mesh.add_triangle(a, a + 1, a + w + 1);
-                mesh.add_triangle(a, a + w + 1, a + w);
-            }
-        }
-        painter.add(Shape::mesh(mesh));
     }
+}
+
+/// The whole picture as a grid of `CELLS` by `CELLS` cells, so perspective bends it only
+/// slightly. False when a point is behind the camera.
+fn grid(mesh: &mut Mesh, vertex: impl Fn(f64, f64) -> Option<egui::epaint::Vertex>) -> bool {
+    for j in 0..=CELLS {
+        for i in 0..=CELLS {
+            let Some(q) = vertex(i as f64 / CELLS as f64, j as f64 / CELLS as f64) else { return false };
+            mesh.vertices.push(q);
+        }
+    }
+    let w = (CELLS + 1) as u32;
+    for j in 0..CELLS as u32 {
+        for i in 0..CELLS as u32 {
+            let a = j * w + i;
+            mesh.add_triangle(a, a + 1, a + w + 1);
+            mesh.add_triangle(a, a + w + 1, a + w);
+        }
+    }
+    true
+}
+
+/// The part of the picture its face shows (`tris`, in image coordinates), each triangle cut
+/// into `SPLIT` by `SPLIT` smaller ones along its sides, so perspective bends it only slightly,
+/// as [`grid`] does for the whole picture. False when a point is behind the camera.
+fn cover_mesh(mesh: &mut Mesh, tris: &[[[f32; 2]; 3]], vertex: impl Fn(f64, f64) -> Option<egui::epaint::Vertex>) -> bool {
+    const SPLIT: u32 = 4;
+    // Where row j of a triangle's grid starts: rows 0 to j - 1 hold SPLIT + 1, SPLIT, … points.
+    let row = |j: u32| j * (SPLIT + 1) - j * j.saturating_sub(1) / 2;
+    for [a, b, c] in tris.iter().map(|t| t.map(|[s, t]| Vec3::new(f64::from(s), f64::from(t), 0.0))) {
+        let first = mesh.vertices.len() as u32;
+        // The triangle's points a + (b - a) i / SPLIT + (c - a) j / SPLIT, in image coordinates.
+        let at = picture_point(a, b, c);
+        for j in 0..=SPLIT {
+            for i in 0..=SPLIT - j {
+                let [s, t, _] = at(f64::from(i) / f64::from(SPLIT), f64::from(j) / f64::from(SPLIT));
+                let Some(q) = vertex(s, t) else { return false };
+                mesh.vertices.push(q);
+            }
+        }
+        for j in 0..SPLIT {
+            let (here, next) = (first + row(j), first + row(j + 1));
+            for i in 0..SPLIT - j {
+                mesh.add_triangle(here + i, here + i + 1, next + i);
+                if i + 1 < SPLIT - j {
+                    mesh.add_triangle(here + i + 1, next + i + 1, next + i);
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod codec_tests {
     use super::decode_reference;
+
+    #[test]
+    fn trace_texture_updates_in_place_and_is_released_after_closing_the_tool() {
+        use std::sync::Arc;
+
+        let h = crate::scenario::Harness::new();
+        let mut image = crate::gpu::GpuImage {
+            id: u64::MAX,
+            version: 1,
+            size: [2, 2],
+            rgba: Arc::new(vec![0; 16]),
+            corners: [[0.0; 3]; 4],
+            opacity: 1.0,
+            region: None,
+        };
+        let first = super::trace_texture(&h.ctx, &image);
+        image.version += 1;
+        image.rgba = Arc::new(vec![128; 16]);
+        let updated = super::trace_texture(&h.ctx, &image);
+        assert_eq!(first, updated, "dragging the tolerance must update the existing texture");
+        super::TRACE_TEX.with(|cache| assert_eq!(cache.borrow().as_ref().unwrap().1, image.version));
+        let another = egui::Context::default();
+        super::trace_texture(&another, &image);
+        super::TRACE_TEX.with(|cache| {
+            let cache = cache.borrow();
+            let owner = &cache.as_ref().unwrap().3;
+            assert_eq!(owner, &another, "a new context needs its own uploaded texture");
+            assert_ne!(owner, &h.ctx, "texture handles cannot move between egui contexts");
+        });
+        super::forget_removed(&h.app);
+        super::TRACE_TEX.with(|cache| assert!(cache.borrow().is_none(), "a closed tool must release the mask texture"));
+    }
 
     #[test]
     fn design_tabs_keep_their_own_canvas_pixels() {
@@ -359,6 +624,120 @@ mod codec_tests {
         assert_eq!(super::gpu_images(&h.app).len(), 2, "Unisolate brings both back");
     }
 
+    /// A hole cut after a decal shows through it (#25562, the issue's own steps): the decal is
+    /// drawn only on the part of its face there is. The 400 × 200 picture is 20 mm wide, so
+    /// 20 × 10 mm, centred on the hole of 6 mm: in image coordinates the hole is the ellipse about
+    /// (0.5, 0.5) with radii 3/20 across and 3/10 up, a share π · 3² / (20 · 10) of the picture.
+    #[test]
+    fn a_hole_cut_after_a_decal_is_left_out_of_it() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(400, 200).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Box"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
+
+        // A region's triangles in image coordinates, their area, and whether one of them holds a
+        // point, as the kernel reads them.
+        use cad_values::{Loop2, Vec2};
+        use solidcraft_kernel::affine::{loop_holds, loop_signed_area};
+        let loops = |r: &[[[f32; 5]; 3]]| -> Vec<Loop2> {
+            r.iter().map(|tri| Loop2::polygon(&tri.map(|[_, _, _, s, t]| Vec2::new(f64::from(s), f64::from(t))))).collect()
+        };
+        let area = |tris: &[Loop2]| -> f64 { tris.iter().map(|l| loop_signed_area(l).unwrap().value.abs()).sum() };
+        let holds = |tris: &[Loop2], [x, y]: [f64; 2]| tris.iter().any(|l| loop_holds(l, Vec2::new(x, y)) == Some(true));
+
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        let whole = loops(&images[0].region.clone().expect("a decal on a face is drawn on its face"));
+        assert!((area(&whole) - 1.0).abs() < 1e-6, "the face holds the whole picture: {}", area(&whole));
+
+        h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 6, "body": "Body1"})).unwrap();
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1, "the decal is still drawn");
+        let placed = images[0].region.clone().expect("a decal on a face is drawn on its face");
+        assert!(placed.iter().flatten().all(|p| (p[2] - 10.0).abs() < 1e-4), "every corner is on the top face");
+        let cut = loops(&placed);
+        for inside in [[0.5, 0.5], [0.6, 0.5], [0.5, 0.25], [0.4, 0.7]] {
+            assert!(!holds(&cut, inside), "the hole shows at {inside:?}");
+        }
+        for outside in [[0.05, 0.05], [0.95, 0.5], [0.5, 0.9], [0.3, 0.3]] {
+            assert!(holds(&cut, outside), "the face shows the picture at {outside:?}");
+        }
+        // The hole's outline is read as points on it, so the hole left out is a little smaller
+        // than the circle; never larger.
+        let hole = std::f64::consts::PI * 9.0 / 200.0;
+        let missing = 1.0 - area(&cut);
+        assert!(missing <= hole + 1e-6 && missing > 0.98 * hole, "left out {missing}, the hole is {hole}");
+    }
+
+    /// A decal moved off its face draws nothing, unless it is the one being edited in the Canvas
+    /// panel: that one shows whole, so the edit stays in sight (#25562).
+    #[test]
+    fn a_decal_moved_off_its_face_shows_whole_while_it_is_edited() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
+        let id = h.app.session.doc.canvases[0].id;
+        h.app.run("canvas.edit", json!({"canvas": id, "center": [500, 500]})).unwrap();
+
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].region.as_deref().is_some_and(Vec::is_empty), "off its face, none of the decal is drawn");
+
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].region.is_none(), "the decal being edited shows whole");
+    }
+
+    /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,
+    /// which draws no faces. A canvas on an origin plane, or on a plane offset from a face, is a
+    /// reference and stays in both.
+    #[test]
+    fn a_decal_hides_with_its_body_and_in_wireframe_but_a_canvas_stays() {
+        use serde_json::json;
+        use solidcraft_engine::schema::view_navigation::VisualStyle;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 60, "name": "Reference"})).unwrap();
+        // On a plane 2 mm above the face, not on the face: a reference too.
+        h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [20, 15, 10]}, "offset": 2, "width": 20, "name": "Offset"})).unwrap();
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        let drawn = |app: &crate::SolveApp| -> Vec<String> {
+            let mut names: Vec<String> = app.session.doc.canvases.iter().filter(|c| super::drawn(app, c)).map(|c| c.name.clone()).collect();
+            names.sort();
+            let images = super::gpu_images(app);
+            assert_eq!(images.len(), names.len(), "{names:?}");
+            let clipped = images.iter().filter(|i| i.region.is_some()).count();
+            assert_eq!(clipped, usize::from(names.iter().any(|n| n == "Decal")), "only the decal is clipped to its face");
+            names
+        };
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
+
+        h.app.run("browser.visibility", json!({"visible": false, "items": [body]})).unwrap();
+        assert_eq!(drawn(&h.app), ["Offset", "Reference"], "the hidden body's decal goes with it");
+        h.app.run("browser.visibility", json!({"visible": true, "items": [body]})).unwrap();
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
+
+        h.app.ui.visual_style = VisualStyle::Wireframe.index();
+        assert_eq!(drawn(&h.app), ["Offset", "Reference"], "Wireframe draws no faces, so no decal");
+        h.app.ui.visual_style = VisualStyle::ShadedWithEdges.index();
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
+    }
+
     #[test]
     fn hdr_feature_does_not_enable_synchronous_canvas_hdr_decoding() {
         let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n".to_vec();
@@ -368,5 +747,98 @@ mod codec_tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         assert!(decode_reference(png.get_ref()).is_some());
+    }
+
+    /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a
+    /// hidden occurrence, stays on an isolated occurrence and follows an uncaptured move (#25030).
+    #[test]
+    fn a_decal_on_an_inserted_part_draws_on_every_copied_and_patterned_occurrence() {
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("sc_ref_images_25030_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("Battery.sc");
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 8).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+
+        // Build and save the source part with a decal centred at (10, 22, 12).
+        let mut source = crate::scenario::Harness::new();
+        source.app.run("solid.box", json!({"length": 20, "width": 44, "height": 12, "corner": [0, 0, 0], "body_name": "Cell"})).unwrap();
+        source.app.run("canvas.decal", json!({"path": data, "face": [10, 22, 12], "width": 16, "opacity": 1.0, "name": "Label"})).unwrap();
+        source.app.run("file.save_as", json!({"path": part_path.to_string_lossy()})).unwrap();
+
+        // Insert into an assembly (Battery:1), copy it (Battery:2) and pattern it (Battery:3).
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.insert_design", json!({"path": part_path.to_string_lossy()})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component": "Battery", "translate": [28, 0, 0]})).unwrap();
+        let occ2 = copy["occurrence"].as_u64().unwrap();
+        h.app.run("solid.pattern.rectangular", json!({"components": ["Battery"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 56})).unwrap();
+
+        let centers_x = |app: &crate::SolveApp| -> Vec<f32> {
+            let mut xs: Vec<f32> = super::gpu_images(app).into_iter().map(|img| img.corners.iter().map(|c| c[0]).sum::<f32>() / 4.0).collect();
+            xs.sort_by(|a, b| a.total_cmp(b));
+            xs
+        };
+        let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3);
+
+        let all = super::gpu_images(&h.app);
+        assert_eq!(all.len(), 3, "inserted, copied and patterned occurrences must each get a decal quad");
+        assert!(all.iter().all(|q| q.id == all[0].id), "all quads share one texture id");
+        assert!(near(&centers_x(&h.app), &[10.0, 38.0, 66.0]), "got {:?}", centers_x(&h.app));
+
+        // Hiding Battery:2 hides only Battery:2's decal.
+        h.app.run("browser.visibility", json!({"visible": false, "paths": [[occ2]]})).unwrap();
+        assert!(near(&centers_x(&h.app), &[10.0, 66.0]), "hidden occurrence must hide its decal: {:?}", centers_x(&h.app));
+        h.app.run("browser.visibility", json!({"visible": true, "paths": [[occ2]]})).unwrap();
+        assert!(near(&centers_x(&h.app), &[10.0, 38.0, 66.0]));
+
+        // Isolating Battery:2 keeps only Battery:2's decal.
+        h.app.run("browser.visibility", json!({"visible": true, "paths": [[occ2]], "isolate": true})).unwrap();
+        assert!(near(&centers_x(&h.app), &[38.0]), "isolated occurrence must keep its own decal: {:?}", centers_x(&h.app));
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert!(near(&centers_x(&h.app), &[10.0, 38.0, 66.0]));
+
+        // An uncaptured move shifts Battery:2's decal live with the occurrence.
+        h.app.run("occurrence.move", json!({"occurrence": occ2, "translate": [12, 0, 0], "capture": false})).unwrap();
+        assert!(near(&centers_x(&h.app), &[10.0, 50.0, 66.0]), "pending move must move the decal: {:?}", centers_x(&h.app));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A face-attached decal in a local component draws on every occurrence and follows body
+    /// isolation per occurrence (#25030).
+    #[test]
+    fn a_decal_on_a_local_component_face_draws_on_every_occurrence_and_respects_isolate() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Pod"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Shell"})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [5, 5, 10], "width": 6, "opacity": 1.0, "name": "Badge"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "Pod", "translate": [30, 0, 0]})).unwrap();
+
+        let centers_x = |app: &crate::SolveApp| -> Vec<f32> {
+            let mut xs: Vec<f32> = super::gpu_images(app).into_iter().map(|img| img.corners.iter().map(|c| c[0]).sum::<f32>() / 4.0).collect();
+            xs.sort_by(|a, b| a.total_cmp(b));
+            xs
+        };
+        let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3);
+
+        assert!(near(&centers_x(&h.app), &[5.0, 35.0]), "both local occurrences must show the face decal: {:?}", centers_x(&h.app));
+
+        // Isolating only the second occurrence's body keeps only the second occurrence's decal.
+        h.app.run("browser.visibility", json!({"visible": true, "items": ["Shell (Pod:2)"], "isolate": true})).unwrap();
+        assert!(near(&centers_x(&h.app), &[35.0]), "isolated body keeps only its occurrence's decal: {:?}", centers_x(&h.app));
+
+        h.app.run("browser.unisolate", json!({})).unwrap();
+        assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
     }
 }

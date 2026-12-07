@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 use super::{Joint, JointKind, JointOrigin, Snap};
 use crate::{Document, apply_point, apply_vector};

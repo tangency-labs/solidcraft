@@ -43,10 +43,16 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 108 -> 109 because Turn Around adds one portable Navigation preference; 110 -> 111 because
     // the keyboard profile (#15302) is a portable Shortcuts preference; 111 -> 113 because the Roll
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
+    // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
+    // along so a profile can deploy the common setup (#25189); 115 -> 117 because
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
+    // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
+    // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
+    // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences.
     assert_eq!(
         keys.len(),
-        113,
+        121,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -815,6 +821,8 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
 #[test]
 fn profile_keys_cover_the_current_portable_preferences() {
     let expected = [
+        "arcball_orbit",
+        "arcball_sensitivity",
         "browser_bodies_folders",
         "browser_eye_left",
         "browser_scroll_wheel",
@@ -873,11 +881,13 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "quick_measure",
         "radial_context_menu",
         "ribbon_click_ends_tool",
+        "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
+        "ribbon_small_icons",
         "ribbon_tabs_only",
         "right_drag_orbits",
         "roll_key",
@@ -886,6 +896,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "shortcut_again_ends_tool",
         "shortcut_cycles_modes",
         "show_design_view_switcher",
+        "show_discord_button",
+        "show_donate_button",
         "show_selected_hidden_edges",
         "sketch_align_points",
         "sketch_auto_dimensions",
@@ -911,6 +923,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
         "trackpad_twist_rolls",
         "trackpad_twist_turns",
@@ -938,7 +952,11 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two fewer portable keys, show_document_browser and library_thumbnail_size, gone with the document browser;
     // Turn Around adds one portable Navigation preference to the 108 keys on main.
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
-    assert_eq!(expected.len(), 113);
+    // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
+    // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
+    // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
+    assert_eq!(expected.len(), 121);
     assert_eq!(actual, expected);
 }
 

@@ -5,7 +5,7 @@
 //! traits here carry the walks through the types the fields have: options, lists, arrays, planes
 //! and construction definitions.
 
-pub(crate) use solidcore_record::Vec3;
+pub(crate) use cad_values::Vec3;
 
 pub(crate) use crate::ProfileSel;
 use crate::construct::{AxisDef, GeoRef, PointDef};
@@ -41,6 +41,54 @@ impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+impl Walk for crate::PatternAddress {
+    fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
+        if let Self::Steps(steps) = self {
+            for step in steps.iter().skip(1) {
+                step.0.walk_refs(visit);
+            }
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, visit: &mut dyn FnMut(RefItemMut<'a>)) {
+        if let Self::Steps(steps) = self {
+            for step in steps.iter_mut().skip(1) {
+                step.0.walk_refs_mut(visit);
+            }
+        }
+    }
+}
+impl Walk for crate::PatternMember {
+    fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
+        self.0.walk_refs(visit);
+        if self.1 != FeatureId::DANGLING {
+            self.1.walk_refs(visit);
+        }
+        if let crate::PatternMemberKey::Stable(identity) = &self.2 {
+            match identity {
+                crate::PatternMemberIdentity::SketchPoint { sketch, .. } | crate::PatternMemberIdentity::Profile { sketch, .. } => {
+                    sketch.walk_refs(visit)
+                }
+                crate::PatternMemberIdentity::Body { body, .. } => body.walk_refs(visit),
+                crate::PatternMemberIdentity::Single => {}
+            }
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, visit: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.0.walk_refs_mut(visit);
+        if self.1 != FeatureId::DANGLING {
+            self.1.walk_refs_mut(visit);
+        }
+        if let crate::PatternMemberKey::Stable(identity) = &mut self.2 {
+            match identity {
+                crate::PatternMemberIdentity::SketchPoint { sketch, .. } | crate::PatternMemberIdentity::Profile { sketch, .. } => {
+                    sketch.walk_refs_mut(visit)
+                }
+                crate::PatternMemberIdentity::Body { body, .. } => body.walk_refs_mut(visit),
+                crate::PatternMemberIdentity::Single => {}
+            }
+        }
+    }
+}
 impl Walk for u32 {}
 impl Walk for crate::newer_file::RawFeature {}
 impl<T: Walk> Walk for Box<T> {
@@ -83,21 +131,27 @@ impl Walk for solidcraft_kernel::DraftCorner {}
 impl Walk for crate::MorphMapMode {}
 impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
+impl Walk for crate::document::HoleMeasure {}
 impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
-impl Walk for solidcore_record::cell_grid::CellShape {}
-impl Walk for solidcore_record::cell_grid::DotGrid {}
-impl Walk for solidcore_record::cell_grid::Clip {}
+impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
+impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
+impl Walk for solidcraft_feature_cell_grid::data::Clip {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
+impl Walk for crate::document::TabSlotRelief {}
 impl Walk for crate::document::MeshData {}
+impl Walk for crate::document::MeshConvertMethod {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
+// A loft connector names the sections' own curves and edges, and holds no expression.
+impl Walk for crate::document::LoftConnector {}
+impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
 impl Walk for crate::document::CoilSection {}
@@ -116,7 +170,7 @@ impl Walk for crate::shaft_spline::SplineForm {}
 impl Walk for crate::shaft_spline::SplineMake {}
 impl Walk for crate::shaft_spline::SplineCorner {}
 impl Walk for crate::shaft_spline::SplineMaster {}
-impl Walk for crate::thread_forms::ThreadForm {}
+impl Walk for crate::thread_forms::ThreadItem {}
 impl Walk for crate::thread_forms::ThreadHand {}
 impl Walk for crate::thread_forms::ThreadTip {}
 impl Walk for crate::thread_forms::SteepFlank {}
@@ -597,7 +651,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 
@@ -618,7 +673,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 }
@@ -759,6 +815,30 @@ impl Walk for GeoRef {
     }
     fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
         f(Geo::Construct(self))
+    }
+}
+
+/// A rectangular row end follows its own reference, including a construction plane.
+impl Walk for crate::PatternEnd {
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.target.walk_feature_refs(f, 0);
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.target.walk_feature_refs_mut(f, 0);
+    }
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        self.target.walk_exprs(f);
+        f(("Offset from", &self.offset, Kind::Length, ExprRole::Input));
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        self.target.walk_exprs_mut(f);
+        f(("Offset from", &mut self.offset, Kind::Length, ExprRole::Input));
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        self.target.walk_geometry(f);
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        self.target.walk_geometry_mut(f);
     }
 }
 

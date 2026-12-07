@@ -4,8 +4,8 @@
 use solidcraft_engine::geom::MeshGeom;
 use std::f64::consts::PI;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::{Session, io, kernel};
 
 fn assert_two_through_holes(session: &Session, stage: &str) {

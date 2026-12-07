@@ -15,7 +15,9 @@ mod png;
 mod svg;
 
 pub use dxf::{DxfReport, paper_dxf};
-pub use pdf::{PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with};
+pub use pdf::{
+    PdfMetadata, PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with, paper_pdf_pages_with_metadata,
+};
 pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png, paper_png_with};
 pub use svg::{SvgReport, paper_svg, paper_svg_on};
 
@@ -117,8 +119,10 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
             Shape::Stroke { dashes: Some(lengths) } => dashed_role(lengths),
             Shape::Stroke { dashes: None } | Shape::Fill | Shape::Text | Shape::Picture => LineRole::Ink,
         },
-        // Annotation: its lines, leaders and arrowheads, and its words.
-        ObjectKind::Dimension | ObjectKind::Note | ObjectKind::Balloon => match shape {
+        // Annotation: its lines, leaders and arrowheads, and its words. A feature control frame and
+        // a datum feature symbol are annotations too, painted with the dimensions
+        // ([`ObjectKind::band`]).
+        ObjectKind::Dimension | ObjectKind::Note | ObjectKind::Balloon | ObjectKind::FeatureFrame | ObjectKind::DatumFeature => match shape {
             Shape::Text => LineRole::Text,
             Shape::Stroke { .. } | Shape::Fill => LineRole::Line,
             Shape::Picture => LineRole::Ink,
@@ -142,6 +146,7 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
         | ObjectKind::SheetImage
         | ObjectKind::RevisionTag
         | ObjectKind::Sketch
+        | ObjectKind::Provenance
         | ObjectKind::Fill => LineRole::Ink,
     }
 }

@@ -5,7 +5,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -461,6 +462,62 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
     assert!((measure(&s, "Rib").volume - before).abs() < 1e-6 * before);
 }
 
+/// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
+/// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
+/// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
+fn holed_block(radius: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [12, 0], "minor_radius": 5, "axes": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 10, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 5, 10], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The circle of [`holed_block`] swept round the hole's top rim by `operation`.
+fn rim_sweep(s: &mut Session, operation: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "Ring", "path_body": "Block", "path_edges": [[0, 5, 10]], "operation": operation}))
+        .map_err(|e| e.to_string())
+}
+
+/// A circle wider than the tightest bend of the rim it is swept round folds through itself
+/// towards the bend, inside the hole. As a cut it now cuts: the cut keeps only the side of the
+/// swept wall away from the hole, which does not fold (it was refused, "Control Net doubles back
+/// on itself"), and the block passes the kernel's check. It removes more than the circle of
+/// radius 2 inside the bend does (each section of that circle lies in the wider one's), and no
+/// more than the material within 2.5 of the rim: the band of the top face within 2.5 outside the
+/// ellipse, 2.5 deep. By Steiner's formula the band's area is P · 2.5 + π · 2.5², with the
+/// ellipse's perimeter P at most π √(2 (a² + b²)).
+#[test]
+fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
+    let whole = 12000.0 - 600.0 * PI;
+    let removed = |radius: f64| {
+        let mut s = holed_block(radius);
+        assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
+        rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
+        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        whole - measure(&s, "Block").volume
+    };
+    let inside = removed(2.0);
+    let wider = removed(2.5);
+    let perimeter = PI * (2.0 * (12.0f64 * 12.0 + 5.0 * 5.0)).sqrt();
+    let reach = 2.5 * (perimeter * 2.5 + PI * 2.5 * 2.5);
+    assert!(inside > 0.0 && wider > inside && wider <= reach, "radius 2 removes {inside}, radius 2.5 removes {wider}, at most {reach}");
+}
+
+/// The same circle swept round the rim as a join keeps the fold, which lies in the hole outside
+/// the block. It is refused, saying that the swept body folds through itself and what to change.
+#[test]
+fn a_join_that_keeps_a_swept_fold_is_refused_naming_the_fold() {
+    let mut s = holed_block(2.5);
+    let e = rim_sweep(&mut s, "join").unwrap_err();
+    assert!(e.contains("folds through itself"), "{e}");
+}
+
 /// #17828: a design saved by 0.43.0, a line swept along a closed 3D spline (eight fit points round
 /// a circle of radius 25, up and down by 4 in turn) and a surface offset of one face of it. 0.43.0
 /// swept the line along the spline's 192 sample lines, a face along each, and saved the offset's
@@ -755,4 +812,87 @@ fn hole_touches_the_floor_of_a_swept_groove() {
     assert!((again.volume - m.volume).abs() < 1e-9 * m.volume, "reopened volume {} vs {}", again.volume, m.volume);
     assert!(again.area.is_finite(), "reopened area {}", again.area);
     assert!((again.area - m.area).abs() < 1e-9 * m.area, "reopened area {} vs {}", again.area, m.area);
+}
+
+/// #26077: a stacking lip with a 0.5 mm arc swept round a 40x40 rounded-square block must keep
+/// exact analytic/low-span walls (no 162–240 control-point degree-2 splines on the pocket face's
+/// projected sketch) so later pocket extrudes and fillets stay fast.
+#[test]
+fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
+    let mut s = Session::default();
+    let r = 4.0_f64;
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[r, 0.0], [40.0 - r, 0.0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40.0 - r, r], "start": [40.0 - r, 0.0], "end": [40.0, r]}));
+    run(&mut s, "sketch.line", json!({"points": [[40.0, r], [40.0, 40.0 - r]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40.0 - r, 40.0 - r], "start": [40.0, 40.0 - r], "end": [40.0 - r, 40.0]}));
+    run(&mut s, "sketch.line", json!({"points": [[40.0 - r, 40.0], [r, 40.0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [r, 40.0 - r], "start": [r, 40.0], "end": [0.0, 40.0 - r]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 40.0 - r], [0.0, r]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [r, r], "start": [0.0, r], "end": [r, 0.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "profiles": [0], "operation": "new", "body_name": "Bin", "distance": "28 mm"}));
+
+    let a = [0.25, -28.0];
+    let b = [2.85, -28.0];
+    let c = [2.15, -28.7];
+    let d = [2.15, -30.5];
+    let e = [1.103_553_390_593_274_2, -31.546_446_609_406_708];
+    let f = [0.25, -31.192_893_218_813_445];
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [r, 0.0, 0.0], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}, "name": "Lip"}));
+    run(&mut s, "sketch.line", json!({"points": [a, b, c, d, e]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.75, -31.192_893_218_813_435], "start": e, "end": f}));
+    run(&mut s, "sketch.line", json!({"points": [f, a]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Lip", "profiles": [0], "path_sketch": "P", "path": ["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "operation": "join", "targets": ["Bin"]}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"face": [20.0, 20.0, 28.0], "face_body": "Bin", "operation": "cut", "targets": ["Bin"], "distance": "21 mm", "direction": "negative", "name": "Pocket"}),
+    );
+
+    // Inspect the auto-projected face sketch (`Sketch1`) created by `Pocket`: no dense spline.
+    let pocket_sketch = s
+        .doc
+        .features
+        .iter()
+        .find_map(|feat| match &feat.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } if feat.name == "Sketch1" => Some(sketch),
+            _ => None,
+        })
+        .expect("Pocket's projected sketch");
+    let mut arcs = 0usize;
+    let mut lines = 0usize;
+    let mut splines = 0usize;
+    let mut max_spline_pts = 0usize;
+    for curve in &pocket_sketch.curves {
+        match &curve.kind {
+            solidcraft_sketch::CurveKind::Arc { .. } => arcs += 1,
+            solidcraft_sketch::CurveKind::Line { .. } => lines += 1,
+            solidcraft_sketch::CurveKind::Spline { pts, .. } => {
+                splines += 1;
+                max_spline_pts = max_spline_pts.max(pts.len());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lines, 12, "expected 12 straight lines on Pocket's projected face sketch");
+    assert_eq!(arcs, 12, "expected 12 exact arcs (no dense splines) on Pocket's projected face sketch");
+    assert_eq!(splines, 0, "expected zero splines on Pocket's projected face sketch (max_spline_pts={max_spline_pts})");
+
+    // Pocket floor fillets at both 10 mm and 2 mm now succeed cleanly on the exact geometry.
+    let before_vol = measure(&s, "Bin").volume;
+    run(&mut s, "solid.fillet", json!({"edges": [[20.0, 0.25, 7.0]], "radius": "10 mm", "body": "Bin"}));
+    let after_10 = measure(&s, "Bin");
+    assert_eq!(after_10.shells, 1);
+    assert!(after_10.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_10.volume);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20.0, 0.25, 7.0]], "radius": "2 mm", "body": "Bin"}));
+    let after_2 = measure(&s, "Bin");
+    assert_eq!(after_2.shells, 1);
+    assert!(after_2.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_2.volume);
 }

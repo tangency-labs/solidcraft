@@ -3,8 +3,8 @@
 //! (fixed, drawn purple, updated when the upstream geometry changes). Break Link turns them into
 //! normal geometry.
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::project::{resolve, resolve_at};
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("include")
         .enabled(in_sketch)
-        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, vertices, sketch curves and points); curves out of the sketch plane are flattened onto it; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
+        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, faces, vertices, sketch curves and points); references off the sketch plane stay in 3D space as linked 3D geometry; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
     CommandSpec::new("sketch.project_to_surface", "Project To Surface", crate::checked!("sketch.project_to_surface", project_to_surface))
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
@@ -202,6 +202,14 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
 
 /// Parse one reference.
 pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
+    source_into(s, v, cmd, sketch_store::active(s))
+}
+
+/// [`source`] for a link into sketch `target` (the sketch being edited, an annotation plane, or
+/// none): a sketch's geometry can't be brought into that same sketch, or into one before it in the
+/// timeline. An annotation plane is evaluated after the timeline, so any sketch's geometry may go
+/// onto one, even while another sketch is open.
+fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result<LinkSource> {
     match ref_form(v).map_err(|why| bad(cmd, why))? {
         RefForm::Name(name) => match name.to_ascii_lowercase().as_str() {
             "origin" => Ok(LinkSource::Origin),
@@ -217,10 +225,10 @@ pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
             if !matches!(f.kind, FeatureKind::Sketch { .. }) {
                 return Err(bad(cmd, format!("`{key}` is not a sketch")));
             }
-            if Some(f.id) == s.active_sketch {
+            if Some(f.id) == target {
                 return Err(bad(cmd, "a sketch cannot project its own geometry"));
             }
-            if let Some(target) = sketch_store::active(s)
+            if let Some(target) = target
                 && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
                 && source_index > target_index
             {
@@ -272,6 +280,39 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     }
 }
 
+/// Whether `component` has exactly one reachable placement path from the root (`0`).
+/// Walks ancestor occurrences instead of enumerating every placement in the design (#24011).
+/// Counts the paths [`Document::placements`] gives: active occurrences only (not the copies of
+/// a component pattern the timeline has rolled back or suppressed), down to paths of
+/// `MAX_PLACEMENT_DEPTH + 1` occurrences.
+fn is_singly_placed(doc: &Document, component: u64) -> bool {
+    fn count(doc: &Document, inactive: &std::collections::BTreeSet<u64>, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
+        if c == 0 {
+            return 1;
+        }
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH || seen.contains(&c) {
+            return 0;
+        }
+        if *steps >= 10_000 {
+            return 2;
+        }
+        *steps += 1;
+        seen.push(c);
+        let mut total = 0usize;
+        for o in &doc.occurrences {
+            if o.component == c && !inactive.contains(&o.id) {
+                total += count(doc, inactive, o.parent, depth + 1, seen, steps);
+                if total >= 2 {
+                    break;
+                }
+            }
+        }
+        seen.pop();
+        total
+    }
+    component != 0 && count(doc, &doc.inactive_pattern_occurrences(), component, 0, &mut Vec::new(), &mut 0) == 1
+}
+
 /// A body as the world shows it, by its world name ("Body1", "Body1 (A:2)"), or by its own name
 /// at the occurrence `path`: its own name, its component, its occurrence path and the transform
 /// from its frame to the world (with uncaptured moves, as the viewport shows it).
@@ -287,8 +328,31 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
     if path.is_none() && s.doc.occurrences.is_empty() {
         return None;
     }
-    s.placed_document()
-        .body_frames_with_source(&state)
+    let doc = s.placed_document();
+    // Fast path for a body's first placement (the common case when naming an existing body):
+    // avoids expanding world names and transforms for every body in the assembly (#24011).
+    // Uses `path_transform` / `path_placement` so posed flexible subassemblies keep their
+    // displayed frame, matching `body_frames_with_source`.
+    if path.is_none()
+        && let Some(b) = state.body(name)
+    {
+        let component = doc.model_body_component(b);
+        let first = doc.first_path(component);
+        if doc.world_body_name(&state, &b.name, component, &first) == name
+            && let Some(placement) = doc.path_transform(component, &first)
+        {
+            let frame = doc.placed_body_frame(b, &placement);
+            return Some(WorldBody { own: b.definition_name().to_string(), component, path: first, frame });
+        }
+    }
+    if let Some(target_path) = path
+        && let Some((component, placement)) = doc.path_placement(target_path)
+        && let Some(b) = state.bodies.iter().find(|b| b.definition_name() == name && doc.model_body_component(b) == component)
+    {
+        let frame = doc.placed_body_frame(b, &placement);
+        return Some(WorldBody { own: b.definition_name().to_string(), component, path: target_path.to_vec(), frame });
+    }
+    doc.body_frames_with_source(&state)
         .into_iter()
         .find(|(world, own, _, at, _)| match path {
             Some(path) => at == path && (world == name || own == name),
@@ -320,7 +384,7 @@ fn attachment(doc: &Document, id: u64) -> Option<&solidcraft_doc::FaceAnchor> {
 /// the one the sketch's links already use, else its attached face's, else the active
 /// placement when its component is active, else its first placement (empty for the root).
 pub(super) fn author_path(s: &Session, doc: &Document, id: u64, sk: &Sketch) -> Result<Vec<u64>> {
-    let comp = doc.feature(id).map(|f| f.component).unwrap_or(0);
+    let comp = doc.sketch_component(id);
     let mut used = sk.links.iter().filter_map(|l| l.placement.as_ref().map(|p| &p.author));
     if let Some(first) = used.next() {
         if used.any(|other| other != first) {
@@ -361,9 +425,9 @@ pub(super) fn pick(
     strict: bool,
 ) -> Result<(LinkSource, Option<LinkPlacement>)> {
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
-    let mut src = source(s, v, cmd)?;
+    let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
-    let receiver = doc.feature(id).map(|f| f.component).unwrap_or(0);
+    let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
         let inside = path.iter().any(|o| doc.occurrences.iter().any(|x| x.id == *o && x.component == receiver));
         inside && !path.starts_with(author)
@@ -394,7 +458,7 @@ pub(super) fn pick(
             }
             // Preserve main's refresh of a singly placed part, including pending moves.
             // The root has no occurrence to move and retains its explicit root identity.
-            if found.component != 0 && doc.placements().iter().filter(|(component, ..)| *component == found.component).take(2).count() == 1 {
+            if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
             // The pick is in the sketch's frame (as `frames` put it there): into the body's own.
@@ -428,7 +492,7 @@ pub(super) fn pick(
                     Ok((legacy, None))
                 };
             }
-            if found.component != 0 && doc.placements().iter().filter(|(component, ..)| *component == found.component).take(2).count() == 1 {
+            if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
@@ -478,15 +542,70 @@ pub(super) fn pick(
 /// The plane of a sketch feature, resolved against `st`: the model before the sketch as its
 /// component sees it, which is what evaluation resolves it against. A construction plane built
 /// from the model (through a sketch line, three points, between two faces…) exists only there.
-fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
-    let (vals, _) = doc.param_values();
+/// Resolve sketch `id`'s plane using already-evaluated parameter values.
+fn sketch_plane_with(
+    doc: &Document,
+    vals: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>,
+    id: u64,
+    st: &solidcraft_doc::ModelState,
+) -> Result<Plane> {
     match doc.feature(id).map(|f| &f.kind) {
         Some(FeatureKind::Sketch { plane, .. }) => {
-            let component = doc.feature(id).map(|f| f.component).unwrap_or(0);
-            Ok(doc.resolve_plane_in(&vals, plane, 0, component, Some(st))?)
+            let component = doc.sketch_component(id);
+            Ok(doc.resolve_plane_in(vals, plane, 0, component, Some(st))?)
         }
-        _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
+        _ => match doc.annotations.plane(id) {
+            // An annotation plane is evaluated after the timeline: `st` is the whole model.
+            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_plane_frame(vals, st, plane)?),
+            _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
+        },
     }
+}
+
+/// Whether resolving sketch `id`'s plane reads parameter values.
+fn sketch_plane_needs_params(doc: &Document, id: u64) -> bool {
+    match doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Sketch { plane, .. }) => !matches!(
+            plane,
+            solidcraft_doc::PlaneRef::Origin { .. }
+                | solidcraft_doc::PlaneRef::Custom { .. }
+                | solidcraft_doc::PlaneRef::Datum { .. }
+                | solidcraft_doc::PlaneRef::Face { .. }
+        ),
+        _ => true,
+    }
+}
+
+/// Whether resolving `src` can read parameter values (e.g. a construction feature's offset).
+fn link_source_needs_params(src: &LinkSource) -> bool {
+    !matches!(
+        src,
+        LinkSource::Edge { .. }
+            | LinkSource::Face { .. }
+            | LinkSource::Body { .. }
+            | LinkSource::Vertex { .. }
+            | LinkSource::OnSurface { .. }
+            | LinkSource::Iso { .. }
+            | LinkSource::Spun { .. }
+            | LinkSource::Origin
+    )
+}
+
+/// Whether `src` only reads explicitly named bodies (or `Origin`), so unrelated placed components
+/// do not need to be transformed into the sketch's frame.
+fn link_source_bodies_only(src: &LinkSource) -> bool {
+    match src {
+        LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Body { body } | LinkSource::Vertex { body, .. } => {
+            !body.is_empty()
+        }
+        LinkSource::Origin => true,
+        _ => false,
+    }
+}
+
+fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
+    let vals = if sketch_plane_needs_params(doc, id) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
+    sketch_plane_with(doc, &vals, id, st)
 }
 
 /// The model before sketch `id` in the frame its links and its plane are resolved in: the
@@ -499,12 +618,28 @@ fn state_for_sketch<'a>(
     st: &'a solidcraft_doc::ModelState,
     named: &[&str],
 ) -> std::result::Result<std::borrow::Cow<'a, solidcraft_doc::ModelState>, solidcraft_doc::DocError> {
-    let comp = doc.feature(id).map(|f| f.component).unwrap_or(0);
-    let attachment = doc.feature(id).and_then(|feature| match &feature.kind {
-        solidcraft_doc::FeatureKind::Sketch { plane, .. } => super::sketch::face::anchor(plane),
-        _ => None,
-    });
+    state_for_sketch_scoped(s, doc, id, st, named, false)
+}
+
+fn state_for_sketch_scoped<'a>(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    st: &'a solidcraft_doc::ModelState,
+    named: &[&str],
+    bodies_only: bool,
+) -> std::result::Result<std::borrow::Cow<'a, solidcraft_doc::ModelState>, solidcraft_doc::DocError> {
+    let comp = doc.sketch_component(id);
+    let (attachment, pure_anchor) = match doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Sketch { plane, .. }) => {
+            (super::sketch::face::anchor(plane), matches!(plane, solidcraft_doc::PlaneRef::Face { anchor: Some(_), .. }))
+        }
+        _ => (None, false),
+    };
     let (framed, frame) = match attachment {
+        Some(anchor) if bodies_only && pure_anchor && named.iter().all(|n| !n.is_empty() && st.body(n).is_some()) => {
+            (solidcraft_doc::state_for_face_anchor_bodies(doc, st, anchor, comp, named)?, anchor.author_frame(doc, comp)?)
+        }
         Some(anchor) => (solidcraft_doc::state_in_face_anchor_frame(doc, st, anchor, comp)?, anchor.author_frame(doc, comp)?),
         None => {
             let frame = owner_frame(s, doc, comp);
@@ -626,7 +761,7 @@ fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
 /// The author component and its placement used by [`state_for_sketch`], including a face
 /// attachment's explicit author path. `None` when that placement is gone.
 fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft_doc::Mat)> {
-    let comp = doc.feature(id).map(|f| f.component).unwrap_or(0);
+    let comp = doc.sketch_component(id);
     let attachment = doc.feature(id).and_then(|feature| match &feature.kind {
         FeatureKind::Sketch { plane, .. } => super::sketch::face::anchor(plane),
         _ => None,
@@ -666,19 +801,32 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // read the model where the viewport shows it, uncaptured moves too.
     let captured = doc;
     let doc = placed_candidate(s, doc);
-    let (vals, _) = doc.param_values();
+    let needs_params = sketch_plane_needs_params(&doc, id)
+        || !sk.text_word_exprs().is_empty()
+        || !sk.constraints.is_empty()
+        || !sk.wires.is_empty()
+        || !sk.wire_constraints.is_empty()
+        || !sk.equations.is_empty()
+        || !sk.patterns.is_empty()
+        || sk.points.iter().any(|p| p.exprs.is_some())
+        || sk.links.iter().any(|l| link_source_needs_params(&l.source));
+    let vals = if needs_params { doc.param_values().0 } else { std::collections::BTreeMap::new() };
     // A text's outlines are rebuilt from its numbers: the ones its expressions give come first
     // (an expression that cannot be evaluated leaves the text as it was).
     let _ = doc.apply_text_values(&vals, sk);
     let raw = s.model.state_before(id);
     let attachment = attachment(&doc, id);
-    let named: Vec<&str> = sk.links.iter().flat_map(|l| l.source.bodies()).collect();
-    let Ok(st) = state_for_sketch(s, &doc, id, &raw, &named) else {
+    let named = sk.linked_bodies();
+    let bodies_only = !pierces
+        && sk.wires.is_empty()
+        && sk.wire_constraints.is_empty()
+        && sk.links.iter().all(|l| (l.placement.is_some() && l.sketch_placements.is_empty()) || link_source_bodies_only(&l.source));
+    let Ok(st) = state_for_sketch_scoped(s, &doc, id, &raw, &named, bodies_only) else {
         return vec!["lost face attachment; reattach explicitly".into()];
     };
-    let Ok(plane) = sketch_plane(&doc, id, &st) else { return Vec::new() };
+    let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
-    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.feature(id).map(|f| f.component).unwrap_or(0) };
+    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref());
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
@@ -769,12 +917,13 @@ pub(super) fn resolve_new_placed(
     src: &LinkSource,
     placement: &LinkPlacement,
 ) -> Result<NewLink> {
-    let (vals, _) = doc.param_values();
+    let vals =
+        if sketch_plane_needs_params(doc, id) || link_source_needs_params(src) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
     let raw = s.model.state_before(id);
     let shown = placed_candidate(s, doc);
-    let framed = state_for_sketch(s, &shown, id, &raw, &src.bodies())?;
-    let plane = sketch_plane(&shown, id, &framed)?;
-    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.feature(id).map(|f| f.component).unwrap_or(0) };
+    let framed = state_for_sketch_scoped(s, &shown, id, &raw, &[], true)?;
+    let plane = sketch_plane_with(&shown, &vals, id, &framed)?;
+    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
     let (r, relative) = solidcraft_doc::project::resolve_placed(doc, &vals, placed, &plane, kind, src, placement)?;
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
@@ -804,7 +953,7 @@ pub(super) fn link_pieces(
     let named: Vec<&str> = sketch.iter().flat_map(|sk| sk.links.iter()).filter(|l| links.contains(&l.id)).flat_map(|l| l.source.bodies()).collect();
     let framed = state_for_sketch(s, &shown, id, &raw, &named).map_err(|e| e.to_string());
     let plane = framed.as_ref().map_err(Clone::clone).and_then(|framed| sketch_plane(&shown, id, framed).map_err(|e| e.to_string()));
-    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.feature(id).map(|f| f.component).unwrap_or(0) };
+    let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
     let anchor = attachment(doc, id);
     links
         .iter()
@@ -864,15 +1013,16 @@ fn add_link_unless_present(
         return Ok(Some(link));
     }
     let doc = placed_candidate(s, doc);
-    let (vals, _) = doc.param_values();
+    let vals =
+        if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) { doc.param_values().0 } else { std::collections::BTreeMap::new() };
     let st = s.model.state_before(id);
     // The model as the sketch's component sees it.
-    let st = state_for_sketch(s, &doc, id, &st, &src.bodies())?;
+    let st = state_for_sketch_scoped(s, &doc, id, &st, &src.bodies(), link_source_bodies_only(&src))?;
     let src = match src {
         LinkSource::Edge { body, at } if body.is_empty() => LinkSource::Edge { body: edge_owner(&st, at)?, at },
         src => src,
     };
-    let plane = sketch_plane(&doc, id, &st)?;
+    let plane = sketch_plane_with(&doc, &vals, id, &st)?;
     let frame = sketch_frame(s, &doc, id);
     let r = resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref())?;
     let present = match kind {
@@ -970,7 +1120,8 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`construction` must be a boolean")),
     };
-    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    // `sketch` names the sketch (an annotation plane's too, RFC 0025); else the one being edited.
+    let id = sketch_store::target(s, p, cmd)?;
     let (out, present) = sketch_store::update(s, id, |s, doc, sk| {
         let picks: Vec<(LinkSource, Option<LinkPlacement>)> = refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict)).collect::<Result<_>>()?;
         refresh(s, doc, id, sk);
@@ -1047,8 +1198,11 @@ pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &s
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
 
+fn middle_of(v: &Value) -> Option<Value> {
+    v.get("midpoint").filter(|m| (m.get("edge").is_some() || m.get("curve").is_some()) && model_ref(m)).cloned()
+}
+
 fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], edge_kind: LinkKind) -> Result<Value> {
-    let middle_of = |v: &Value| v.get("midpoint").filter(|m| m.get("edge").is_some() && model_ref(m)).cloned();
     if !keys.iter().any(|k| p.get(*k).is_some_and(|v| model_ref(v) || middle_of(v).is_some())) {
         return Ok(p.clone());
     }
@@ -1074,11 +1228,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
     Ok(out)
 }
 
-/// A model's reference among a command's operands (#6348): an `{edge: [x,y,z], body?}` or a
-/// `{vertex: [x,y,z], body?}`, or an origin axis `{axis: X|Y|Z}`.
+/// A model's or other sketch's reference among a command's operands (#6348, #25898): an
+/// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
+/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
-    v.get("edge").is_some() || v.get("vertex").is_some() || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+    v.get("edge").is_some()
+        || v.get("vertex").is_some()
+        || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
+        || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
@@ -1092,8 +1250,9 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge or axis stands for its curve (a point when it is seen end on), a vertex for its point.
-    let curve = if v.get("edge").is_some() || v.get("axis").is_some() {
+    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
+    // on), a vertex or another sketch's point for its point.
+    let curve = if v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some() {
         sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone())
     } else {
         None
@@ -1107,16 +1266,23 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
 /// so the count is capped before any of them is projected.
 pub(crate) const MAX_PROJECTED_ENTITIES: usize = 1_000;
 
-/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
-/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
-/// and stands for the projected curve (or point) in the entities returned.
-pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
-    let Some(Value::Array(entities)) = p.get("entities") else { return Ok(p.clone()) };
+/// An external point reference among a command's point operands: `{vertex: [x,y,z], body?}` or
+/// another sketch's `{sketch, point}`.
+pub(crate) fn model_point_ref(v: &Value) -> bool {
+    v.get("vertex").is_some() || (v.get("sketch").is_some() && v.get("point").is_some())
+}
+
+/// Project any external references matching `matches` inside array parameter `key` into the sketch
+/// first, replacing each with the projected curve or point id (or `{midpoint: <curve>}` for an
+/// edge midpoint).
+pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: &str, points_only: bool) -> Result<Value> {
+    let Some(Value::Array(entities)) = p.get(key) else { return Ok(p.clone()) };
     // A long list is refused before anything is projected, so it costs nothing.
     if entities.len() > MAX_PROJECTED_ENTITIES {
-        return Err(bad(cmd, format!("`entities` may list at most {MAX_PROJECTED_ENTITIES} entities")));
+        return Err(bad(cmd, format!("`{key}` may list at most {MAX_PROJECTED_ENTITIES} entities")));
     }
-    if !entities.iter().any(model_ref) {
+    let is_ref = |v: &Value| if points_only { model_point_ref(v) } else { model_ref(v) };
+    if !entities.iter().any(|v| is_ref(v) || middle_of(v).is_some()) {
         return Ok(p.clone());
     }
     if s.sheet_sketching() {
@@ -1128,18 +1294,26 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
     refresh(s, &doc, id, &mut sk);
     let mut out = entities.clone();
     for entity in out.iter_mut().take(MAX_PROJECTED_ENTITIES) {
-        if !model_ref(entity) {
-            continue;
+        if let Some(m) = middle_of(entity) {
+            *entity = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
+        } else if is_ref(entity) {
+            *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
         }
-        *entity = json!(project_ref(s, &doc, id, &mut sk, entity, cmd, LinkKind::Project)?);
     }
     let mut params = p.clone();
     if let Some(o) = params.as_object_mut() {
-        o.insert("entities".into(), Value::Array(out));
+        o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
     *s.doc_mut() = doc;
     Ok(params)
+}
+
+/// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
+/// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
+/// and stands for the projected curve (or point) in the entities returned.
+pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    project_operand_array(s, p, cmd, "entities", false)
 }
 
 /// Add one link from `src` to the active sketch and report it.
@@ -1244,7 +1418,7 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
-    let links = sketch_store::update(s, id, |_, _, sk| {
+    let links = sketch_store::update(s, id, |s, doc, sk| {
         let mut links: Vec<String> = Vec::new();
         if let Some(l) = str_(p, "link") {
             if sk.link(l).is_none() {
@@ -1259,6 +1433,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
                 .find(|c| c.id == e)
                 .and_then(|c| c.link.clone())
                 .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
+                .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
                 .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
             if !links.contains(&l) {
                 links.push(l);
@@ -1267,6 +1442,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         if links.is_empty() {
             return Err(bad(cmd, "give `link` or `entities`"));
         }
+        refresh(s, doc, id, sk);
         for l in &links {
             sk.break_link(l)?;
         }
@@ -1447,7 +1623,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     }
     let mut doc = (*s.doc).clone();
     let raw = s.model.state_before(id);
-    let component = doc.feature(id).map(|feature| feature.component).unwrap_or(0);
+    let component = doc.sketch_component(id);
     let state = solidcraft_doc::state_in_frame_at(&doc, &raw, component, owner_frame(s, &doc, component))?;
     let plane = sketch_plane(&doc, id, &state)?;
     let names = state.body(body).map(solidcraft_doc::naming::face_names).unwrap_or_default();
@@ -1482,8 +1658,8 @@ pub(super) fn auto_project_face(s: &mut Session, id: u64, _at: Vec3) -> Result<O
         return Ok(None);
     };
     let raw = s.model.state_before(id);
-    let author = doc.feature(id).map(|feature| feature.component).unwrap_or(0);
-    let state = solidcraft_doc::state_in_face_anchor_frame(&doc, &raw, &anchor, author)?;
+    let author = doc.sketch_component(id);
+    let state = solidcraft_doc::state_for_face_anchor_only(&doc, &raw, &anchor, author)?;
     let plane = doc.resolve_face_anchor(&anchor, author, &raw)?;
     let resolved = solidcraft_doc::project::resolve_anchored_face(&doc, &state, &plane, LinkKind::Project, &anchor)?;
     let mut sk = sketch_store::read(&doc, id)?.clone();

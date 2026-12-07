@@ -3,11 +3,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
@@ -405,10 +405,15 @@ pub struct PointParams {
     /// Where the point goes, or the snap that makes it.
     pub point: PointOrSnap,
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
+    /// The point keeps it when it lands on an existing point: it is never merged into that point.
+    /// With `connect` on and a point not placed by expressions, it is made coincident with it.
     #[serde(default)]
     pub id: Option<DrawId>,
-    /// Make the new point coincident with an existing point it lands exactly on (the origin
-    /// too). Default: true. Ignored when `point` is a snap.
+    /// Join the new point to an existing point it lands exactly on (the origin too): merged into
+    /// it when no `id` is given and neither point is special (the origin, linked, fixed, placed
+    /// by or named in expressions, owned by a pattern or offset), otherwise made coincident with
+    /// it. A point placed by expressions is not joined. Default: true. Ignored when `point` is a
+    /// snap.
     #[serde(default)]
     pub connect: Option<bool>,
 }

@@ -1,0 +1,49 @@
+[package]
+name = "solidcraft-cadmpeg"
+description = "SolidCraft's one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into B-rep records and SolidCraft's own types, with no cadmpeg type in its API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+# CADIR's bodies read into exact B-rep records and records written into CADIR (solidcore-cadir).
+# Off in the kernel stub build (docs/design/kernel-layer.md §3), where a file's bodies come in as
+# the meshes it shows them with, or are refused with why, and exports write meshes. The workspace
+# dependency leaves it off; solidcraft-io's `cadir` turns it on, and the app roots turn that on.
+cadir = ["dep:solidcore-cadir"]
+
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-color = { workspace = true }
+solidcraft-doc = { workspace = true }
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-profile = { workspace = true }
+# CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
+# caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
+solidcore-cadir = { workspace = true, optional = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# cadmpeg (Apache-2.0, pure Rust; native and browser builds): the registry decodes and encodes the
+# files, the model is read into records through solidcore-cadir.
+# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
+# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
+# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
+# `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
+cadmpeg-core = "=0.6.12"
+cadmpeg-ir = "=0.6.12"
+cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
+
+# cadmpeg's own example model (a 10 mm cube) as the input its OpenUSD writer writes, for the
+# test that reads that format.
+[dev-dependencies]
+png = { workspace = true }
+cadmpeg-ir = { version = "=0.6.12", features = ["examples"] }
+

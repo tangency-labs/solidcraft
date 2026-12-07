@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::tab_slot::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 
 use super::{ModelState, append_warning, val};
+use crate::ModelBody;
 use crate::expr::{Kind, Value};
 use crate::lineage::Traced;
 use crate::{DocError, FeatureKind, PlatePick, Result};
@@ -55,6 +56,10 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = k
     else {
@@ -130,6 +135,7 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         Some(e) => length(e, "thickness clearance", 0.0)?,
         None => clearance,
     };
+    let relief = slot_relief(*relief, bit_diameter.as_deref(), *relief_side, *relief_tab_roots, |e| length(e, "bit diameter", f64::MIN_POSITIVE))?;
     Ok(TabSlotSpec {
         layout,
         width,
@@ -142,7 +148,32 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed: joint_seed(seed, joint_keys),
         width_jitter,
         tip_chamfer,
+        relief,
     })
+}
+
+/// The kernel's router relief for a record's `relief` (none: a laser joint, as before), its bit
+/// diameter read by `diameter`, its T-bone `side` and whether the tab roots are relieved (default
+/// on). Every corner relieved is square, so the largest angle is π/2. A bit diameter without a
+/// relief style changes nothing.
+fn slot_relief(
+    relief: Option<crate::TabSlotRelief>,
+    bit_diameter: Option<&str>,
+    side: Option<crate::dogbone::DogboneSide>,
+    tab_roots: Option<bool>,
+    diameter: impl Fn(&str) -> Result<f64>,
+) -> Result<Option<kernel_ts::SlotRelief>> {
+    use solidcraft_feature_fabrication::dogbone as db;
+    let Some(relief) = relief else { return Ok(None) };
+    let Some(d) = bit_diameter else {
+        return Err(DocError::Invalid("the router bit's diameter is needed for slot reliefs".into()));
+    };
+    let style = match relief {
+        crate::TabSlotRelief::Dogbone => db::Style::Normal,
+        crate::TabSlotRelief::TBone => db::Style::TBone { side: crate::dogbone::side_of(side.unwrap_or_default()) },
+    };
+    let options = db::Options { radius: diameter(d)? / 2.0, style, max_angle: std::f64::consts::FRAC_PI_2 };
+    Ok(Some(kernel_ts::SlotRelief { options, tab_roots: tab_roots.unwrap_or(true) }))
 }
 
 /// Why a plate with a body offset is refused (not supported yet): the joints are found and cut in
@@ -222,7 +253,7 @@ pub struct TabSlotJoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSlotLeftOut {
     /// The reason id of design 11.3 (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`,
-    /// `uneven_far_side`, `no_far_side`, `tab_too_short`).
+    /// `uneven_far_side`, `no_far_side`, `bit_too_wide`, `reliefs_meet`, `tab_too_short`, `roots_meet`).
     pub reason: String,
     /// Why, in the user's words ("the tab at 12.0 mm: its slot would open the slot plate's edge").
     pub text: String,
@@ -252,6 +283,8 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
         S::OverHole { web } => format!("its slot comes {web:.2} mm from a hole of the slot plate"),
         S::UnevenFarSide => "the slot plate steps under its slot".into(),
         S::NoFarSide => "no flat far face of the slot plate lies under its slot".into(),
+        S::BitTooWide => "the router bit is wider than its slot".into(),
+        S::ReliefsMeet => "its slot's corner reliefs would meet; try a smaller bit or the T-bones on the other sides".into(),
     }
 }
 
@@ -259,6 +292,9 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
 fn tab_skip_text(skip: &kernel_ts::TabSkip) -> String {
     match skip {
         kernel_ts::TabSkip::TooShort { length } => format!("it would be {length:.2} mm long, too short to make"),
+        kernel_ts::TabSkip::RootsMeet => {
+            "its two root reliefs would meet across the tab and cut it off; try a smaller bit, a wider tab or root reliefs off".into()
+        }
     }
 }
 
@@ -410,7 +446,18 @@ pub struct TabSlotReport {
 /// pairs with a joint in pick order, each made joint cut in that order (a plate in several joints
 /// takes the previous joint's result), the plates replaced in place. A pair that does not meet is
 /// named in the report only; a joint skipped, or a pair the cut refuses, in `warning` and the report.
-pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut ModelState, warning: &mut Option<String>) -> Result<TabSlotReport> {
+///
+/// `face_history` (`Feature::plate_face_history`, #26957): each changed plate keeps the face
+/// history of the booleans that made it, so a face the feature only notches keeps its name.
+/// Without it (a Tab and Slot saved before then) a changed plate's faces are named from geometry,
+/// as older builds named them.
+pub(crate) fn apply(
+    vals: &BTreeMap<String, Value>,
+    k: &FeatureKind,
+    face_history: bool,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+) -> Result<TabSlotReport> {
     let FeatureKind::TabSlot { tab_plates, slot_plates, sheet_picks, .. } = k else {
         return Err(DocError::Invalid("not a tab and slot".into()));
     };
@@ -510,6 +557,8 @@ pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut Mo
     let pair_names: Vec<String> = list.iter().map(|(ti, si, _)| format!("{} → {}", names[*ti], names[*si])).collect();
     check_tool_faces(&tool_faces, &names, kernel_ts::MAX_TOOL_FACES, kernel_ts::SLOW_TOOL_FACES, warning)?;
     let mut report = TabSlotReport { joints: unusable, tool_faces: names.iter().cloned().zip(tool_faces).collect() };
+    // Each plate as the joints so far made it, with its faces' history (`None`: not changed yet).
+    let mut traced: Vec<Option<Traced>> = vec![None; plates.len()];
     for (j, ((ti, si, p), spec)) in list.iter().zip(&specs).enumerate() {
         let (tab_name, slot_name) = (names[*ti].clone(), names[*si].clone());
         let (mut tabs, mut left_out) = (0, Vec::new());
@@ -519,6 +568,16 @@ pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut Mo
             match kernel_ts::cut(tab, slot, *p, *spec, JOINT_TOL)? {
                 Ok(c) => {
                     (tabs, left_out) = left_out_of(&c.plan);
+                    if face_history {
+                        let so_far = |i: usize| traced.get(i).cloned().flatten().or_else(|| st.body(&names[i]).map(ModelBody::traced));
+                        let (tab_from, slot_from) = (so_far(*ti), so_far(*si));
+                        if let Some(t) = traced.get_mut(*ti) {
+                            *t = tab_from.map(|from| tab_plate_traced(from, &c.steps, &c.tab_plate));
+                        }
+                        if let Some(t) = traced.get_mut(*si) {
+                            *t = slot_from.map(|from| slot_plate_traced(from, &c.steps, &c.slot_plate));
+                        }
+                    }
                     plates[*ti] = c.tab_plate;
                     plates[*si] = c.slot_plate;
                     // A cut joint that made no tab is skipped: never silent (design 11.6).
@@ -544,14 +603,44 @@ pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut Mo
     if let Some(note) = skipped_note(&report.joints) {
         append_warning(warning, note);
     }
-    for (name, made) in names.iter().zip(plates) {
+    for ((name, made), traced) in names.iter().zip(plates).zip(traced) {
         if let Some(mb) = st.bodies.iter_mut().find(|b| &b.name == name)
             && !mb.body.same(&made)
         {
-            *mb = mb.remade(Traced::unnamed(made));
+            // A plate whose history could not be followed is named from geometry, as before.
+            let made = match traced {
+                Some(t) if t.lineage.is_some() && t.body.same(&made) => t,
+                _ => Traced::unnamed(made),
+            };
+            *mb = mb.remade(made);
         }
     }
     Ok(report)
+}
+
+/// The tab plate `made` from `from` (T as the joints before this one left it) through the cut's
+/// `steps`: T trimmed, its tabs joined, its roots relieved, each step's face history followed.
+fn tab_plate_traced(from: Traced, steps: &kernel_ts::TabSlotSteps, made: &Body) -> Traced {
+    let base = match &steps.trim {
+        Some((slab, trimmed)) => Traced::step(trimmed.clone(), &[&from, &Traced::unnamed(slab.clone())]),
+        None => from,
+    };
+    let tabs: Vec<Traced> = steps.tabs.iter().cloned().map(Traced::unnamed).collect();
+    let operands: Vec<&Traced> = std::iter::once(&base).chain(&tabs).collect();
+    let joined = Traced::step(steps.joined.clone(), &operands);
+    match &steps.roots {
+        Some(tool) => Traced::step(made.clone(), &[&joined, &Traced::unnamed(tool.clone())]),
+        None => joined,
+    }
+}
+
+/// The slot plate `made` from `from` (S as the joints before this one left it): its slots cut,
+/// the cut's face history followed.
+fn slot_plate_traced(from: Traced, steps: &kernel_ts::TabSlotSteps, made: &Body) -> Traced {
+    match &steps.slots {
+        Some(tool) => Traced::step(made.clone(), &[&from, &Traced::unnamed(tool.clone())]),
+        None => from,
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +727,31 @@ mod tests {
         }
     }
 
+    /// Relief design 3: no relief is the laser joint (a stray bit diameter changes nothing), a
+    /// relief without a bit diameter is refused, and the style, side and roots reach the spec.
+    #[test]
+    fn tab_slot_spec_of_takes_a_router_relief() {
+        use solidcraft_feature_fabrication::dogbone as db;
+        assert!(spec(serde_json::json!({"clearance": "0.1"})).unwrap().relief.is_none());
+        assert!(spec(serde_json::json!({"clearance": "0.1", "bit_diameter": "3"})).unwrap().relief.is_none());
+        let err = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone"})).unwrap_err().to_string();
+        assert!(err.contains("diameter"), "{err}");
+        assert!(spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "0"})).is_err());
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::Normal), "{:?}", r.options.style);
+        assert_eq!((r.options.radius, r.options.max_angle, r.tab_roots), (1.5, std::f64::consts::FRAC_PI_2, true));
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "tbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Longer }), "{:?}", r.options.style);
+        let r = spec(serde_json::json!({
+            "clearance": "0.1", "relief": "tbone", "bit_diameter": "3", "relief_side": "shorter", "relief_tab_roots": false
+        }))
+        .unwrap()
+        .relief
+        .unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Shorter }), "{:?}", r.options.style);
+        assert!(!r.tab_roots);
+    }
+
     fn pick(key: Option<u32>, body: &str) -> PlatePick {
         PlatePick { key, body: crate::names::BodyName(body.into()), near: None }
     }
@@ -654,7 +768,7 @@ mod tests {
     /// E1 laser (count 3, W 20, e 10, c 0.1) through the eval: Wall 45 360 and Bottom 93 745.68 mm³.
     #[test]
     fn tab_slot_apply_cuts_one_pair_on_fixture_f() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
         let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
@@ -663,11 +777,49 @@ mod tests {
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
-        apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
+        apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
         assert!((volume("Wall") - 45_360.0).abs() < 1e-6, "{}", volume("Wall"));
         assert!((volume("Bottom") - 93_745.68).abs() < 1e-6, "{}", volume("Bottom"));
+    }
+
+    /// Fixture F with dogbone reliefs (relief design 8, bit 3 mm, r² = 2.25): each of the 3 slots
+    /// loses 4 corners of r²(π/2 − 1) through Bottom's 6 mm, each tab's 2 roots the same through
+    /// Wall's 6 mm: Bottom 93 745.68 − 162(π/2 − 1), Wall 45 360 − 81(π/2 − 1) mm³.
+    #[test]
+    fn tab_slot_apply_cuts_dogbone_reliefs_on_fixture_f() {
+        use solidcraft_kernel as kernel;
+        // As the evaluation starts each feature: every plate is a body of the model before it.
+        let before = |mut st: ModelState| {
+            st.bodies.iter_mut().for_each(|b| b.made = crate::lineage::Made::Before);
+            st
+        };
+        let mut st = before(fixture_f_with(&[]));
+        let k = kind(serde_json::json!({
+            "clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10", "relief": "dogbone", "bit_diameter": "3"
+        }));
+        let mut warning = None;
+        apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
+        let corner = std::f64::consts::FRAC_PI_2 - 1.0;
+        assert!((volume("Wall") - (45_360.0 - 81.0 * corner)).abs() < 1e-4, "{}", volume("Wall"));
+        assert!((volume("Bottom") - (93_745.68 - 162.0 * corner)).abs() < 1e-4, "{}", volume("Bottom"));
+        // Both plates keep their faces' history through the trim, the tabs, the root reliefs and
+        // the slots (#26957): the faces each keeps are named as before, not from geometry.
+        let kept = |st: &ModelState, n: &str| {
+            let lineage = st.body(n).unwrap().traced().lineage;
+            lineage.map_or(0, |l| l.faces_from_body(n).iter().filter(|f| **f).count())
+        };
+        // Bottom keeps its 6 faces (the slots split none); Wall keeps its 5 others and the 4
+        // stretches of its lower face between the 3 tabs.
+        assert_eq!((kept(&st, "Wall"), kept(&st, "Bottom")), (9, 6));
+        // A Tab and Slot saved before then names its changed plates from geometry, as it did.
+        let mut older = before(fixture_f_with(&[]));
+        apply(&BTreeMap::new(), &k, false, &mut older, &mut warning).unwrap();
+        assert_eq!((kept(&older, "Wall"), kept(&older, "Bottom")), (0, 0));
+        assert!((kernel::measure_mass(&older.body("Wall").unwrap().body).unwrap().volume - volume("Wall")).abs() < 1e-9);
     }
 
     /// Design v2 6.4: past the most tool faces the feature is refused naming the plate, past the
@@ -691,7 +843,7 @@ mod tests {
     /// both plates, in pick order (tab plate first).
     #[test]
     fn tab_slot_apply_reports_the_joint_and_tool_faces_on_fixture_f() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
         let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
@@ -700,7 +852,7 @@ mod tests {
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
+        let report = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
         assert_eq!(report.joints.len(), 1, "{report:?}");
         let joint = &report.joints[0];
         assert_eq!((joint.tab.as_str(), joint.slot.as_str(), joint.skipped.as_deref()), ("Wall", "Bottom", None));
@@ -748,7 +900,7 @@ mod tests {
     /// loses 2 × 18.2 × 6.2 × 6 + 2 × 30.2 × 10.2 × 6.
     #[test]
     fn tab_slot_apply_lays_out_each_pair_by_its_own_thickness() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
         let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
@@ -767,7 +919,7 @@ mod tests {
         }))
         .unwrap();
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
+        let report = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(report.joints.len(), 2, "{report:?}");
         assert!(report.joints.iter().all(|j| j.skipped.is_none() && j.reason.is_none()), "{report:?}");
@@ -802,7 +954,12 @@ mod tests {
         let text = stretch_skip_text((20.0, 140.0), &short);
         assert!(text.contains("from 20.0 to 140.0 mm") && text.contains("too short") && text.contains("1 tab would fit"), "{text}");
         assert!(slot_skip_text(&kernel_ts::SlotSkip::OverHole { web: 0.25 }).contains("0.25 mm from a hole"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::BitTooWide).contains("wider than its slot"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("smaller bit"));
+        // Both sides can meet (a 4 mm bit on a 6.2 x 6.3 slot), so the text suggests, never promises.
+        assert!(!slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("leaves room"));
         assert!(tab_skip_text(&kernel_ts::TabSkip::TooShort { length: -1.0 }).contains("too short"));
+        assert!(tab_skip_text(&kernel_ts::TabSkip::RootsMeet).contains("root reliefs would meet"));
     }
 
     /// Design 11.6: a wall whose every tab is dropped is never silent. Thick (10 thick, 120 long)
@@ -810,7 +967,7 @@ mod tests {
     /// stretch is too short, the joint made no tab, and the feature's failure says so.
     #[test]
     fn tab_slot_joint_with_every_tab_dropped_is_named() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
         let bottom = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
@@ -827,7 +984,7 @@ mod tests {
         .unwrap();
         let mut warning = None;
         // Its only joint skipped, the feature fails `no_plate_joint` naming it (design v2 11.2).
-        let err = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap_err().to_string();
         assert!(err.contains("Thick → Bottom made no tab: the stretch from") && err.contains("too short"), "{err}");
         assert!(err.ends_with("(no_plate_joint)"), "{err}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
@@ -836,7 +993,7 @@ mod tests {
 
     #[test]
     fn tab_slot_skips_every_pair_with_a_sheet_metal_plate() {
-        use solidcore_record::{Loop2, Region2, Vec2, Vec3};
+        use cad_values::{Loop2, Region2, Vec2, Vec3};
         use solidcraft_geom::prelude::*;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
@@ -857,10 +1014,10 @@ mod tests {
         };
         let outline = [Vec2::new(0.0, 0.0), Vec2::new(160.0, 0.0), Vec2::new(160.0, 100.0), Vec2::new(0.0, 100.0)];
         let region = Region2 { outer: Loop2::polygon(&outline).ccw(), holes: Vec::new() };
-        let (sheet, _) = crate::SurfaceSheet::base("Bottom", "Steel (mm)", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap();
+        let (sheet, _) = crate::SurfaceSheet::base("Bottom", "Steel (mm)", &rule, cad_values::Plane::XY, region, &[], 1).unwrap();
         st.surface_sheets.push(sheet);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), true, &mut st, &mut warning).unwrap_err().to_string();
         assert_eq!(
             err,
             "tab and slot: no plate joint to make (Wall → Bottom needs the sheet metal route, not built yet: Bottom is sheet metal) (no_plate_joint)"
@@ -890,13 +1047,13 @@ mod tests {
         want["next_plate_key"] = 0.into();
         assert_eq!(back, want);
         let (mut st, mut warning) = (ModelState::default(), None);
-        let err = apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap_err().to_string();
         assert_eq!(err, "tab and slot: 1 sheet metal joint skipped: the sheet metal route is not built yet (sheet_route_not_built)");
     }
 
     /// Fixture F's Bottom and Wall, and `more` (name, min, max) boxes, in the state.
     fn fixture_f_with(more: &[(&str, [f64; 3], [f64; 3])]) -> ModelState {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel as kernel;
         let mut st = ModelState::default();
         let mut add = |n: &str, a: [f64; 3], b: [f64; 3]| {
@@ -934,7 +1091,7 @@ mod tests {
         use solidcraft_kernel as kernel;
         let mut st = fixture_f_with(&[]);
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &tab_slot_of(&["Wall", "Ghost"], &["Bottom"]), &mut st, &mut warning).unwrap();
+        let report = apply(&BTreeMap::new(), &tab_slot_of(&["Wall", "Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap();
         assert_eq!(report.joints.len(), 2, "{report:?}");
         let gone = report.joints.iter().find(|j| j.tab == "Ghost").unwrap();
         assert_eq!((gone.tabs, gone.reason.as_deref(), gone.skipped.as_deref()), (0, Some("plate_missing"), Some("cannot be cut: Ghost is gone")));
@@ -954,9 +1111,9 @@ mod tests {
         use solidcraft_kernel as kernel;
         let mut st = fixture_f_with(&[("Far", [20.0, 60.0, 10.0], [140.0, 66.0, 70.0])]);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap_err().to_string();
         assert_eq!(err, "tab and slot: no plate joint to make (Ghost → Bottom cannot be cut: Ghost is gone) (no_plate_joint)");
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap_err().to_string();
         assert!(err.contains("Ghost → Bottom cannot be cut: Ghost is gone") && err.contains("Far → Bottom "), "{err}");
         assert!(err.ends_with("(no_plate_joint)"), "{err}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;

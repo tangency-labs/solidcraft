@@ -5,11 +5,11 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
-pub use solidcraft_engine::doc::display_units::{format_length, length_number, length_precision, unit_scale};
+pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_viewport::Camera;
@@ -36,6 +36,7 @@ mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
+mod pen;
 mod platform;
 mod privacy;
 mod security;
@@ -219,6 +220,7 @@ impl NavKeys {
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
+    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     fn held(self, m: Modifiers) -> bool {
@@ -257,6 +259,13 @@ pub struct NavPreset {
     /// While the middle button drags, holding one of these buttons too does its mode instead (NX:
     /// middle + right pans, middle + left zooms, #22063). Empty: a second button changes nothing.
     pub chords: &'static [(NavButton, NavMode)],
+    /// A chord's second button let go while the middle button stays down switches the rest of
+    /// that middle drag to this mode, until the second button is pressed again (CATIA: zoom,
+    /// #14589). `None`: letting go goes back to the middle drag's own mode.
+    pub chord_release: Option<NavMode>,
+    /// A middle click (no drag) brings the point under the pointer to the middle of the view,
+    /// which the next orbit then turns about (CATIA, #14589).
+    pub middle_click_centres: bool,
 }
 
 impl NavPreset {
@@ -274,13 +283,20 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
         label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, right drag orbits",
+        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Middle, NavKeys::SHIFT, Orbit),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public navigation documentation; no product code or assets are used.
     // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
@@ -295,6 +311,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(true),
         bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "solidworks",
@@ -312,6 +330,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public Creo Parametric dynamic-viewing bindings; no product code or assets are used.
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
@@ -325,6 +345,28 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // CATIA V5's mouse (#14589): the middle button alone pans; holding left or right too turns the
+    // view (the chords); letting that button go with the middle one still down zooms for the rest
+    // of the drag (`chord_release`). A middle click centres the view on the point under the
+    // pointer. From public descriptions of CATIA-compatible navigation; no product code or
+    // assets are used.
+    // https://support.ptc.com/help/wnc/r12.1.0.0/en/Windchill_Help_Center/common_thingview/Mouse_Navigation_Modes_CATIA.html
+    NavPreset {
+        id: "catia",
+        label_id: "nav.preset.catia",
+        help: "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
+        reverse_zoom: false,
+        // CATIA zooms in by pushing the pointer away, which is the drag up this build already does.
+        reverse_drag_zoom: false,
+        middle_double_click: Some("fit"),
+        right_drag_orbits: None,
+        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: Some(Zoom),
+        middle_click_centres: true,
     },
     NavPreset {
         id: "nx",
@@ -338,6 +380,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(false),
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[(Right, Pan), (Left, Zoom)],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "inventor",
@@ -354,6 +398,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "alias",
@@ -372,6 +418,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "maya",
@@ -388,6 +436,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "blender",
@@ -399,6 +449,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "tinkercad",
@@ -410,6 +462,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: OPENSCAD_NAV,
@@ -427,6 +481,24 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
+    // left or right button orbits (the wiki's two rotate methods); the right button alone stays
+    // for the context menu. https://wiki.freecad.org/Mouse_navigation
+    NavPreset {
+        id: "freecad",
+        label_id: "nav.preset.freecad",
+        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: Some(false),
+        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "hfss",
@@ -440,6 +512,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         // also take a Ctrl+click on geometry, which adds to the selection.
         bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: TOUCHPAD_NAV,
@@ -451,6 +525,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
 ];
 
@@ -473,6 +549,7 @@ impl NavPreset {
 
     pub(crate) fn translated_help(&self) -> &str {
         match self.id {
+            "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
@@ -573,6 +650,7 @@ pub const PAGES: &[&str] = &[
     "Tools",
     "Navigation",
     "3D mouse",
+    "Pen & Touch",
     "Shortcuts",
     "Assistant",
     "Plugins",
@@ -588,10 +666,11 @@ pub const PAGE_SKETCH: usize = 6;
 pub const PAGE_TOOLS: usize = 7;
 pub const PAGE_NAVIGATION: usize = 8;
 pub const PAGE_MOUSE3D: usize = 9;
-pub const PAGE_SHORTCUTS: usize = 10;
-pub const PAGE_ASSISTANT: usize = 11;
-pub const PAGE_PLUGINS: usize = 12;
-pub const PAGE_PRIVACY: usize = 13;
+pub const PAGE_PEN: usize = 10;
+pub const PAGE_SHORTCUTS: usize = 11;
+pub const PAGE_ASSISTANT: usize = 12;
+pub const PAGE_PLUGINS: usize = 13;
+pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -685,6 +764,15 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_MOUSE3D>,
         defaults: page_defaults::<PAGE_MOUSE3D>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("prefs_pen"),
+        label: "prefs.structure.pen",
+        group: None,
+        handle: "prefs:page:Pen & Touch",
+        scroll: true,
+        draw: page_draw::<PAGE_PEN>,
+        defaults: page_defaults::<PAGE_PEN>,
     }),
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_shortcuts"),
@@ -930,9 +1018,50 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
+/// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
+pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
+
+/// The angular step for a touchscreen twist in an axis view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchTwistSnap {
+    /// Rotate continuously.
+    #[serde(rename = "off")]
+    Off,
+    /// Snap in 15-degree steps.
+    #[serde(rename = "15")]
+    Fifteen,
+    /// Snap in 45-degree steps.
+    #[serde(rename = "45")]
+    FortyFive,
+    /// Snap in 90-degree steps, preserving the original default.
+    #[default]
+    #[serde(rename = "90")]
+    Ninety,
+}
+
+impl TouchTwistSnap {
+    pub(crate) fn radians(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Fifteen => Some(std::f64::consts::PI / 12.0),
+            Self::FortyFive => Some(std::f64::consts::FRAC_PI_4),
+            Self::Ninety => Some(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "prefs.touch_twist_snap_off",
+            Self::Fifteen => "prefs.touch_twist_snap_15",
+            Self::FortyFive => "prefs.touch_twist_snap_45",
+            Self::Ninety => "prefs.touch_twist_snap_90",
+        }
+    }
+}
 
 /// What an orbit turns around (Preferences: "Orbit around").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1066,6 +1195,55 @@ impl StandUpUnknown {
             Self::Ask => "prefs.stand_up_unknown.ask",
             Self::Note => "prefs.stand_up_unknown.note",
             Self::Off => "prefs.stand_up_unknown.off",
+        }
+    }
+}
+
+/// How hard a save compresses the saved model, the part of a design file that lets it open
+/// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
+/// file's size and the time a save takes change; every choice opens the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelCompression {
+    /// Deflate level 1: the quickest save and the largest file.
+    Fastest,
+    /// Deflate level 9: the smallest file and the slowest save.
+    Smallest,
+    /// Deflate level 6 (the default). A saved value this version doesn't know reads as this, so
+    /// it is the last variant; [`Self::ALL`] has the order the dropdown shows.
+    #[default]
+    #[serde(other)]
+    Balanced,
+}
+
+impl SavedModelCompression {
+    pub const ALL: [Self; 3] = [Self::Fastest, Self::Balanced, Self::Smallest];
+
+    /// The choice as `ui.prefs`, the saved preferences and the `SavedModelCompression` policy
+    /// spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Balanced => "balanced",
+            Self::Smallest => "smallest",
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Fastest => "prefs.saved_model_compression.fastest",
+            Self::Balanced => "prefs.saved_model_compression.balanced",
+            Self::Smallest => "prefs.saved_model_compression.smallest",
+        }
+    }
+
+    /// The level `file.save` takes as `cache_level`.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 6,
+            Self::Smallest => 9,
         }
     }
 }
@@ -1328,6 +1506,12 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
+}
+
+/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
+/// outside the accepted range (a hand edit).
+pub fn hover_edge_width(p: &Prefs) -> f32 {
+    if accepted::hover_edge_width(p) { p.hover_edge_width } else { 2.0 }
 }
 
 /// The factor the origin planes' squares are drawn at, of the size they take on screen by default:
@@ -1837,6 +2021,10 @@ impl Snapshot {
         // Update bookkeeping isn't a setting: a check that finished while the dialog was open stays.
         let update = std::mem::take(&mut app.preferences.update);
         let stand_up_answers = std::mem::take(&mut app.preferences.stand_up_answers);
+        let touch_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
+        // Cancel undoes the user's edits, not the pen's: touchscreen navigation a pen turned on
+        // while the dialog was open stays on.
+        let pen_turned_touch_on = !touch_set_by_user && app.preferences.touchscreen_navigation;
         let plugin_grants = std::mem::take(&mut app.preferences.plugin_grants);
         let plugin_importer_options = std::mem::take(&mut app.preferences.plugin_importer_options);
         let view_window_setups = std::mem::take(&mut app.preferences.view_window_setups);
@@ -1851,6 +2039,10 @@ impl Snapshot {
         crate::render_workspace::apply_memory_policy(app);
         apply_tolerance_heal(&app.preferences);
         app.preferences.stand_up_answers = stand_up_answers;
+        app.preferences.touchscreen_navigation_set_by_user = touch_set_by_user;
+        app.preferences.touchscreen_navigation |= pen_turned_touch_on;
+        // The restored value is where the pen's check starts from, not a change the user made.
+        app.touch_nav_seen = Some(app.preferences.touchscreen_navigation);
         app.preferences.update = update;
         if units_changed {
             default_units_changed(app);
@@ -1911,6 +2103,7 @@ impl Snapshot {
             let mut held = prefs.clone();
             held.update.clone_from(&app.preferences.update);
             held.stand_up_answers.clone_from(&app.preferences.stand_up_answers);
+            held.touchscreen_navigation_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
@@ -1949,6 +2142,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     // Same bookkeeping rule as `restore`: a check that finished while the dialog was open stays.
     prefs.update.clone_from(&app.preferences.update);
     prefs.stand_up_answers.clone_from(&app.preferences.stand_up_answers);
+    prefs.touchscreen_navigation_set_by_user = app.preferences.touchscreen_navigation_set_by_user;
     prefs.plugin_grants.clone_from(&app.preferences.plugin_grants);
     prefs.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
@@ -2318,7 +2512,14 @@ pub fn apply_network(p: &Prefs) {
 /// Callers: a launch with no file, New on a design that is already empty, `file.new`, and the
 /// blank design left when the last tab closes. A design that already has features is unchanged.
 pub fn apply_new_design(app: &mut SolveApp) {
+    app.seed_personal_materials();
     apply_new_design_units(app, &app.preferences.default_units.clone());
+}
+
+/// Apply new-design defaults (personal materials and preferred units) directly to `session`.
+pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Session, materials: &[solidcraft_engine::doc::UserMaterial], p: &Prefs) {
+    SolveApp::seed_personal_materials_on(materials, session);
+    apply_new_design_units_on(session, &p.default_units);
 }
 
 /// What `drawing.create` run from the app starts from when it names no template: the preferred
@@ -2353,12 +2554,17 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
 
 /// Explicit units for a new-design tile; the user's default preference stays unchanged.
 pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
-    if app.session.doc.features.is_empty() && app.session.doc.units != units {
-        let saved = !app.session.is_dirty();
-        if app.session.execute("document.units", &json!({ "units": units })).is_ok() {
-            app.session.undo.pop();
+    apply_new_design_units_on(&mut app.session, units);
+}
+
+/// Apply preferred units to an untouched `session` without creating an undo step.
+pub(crate) fn apply_new_design_units_on(session: &mut solidcraft_engine::Session, units: &str) {
+    if session.doc.features.is_empty() && session.doc.units != units {
+        let saved = !session.is_dirty();
+        if session.execute("document.units", &json!({ "units": units })).is_ok() {
+            session.undo.pop();
             if saved {
-                app.session.mark_saved();
+                session.mark_saved();
             }
         }
     }
@@ -2398,6 +2604,21 @@ pub fn nav_chord(app: &SolveApp, other: NavButton) -> Option<NavMode> {
         return None;
     }
     nav_preset(&app.preferences.nav).chords.iter().find(|(button, _)| *button == other).map(|(_, mode)| *mode)
+}
+
+/// What the rest of a middle drag does once a chord's second button is let go with the middle
+/// button still down (CATIA: zoom, #14589). None under the same conditions as [`nav_chord`].
+pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
+    if nav_choice(&app.preferences, NavButton::Middle).is_some() {
+        return None;
+    }
+    nav_preset(&app.preferences.nav).chord_release
+}
+
+/// Whether a middle click centres the view on the point under the pointer (CATIA, #14589). Off
+/// when the middle button is mapped to something of the user's own in Preferences.
+pub fn middle_click_centres(app: &SolveApp) -> bool {
+    nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.nav).middle_click_centres
 }
 
 /// +1, or −1 when horizontal scrolling pans the other way (#2007).
@@ -2533,6 +2754,22 @@ pub fn graphics_backend_label(backend: &str) -> String {
         "metal" => "Metal".into(),
         other => other.to_string(),
     }
+}
+
+/// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
+/// isn't a mass unit reads as kilograms, the mass kind's default, and a mass that isn't a number as a dash.
+pub fn show_mass(app: &SolveApp, grams: f64) -> String {
+    use solidcraft_engine::doc::expr;
+    let p = &app.preferences;
+    format_mass(grams, &p.mass_unit, p.mass_decimals)
+        .or_else(|_| format_mass(grams, expr::Kind::Mass.default_unit(), p.mass_decimals))
+        .unwrap_or_else(|_| "—".into())
+}
+
+/// The units the Mass unit preference takes: the expressions' mass units (`g`, `kg`, `lb`).
+pub(crate) fn mass_units() -> Vec<&'static str> {
+    use solidcraft_engine::doc::expr;
+    expr::UNITS.iter().filter(|(_, kind, _)| *kind == expr::Kind::Mass).map(|(name, ..)| *name).collect()
 }
 
 /// The window system choices (`Prefs::window_system`, #3083).
@@ -2986,6 +3223,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_MOUSE3D => {
             space_mouse_section(app, ui);
         }
+        PAGE_PEN => pen::show(app, ui),
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
@@ -3155,6 +3393,10 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
+    // A measured device lists all its keys from the start, also those without a job yet, in
+    // printed order; any other button follows by number.
+    let known = crate::space_mouse::known_buttons(&device);
+    numbers.extend(known.iter().copied());
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3162,6 +3404,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
+    let numbers: Vec<u8> = known.iter().copied().chain(numbers.into_iter().filter(|number| !known.contains(number))).collect();
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
@@ -3284,7 +3527,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// What a button job is called in its picker. No job on a long press means the short press's job.
-fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
+pub fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     match job {
         None if long => tr!("ui.3d_mouse_button_as_short").to_string(),
@@ -3326,15 +3569,37 @@ fn button_job_value(job: Option<&crate::space_mouse::ButtonJob>) -> String {
     }
 }
 
-/// A button's job, chosen from nothing, the 3D mouse settings, the views, the keys, then any
-/// command, in the kit's searchable dropdown. `Some` with the new job when one is picked.
-fn button_job_picker(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    number: u8,
-    long: bool,
-    current: Option<&crate::space_mouse::ButtonJob>,
-) -> Option<Option<crate::space_mouse::ButtonJob>> {
+/// A job picker's rows as (value, label), told apart where two rows show the same label: a command
+/// among them gets its place in the ribbon as Search commands shows it, "Fillet (SKETCH › MODIFY)",
+/// or its id where it has none (#25978). The other rows keep their label.
+fn distinct_job_labels(app: &SolveApp, mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, label) in &entries {
+        *count.entry(label.clone()).or_default() += 1;
+    }
+    for (value, label) in &mut entries {
+        if count.get(label.as_str()).is_some_and(|&n| n > 1)
+            && let Some(id) = value.strip_prefix("cmd:")
+        {
+            let place = solidcraft_engine::find_command(id).and_then(crate::workspace::destination).map_or_else(
+                || id.to_owned(),
+                |(tab, panel)| format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel)),
+            );
+            *label = format!("{label} ({place})");
+        }
+    }
+    entries
+}
+
+/// The label a picker shows for its `current` value: that row's, so a command told apart in the
+/// list stays told apart once picked, else `fallback`.
+fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOnce() -> String) -> String {
+    entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
+}
+
+/// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
+/// views, the keys, then any command), with each job's (value, label).
+fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
@@ -3343,12 +3608,26 @@ fn button_job_picker(
     let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
     let jobs: Vec<Option<ButtonJob>> =
         [None, Some(ButtonJob::Settings)].into_iter().chain(views.into_iter().chain(keys).chain(commands).map(Some)).collect();
-    let entries: Vec<(String, String)> = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    let entries = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    (jobs, distinct_job_labels(app, entries))
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
+/// the new job when one is picked.
+fn button_job_picker(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    number: u8,
+    long: bool,
+    current: Option<&crate::space_mouse::ButtonJob>,
+) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    let (jobs, entries) = button_job_entries(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let chosen = ui_kit::searchable_dropdown(ui, &id, &button_job_label(app, long, current), &mut filter, &options, None, None);
+    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
     jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
@@ -4363,11 +4642,20 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::hover_edge_width(&p) {
+        p.hover_edge_width = Prefs::default().hover_edge_width;
+    }
     if !accepted::forms_cad_tolerance(&p) {
         p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
     if !accepted::origin_plane_scale(&p) {
         p.origin_plane_scale = Prefs::default().origin_plane_scale;
+    }
+    if !accepted::mass_decimals(&p) {
+        p.mass_decimals = Prefs::default().mass_decimals;
+    }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
@@ -4486,15 +4774,13 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwg`, or an older
-/// `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
+/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
+/// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
     const MAX_PATH_BYTES: usize = 4096;
-    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwg`.
-    let extension = std::path::Path::new(name).extension();
-    !name.trim().is_empty()
-        && name.len() <= MAX_PATH_BYTES
-        && extension.is_some_and(|e| e.eq_ignore_ascii_case("scdwg") || e.eq_ignore_ascii_case("json"))
+    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwgt`.
+    let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_engine::io::is_template_path(name))
 }
 
 /// Whether the template for new drawings of a part or an assembly may be `name`: one of that kind's
@@ -4610,6 +4896,11 @@ fn prepare_preferences(
     {
         return Err("`stand_up_unknown` must be ask, note or off".into());
     }
+    if let Some(v) = p.get("saved_model_compression")
+        && !SavedModelCompression::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`saved_model_compression` must be fastest, balanced or smallest".into());
+    }
     if let Some(v) = p.get("extrude_start")
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
@@ -4664,7 +4955,7 @@ fn prepare_preferences(
     {
         if !is_new_drawing_template(chosen, assembly) {
             let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -4676,11 +4967,21 @@ fn prepare_preferences(
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
     }
+    if !accepted::hover_edge_width(&new) {
+        return Err("`hover_edge_width` must be 1…6".into());
+    }
     if !accepted::forms_cad_tolerance(&new) {
         return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());
     }
     if !accepted::origin_plane_scale(&new) {
         return Err("`origin_plane_scale` must be 0.5…4".into());
+    }
+    if !accepted::mass_decimals(&new) {
+        return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
+    if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
+        return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
@@ -6989,6 +7290,26 @@ mod tests {
         assert!(h.widget("Fit, held").is_none(), "only for the button that has one");
     }
 
+    /// A measured device's keys are listed before any is pressed, also those without a job (the
+    /// Enterprise's V1 to V3, the Pro's key 4); an Enterprise through smed shows its commands on
+    /// keys 1–12.
+    #[test]
+    fn a_measured_device_lists_every_key_before_any_is_pressed() {
+        let h = space_mouse_buttons_page("smed 256f:c633", None);
+        for key in ["V1", "V3", "1", "12"] {
+            assert!(h.widget(key).is_some(), "smed: the row {key}");
+        }
+        // In printed order, not by number: 11 and 12 (77, 78) right after 10, before Esc (23).
+        // The lowest widget with that text: the Buttons table ends the page, and a "1" or "11" can
+        // also be a value further up.
+        let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
+        let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
+        assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
+        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        let h = space_mouse_buttons_page("hid 046d:c62b", None);
+        assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
+    }
+
     /// The keys that carry a symbol get their own row names, so the padlock key's row ("Lock key") is
     /// not a second "Rotation lock" beside the checkbox it switches: a click on that name still hits
     /// the checkbox.
@@ -7631,6 +7952,69 @@ mod tests {
         }
     }
 
+    /// A saved mass unit that isn't a mass (an older or hand-edited file) shows on the Design page as
+    /// kilograms, as `show_mass` reads it, and the page saves kilograms.
+    #[test]
+    fn design_mass_unit_that_isnt_a_mass_shows_as_kilograms() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.mass_unit = "mm".into();
+        h.call("ui.prefs", json!({"language":"en","open":"Design"}));
+        h.app.prefs_window.shell.filter = "Mass unit".into();
+        h.frames(5);
+        assert_eq!(h.app.preferences.mass_unit, "kg");
+    }
+
+    /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
+    /// Design page shows the most it accepts without changing it (#4866).
+    #[test]
+    fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for bad in [json!({"mass_unit": "oz"}), json!({"mass_unit": "mm"}), json!({"mass_decimals": 9})] {
+            assert!(h.call("ui.prefs", bad.clone())["error"].is_string(), "{bad}");
+        }
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("kg", 2), "nothing was saved");
+        let out = h.call("ui.prefs", json!({"language": "en", "open": "Design", "mass_unit": "lb", "mass_decimals": 8}));
+        assert!(out["error"].is_null(), "{out}");
+        h.app.prefs_window.shell.filter = "Mass decimals".into();
+        h.frames(5);
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("lb", 8), "the page keeps 8 decimals");
+    }
+
+    /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
+    /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
+    /// Restore Defaults on the page puts Balanced back.
+    #[test]
+    fn saved_model_compression_is_a_files_preference_balanced_by_default() {
+        use super::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert_eq!(Compression::ALL.map(Compression::level), [1, 6, 9]);
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_compression");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_compression"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.saved_model_compression.smallest"}})).unwrap();
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["saved_model_compression"], json!("smallest"));
+        assert_eq!(h.call("ui.prefs", json!({"saved_model_compression": "fastest"}))["ok"], json!(true));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        for refused in [json!("best"), json!(9), json!(null)] {
+            let reply = h.call("ui.prefs", json!({"saved_model_compression": refused}));
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains("fastest, balanced or smallest"), "{reply}");
+        }
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        // A value a newer version saved reads as the default instead of losing the preferences.
+        assert_eq!(super::lenient(&json!({"saved_model_compression": "extreme"})).saved_model_compression, Compression::Balanced);
+        super::reset_preferences(&mut h.app.preferences, super::PAGE_GENERAL);
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+    }
+
     #[test]
     fn design_unknown_program_dropdown_keeps_note_default_and_stand_up_dependency() {
         let mut h = crate::scenario::Harness::new();
@@ -7836,6 +8220,8 @@ mod tests {
             ("construct_menu_groups", json!(false), PAGE_LAYOUT),
             ("ribbon_menus_follow_hover", json!(true), PAGE_LAYOUT),
             ("ribbon_menus_skip_pinned", json!(true), PAGE_LAYOUT),
+            ("ribbon_small_icons", json!(true), PAGE_LAYOUT),
+            ("ribbon_help", json!(false), PAGE_LAYOUT),
             ("history_sketches", json!("under_feature"), PAGE_LAYOUT),
             ("history_play_button", json!(false), PAGE_LAYOUT),
             ("history_folder_kind_icon", json!(true), PAGE_LAYOUT),
@@ -7858,6 +8244,7 @@ mod tests {
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
@@ -7885,6 +8272,8 @@ mod tests {
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
             ("nav_bridge_port", json!(9876), PAGE_MOUSE3D),
             ("space_mouse_speed", json!(2.0), PAGE_MOUSE3D),
+            ("mass_unit", json!("lb"), PAGE_DESIGN),
+            ("mass_decimals", json!(3), PAGE_DESIGN),
             ("nav", json!("blender"), PAGE_NAVIGATION),
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),
@@ -7955,6 +8344,111 @@ mod tests {
         assert!(!app.session.project_construction, "off by default (#13142)");
     }
 
+    /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
+    /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
+    /// fingers down. Discovery instructions stay visible after an eraser report.
+    #[test]
+    fn pen_readout_shows_what_the_pen_reports() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        let mut frame = PointerFrame::default();
+        let mut barrel =
+            PointerEvent { buttons: 1 | 4, on_canvas: true, ..PointerEvent::new(Source::Pen, 2, Phase::Move, egui::pos2(9.0, 9.0), 0.0) };
+        barrel.sample.pressure = Some(0.5);
+        frame.push(barrel);
+        frame.push(PointerEvent::new(Source::Touch, 8, Phase::Down, egui::pos2(20.0, 20.0), 0.0));
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
+        assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
+        assert!(h.widget("Touching").is_some());
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent {
+            buttons: 32,
+            button: Some(5),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+    }
+
+    #[test]
+    fn touch_twist_snap_is_shown_only_when_twist_is_enabled() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+        h.call("ui.prefs", json!({"touch_twist_turns":true}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_some());
+        h.call("ui.prefs", json!({"touch_twist_turns":false}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+    }
+
+    #[test]
+    fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+        h.call("ui.prefs", json!({"touch_twist_turns": true, "touch_twist_snap": "15"}));
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("touch_twist_snap");
+        let legacy: Prefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.touch_twist_snap, TouchTwistSnap::Ninety);
+        let restored: Prefs = serde_json::from_value(saved).unwrap();
+        assert!(restored.touch_twist_turns);
+        assert_eq!(restored.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_NAVIGATION>(&mut h.app);
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_PEN>(&mut h.app);
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+    }
+
+    #[test]
+    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..crate::input_sources::PointerEvent::new(
+                crate::input_sources::Source::Pen,
+                1,
+                crate::input_sources::Phase::Down,
+                egui::pos2(9.0, 9.0),
+                0.0,
+            )
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget("In use").is_some());
+    }
+
     #[test]
     fn preferences_structure_order_groups_and_unique_field_homes() {
         crate::i18n::install();
@@ -7971,6 +8465,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen & Touch",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",
@@ -12434,6 +12929,29 @@ mod tests {
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Top);
     }
 
+    /// CATIA's preset (#14589): the middle button alone pans, middle + left or right turns the
+    /// view, letting that button go with the middle one still down zooms, and a middle click
+    /// centres the view. A middle button the user mapped in Preferences turns all of it off, as it
+    /// does NX's chords. The drag itself is walked in `navigation.rs`'s tests.
+    #[test]
+    fn the_catia_preset_pans_turns_with_a_second_button_and_zooms_once_it_is_let_go() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        choose_nav_preset(&mut app.preferences, nav_preset("catia"));
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_chord(&app, NavButton::Left), Some(NavMode::Orbit));
+        assert_eq!(nav_chord(&app, NavButton::Right), Some(NavMode::Orbit));
+        assert_eq!(nav_chord_release(&app), Some(NavMode::Zoom));
+        assert!(middle_click_centres(&app));
+        assert_eq!(app.preferences.middle_double_click, "fit");
+        // The user's own middle drag wins over the preset's two-button gestures.
+        app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
+        assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
+        // No other preset zooms on letting a button go, or centres on a middle click.
+        for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
+            assert_eq!((preset.chord_release, preset.middle_click_centres), (None, false), "{}", preset.id);
+        }
+    }
+
     #[test]
     fn navigation_builtin_mappings_paint_the_shared_headerless_card_and_keycaps() {
         for theme in ["light", "dark"] {
@@ -12501,6 +13019,17 @@ mod tests {
                     })
                 };
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
+            }
+            // CATIA lists its two-button turns and the tap that zooms (#14589).
+            if preset.id == "catia" {
+                let middle = navigation::button_label(NavButton::Middle);
+                let orbit = solidcraft_ui_text::tr_by_id("prefs.gesture_orbit");
+                for other in [NavButton::Left, NavButton::Right] {
+                    let keys = [middle.clone(), navigation::button_label(other)];
+                    assert!(rows.iter().any(|(k, action)| k == &keys && action == orbit), "{rows:?}");
+                }
+                let tap = [middle, tr!("nav.chord.side").to_owned(), tr!("nav.chord.tap").to_owned()];
+                assert!(rows.iter().any(|(k, action)| k == &tap && action == solidcraft_ui_text::tr_by_id("prefs.gesture_zoom")), "{rows:?}");
             }
             if preset.id == TOUCHPAD_NAV {
                 assert!(rows.iter().any(|(keys, action)| keys == &[solidcraft_ui_text::tr_by_id("prefs.shift").to_owned()]
@@ -12916,10 +13445,12 @@ mod tests {
         // The row is drawn where the preference exists only.
         let mut h = crate::scenario::Harness::new();
         for available in [false, true] {
-            let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-                crate::scenario::clear_handles();
-                super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
-            });
+            h.ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    crate::scenario::clear_handles();
+                    super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
+                })
+                .drop_without_applying_deltas();
             assert_eq!(crate::scenario::handle_at("prefs:windows_smooth_window_drag").is_some(), available, "available: {available}");
         }
     }
@@ -13693,6 +14224,24 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
+        // #26242
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": "fusion"})).unwrap();
+        let none = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { shift: true, ctrl: true, command: true, ..Default::default() };
+        let cmd_shift = Modifiers { shift: true, command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl_shift), Some(NavMode::Zoom));
+        assert_eq!(nav_mode(&app, NavButton::Middle, cmd_shift), Some(NavMode::Zoom), "Cmd on macOS");
+        assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, shift), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+    }
+
+    #[test]
     fn presets_map_the_mouse_and_prefs_round_trip() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let shift = Modifiers { shift: true, ..Default::default() };
@@ -13766,13 +14315,15 @@ mod tests {
         let scratch = Scratch(std::env::temp_dir().join(format!("solidcraft-template-pref-{}-{stamp}", std::process::id())));
         std::fs::create_dir(&scratch.0).unwrap();
         let dir = scratch.0.clone();
-        let file = dir.join("Shop A1.scdwg").to_string_lossy().into_owned();
+        let file = dir.join("Shop A1.scdwgt").to_string_lossy().into_owned();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         app.run("drawing.create", json!({"template": "iso-a1-part"})).unwrap();
         app.run("drawing.template.save", json!({"path": file})).unwrap();
         app.run("drawing.close", json!({})).unwrap();
         assert!(set(&mut app, &json!({"part_drawing_template": dir.join("shop.pdf").to_string_lossy()})).is_err());
+        // A template saved as a .scdwg drawing file before templates had .scdwgt is still taken.
+        assert!(set(&mut app, &json!({"part_drawing_template": dir.join("Shop A2.scdwg").to_string_lossy()})).is_ok());
         set(&mut app, &json!({"part_drawing_template": file, "assembly_drawing_template": file})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
@@ -13784,10 +14335,10 @@ mod tests {
         let d = app.session.drawing("test").unwrap().clone();
         assert_eq!(d.sheets[0].sheet.size, SheetSize::Standard(PaperSize::A1), "from the file");
         app.run("drawing.close", json!({})).unwrap();
-        let gone = dir.join("gone.scdwg").to_string_lossy().into_owned();
+        let gone = dir.join("gone.scdwgt").to_string_lossy().into_owned();
         set(&mut app, &json!({"part_drawing_template": gone})).unwrap();
         let refused = app.run("drawing.create", json!({})).unwrap_err();
-        assert!(refused.contains("gone.scdwg"), "{refused}");
+        assert!(refused.contains("gone.scdwgt"), "{refused}");
         assert_eq!(lenient(&json!({"part_drawing_template": gone})).part_drawing_template, gone, "kept while it can't be read");
         assert!(set(&mut app, &json!({"part_drawing_template": format!("{file} ")})).is_err(), "as drawing.create would read it");
     }
@@ -13799,11 +14350,11 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
-        let file = h.dir.join("Shop A3.scdwg").to_string_lossy().into_owned();
+        let file = h.dir.join("Shop A3.scdwgt").to_string_lossy().into_owned();
         let built_in = h.app.preferences.part_drawing_template.clone();
         for close in [Some("cancel"), Some("ok"), None] {
             h.call("ui.prefs", json!({"open": "Design"}));
@@ -14387,9 +14938,9 @@ mod tests {
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = solidcore_record::Vec3::new(5.0, -3.0, 2.0);
+        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(solidcore_record::Vec3::new(5.0, -3.0, 2.0)));
+        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.
@@ -15849,7 +16400,8 @@ mod settings_search_tests {
         let search = crate::scenario::handle_at("prefs:search").expect("search field");
         let hit = h.widget("Reverse zoom direction").expect("zoom row");
         let gap = hit[1] - f64::from(search.y);
-        assert!(gap < 520.0, "search results leave a {gap:.0}px gap under the field");
+        // The mouse-mapping legend's zoom rows come first: the wheel and Fusion's Ctrl+Shift+middle drag.
+        assert!(gap < 560.0, "search results leave a {gap:.0}px gap under the field");
         assert!(h.widget("Translation X").is_none(), "unmatched pages do not stack on the result");
         h.app.prefs_window.shell.filter = "extrude".into();
         h.frames(20);
@@ -16343,5 +16895,71 @@ mod appearance_kit_tests {
         assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
         assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
         assert_eq!(p.default_units, "in", "a preference of another page loads");
+    }
+}
+
+/// The job pickers tell commands with the same label apart by their place in the ribbon (#25978).
+#[cfg(test)]
+mod job_picker_label_tests {
+    use super::*;
+
+    fn label<'a>(entries: &'a [(String, String)], value: &str) -> Option<&'a str> {
+        entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str())
+    }
+
+    /// The sketch and the solid Fillet (and Rectangular Pattern) show where they sit in the ribbon,
+    /// as Search commands does; a command whose label is its own keeps it.
+    #[test]
+    fn the_button_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        assert_eq!(label(&entries, "cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label(&entries, "cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+        assert_ne!(label(&entries, "cmd:sketch.pattern.rectangular"), label(&entries, "cmd:solid.pattern.rectangular"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Extrude"), "a label no other row shows stays as it is");
+        assert_eq!(label(&entries, "view:front"), Some("Front"));
+    }
+
+    /// A command with no place in the ribbon is told apart by its id; rows that are not commands
+    /// keep their label even when another row shares it.
+    #[test]
+    fn a_command_without_a_ribbon_place_is_told_apart_by_its_id() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let entries = distinct_job_labels(
+            &app,
+            vec![("cmd:no.such.command".into(), "Twice".into()), ("view:twice".into(), "Twice".into()), ("cmd:solid.extrude".into(), "Once".into())],
+        );
+        assert_eq!(label(&entries, "cmd:no.such.command"), Some("Twice (no.such.command)"));
+        assert_eq!(label(&entries, "view:twice"), Some("Twice"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Once"));
+    }
+
+    /// A picked command shows the told-apart label on the closed control too; a value the list
+    /// leaves out shows its own label.
+    #[test]
+    fn the_picked_job_keeps_its_told_apart_label() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        let picked = crate::space_mouse::ButtonJob::Command("sketch.fillet".into());
+        let shown = picked_label(&entries, &button_job_value(Some(&picked)), || button_job_label(&app, false, Some(&picked)));
+        assert_eq!(shown, "Fillet (SKETCH › MODIFY)");
+        assert_eq!(picked_label(&entries, "cmd:not.listed", || "own".into()), "own");
+    }
+
+    /// The Buttons section draws a key's closed picker with the told-apart label of its job.
+    #[test]
+    fn the_buttons_section_shows_the_picked_command_told_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"language": "en"}));
+        let device = "smed 256f:c633";
+        h.app.space_mouse.device = Some(device.into());
+        // Key 1 of the SpaceMouse Enterprise is button 13.
+        let jobs = std::collections::BTreeMap::from([(13, crate::space_mouse::ButtonJob::Command("sketch.fillet".into()))]);
+        h.app.preferences.space_mouse_buttons.insert(device.into(), jobs);
+        h.call("ui.resize", serde_json::json!({"width": 1600, "height": 4000}));
+        open_at(&mut h.app, PAGE_MOUSE3D);
+        h.frames(10);
+        assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
     }
 }

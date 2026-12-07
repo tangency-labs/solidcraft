@@ -1,4 +1,4 @@
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Clip, Dashes, Group, Item, NoPictures, ObjectKind, Picture, Scene};
 
@@ -135,8 +135,8 @@ fn an_empty_sheet_is_all_paper() {
 }
 
 /// Each kind of mark has its role (#18989): a view's dashes by their pattern (two lengths, a hidden
-/// line; more, a chain line), an annotation's words apart from its lines, centre marks and lines
-/// centre, the rest the ink.
+/// line; more, a chain line), an annotation's words apart from its lines (feature control frames and
+/// datum feature symbols too), centre marks and lines centre, the rest the ink.
 #[test]
 fn every_kind_of_mark_has_its_line_role() {
     use LineRole::{Centre, Hidden, Ink, Line, Text};
@@ -147,6 +147,8 @@ fn every_kind_of_mark_has_its_line_role() {
         (ObjectKind::Dimension, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::Note, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::Balloon, [Line, Line, Line, Line, Line, Text, Ink]),
+        (ObjectKind::FeatureFrame, [Line, Line, Line, Line, Line, Text, Ink]),
+        (ObjectKind::DatumFeature, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::ViewLabel, [Ink, Ink, Ink, Ink, Ink, Text, Ink]),
         (ObjectKind::CentreMark, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
         (ObjectKind::CentreLine, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
@@ -163,6 +165,7 @@ fn every_kind_of_mark_has_its_line_role() {
         ObjectKind::SheetImage,
         ObjectKind::RevisionTag,
         ObjectKind::Sketch,
+        ObjectKind::Provenance,
         ObjectKind::Fill,
     ] {
         for shape in [solid, two, four, Shape::Fill, Shape::Text, Shape::Picture] {

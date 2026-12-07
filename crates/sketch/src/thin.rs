@@ -28,10 +28,10 @@
 
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, regions_apart};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
 use crate::profiles::{find_profiles, merge_regions};
@@ -323,6 +323,81 @@ fn seg_is_finite(s: &Seg2) -> bool {
     radius_ok && s.start().is_finite() && s.end().is_finite() && s.mid().is_finite()
 }
 
+/// The side of a [`VertexIndex`] cell (mm): a cell is twice [`MERGE_TOL`] wide, so two points
+/// within [`MERGE_TOL`] of each other (even after rounding) are always in the same or adjacent cells.
+const VERTEX_CELL: f64 = 2.0 * MERGE_TOL;
+/// Points further from the origin than this (mm), and points that are not finite, are not put in
+/// the cell grid (its cell numbers would lose their precision); they are looked up linearly.
+const VERTEX_GRID_LIMIT: f64 = 1e9;
+
+/// The vertices of the curves found so far, looked up by position: a point is the first vertex
+/// within [`MERGE_TOL`] of it, as a linear scan finds, but through a grid of cells.
+#[derive(Default)]
+struct VertexIndex {
+    verts: Vec<Vec2>,
+    cells: HashMap<(i64, i64), Vec<usize>>,
+    /// Vertices outside the grid, every one of which a lookup in the grid must also try.
+    loose: Vec<usize>,
+}
+
+impl VertexIndex {
+    fn len(&self) -> usize {
+        self.verts.len()
+    }
+
+    fn cell(p: Vec2) -> Option<(i64, i64)> {
+        // Written so that NaN lands outside the grid.
+        if p.x.abs() <= VERTEX_GRID_LIMIT && p.y.abs() <= VERTEX_GRID_LIMIT {
+            Some(((p.x / VERTEX_CELL).floor() as i64, (p.y / VERTEX_CELL).floor() as i64))
+        } else {
+            None
+        }
+    }
+
+    fn near(&self, i: usize, p: Vec2) -> bool {
+        #[cfg(test)]
+        scan_tests::count(&scan_tests::DISTANCES);
+        self.verts.get(i).is_some_and(|v| v.dist(p) <= MERGE_TOL)
+    }
+
+    /// The lowest-numbered vertex within [`MERGE_TOL`] of `p`.
+    fn find(&self, p: Vec2) -> Option<usize> {
+        #[cfg(test)]
+        if scan_tests::reference() {
+            return scan_tests::vertex_reference(&self.verts, p);
+        }
+        let Some((cx, cy)) = Self::cell(p) else {
+            return (0..self.verts.len()).find(|&i| self.near(i, p));
+        };
+        let mut best: Option<usize> = None;
+        for dx in -1..=1_i64 {
+            for dy in -1..=1_i64 {
+                let key = (cx.saturating_add(dx), cy.saturating_add(dy));
+                for &i in self.cells.get(&key).into_iter().flatten().chain(&self.loose) {
+                    if best.is_none_or(|b| i < b) && self.near(i, p) {
+                        best = Some(i);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// The vertex at `p` (see [`VertexIndex::find`]), a new one when there is none.
+    fn find_or_add(&mut self, p: Vec2) -> usize {
+        if let Some(i) = self.find(p) {
+            return i;
+        }
+        let i = self.verts.len();
+        self.verts.push(p);
+        match Self::cell(p) {
+            Some(key) => self.cells.entry(key).or_default().push(i),
+            None => self.loose.push(i),
+        }
+        i
+    }
+}
+
 /// A run of segments end to end, oriented as the wall's sides are measured.
 struct Chain {
     segs: Vec<Seg2>,
@@ -337,17 +412,11 @@ struct Chain {
 /// The segments walked into chains: maximal runs through vertices where exactly two segments
 /// meet, each oriented as the module docs say.
 fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
-    let mut verts: Vec<Vec2> = Vec::new();
-    let mut vertex = |p: Vec2| match verts.iter().position(|v| v.dist(p) <= MERGE_TOL) {
-        Some(i) => i,
-        None => {
-            verts.push(p);
-            verts.len() - 1
-        }
-    };
+    let mut vertices = VertexIndex::default();
+    let mut vertex = |p: Vec2| vertices.find_or_add(p);
     let ends: Vec<(usize, usize)> = segs.iter().map(|(_, s)| (vertex(s.start()), vertex(s.end()))).collect();
     // Each vertex's segment ends: (segment, whether it's the segment's start).
-    let mut at: Vec<Vec<(usize, bool)>> = vec![Vec::new(); verts.len()];
+    let mut at: Vec<Vec<(usize, bool)>> = vec![Vec::new(); vertices.len()];
     for (e, (a, b)) in ends.iter().enumerate() {
         if let Some(v) = at.get_mut(*a) {
             v.push((e, true));
@@ -386,7 +455,7 @@ fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
         run
     };
     let mut runs: Vec<(Vec<(usize, bool)>, bool)> = Vec::new();
-    for v in 0..verts.len() {
+    for v in 0..vertices.len() {
         if degree(v) == 2 {
             continue;
         }
@@ -1093,6 +1162,63 @@ fn chord_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     to(a, c, d).min(to(b, c, d)).min(to(c, a, b)).min(to(d, a, b))
 }
 
+/// A chain's segments with their boxes, sorted by how far left each box starts, to ask which
+/// ones come near a point without trying them all.
+struct NearIndex<'a> {
+    segs: &'a [Seg2],
+    boxes: Vec<Aabb2>,
+    /// The segments whose boxes are finite and not empty, by the box's left side.
+    order: Vec<usize>,
+    lefts: Vec<f64>,
+    /// For each place in `order`, the furthest right any box up to it reaches.
+    rights: Vec<f64>,
+    /// The segments with any other box, always tried.
+    loose: Vec<usize>,
+}
+
+impl<'a> NearIndex<'a> {
+    fn new(segs: &'a [Seg2]) -> Self {
+        let boxes: Vec<Aabb2> = segs.iter().map(Seg2::bounds).collect();
+        let regular = |b: &Aabb2| [b.min.x, b.min.y, b.max.x, b.max.y].iter().all(|v| v.is_finite()) && b.min.x <= b.max.x && b.min.y <= b.max.y;
+        let (mut order, loose): (Vec<usize>, Vec<usize>) = (0..boxes.len()).partition(|&k| boxes.get(k).is_some_and(regular));
+        let left = |k: usize| boxes.get(k).map_or(f64::NAN, |b| b.min.x);
+        order.sort_by(|&a, &b| left(a).total_cmp(&left(b)));
+        let lefts: Vec<f64> = order.iter().map(|&k| left(k)).collect();
+        let mut furthest = f64::NEG_INFINITY;
+        let rights: Vec<f64> = order
+            .iter()
+            .map(|&k| {
+                furthest = furthest.max(boxes.get(k).map_or(f64::NEG_INFINITY, |b| b.max.x));
+                furthest
+            })
+            .collect();
+        NearIndex { segs, boxes, order, lefts, rights, loose }
+    }
+
+    /// Whether some segment has `p` in its box grown by `reach` and passes within `least` of it.
+    fn any_near(&self, p: Vec2, reach: f64, least: f64) -> bool {
+        #[cfg(test)]
+        if scan_tests::reference() {
+            return scan_tests::any_near_reference(self.segs, &self.boxes, p, reach, least);
+        }
+        let near = |k: usize| match (self.segs.get(k), self.boxes.get(k)) {
+            (Some(s), Some(bounds)) => {
+                #[cfg(test)]
+                scan_tests::count(&scan_tests::SEGMENTS);
+                bounds.inflated(reach).contains(p) && s.point_at(s.closest_param(p)).dist(p) < least
+            }
+            _ => false,
+        };
+        // A box can hold `p` only when it starts no further right than `p.x + reach` and ends no
+        // further left than `p.x - reach`; the margin covers the rounding of the grown box.
+        let margin = 1e-9 * (1.0 + p.x.abs() + reach.abs());
+        let (low, high) = (p.x - reach - margin, p.x + reach + margin);
+        let started = self.lefts.partition_point(|&left| left <= high);
+        let mut in_range = (0..started).rev().take_while(|&at| self.rights.get(at).is_some_and(|&right| right >= low));
+        in_range.any(|at| self.order.get(at).is_some_and(|&k| near(k))) || self.loose.iter().any(|&k| near(k))
+    }
+}
+
 /// Whether a chain's wall built from its two sides is a sound outline: it runs the right way
 /// round, every offset keeps its distance from the chain, and no two parts of it cross or come
 /// within [`CLEAR_GAP`] of each other (parts within [`CLEAR_SKIP`] along the outline may come
@@ -1110,7 +1236,7 @@ fn outline_is_clean(chain: &Chain, region: &Region2, sides: [(&Side, f64); 2]) -
     }
     // Clearance: a side that folded through the wall, or was cut at the wrong crossing, comes
     // nearer the chain than the wall is thick.
-    let boxes: Vec<Aabb2> = chain.segs.iter().map(Seg2::bounds).collect();
+    let near_index = NearIndex::new(&chain.segs);
     for (side, d) in sides {
         let least = d - 10.0 * FIT_TOL;
         if least <= 0.0 {
@@ -1119,8 +1245,7 @@ fn outline_is_clean(chain: &Chain, region: &Region2, sides: [(&Side, f64); 2]) -
         for (piece, _) in side.pieces.iter().zip(&side.offset).filter(|(_, offset)| **offset) {
             for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
                 let p = piece.point_at(t);
-                let near = |(s, bounds): (&Seg2, &Aabb2)| bounds.inflated(d + 1e-3).contains(p) && s.point_at(s.closest_param(p)).dist(p) < least;
-                if !p.is_finite() || chain.segs.iter().zip(&boxes).any(near) {
+                if !p.is_finite() || near_index.any_near(p, d + 1e-3, least) {
                     return false;
                 }
             }
@@ -1199,6 +1324,95 @@ fn arc_polyline_stray(region: &Region2) -> f64 {
     most
 }
 
+/// The pairs of boxes that meet (as `(i, j)`, `i < j`, in order), and for each box the group it is in:
+/// boxes are in one group when they meet, directly or through others. A group is named by the
+/// number of the box that first met it, as a scan over the pairs in order names it.
+fn touching_groups(reach: &[Aabb2]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let n = reach.len();
+    let regular = |b: &Aabb2| [b.min.x, b.min.y, b.max.x, b.max.y].iter().all(|v| v.is_finite()) && b.min.x <= b.max.x && b.min.y <= b.max.y;
+    #[cfg(test)]
+    if scan_tests::reference() {
+        return scan_tests::groups_reference(reach);
+    }
+    let (mut order, loose): (Vec<usize>, Vec<usize>) = (0..n).partition(|&k| reach.get(k).is_some_and(regular));
+    let left = |k: usize| reach.get(k).map_or(f64::NAN, |b| b.min.x);
+    order.sort_by(|&a, &b| left(a).total_cmp(&left(b)));
+    let meet = |i: usize, j: usize| -> bool {
+        #[cfg(test)]
+        scan_tests::count(&scan_tests::PAIRS);
+        matches!((reach.get(i), reach.get(j)), (Some(a), Some(b)) if a.meets(b))
+    };
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // Sweep and prune: a box can meet only the boxes that start before it ends.
+    for (at, &a) in order.iter().enumerate() {
+        let right = reach.get(a).map_or(f64::NEG_INFINITY, |b| b.max.x);
+        for &b in order.iter().skip(at + 1).take_while(|&&b| left(b) <= right) {
+            let (i, j) = (a.min(b), a.max(b));
+            if meet(i, j) {
+                pairs.push((i, j));
+            }
+        }
+    }
+    let mut is_loose = vec![false; n];
+    for &l in &loose {
+        if let Some(flag) = is_loose.get_mut(l) {
+            *flag = true;
+        }
+    }
+    for &l in &loose {
+        for k in (0..n).filter(|&k| k != l && !(k < l && is_loose.get(k).copied().unwrap_or(false))) {
+            let (i, j) = (l.min(k), l.max(k));
+            if meet(i, j) {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    // Union-find over the pairs; a root holds the name of its group.
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut name: Vec<usize> = (0..n).collect();
+    let mut size = vec![1_usize; n];
+    for &(i, j) in &pairs {
+        let (ri, rj) = (find_root(&mut parent, i), find_root(&mut parent, j));
+        if ri == rj {
+            continue;
+        }
+        // The group of `j` takes the name of the group of `i`.
+        let kept = name.get(ri).copied().unwrap_or(ri);
+        let (big, small) = if size.get(ri) >= size.get(rj) { (ri, rj) } else { (rj, ri) };
+        let total = size.get(big).copied().unwrap_or(1) + size.get(small).copied().unwrap_or(1);
+        if let (Some(p), Some(s), Some(nm)) = (parent.get_mut(small), size.get_mut(big), name.get_mut(big)) {
+            *p = big;
+            *s = total;
+            *nm = kept;
+        }
+    }
+    let group: Vec<usize> = (0..n).map(|k| name.get(find_root(&mut parent, k)).copied().unwrap_or(k)).collect();
+    (group, pairs)
+}
+
+/// The root of `k` in a union-find forest, every box on the way pointed straight at it.
+fn find_root(parent: &mut [usize], k: usize) -> usize {
+    let mut root = k;
+    while let Some(&up) = parent.get(root) {
+        if up == root {
+            break;
+        }
+        root = up;
+    }
+    let mut at = k;
+    while let Some(&up) = parent.get(at) {
+        if up == root {
+            break;
+        }
+        if let Some(slot) = parent.get_mut(at) {
+            *slot = root;
+        }
+        at = up;
+    }
+    root
+}
+
 /// Leaves only walls that stand clear of every other chain's wall built from their own sides:
 /// chains whose walls could reach each other (their boxes, grown by the furthest a mitre
 /// reaches, meet) are built that way only when all of them are and no two of their walls come
@@ -1214,24 +1428,7 @@ fn keep_walls_apart(chains: &[Chain], direct: &mut [Option<Region2>], thickness:
         .iter()
         .map(|c| c.segs.iter().fold(Aabb2::default(), |all, s| all.union(&s.bounds())).inflated(MITRE_LIMIT * thickness + 2e-3))
         .collect();
-    // Groups of chains whose boxes meet, directly or through others.
-    let mut group: Vec<usize> = (0..n).collect();
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for (i, a) in reach.iter().enumerate() {
-        for (j, b) in reach.iter().enumerate().skip(i + 1) {
-            if a.meets(b) {
-                pairs.push((i, j));
-                let (from, to) = (group.get(j).copied().unwrap_or(j), group.get(i).copied().unwrap_or(i));
-                if from != to {
-                    for g in &mut group {
-                        if *g == from {
-                            *g = to;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (group, pairs) = touching_groups(&reach);
     let mut together = vec![false; n];
     for (wall, g) in direct.iter().zip(&group) {
         if let (None, Some(t)) = (wall, together.get_mut(*g)) {
@@ -1256,3 +1453,7 @@ fn keep_walls_apart(chains: &[Chain], direct: &mut [Option<Region2>], thickness:
         }
     }
 }
+
+#[cfg(test)]
+#[path = "thin_scan_tests.rs"]
+mod scan_tests;

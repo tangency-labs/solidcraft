@@ -8,15 +8,34 @@ publish = false
 default-run = "solidcraft"
 
 [features]
-default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats"]
+default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it (`--no-default-features`, or
 # leaving it out) has no counting, no notice, no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
+# The Mac App Store build (issue #26091, packaging/macos/mas.sh): no self-updater, and later the
+# other changes the App Sandbox and App Review need. Never a default feature: the DMG and every
+# other package build without it.
+mas = ["solidcraft-ui-egui/mas", "solidcraft-bookmarks/mas"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The probe kernel compiled in (SOLIDCRAFT_KERNEL=probe): for testing the kernel layer's seam only.
+kernel-probe = ["solidcraft-cli/kernel-probe"]
 # The profiler, compiled in so any build can say where its time goes (the Profile operations
 # preference, SOLIDCRAFT_PROFILE=1, diagnostics.profile); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
+# mesh-fit port is not done); left out of the kernel stub build.
+mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-cli/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir"]
+# The build `cargo xtask kernel-stub` reads (docs/design/kernel-layer.md §3, the acceptance
+# test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
+# outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
+kernel-stub = []
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that src/open_documents.rs
 # (macOS file-open events), src/native_crash.rs (Windows exception filter), src/native_crash_macos.rs
@@ -38,9 +57,14 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
 # The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
 # starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
-solidcraft-cli = { path = "../solidcraft-cli" }
+# Without its default features: this package's own turn on the same ones (its features only
+# forward to the engine), so a `--no-default-features` build of the app leaves them out too.
+solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
 solidcraft-viewport-gpu = { workspace = true }
 # Our own window runner, when asked for (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
@@ -160,9 +184,9 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 # #7944); already in the tree through eframe's accessibility support (accesskit_unix).
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # smed's client API (src/space_mouse/smed.rs): the message types of the SpaceMouse Enterprise
-# driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0); serde and serde_json
-# only, both already in the tree.
-smed-client = "0.1"
+# driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0), and since 0.2 those of
+# its display (src/space_mouse/lcd.rs); serde, serde_json and base64, all already in the tree.
+smed-client = "0.2.1"
 
 [build-dependencies]
 embed-resource = "3.0.11"

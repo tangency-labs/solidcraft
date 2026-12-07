@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::render::{PixelCurveView, SampledPath, SamplingBudget, SamplingQuality, sample_segment, sample_segment_unclipped};
 use solidcraft_engine::sketch::Sketch;
@@ -30,9 +30,18 @@ pub fn pixel_view(proj: &Proj, ppp: f32) -> PixelCurveView {
 /// The pieces a curve is drawn and picked from. An infinite line (#1359) reaches across the whole
 /// view: through the point of its line nearest the view's centre, far past the view each way
 /// (the sampler clips it to the view). Only the display changes: the line keeps its two points.
-fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Vec<solidcore_record::Seg2> {
-    use solidcore_record::Seg2;
-    let segs = sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index));
+fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Vec<cad_values::Seg2> {
+    display_segs_of(pieces(sketch, index), sketch, index, plane, proj)
+}
+
+/// The exact pieces of curve `index`: [`Sketch::exact_segs`], else its polyline's segments.
+pub fn pieces(sketch: &Sketch, index: usize) -> Vec<cad_values::Seg2> {
+    sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index))
+}
+
+/// [`display_segs`] from the curve's exact pieces `segs` ([`pieces`]).
+fn display_segs_of(segs: Vec<cad_values::Seg2>, sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Vec<cad_values::Seg2> {
+    use cad_values::Seg2;
     if !sketch.curves.get(index).is_some_and(|c| c.infinite) {
         return segs;
     }
@@ -54,14 +63,42 @@ fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Ve
         .collect()
 }
 
+/// The line type and dash phase for one displayed piece. A projected or fixed curve keeps its
+/// own line type even when the viewport colours it by its status.
+pub fn stroke_pattern(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> (u8, f64) {
+    let mode = sketch.curves.get(index).map_or(0, |curve| if curve.centerline { 2 } else { u8::from(curve.construction) });
+    (mode, dash_phase(sketch, index, plane, piece))
+}
+
 /// Where the dash pattern stands at the first point of `piece`, a drawn piece of curve `index`
 /// ([`solidcraft_engine::render::dash_phase`]): a straight curve cut to the view keeps its dashes
 /// in place on the line while the view pans.
 pub fn dash_phase(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> f64 {
-    match sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index)).as_slice() {
+    dash_phase_of(&pieces(sketch, index), plane, piece)
+}
+
+/// [`dash_phase`] from the curve's exact pieces ([`pieces`]).
+fn dash_phase_of(segs: &[cad_values::Seg2], plane: &Plane, piece: &[Vec3]) -> f64 {
+    match segs {
         [segment] => solidcraft_engine::render::dash_phase(segment, plane, piece),
         _ => 0.0,
     }
+}
+
+/// [`stroke_pattern`] for curve `index` of `sketch`, the design's sketch `id` as drawn: its
+/// exact pieces come from the display cache, made once per model state (T-5058: cutting a
+/// projected 500-point rim into them on every frame the view moved took most of the frame).
+/// A sketch the design does not hold as it is (one drawn at a typed value) is cut here.
+pub fn stroke_pattern_drawn(app: &SolveApp, id: u64, sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> (u8, f64) {
+    let mode = sketch.curves.get(index).map_or(0, |curve| if curve.centerline { 2 } else { u8::from(curve.construction) });
+    let state = crate::open_meshing::session_world(&app.session);
+    let held = state.sketch(id).is_some_and(|ss| std::ptr::eq(&ss.sketch, sketch));
+    let cached = held.then(|| app.viewport.display.lock().ok().and_then(|mut cache| cache.pieces(&state, id, index))).flatten();
+    let phase = match cached {
+        Some(segs) => dash_phase_of(&segs, plane, piece),
+        None => dash_phase(sketch, index, plane, piece),
+    };
+    (mode, phase)
 }
 
 pub fn curve_with_budget(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj, ppp: f32, budget: &mut SamplingBudget) -> SampledPath {
@@ -78,9 +115,20 @@ pub fn curve_with_budget_placed(
     proj: &Proj,
     ppp: f32,
     budget: &mut SamplingBudget,
-    placed: Option<&dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>,
+    placed: Option<&dyn Fn(cad_values::Seg2) -> cad_values::Seg2>,
 ) -> SampledPath {
-    let segments = display_segs(sketch, index, plane, proj);
+    sample_pieces(display_segs(sketch, index, plane, proj), plane, proj, ppp, budget, placed)
+}
+
+/// The display pieces `segments` of a curve sampled for the view, within `budget`.
+fn sample_pieces(
+    segments: Vec<cad_values::Seg2>,
+    plane: &Plane,
+    proj: &Proj,
+    ppp: f32,
+    budget: &mut SamplingBudget,
+    placed: Option<&dyn Fn(cad_values::Seg2) -> cad_values::Seg2>,
+) -> SampledPath {
     let mut local = SamplingBudget::new(budget.remaining_vertices.min(4096), budget.remaining_nodes.min(65_536));
     let initial = local.clone();
     let mut out = SampledPath { parts: Vec::new(), quality: SamplingQuality::Complete, vertex_count: 0 };
@@ -285,6 +333,12 @@ pub struct DisplayCache {
     curves: HashMap<(u64, usize, [u64; 9]), Arc<SampledPath>>,
     profiles: HashMap<(u64, usize, [u64; 9]), Arc<Option<Region2>>>,
     budgets: HashMap<u64, SketchBudget>,
+    /// Each curve's exact pieces ([`pieces`]), by sketch and curve: they depend on the model
+    /// state alone, so a new view keeps them and only a new state drops them.
+    pieces: HashMap<(u64, usize), Arc<Vec<cad_values::Seg2>>>,
+    /// How many times the pieces were cut, for tests.
+    #[cfg(test)]
+    pub(crate) cut: usize,
 }
 
 impl DisplayCache {
@@ -299,13 +353,42 @@ impl DisplayCache {
 
     fn reset(&mut self, state: &Arc<ModelState>, proj: &Proj, ppp: f32) {
         let view = projection_key(proj, ppp);
-        if view != self.view || self.state.as_ref().is_none_or(|old| !Arc::ptr_eq(old, state)) {
+        self.adopt(state);
+        if view != self.view {
             self.curves.clear();
             self.profiles.clear();
             self.budgets.clear();
             self.view = view;
+        }
+    }
+
+    /// Hold `state`: a new one drops everything made for the last.
+    fn adopt(&mut self, state: &Arc<ModelState>) {
+        if self.state.as_ref().is_none_or(|old| !Arc::ptr_eq(old, state)) {
+            self.curves.clear();
+            self.profiles.clear();
+            self.budgets.clear();
+            self.pieces.clear();
             self.state = Some(Arc::clone(state));
         }
+    }
+
+    /// The exact pieces of curve `index` of sketch `sketch` in `state`, cut once per state.
+    /// `None` for a sketch the state does not hold.
+    fn pieces(&mut self, state: &Arc<ModelState>, sketch: u64, index: usize) -> Option<Arc<Vec<cad_values::Seg2>>> {
+        self.adopt(state);
+        if let Some(segs) = self.pieces.get(&(sketch, index)) {
+            return Some(segs.clone());
+        }
+        let segs = Arc::new(pieces(&state.sketch(sketch)?.sketch, index));
+        #[cfg(test)]
+        {
+            self.cut += 1;
+        }
+        if self.pieces.len() < CACHED_CURVES {
+            self.pieces.insert((sketch, index), segs.clone());
+        }
+        Some(segs)
     }
 
     fn curve(&mut self, state: Arc<ModelState>, sketch: u64, index: usize, plane: &Plane, proj: &Proj, ppp: f32) -> Arc<SampledPath> {
@@ -320,11 +403,19 @@ impl DisplayCache {
         if !budget.room_for_curve() || self.curves.len() >= CACHED_CURVES {
             return Arc::new(SampledPath { parts: Vec::new(), quality: SamplingQuality::BudgetLimited, vertex_count: 0 });
         }
-        let path = Arc::new(state.sketch(sketch).map_or_else(
-            || SampledPath { parts: Vec::new(), quality: SamplingQuality::Invalid, vertex_count: 0 },
-            |ss| curve_with_budget(&ss.sketch, index, plane, proj, ppp, &mut budget.sampling),
-        ));
-        budget.curves += 1;
+        let invalid = || SampledPath { parts: Vec::new(), quality: SamplingQuality::Invalid, vertex_count: 0 };
+        let path = match (state.sketch(sketch), self.pieces(&state, sketch, index)) {
+            (Some(ss), Some(segs)) => {
+                let segments = display_segs_of(segs.as_ref().clone(), &ss.sketch, index, plane, proj);
+                let budget = self.budgets.entry(sketch).or_default();
+                budget.curves += 1;
+                Arc::new(sample_pieces(segments, plane, proj, ppp, &mut budget.sampling, None))
+            }
+            _ => {
+                self.budgets.entry(sketch).or_default().curves += 1;
+                Arc::new(invalid())
+            }
+        };
         self.curves.insert(key, path.clone());
         path
     }

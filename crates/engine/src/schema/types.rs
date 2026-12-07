@@ -4,11 +4,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::{Vec2, Vec3};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinSide, Touching};
 
 use super::check::{keyed, whole};
@@ -934,17 +934,17 @@ keyword_param!(
     /// `solid.fillet`'s `type`.
     FilletTypeParam,
     "fillet type",
-    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline"],
-    "constant, chord, variable, spline or curvature",
-    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: curvature-continuous between planar faces along straight edges, `radius` the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
+    &["constant", "rolling_ball", "chord", "chord_length", "curvature", "g2", "variable", "spline", "two_distance"],
+    "constant, chord, two_distance, variable, spline or curvature",
+    "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: curvature-continuous between planar faces along straight edges, `radius` the equivalent circular setback), variable (`radius` at the end nearest `start`, `radius2` at the other) two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `fit`.
     FilletFitParam,
     "fit",
     &["exact", "reduce", "taper", "keep_edge"],
-    "exact, reduce, taper or keep_edge",
-    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces, keep_edge rounds a concave edge whose wall is lower than the radius with a round tangent to the floor only that ends on the wall's top edge (the top face and its edge stay as they are; the wall must be flat with a straight top edge parallel to the edge, its ends square to the edge or upright faces bounding the floor; other edges are rounded as usual). reduce, taper and keep_edge take type: constant. Matching ignores case."
+    "exact, reduce or taper",
+    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces; keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `corner`.
@@ -960,7 +960,7 @@ keyword_param!(
     "turn",
     &["auto", "mitre", "swept"],
     "auto, mitre or swept",
-    "How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along a boss's base, at its upright edges): auto (the default, mitre with edge_radii) sweeps each turn where the swept turn builds and mitres the rest, never refused where the mitre builds; mitre runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus. swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal, the side edge is curved or tangent, or the ball cannot pass it (a side edge of the rounds' own convexity: a pocket's or a box's corner edge). Matching ignores case."
+    "How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along a boss's base at its upright edges, a tray's rim at its inside corners): auto (the default) mitres them, and sweeps a turn only where the mitre does not build; mitre runs them on to meet in a mitre; swept rounds the turn where it can, ending the rounds at the side edge and filling the corner with their section revolved about it, a torus, and mitres every turn it cannot sweep (unequal or variable rounds, a curved or tangent side edge, a side edge the ball cannot pass: a box's outside corner edge), so it is never refused where the mitre builds. With edge_radii, auto and mitre build the mitre. Matching ignores case."
 );
 keyword_param!(
     /// `plastic.lip`'s `type`.
@@ -985,6 +985,14 @@ keyword_param!(
     &["normal", "minimal", "t_bone", "tbone"],
     "normal, minimal or t_bone",
     "Where each relief sits in its corner: normal (the default), on the corner's bisector, the circle through the sharp corner; minimal, on the bisector, stopping `gap` short of the sharp corner; or t_bone (alias tbone), centred on one wall's line, the longer or the shorter one (`side`), the circle through the corner: at a square corner it bites that wall only, at a sharper corner it also bites the other wall. Matching ignores case."
+);
+keyword_param!(
+    /// `solid.tab_slot`'s `relief`.
+    TabSlotReliefParam,
+    "relief",
+    &["none", "dogbone", "tbone", "t_bone"],
+    "none, dogbone or tbone",
+    "The router relief cut at the joint's inside corners, so a router bit's round leaves room for the square tab: none (the default), a laser joint as before; dogbone, a round across each corner (Dogbone's normal style); or tbone (alias t_bone), a round into one wall of each corner (`relief_side`). Needs `bit_diameter`. Matching ignores case."
 );
 keyword_param!(
     /// `solid.dogbone`'s `side`.
@@ -1362,7 +1370,7 @@ impl JsonSchema for ProfilesParam {
                                 "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
-                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right"]}},
+                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
                                         "required": ["curve", "side"], "additionalProperties": false
                                     }
                                 }}
@@ -1812,8 +1820,22 @@ fn geo_problem(v: &Value) -> Option<String> {
 }
 
 /// The reference types a saved reference's `type` names (`solidcraft_doc::construct::GeoRef`).
-const SAVED_REFS: [&str; 13] =
-    ["point", "datum", "origin", "vertex", "edge", "face", "plane", "world", "axis", "construct_point", "sketch_point", "sketch_curve", "snap"];
+const SAVED_REFS: &[&str] = &[
+    "point",
+    "datum",
+    "origin",
+    "vertex",
+    "edge",
+    "face",
+    "plane",
+    "world",
+    "axis",
+    "construct_point",
+    "sketch_point",
+    "sketch_curve",
+    "sketch_plane",
+    "snap",
+];
 
 /// `{key: point}`, unless it has `type` (then it is a saved reference).
 fn picked_at(key: &str, point: &Schema) -> Value {
@@ -1933,9 +1955,10 @@ fn model_axis_problem(v: &Value) -> Option<String> {
     })
 }
 
-/// The line `construct.plane.at_angle` turns about, as `features::axis_line_exprs` reads it: an
-/// edge or face of the model (as `construct::model_axis_param` reads it), else X, Y, Z, a
-/// construction axis's name or `{origin?, dir}`, whose origin may be length expressions. Kept as
+/// The line Plane at Angle and Circular Pattern turn about (inside [`PlaneAxis`] and
+/// [`PatternAxis`]), as `features::axis_line_exprs` reads it: an edge or face of the model (as
+/// `construct::model_axis_param` reads it), else X, Y, Z, a construction axis's name or
+/// `{origin?, dir}`, whose origin may be length expressions. Kept as
 /// given, for the handler. Whether a picked edge or face gives a line, a name names an axis, or an
 /// origin's expressions evaluate, is checked by the handler, which has the design.
 #[derive(Clone, Debug, PartialEq)]
@@ -2014,6 +2037,52 @@ impl JsonSchema for PatternAxis {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         AxisLine::json_schema(generator)
+    }
+}
+
+/// Plane at Angle's `axis`, as `features::plane_angle` reads it: an [`AxisLine`], or a sketch
+/// line `{sketch, curve}` (or as saved, `{type: "sketch_curve", …}`) that the plane goes through
+/// and follows (#17274). Kept as given, for the handler, which checks that the sketch and line
+/// exist and that no `base` is given with a sketch line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneAxis(pub Value);
+
+impl<'de> Deserialize<'de> for PlaneAxis {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use crate::cmd::{GeoForm, SketchPart};
+        let v = Value::deserialize(d)?;
+        if !crate::cmd::is_sketch_curve_ref(&v) {
+            return AxisLine::deserialize(v).map(|axis| PlaneAxis(axis.0)).map_err(D::Error::custom);
+        }
+        let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
+            Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => {
+                None
+            }
+            _ => Some("a sketch line needs `curve`".to_string()),
+        });
+        match problem {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(PlaneAxis(v)),
+        }
+    }
+}
+
+impl JsonSchema for PlaneAxis {
+    fn schema_name() -> Cow<'static, str> {
+        "PlaneAxis".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let axis = generator.subschema_for::<AxisLine>();
+        let sketch = generator.subschema_for::<SketchRef>();
+        let model = json!({"anyOf": [{"required": ["edge"]}, {"required": ["face"]}]});
+        json_schema!({
+            "description": "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
+            "anyOf": [
+                axis,
+                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": model},
+                {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
+            ]
+        })
     }
 }
 

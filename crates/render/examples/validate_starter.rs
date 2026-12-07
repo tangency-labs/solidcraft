@@ -5,10 +5,10 @@
 // A developer tool run by hand, not a process another program starts (see print_stderr in Cargo.toml).
 #![allow(clippy::print_stderr)]
 
+use cad_values::Vec3;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_render::{
     lighting::{DecodedHdr, HdrDecodeTask, HdrSource, HdrTaskPoll},

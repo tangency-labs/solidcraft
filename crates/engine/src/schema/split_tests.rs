@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SplitBodyParams, SplitFaceParams};
 use crate::Session;
@@ -28,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "tool_faces",
             "tool_plane",
             "tool_sheet",
+            "whole_curves",
         ],
     );
     assert_keys(

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SurfaceExtrudeParams, SurfaceRevolveParams};
 use crate::Session;
@@ -31,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "to",
             "to_next",
             "to_offset",
+            "whole_curves",
         ],
     );
     assert_keys(

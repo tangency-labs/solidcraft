@@ -1,6 +1,7 @@
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::WireSpace;
 
@@ -1104,6 +1105,39 @@ fn a_parameter_change_that_breaks_the_3d_constraints_is_refused() {
     let _ = sketch;
 }
 
+/// #23774 follow-up: a 2D dimension of a 3D sketch that uses the sketch's named 3D driven
+/// dimension follows it in the same rebuild, also when that is the sketch's only named driven
+/// dimension.
+#[test]
+fn a_2d_dimension_follows_a_named_3d_driven_dimension_of_its_sketch() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0], [100, 0, 60]]}));
+    let (a, b) = (r["curves"][0].as_str().unwrap().to_string(), r["curves"][1].as_str().unwrap().to_string());
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}.start")}));
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": a, "axis": "x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [a], "value": "rail = 120"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [format!("{a}.end"), format!("{b}.end")], "type": "distance_z", "value": 60}));
+    run(&mut s, "sketch.dimension", json!({"entities": [a, b], "value": "90 deg"}));
+    // The path's diagonal, a 3D driven dimension named `run3`: the sketch's only named one.
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": [format!("{a}.start"), format!("{b}.end")], "driven": true, "name": "run3"}));
+    let diagonal = |rail: f64| (rail * rail + 60.0 * 60.0).sqrt();
+    assert!((driven["measured"].as_f64().unwrap() - diagonal(120.0)).abs() < 1e-6, "{driven}");
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 50], [20, 50]], "infer": false}));
+    let l = line["curve"].as_str().or_else(|| line["curves"][0].as_str()).unwrap().to_string();
+    let half = run(&mut s, "sketch.dimension", json!({"entities": [l], "value": "run3 / 2"}))["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let length = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let sk = &world.sketch(sketch).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(half.as_str())).and_then(|c| c.kind.value()).unwrap()
+    };
+    assert!((length(&s) - diagonal(120.0) / 2.0).abs() < 1e-6, "{}", length(&s));
+    // A longer rail: the diagonal grows, and the 2D line follows in the same rebuild.
+    run(&mut s, "parameters.change", json!({"name": "rail", "expression": "150 mm"}));
+    assert!((length(&s) - diagonal(150.0) / 2.0).abs() < 1e-6, "{}", length(&s));
+}
+
 #[test]
 fn a_redundant_3d_dimension_can_be_placed_driven_and_toggled() {
     let mut s = Session::default();
@@ -1251,7 +1285,9 @@ fn plane_3d_sketch() -> (Session, u64) {
 }
 
 /// A line's end on the plane leaves it: both lines through it become drawn 3D lines through the
-/// same places, joined at the moved point; one undo puts the plane lines back.
+/// same places, joined at the moved point; one undo puts the plane lines back. #7186: lines drawn
+/// with the ordinary Line tool in a 3D sketch stayed on its plane, and `sketch.move3d` of a line's
+/// end was refused ("`l1.end` is not an editable drawn 3D curve").
 #[test]
 fn a_plane_point_lifts_the_lines_through_it() {
     let (mut s, sketch) = plane_3d_sketch();
@@ -1567,6 +1603,53 @@ fn move_z_refuses_a_circle_and_changes_nothing() {
     let e = s.execute("sketch.move", &json!({"entities":["c1"],"translate":[1,0],"z":2})).unwrap_err().to_string();
     assert!(e.contains("is a circle"), "{e}");
     assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+}
+
+/// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
+/// and end, that far off the plane, and its centre point goes. One undo puts the arc back.
+#[test]
+fn move_z_lifts_an_arc_to_an_exact_3d_arc() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[-10,0]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.sketch(sketch).unwrap().clone();
+    let r = run(&mut s, "sketch.move", json!({"entities":[arc], "translate":[0,0], "z": 5}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert!(sk.curves.is_empty(), "the plane arc went: {r}");
+    assert_eq!(sk.points.len(), 1, "only the origin is left: the arc's centre went");
+    assert_eq!(sk.wires.len(), 1);
+    let w = &sk.wires[0];
+    let a = w.arc.expect("an exact 3D arc");
+    near(w.fit[0], Vec3::new(10.0, 0.0, 5.0));
+    near(w.fit[1], Vec3::new(0.0, 10.0, 5.0));
+    near(w.fit[2], Vec3::new(-10.0, 0.0, 5.0));
+    near(a.center, Vec3::new(0.0, 0.0, 5.0));
+    assert!((a.radius - 10.0).abs() < 1e-9, "{a:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let back = s.doc.sketch(sketch).unwrap();
+    assert_eq!((&back.curves, &back.wires, &back.points), (&before.curves, &before.wires, &before.points));
+}
+
+/// An arc's end leaves the plane as a line's does: the arc becomes an exact 3D arc with just
+/// that end moved. Its centre alone cannot leave the plane: the arc would stay behind.
+#[test]
+fn an_arc_end_lifts_and_its_centre_is_refused() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[-10,0]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.move3d", &json!({"point": format!("{arc}.center"), "by":[0,0,3]})).unwrap_err().to_string();
+    assert!(e.contains("centre of arc"), "{e}");
+    let e = s.execute("sketch.move", &json!({"entities":[format!("{arc}.center")], "translate":[0,0], "z": 3})).unwrap_err().to_string();
+    assert!(e.contains("centre of arc"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+
+    let r = run(&mut s, "sketch.move3d", json!({"point": format!("{arc}.start"), "by":[0,0,3]}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let w = &sk.wires[sk.wire_index(r["curves"][0].as_str().unwrap()).unwrap()];
+    assert!(w.arc.is_some(), "an exact 3D arc");
+    near(w.fit[0], Vec3::new(10.0, 0.0, 3.0));
+    near(w.fit[1], Vec3::new(0.0, 10.0, 0.0));
+    near(w.fit[2], Vec3::new(-10.0, 0.0, 0.0));
+    assert!(sk.curves.is_empty());
 }
 
 /// `z` needs a 3D sketch: on a flat sketch it is refused and nothing changes.

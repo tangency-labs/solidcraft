@@ -102,8 +102,8 @@ fn bodies_required(schema: &mut Schema) {
     require(schema, "bodies");
 }
 
-/// Sew surface bodies into the first one along the edges they share; a solid when they close. One
-/// undo step.
+/// Sew surface bodies into the first one along the edges they share; a solid when they close.
+/// Keeps the first body's name unless `body_name` is given. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct StitchParams {
@@ -165,10 +165,22 @@ pub struct ThickenParams {
     /// How the thickened bodies combine with existing ones. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on, by name. Default: every body in the active
     /// component.
     #[serde(default)]
     pub targets: Option<NameList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -840,6 +852,68 @@ fn sections_required(schema: &mut Schema) {
     require(schema, "sections");
 }
 
+/// A loft's `connectors` (#16528), read as the handler reads them before it counts the sections,
+/// with its messages; `null` is none. Kept as given, for the handler.
+fn loft_connectors<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::loft_connectors_form(&v).map_err(|e| D::Error::custom(whole(e)))?;
+    Ok(Some(v))
+}
+
+fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
+    let point = json!({
+        "type": "object",
+        "properties": {
+            "curve": {"description": "The id of a curve of the section's sketch.", "type": "string", "minLength": 1, "maxLength": 256},
+            "at": {"description": "The fraction of the curve's own parameter in its drawn direction, 0 at its start and 1 at its end.", "type": "number", "minimum": 0, "maximum": 1}
+        },
+        "required": ["curve", "at"],
+        "additionalProperties": false
+    });
+    json_schema!({
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0.",
+        "type": ["array", "null"],
+        "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
+        "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}
+    })
+}
+
+/// A loft's `leave` (#16528), read as the handler reads it, with its messages; `null` is none.
+fn loft_leave<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::loft_leave_form(&v).map_err(|e| D::Error::custom(whole(e)))?;
+    Ok(Some(v))
+}
+
+fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
+    let end = json!({
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "object",
+                "properties": {
+                    "angle": {"description": "Degrees the direction the loft leaves the section in turns, positive outwards. Default 0.", "type": "number", "minimum": -85, "maximum": 85},
+                    "strength": {"description": "How strongly the loft holds that direction against the loft without it, above 0 and below 3. Default 1.", "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 3}
+                },
+                "additionalProperties": false
+            }
+        ]
+    });
+    json_schema!({
+        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails.",
+        "type": ["array", "null"],
+        "items": end,
+        "minItems": 2,
+        "maxItems": 2
+    })
+}
+
 /// A surface body through sections in order, ruled between two and smooth through three or more,
 /// with no caps. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -867,10 +941,22 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+    /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
+    /// square to its section's plane, meeting the straight extrusion of the section with the
+    /// continuity asked, exactly, as `solid.loft`'s.
+    #[serde(default)]
+    pub sampled_ends: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    #[serde(default, deserialize_with = "loft_connectors", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_connectors_schema")]
+    pub connectors: Option<Value>,
+    #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_leave_schema")]
+    pub leave: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -885,8 +971,8 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let (lowest, highest) = Construction::Patch.orders();
-    solidcraft_kernel::Continuity::words(lowest, highest)
+    let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+    solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 
 /// One `{edge, g}` list of a patch's `continuity`, read as `patch_continuity` reads it, with its

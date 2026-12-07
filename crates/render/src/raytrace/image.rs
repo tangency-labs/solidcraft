@@ -11,7 +11,7 @@ use super::reflection;
 use super::{BuildLimits, Bvh, BvhBuilder, Ray, TraceError, Triangle, WorkBudget};
 use crate::ProductScene;
 use crate::job::{self, Admission, CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, RaytraceOptions, TaskPoll};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_color::srgb::encode8;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
@@ -483,6 +483,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         return Err(error(TraceError::MemoryLimit));
     }
     a.cpu_workers = Some(workers);
+    a.estimated_work_units = Some(options.budget.estimate_work(width, height, a.triangles, options, 0)?.estimated_work_units);
     Ok(a)
 }
 

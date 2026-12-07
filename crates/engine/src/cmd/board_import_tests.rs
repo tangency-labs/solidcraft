@@ -1,8 +1,9 @@
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DrillArc, DrillHit, DrillSlot, Drills, Geom2};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use super::{Board, Finish, Origin, build_board, trace_steps};
 use crate::Session;
@@ -538,4 +539,99 @@ fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let mut s = Session::default();
     let _ = build(&mut s, &outline, &Drills::default(), 1.6, Origin::File);
     near(volume(&mut s), (w * h - (4.0 - PI) * r * r) * 1.6);
+}
+
+/// A board file for the tests: a 20 by 10 mm board, 2 mm thick, with one 9 mm track on it.
+fn kicad_board(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pcb-insert-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("amp.kicad_pcb");
+    let board = r#"(kicad_pcb (general (thickness 2))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1)))"#;
+    std::fs::write(&path, board).unwrap();
+    path
+}
+
+/// Insert PCB takes a KiCad board: it goes into the design being worked in, as a component of its
+/// own linked to the board file, as opening the board as a design of its own makes it (#26309).
+#[test]
+fn a_kicad_board_is_inserted_and_linked_to_its_file() {
+    let path = kicad_board("insert");
+    let shown = path.to_string_lossy().into_owned();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let components = s.doc.components.len();
+    let r = s.execute("file.insert_gerber", &json!({"set": shown})).unwrap_or_else(|e| panic!("{e}"));
+    // The board is a component of its own, with the substrate as its own solid feature.
+    assert_eq!(r["component_name"], json!("amp"), "{r}");
+    assert_eq!(r["board_path"], json!(shown), "{r}");
+    assert_eq!(r["board_solid"], json!(true), "{r}");
+    // The board is the substrate (named after the board) with its copper on top.
+    let bodies: Vec<&str> = r["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(bodies.contains(&"amp") && bodies.contains(&"Copper F.Cu"), "{r}");
+    let component = r["component"].as_u64().expect("a component");
+    let link = s.doc.links.get(&component).unwrap_or_else(|| panic!("no link for {component}"));
+    assert_eq!(link.importer.as_ref().map(|i| i.format.as_str()), Some("kicad"), "{link:?}");
+    assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
+    // It is in the design that was open, beside the box, and the board's own 2 mm thickness is what
+    // was read.
+    assert_eq!(s.doc.components.len(), components + 1);
+    near(volume(&mut s), 1000.0 + 20.0 * 10.0 * 2.0);
+    // One undo takes the board out again, link and all.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.components.len(), components);
+    assert!(s.doc.links.is_empty(), "{:?}", s.doc.links);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}
+
+/// A board's thickness reads the same with the parameter check on and off, and the check names the
+/// bound a board has rather than a set of files' (#26309): more than 0 and at most 1000 mm, a set
+/// taking at most 20 in the same words.
+#[test]
+fn a_board_thickness_past_a_metre_reads_the_same_with_the_check_on_and_off() {
+    use crate::schema::ParamCheck;
+    let error = |level: ParamCheck| {
+        let mut s = Session { param_check: level, ..Session::default() };
+        s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 1001})).err().map(|e| e.to_string())
+    };
+    let off = error(ParamCheck::Off).expect("1001 mm is refused");
+    assert!(off.contains("at most 1000") && off.contains("at most 20"), "{off}");
+    assert_eq!(error(ParamCheck::Strict).as_deref(), Some(off.as_str()));
+    // A board the thickness a set of files may not take is not refused by the check: the handler
+    // reads the board and finds no such file.
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let too_thick_for_a_set = s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 25})).err().map(|e| e.to_string());
+    assert!(too_thick_for_a_set.as_deref().is_some_and(|e| !e.contains("thickness")), "{too_thick_for_a_set:?}");
+}
+
+/// The board's own options are `doc.open`'s, and a board takes none of the fabrication keys: those
+/// name files the board already holds.
+#[test]
+fn a_kicad_board_takes_its_own_options_only() {
+    let path = kicad_board("options");
+    let shown = path.to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": shown, "thickness": 1.0, "copper": "none"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["component_name"], json!("amp"), "{r}");
+    near(volume(&mut s), 20.0 * 10.0 * 1.0);
+    for (key, value) in [("outline", json!("amp-Edge_Cuts.gm1")), ("drills", json!("amp.drl")), ("finish", json!("enig"))] {
+        let mut params = json!({"set": shown});
+        params[key] = value;
+        let refused = s.execute("file.insert_gerber", &params).unwrap_err().to_string();
+        assert!(refused.contains(key) && refused.contains("KiCad"), "{key}: {refused}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}
+
+/// A board is not a set of fabrication files, so the command that lists a set's files says which
+/// command does read it, in any case.
+#[test]
+fn a_kicad_board_is_no_set_of_fabrication_files() {
+    let mut s = Session::default();
+    for path in ["boards/AMP.KICAD_PCB", "boards/amp.kicad_pro"] {
+        let refused = s.execute("file.gerber_files", &json!({"path": path})).unwrap_err().to_string();
+        assert!(refused.contains("file.insert_gerber"), "{path}: {refused}");
+    }
 }

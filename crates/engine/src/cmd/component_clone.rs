@@ -12,7 +12,7 @@ use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
 
-fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: solidcore_record::Vec3) -> f64 {
+fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
     mesh.triangles
         .iter()
         .filter_map(|triangle| mesh.tri(triangle))
@@ -35,7 +35,7 @@ fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: solidcore_record::Vec3) ->
         .fold(f64::INFINITY, f64::min)
 }
 
-fn material_probe_matches(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, point: solidcore_record::Vec3, tol_a: f64, tol_b: f64) -> bool {
+fn material_probe_matches(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, point: cad_values::Vec3, tol_a: f64, tol_b: f64) -> bool {
     if !point.is_finite() || !tol_a.is_finite() || !tol_b.is_finite() || tol_a <= 0. || tol_b <= 0. {
         return false;
     }
@@ -50,7 +50,7 @@ fn material_probe_matches(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, 
     let offset = 4. * tol_a.max(tol_b);
     let mut material = false;
     let mut void = false;
-    for axis in [solidcore_record::Vec3::X, solidcore_record::Vec3::Y, solidcore_record::Vec3::Z] {
+    for axis in [cad_values::Vec3::X, cad_values::Vec3::Y, cad_values::Vec3::Z] {
         for sign in [-1., 1.] {
             let q = point + axis * (sign * offset);
             if !q.is_finite() {
@@ -118,7 +118,7 @@ pub(super) fn named_by(stored: &[String], built: &[String]) -> bool {
 }
 
 /// The definitions under `root` (0: the whole design), parents before children.
-fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
+pub(crate) fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     let definitions: BTreeSet<_> = doc.components.iter().map(|c| c.id).chain((root == 0).then_some(0)).collect();
     let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for occurrence in &doc.occurrences {
@@ -193,12 +193,79 @@ fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     Ok(sorted)
 }
 
+/// Evaluated model view used by [`Source`]: either a live session's [`solidcraft_doc::Model`]
+/// or the slim [`crate::CopiedModel`] stored inside a [`crate::ForeignCopy`].
+pub(super) enum SourceModel<'a> {
+    Live(&'a solidcraft_doc::Model),
+    Copied(&'a crate::CopiedModel),
+}
+
+impl SourceModel<'_> {
+    fn state(&self) -> std::sync::Arc<solidcraft_doc::ModelState> {
+        match self {
+            SourceModel::Live(model) => model.state(),
+            SourceModel::Copied(copied) => copied.state(),
+        }
+    }
+
+    fn body_count(&self, state: &solidcraft_doc::ModelState) -> usize {
+        match self {
+            SourceModel::Live(_) => state.bodies.len(),
+            SourceModel::Copied(copied) => copied.source_body_count,
+        }
+    }
+
+    fn feature_has_error(&self, id: u64) -> bool {
+        match self {
+            SourceModel::Live(model) => model.result(id).is_some_and(|r| r.error.is_some()),
+            SourceModel::Copied(copied) => copied.results.get(&id).is_some_and(|r| r.has_error),
+        }
+    }
+
+    fn result_is_active(&self, id: u64) -> bool {
+        match self {
+            SourceModel::Live(model) => model.result(id).is_some_and(|r| !r.skipped && r.error.is_none()),
+            SourceModel::Copied(copied) => copied.results.get(&id).is_some_and(|r| !r.skipped && !r.has_error),
+        }
+    }
+
+    fn created_body_names(&self, id: u64) -> Option<Vec<String>> {
+        match self {
+            SourceModel::Live(model) => {
+                model.result(id).map(|result| result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect())
+            }
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.created_bodies.clone()),
+        }
+    }
+
+    fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
+        match self {
+            SourceModel::Live(model) => model.result(id).map(|r| r.state.clone()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.external_after.clone().unwrap_or_default()),
+        }
+    }
+
+    fn state_before(&self, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
+        match self {
+            SourceModel::Live(model) => model.state_before(id),
+            SourceModel::Copied(copied) => copied.results.get(&id).map_or_else(|| copied.state(), |r| r.external_before.clone().unwrap_or_default()),
+        }
+    }
+
+    fn edited_body(&self, id: u64) -> Option<String> {
+        match self {
+            SourceModel::Live(model) => edited_body_live(model, id),
+            SourceModel::Copied(copied) => copied.results.get(&id).and_then(|r| r.edited_body.clone()),
+        }
+    }
+}
+
 /// The design Paste New copies from: its document, its evaluated model and its placements moved
 /// but not yet applied. The session pasted into is the target; they are the same design for a
 /// paste within one design.
 pub(super) struct Source<'a> {
     pub doc: &'a Document,
-    pub model: &'a solidcraft_doc::Model,
+    pub model: SourceModel<'a>,
     pub pending_moves: std::borrow::Cow<'a, BTreeMap<u64, Mat>>,
     /// Another design than the target: the copy can't point at anything outside it (it is
     /// refused, saying what), and the user parameters it uses come along.
@@ -208,12 +275,22 @@ pub(super) struct Source<'a> {
 impl<'a> Source<'a> {
     /// The session's own design.
     pub fn of(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: &s.model, pending_moves: s.uncaptured_moves(), other_design: false }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false }
+    }
+
+    /// Another live session's design (e.g., Break Link).
+    pub fn other_design(s: &'a Session) -> Source<'a> {
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true }
     }
 
     /// What was copied in another design.
     pub fn copied(copy: &'a crate::ForeignCopy) -> Source<'a> {
-        Source { doc: &copy.doc, model: &copy.model, pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves), other_design: true }
+        Source {
+            doc: &copy.doc,
+            model: SourceModel::Copied(&copy.model),
+            pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves),
+            other_design: true,
+        }
     }
 }
 
@@ -271,6 +348,35 @@ pub(super) fn build_into(s: &Session, origin: &Source<'_>, component: u64, into:
     build_to(s, origin, component, None, solidcraft_doc::IDENTITY, Destination::Into { component: into, path }, &Value::Null)
 }
 
+/// The body of a feature that edits one body at its picked faces, where it names none: it edits the
+/// body nearest its first pick.
+fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
+    match kind {
+        FeatureKind::Shell { body, .. }
+        | FeatureKind::Dome { body, .. }
+        | FeatureKind::Draft { body, .. }
+        | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::SplitFace { body, .. }
+        | FeatureKind::OffsetFace { body, .. }
+        | FeatureKind::DeleteFace { body, .. }
+        | FeatureKind::ReplaceFace { body, .. }
+        | FeatureKind::Boss { body, .. }
+        | FeatureKind::Lip { body, .. }
+        | FeatureKind::SnapFit { body, .. }
+        | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        _ => None,
+    }
+}
+
+/// The one body feature `id` changed, from the model just before it and just after it.
+pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option<String> {
+    let after = &model.result(id)?.state;
+    let before = model.state_before(id);
+    let mut changed = before.bodies.iter().filter(|b| after.body(&b.name).is_some_and(|a| !a.body.same(&b.body)));
+    let name = changed.next()?.name.clone();
+    changed.next().is_none().then_some(name)
+}
+
 fn build_to(
     s: &Session,
     origin: &Source<'_>,
@@ -314,12 +420,12 @@ fn build_to(
         return Err(bad(CMD, "too many features to copy"));
     }
     for f in &feats {
-        if origin.model.result(f.id).is_some_and(|r| r.error.is_some()) {
+        if origin.model.feature_has_error(f.id) {
             return Err(bad(CMD, format!("source feature {} has an evaluation error", f.name)));
         }
     }
     let state = origin.model.state();
-    if state.bodies.len() > MAX_WORK {
+    if origin.model.body_count(&state) > MAX_WORK {
         return Err(bad(CMD, "body set exceeds copy work limit"));
     }
     if source.next_id.checked_add(100_000).is_none() {
@@ -422,8 +528,7 @@ fn build_to(
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
-        if let Some(result) = origin.model.result(f.id) {
-            let created: Vec<_> = result.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+        if let Some(created) = origin.model.created_body_names(f.id) {
             for name in &created {
                 bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
             }
@@ -459,16 +564,17 @@ fn build_to(
             !f.suppressed
                 && matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, to, .. }
             if !selected.contains(from) && bodies.iter().any(|b| *b == body.name)
-                && origin.model.result(f.id).is_some_and(|result| !result.skipped && result.error.is_none()
-                    && result.state.body(&body.name).is_some_and(|entered| source.model_body_component(entered) == *to)))
+                && origin.model.result_is_active(f.id)
+                && origin.model.result_state(f.id).is_some_and(|st| st.body(&body.name).is_some_and(|entered| source.model_body_component(entered) == *to)))
         });
         let before = feats.iter().find_map(|f| {
             let before = origin.model.state_before(f.id);
             let prior = before.body(&body.name)?;
-            let after = origin.model.result(f.id)?.state.body(&body.name);
+            let after_state = origin.model.result_state(f.id)?;
+            let after = after_state.body(&body.name);
             if after.is_none_or(|after| !prior.body.same(&after.body)) { Some(before) } else { None }
         });
-        let entered = entry.and_then(|f| origin.model.result(f.id)).map(|r| r.state.clone());
+        let entered = entry.and_then(|f| origin.model.result_state(f.id));
         let base = entered.as_ref().and_then(|st| st.body(&body.name)).or_else(|| before.as_ref().and_then(|st| st.body(&body.name))).unwrap_or(body);
         let baseline_component = source.model_body_component(base);
         let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
@@ -640,6 +746,12 @@ fn build_to(
             doc: &scratch.doc,
             same_document: !origin.other_design,
         };
+        // The copy starts where its source is: without a name, its picks would take the source's body.
+        if let Some(body) = picked_face_body(&mut f.kind)
+            && let Some(name) = origin.model.edited_body(old.id).filter(|name| bodies.contains_key(name))
+        {
+            *body = Some(BodyName(name));
+        }
         f.remap_clone(&features, &names, &bodies, &parameters, Some(&placements))?;
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
@@ -679,14 +791,21 @@ fn build_to(
             }
             anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
         }
-        if let (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) = (&mut f.kind, &old.kind) {
-            for (end, original) in ends.iter_mut().zip(originals) {
-                if let (Some(anchor), Some(original)) =
-                    (super::sketch::face::anchor_mut(&mut end.plane), super::sketch::face::anchor(&original.plane))
-                {
+        {
+            let end_planes: Vec<(&mut solidcraft_doc::PlaneRef, &solidcraft_doc::PlaneRef)> = match (&mut f.kind, &old.kind) {
+                (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                (FeatureKind::FrameEndPlate { ends, .. }, FeatureKind::FrameEndPlate { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                _ => Vec::new(),
+            };
+            for (plane, original) in end_planes {
+                if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(original)) {
                     if bodies.contains_key(&original.target.body) {
                         anchor.component =
-                            *components.get(&original.component).ok_or_else(|| bad(CMD, "end cap's member is outside the copied graph"))?;
+                            *components.get(&original.component).ok_or_else(|| bad(CMD, "an end's member is outside the copied graph"))?;
                         anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
                     }
                     anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
@@ -725,6 +844,8 @@ fn build_to(
             *slot = f;
         }
     }
+    // A cloned Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(scratch.doc_mut(), &features.values().copied().collect::<Vec<_>>());
     for (old, new) in &bodies {
         if let Some(mat) = source.materials.get(old) {
             scratch.doc_mut().materials.insert(new.clone(), mat.clone());
@@ -751,6 +872,9 @@ fn build_to(
         }
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
+        }
+        if let Some(gear) = source.gears.get(old) {
+            scratch.doc_mut().gears.insert(*new, gear.clone());
         }
         if let Some(look) = source.appearances.components.get(old) {
             scratch.doc_mut().appearances.components.insert(*new, look.clone());
@@ -885,12 +1009,17 @@ fn build_to(
         }
         // A cap closes the end of a member it does not copy: that member, and the face it was
         // picked on, stay outside.
-        if let FeatureKind::FrameEndCap { ends, .. } = &feature.kind {
-            for end in ends {
-                if !features.contains_key(&end.member.feature.0) {
-                    notices.push(format!("{} retains external feature reference {}", feature.name, end.member.feature));
+        {
+            let ends: Vec<(&solidcraft_doc::end_cap::Member, &solidcraft_doc::PlaneRef)> = match &feature.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                _ => Vec::new(),
+            };
+            for (member, plane) in ends {
+                if !features.contains_key(&member.feature.0) {
+                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature));
                 }
-                if let Some(anchor) = super::sketch::face::anchor(&end.plane)
+                if let Some(anchor) = super::sketch::face::anchor(plane)
                     && !bodies.contains_key(&anchor.target.body)
                 {
                     notices.push(format!(
@@ -1060,7 +1189,7 @@ fn build_to(
             for y in [0.2, 0.5, 0.8] {
                 for z in [0.2, 0.5, 0.8] {
                     let d = ma.bbox.max - ma.bbox.min;
-                    let p = ma.bbox.min + solidcore_record::Vec3::new(d.x * x, d.y * y, d.z * z);
+                    let p = ma.bbox.min + cad_values::Vec3::new(d.x * x, d.y * y, d.z * z);
                     let roundoff = 64. * f64::EPSILON * (1. + p.len());
                     material_matches &= material_probe_matches(&mesh_a, &mesh_b, p, tol_a + roundoff, tol_b + roundoff);
                 }
@@ -1083,6 +1212,18 @@ fn build_to(
         {
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
+    }
+    // What the source placement hides, its copy hides (#25107).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+        let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        let before = s.placed_body_names();
+        scratch.hide_copied_bodies(
+            &before,
+            &s.visibility.hidden_bodies,
+            (&from, &clone_path),
+            |b| bodies.get(b).cloned(),
+            |o| occurrences.get(&o).copied(),
+        );
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {

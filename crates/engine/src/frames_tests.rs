@@ -1,8 +1,9 @@
 //! Components as frames: what a component holds moves with its occurrence, and picks in the
 //! world land in the component's own frame (user bug #4).
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -228,6 +229,93 @@ fn canvases_move_with_their_component() {
     // The component survives a save and reopen.
     let back = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(back.canvases, s.doc.canvases);
+}
+
+/// #27739: `canvas.insert` and `canvas.decal` take a world face pick on an activated moved or
+/// repeated component just as `sketch.create` does, keeping the picked point (and `at`) in place.
+#[test]
+fn canvas_and_decal_on_activated_moved_components_face() {
+    let mut s = moved_part();
+    let part = s.active_component;
+    assert_ne!(part, 0);
+    let occ1 = s.doc.occurrence_of(part).unwrap().id;
+    let top_face = s.model.state().body("Body1").unwrap().body.faces_within(Vec3::new(15.0, 10.0, 10.0), 1e-4).unwrap()[0].0;
+    let pick = json!({"body": "Body1", "face": [65, 10, 10], "path": [occ1], "index": top_face});
+    let img = || crate::tests::image_file(&png_1x1());
+
+    run(&mut s, "canvas.insert", json!({"path": img(), "plane": pick.clone(), "name": "FaceCanvas", "width": 10}));
+    let framed = run(
+        &mut s,
+        "canvas.insert",
+        json!({"path": img(), "plane": {"face": [65, 10, 10]}, "at": [70, 14, 10], "name": "AtCanvas", "width": 10, "frame": true}),
+    );
+    assert!(framed["frame"]["sketch"].as_u64().is_some(), "framed canvas should anchor to a sketch: {framed}");
+    run(
+        &mut s,
+        "canvas.insert",
+        json!({"path": img(), "plane": {"origin": [50, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "FixedCanvas", "width": 10}),
+    );
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": pick, "name": "PickDecal", "width": 10}));
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": [65, 10, 10], "at": [62, 6, 10], "name": "AtDecal", "width": 10}));
+
+    let world_center = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+        let p = s.doc.canvas_plane(&vals, c, &s.model.state()).unwrap();
+        (c.component, p.origin, p.to_world(c.center))
+    };
+
+    for (name, expected) in [
+        ("FaceCanvas", Vec3::new(65.0, 10.0, 10.0)),
+        ("AtCanvas", Vec3::new(70.0, 14.0, 10.0)),
+        ("PickDecal", Vec3::new(65.0, 10.0, 10.0)),
+        ("AtDecal", Vec3::new(62.0, 6.0, 10.0)),
+    ] {
+        let (comp, _, center) = world_center(&s, name);
+        assert_eq!(comp, part, "{name}");
+        assert!(near(center, expected), "{name}: {center:?} vs {expected:?}");
+    }
+    let (comp, origin, _) = world_center(&s, "FixedCanvas");
+    assert_eq!(comp, part);
+    assert!(near(origin, Vec3::new(50.0, 0.0, 10.0)), "FixedCanvas origin: {origin:?}");
+
+    // Moving the occurrence carries its face-attached canvases and decals with it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 40, 0]}));
+    for (name, expected) in [
+        ("FaceCanvas", Vec3::new(65.0, 50.0, 10.0)),
+        ("AtCanvas", Vec3::new(70.0, 54.0, 10.0)),
+        ("PickDecal", Vec3::new(65.0, 50.0, 10.0)),
+        ("AtDecal", Vec3::new(62.0, 46.0, 10.0)),
+    ] {
+        let (_, _, center) = world_center(&s, name);
+        assert!(near(center, expected), "{name} after move: {center:?} vs {expected:?}");
+    }
+
+    // A second moved & rotated occurrence of the same component, activated at its own path.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "space": "world", "translate": [0, 100, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 100, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": occ2, "path": [occ2]}));
+    let frame2 = s.active_component_frame();
+    let world_pick = solidcraft_doc::apply_point(&frame2, Vec3::new(15.0, 10.0, 10.0));
+    let body2 = s.doc.world_body_name(&s.model.state(), "Body1", part, &[occ2]);
+    let pick2 = json!({
+        "body": body2,
+        "face": [world_pick.x, world_pick.y, world_pick.z],
+        "path": [occ2],
+        "index": top_face,
+    });
+    run(&mut s, "canvas.insert", json!({"path": img(), "plane": pick2.clone(), "name": "CopyCanvas", "width": 10}));
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": pick2, "name": "CopyDecal", "width": 10}));
+    let (vals, _) = s.doc.param_values();
+    for name in ["CopyCanvas", "CopyDecal"] {
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(c.component, part, "{name}");
+        let local = s.doc.canvas_plane_local(&vals, c, &s.model.state()).unwrap();
+        let on_occ2 = solidcraft_doc::apply_point(&frame2, local.to_world(c.center));
+        assert!(near(on_occ2, world_pick), "{name}: {on_occ2:?} vs {world_pick:?}");
+    }
 }
 
 /// World points of a sketch's curves' points (sorted).

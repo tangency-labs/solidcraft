@@ -127,7 +127,7 @@ pub enum Upright {
 /// The flat area of `mesh` facing down Z, facing down Y and facing up Y, looking at no more than
 /// `budget` triangles.
 pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 3] {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     struct Face {
         first: Vec3,
         area: f64,

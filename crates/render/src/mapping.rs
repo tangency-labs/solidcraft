@@ -1,7 +1,7 @@
 //! Definition-local visual coordinates, independent of geometry and engineering axes.
 //! This numerical foundation installs no texture sampler, shader or persistent record.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 

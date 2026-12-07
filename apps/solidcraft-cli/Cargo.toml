@@ -4,6 +4,8 @@ description = "SolidCraft headless CLI: run command scripts, measure, export, re
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The integration tests are listed below ([[test]]): most share one binary.
+autotests = false
 default-run = "solidcraft-cli"
 
 [lints]
@@ -26,23 +28,40 @@ name = "solidcraft-cli-bundle"
 path = "src/bundle_stub.rs"
 
 [features]
-default = ["raytrace-cpu", "profile"]
+default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-engine/solidcore"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
+# testing the kernel layer's seam only, never in a release build.
+kernel-probe = ["dep:solidcraft-kernel-probe"]
 # The profiler, compiled in so any build can say where its time goes (`--profile`,
 # SOLIDCRAFT_PROFILE=1); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
+# mesh-fit port is not done); left out of the kernel stub build.
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir"]
+# The build `cargo xtask kernel-stub` reads (docs/design/kernel-layer.md §3, the acceptance
+# test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
+# outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
+kernel-stub = []
 # Solidcore's own profiler, dumped to the file SOLIDCRAFT_KERNEL_PROFILE names.
 solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 
 [dependencies]
+cad-values = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
+solidcraft-kernel-probe = { workspace = true, optional = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -58,3 +77,20 @@ image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = "1"
+
+# Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
+# a module: every test binary links this crate and everything below it, which took minutes and about
+# a gigabyte of disk a binary. `action_matrix` and `naming_corpus` stay on their own: CI,
+# .config/nextest.toml, the docs and tests/KNOWN_FAILING_TESTS name them (`--test action_matrix`,
+# `binary(naming_corpus)`).
+[[test]]
+name = "action_matrix"
+path = "tests/action_matrix.rs"
+
+[[test]]
+name = "naming_corpus"
+path = "tests/naming_corpus.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

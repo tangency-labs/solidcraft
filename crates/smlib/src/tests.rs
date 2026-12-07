@@ -173,16 +173,28 @@ const ANSWERING: &[&str] = &[
     "fillet",
     "chamfer",
     "blend",
+    "tangent_chain_with",
     "blend_dropping",
+    "blend_dropping_turns",
+    "blend_dropping_turns_edges",
+    "blend_dropping_edges",
     "blend_setback",
+    "blend_setback_edges",
     "blend_setback_open",
+    "blend_setback_open_edges",
     "fillet_variable",
+    "fillet_variable_edge",
     "fillet_variable_chain",
+    "fillet_variable_chain_edges",
     "chamfer_sides",
+    "chamfer_sides_edges",
+    "fillet_two_distances",
     "shell",
+    "shell_faces",
     "offset_faces",
     "transform_face",
     "thicken",
+    "thicken_closed",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -195,6 +207,7 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "face_points",
+    "face_points_of",
     "trim_by_dropped_curves",
     "stitch",
     "stitch_uncovered",
@@ -324,15 +337,35 @@ fn every_entry_point_answers() {
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
     says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
+    let angles = solidcore_ops::ChainAngles { join: 2f64.to_radians(), smooth: 0.5f64.to_radians(), stop_where_creases_close: true };
+    says("tangent_chain_with", a.tangent_chain_with(&[0], &[], angles));
     says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    says(
+        "blend_dropping_turns",
+        a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
+    );
+    says(
+        "blend_dropping_turns_edges",
+        a.blend_dropping_turns_edges(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &[0], &[1.0]),
+    );
+    says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_edges", a.blend_setback_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_open_edges", a.blend_setback_open_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
+    says("shell_faces", a.shell_faces(&[0], 1.0));
+    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
@@ -354,6 +387,8 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
+    says("face_points_of", a.face_points_of(&[0]));
+    assert!(matches!(a.face_points_of(&[usize::MAX]), Err(crate::Error::Argument)));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));

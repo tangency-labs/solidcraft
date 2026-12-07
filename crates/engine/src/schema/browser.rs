@@ -102,6 +102,10 @@ pub struct RepairDone {
     /// repaired within `gap`, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_repaired: Option<String>,
+    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
+    /// and `#14`) healed without raising tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cusp_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -125,7 +129,7 @@ pub struct RepairResult {
     pub changed_bodies: Vec<String>,
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
-    /// A warning from the evaluation (a hole left open), or `null`.
+    /// A warning from the evaluation (a hole left open, refused faces, or remaining SMLib check failures), or `null`.
     pub warning: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
@@ -233,6 +237,31 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Turn "Certify geometry" on or off for the design (Document Settings). On, the design's
+/// blends, corner patches and offset sheets are built with their bounds proved; off (the default
+/// for new designs) they are built by sampling their exact definitions, several times faster,
+/// and the blend faces so built are written to exports as built and proved only when a check
+/// asks for the proof (`diagnostics.validation` with `prove`); with the setting on, an exact
+/// export (STEP) also proves any unchecked face first. The design is evaluated again under the
+/// new setting. One undo step; the same setting again
+/// changes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocumentCertifyGeometryParams {
+    /// Whether the design proves its geometry's bounds.
+    pub on: bool,
+}
+
+/// What `document.certify_geometry` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentCertifyGeometryResult {
+    /// The design's setting now.
+    pub on: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -763,8 +792,9 @@ pub struct BrowserOrdered {
     pub param_warnings: Vec<String>,
 }
 
-/// A list of item keys (strings, or numbers read as text), as `keys` in `cmd/browser.rs` reads
-/// one: at most 10000, no key empty or over 256 characters.
+/// A list of item keys (strings or numbers), as `keys` in `cmd/browser.rs` checks one: at most
+/// 10000, no key empty or over 256 characters. `features` reads a number as text; `items` reads it
+/// as an id and text as a name first (`item_keys` there).
 fn item_keys(value: Value, key: &str) -> Result<Vec<Value>, String> {
     let list = match value {
         Value::Array(a) if a.iter().all(|x| x.is_string() || x.as_u64().is_some()) => a,
@@ -808,7 +838,9 @@ impl JsonSchema for ShownItems {
         "ShownItems".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        keys_schema("Sketches (id or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name.")
+        keys_schema(
+            "Sketches (id as a number, or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
+        )
     }
 }
 
@@ -1075,6 +1107,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
+    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
+    /// in one step. Default: false.
+    #[serde(default)]
+    pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
@@ -1380,9 +1416,57 @@ impl JsonSchema for FoldComponent {
     }
 }
 
+/// A browser folder `browser.expand_all` and `browser.collapse_all` can scope to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldFolder(pub &'static str);
+
+impl<'de> Deserialize<'de> for FoldFolder {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("bodies") => Ok(FoldFolder("bodies")),
+            Some("sketches") => Ok(FoldFolder("sketches")),
+            Some("construction") => Ok(FoldFolder("construction")),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+        }
+    }
+}
+
+impl JsonSchema for FoldFolder {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldFolder".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A component folder whose branch is expanded or collapsed.",
+            "type": "string",
+            "enum": ["bodies", "sketches", "construction"]
+        })
+    }
+}
+
+/// The group id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldGroup(pub u64);
+
+impl<'de> Deserialize<'de> for FoldGroup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?.as_u64().map(FoldGroup).ok_or_else(|| D::Error::custom(whole("`group` must be a group id")))
+    }
+}
+
+impl JsonSchema for FoldGroup {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldGroup".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A browser group's id.", "type": "integer", "minimum": 0})
+    }
+}
+
 /// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
 /// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; neither takes the whole tree.
+/// an undo step. Give `path` or `component`, not both; and `folder` or `group`, not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1394,6 +1478,14 @@ pub struct BrowserFoldParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FoldComponent")]
     pub component: Option<FoldComponent>,
+    /// A folder (`bodies`, `sketches` or `construction`) to fold, scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldFolder")]
+    pub folder: Option<FoldFolder>,
+    /// A browser group to fold along with its nested subgroups, optionally scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldGroup")]
+    pub group: Option<FoldGroup>,
 }
 
 /// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
@@ -2150,7 +2242,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

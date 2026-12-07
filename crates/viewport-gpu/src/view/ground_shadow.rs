@@ -1,7 +1,7 @@
 //! Cached ground coverage from the viewport's existing GPU geometry. The mask is independent
 //! of the viewing camera; a bounded separable Gaussian is recomputed only when casters change.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport::{Camera, UpAxis};
 use wgpu::util::DeviceExt;
@@ -380,7 +380,7 @@ fn pass<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &'a wgpu::TextureView) 
 
 // Gaussian sigma=5, support ±16 texels. Each adjacent pair uses one bilinear fetch at its
 // weighted centre, exactly reproducing the dense discrete convolution (17 texture fetches).
-const MASK_SHADER: &str = r#"
+pub(super) const MASK_SHADER: &str = r#"
 struct Mask { u: vec4<f32>, v: vec4<f32>, clip: array<vec4<f32>, CLIP_PLANES>, model: mat4x4<f32>, motion_range: vec4<f32> };
 @group(0) @binding(0) var<uniform> mask: Mask;
 @group(1) @binding(1) var pal: texture_2d<u32>;
@@ -417,7 +417,7 @@ fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     return vec4<f32>(0.0,0.0,0.0,i.a);
 }
 "#;
-const BLUR_SHADER: &str = r#"
+pub(super) const BLUR_SHADER: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 @group(1) @binding(0) var<uniform> direction: vec4<f32>;

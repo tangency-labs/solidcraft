@@ -2,8 +2,8 @@
 //! built-in font, and the sketch says which font stood in.
 
 use crate::{Document, ModelState};
-use solidcore_record::Plane;
-use solidcraft_sketch::{LinkSource, Sketch, find_profiles};
+use cad_values::{Plane, Vec2};
+use solidcraft_sketch::{LinkGeom, LinkSource, Sketch, find_profiles};
 use std::collections::BTreeMap;
 
 /// A sketch as a design saves it: one text link and no curves yet (they are rebuilt on open).
@@ -43,4 +43,22 @@ fn a_saved_bold_text_in_the_built_in_font_falls_back_to_its_regular_face() {
     let mut plain = saved("", false);
     assert_eq!(refresh(&mut plain), Vec::<String>::new());
     assert!(!plain.curves.is_empty());
+}
+
+#[test]
+fn a_missing_font_keeps_saved_static_outlines_and_their_curve_ids() {
+    let mut sk = saved("NoSuchFamily", false);
+    // A simple rectangular glyph outline stored by the computer that had the font.
+    let [a, b, c, d] = [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(2.0, 6.0), Vec2::new(0.0, 6.0)];
+    sk.update_link("j1", &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)]).unwrap();
+    let mut reopened: Sketch = serde_json::from_value(serde_json::to_value(sk).unwrap()).unwrap();
+    let curve_ids = |sk: &Sketch| sk.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    let saved_ids = curve_ids(&reopened);
+
+    let warnings = refresh(&mut reopened);
+    assert_eq!(curve_ids(&reopened), saved_ids);
+    let profiles = find_profiles(&reopened);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].area - 12.0).abs() < 1e-9);
+    assert!(warnings[0].contains("NoSuchFamily") && warnings[0].contains("saved outlines"), "{warnings:?}");
 }

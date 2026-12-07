@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -31,7 +32,7 @@ fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
     let st = s.model.state();
     let a = s.doc.find_component("A").unwrap();
-    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, solidcore_record::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
+    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, cad_values::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
     run(&mut s, "joint.edit", json!({"joint":"Aligned","a_alignment":{"face":face,"reverse":true}}));
     let t = replay(&script(&mut s));
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
@@ -317,7 +318,12 @@ fn a_column_for_a_text_parameter_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
     // The script does not create text parameters, so a replay would have no `Label` to configure.
-    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam { name: "Label".into(), text: "Plate".into(), comment: String::new() });
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "Label".into(),
+        text: "Plate".into(),
+        comment: String::new(),
+        built: false,
+    });
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
     left_out(&mut s, "parameter `Label`");
 }
@@ -428,6 +434,34 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     let added_by_type_name =
         run(&mut s, "timeline.add", json!({"feature": {"type": "BoxFeature", "length": "5", "width": "5", "height": "5", "corner": [50, 0, 0]}}));
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
+}
+
+/// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
+/// a feature's fields under. The Form's script step and its `timeline.inspect` result both add it.
+#[test]
+fn a_form_replays_from_its_script_and_its_inspect_result() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [1, 1, 1]}));
+    run(&mut s, "form.prototype.commit", json!({"tolerance": 0.02}));
+    assert!(volume(&mut s) > 0.0, "the Form makes a body");
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+
+    // A Form step without its cage is still refused, and adds nothing.
+    let step = sc["commands"].as_array().unwrap().iter().find(|c| c["command"] == "timeline.add").unwrap();
+    let mut broken = step["params"]["feature"].clone();
+    broken["definition"] = json!({});
+    let mut v = Session::default();
+    assert!(v.execute("timeline.add", &json!({"feature": broken})).is_err());
+    assert!(v.doc.features.is_empty());
+
+    let name = s.doc.features[0].name.clone();
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": name}));
+    let mut u = Session::default();
+    let added = run(&mut u, "timeline.add", json!({"feature": inspected}));
+    assert!(added["error"].is_null(), "{added}");
+    same(&mut s, &mut u);
 }
 
 #[test]
@@ -1065,4 +1099,56 @@ fn explicit_body_requests_and_unnamed_pins_survive_script_replay() {
     let mut t = replay(&exported["script"]);
     assert_eq!(s.doc.features, t.doc.features);
     same(&mut s, &mut t);
+}
+
+/// The bounding box of every body, rounded to 1e-6 mm: what a replay must give back.
+fn boxes(s: &mut Session) -> Vec<Value> {
+    let m = run(s, "inspect.measure", json!({}));
+    let round = |v: &Value| -> Vec<f64> { (0..3).map(|i| (v[i].as_f64().unwrap_or(f64::NAN) * 1e6).round() / 1e6).collect() };
+    m["bodies"].as_array().unwrap().iter().map(|b| json!([round(&b["bbox"]["min"]), round(&b["bbox"]["max"])])).collect()
+}
+
+/// An inch design built with bare numbers in the three families that read them differently
+/// (#23215: feature lengths in the design's unit, sketch numbers in mm and sketch text in the
+/// design's unit, primitive points in mm) exports a script that builds the same bodies, replayed
+/// on its own or after a mm design's `document.units`. The script records each feature as stored
+/// (`timeline.add`): lengths with their unit (`"1 in"`), points as plain numbers in mm (the box's
+/// `corner`). A units rule that read bare points in the design's unit would move those points on
+/// replay, and this test would show it.
+#[test]
+fn an_inch_design_built_from_bare_numbers_replays_from_its_script() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    // A 1 in cube: bare feature lengths (in), a bare primitive corner (mm).
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [5, 0, 0], "body_name": "Cube"}));
+    // Sketch numbers are mm: a 3 mm circle at x = 40 mm, extruded a bare 1 (in).
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 1, "body_name": "Pin"}));
+    // Sketch text is in inches: a 1/4 in circle at x = 3 in, extruded a bare "0.5" (in).
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": ["3", "0"], "radius": "0.25"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "0.5", "body_name": "Disc"}));
+    let built = boxes(&mut s);
+    assert_eq!(
+        built,
+        vec![
+            json!([[5.0, 0.0, 0.0], [30.4, 25.4, 25.4]]),
+            json!([[37.0, -3.0, 0.0], [43.0, 3.0, 25.4]]),
+            json!([[69.85, -6.35, 0.0], [82.55, 6.35, 12.7]]),
+        ],
+        "what the bare numbers built"
+    );
+    let script = script(&mut s);
+    let mut t = replay(&script);
+    assert_eq!(boxes(&mut t), built, "replayed on its own:\n{script:#}");
+    assert_eq!(t.doc.units, s.doc.units, "the script sets the design's unit");
+    let mut u = Session::default();
+    run(&mut u, "document.units", json!({"units": "mm"}));
+    if let Err(e) = u.run_script(&script) {
+        panic!("replay into a mm design: {e}\n{script:#}");
+    }
+    assert_eq!(boxes(&mut u), built, "replayed after a mm design's units:\n{script:#}");
 }

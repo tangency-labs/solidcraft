@@ -777,10 +777,20 @@ pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let _ = (app, ui);
 }
 
-/// The app is closing normally: a setup still running did not stop it.
+/// The app is closing normally: a setup still running did not stop it, and a GPU path render
+/// still running, or just cancelled, ends before the GPU is torn down.
 pub fn close(app: &mut SolveApp) {
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         app.render_workspace.clear_setup_marker();
+    }
+    // The render worker drops a cancelled job's GPU work, and maybe the device, after the job
+    // says it is cancelled. Done while the process exits, that can crash the driver (seen on
+    // Linux with NVIDIA, #26384). Every design's session shares this one host.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let PathHost::Ready(host) = &app.render_workspace.path_host
+        && !host.close(std::time::Duration::from_secs(5))
+    {
+        log::warn!("a GPU path render was still stopping as the app closed");
     }
 }
 
@@ -1151,7 +1161,7 @@ pub fn invalidate_scene(app: &mut SolveApp) {
 /// Inspect tools that only pick what an analysis shows. They edit nothing, so ending one loses
 /// no work, and a running one does not hold the Render workspace closed (#14993).
 const LOOK_ONLY_TOOLS: &[&str] =
-    &["inspect.center_of_mass", "inspect.continuity", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
+    &["inspect.center_of_mass", "inspect.continuity", "inspect.control_net", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
 
 /// Whether the Render workspace can be entered now: no sketch, dialog or file load is open and
 /// no tool is running, except a look-only Inspect tool, which [`enter`] ends as Esc does.
@@ -3726,9 +3736,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // and selection are separately limited to the actual image camera below.
     let input_rect = if app.preferences.render_legacy_image_defaults { rect } else { viewport };
     let response = ui.interact(input_rect, ui.scope_id().with("render_preview"), Sense::click_and_drag());
-    let geometry_current = live::picking_current(app);
     if !environment::ring_input(app, ui, rect, &response) {
+        let camera_before_input = app.cam;
         let input = crate::navigation::handle(app, ui, input_rect, &response, crate::navigation::NavCaps::RENDER);
+        if app.cam != camera_before_input || app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
+            live::hold_navigation(app);
+        }
+        let geometry_current = live::picking_current(app);
         let image_inside = input.inside && input.hover.is_some_and(|point| rect.contains(point));
         // The wheel, the trackpad and the pinch move the view under a pointer that stays
         // where it is: the face under it keeps its highlight while the view moves (#2130).
@@ -3842,7 +3856,9 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         }
         let ppp = ui.ctx().pixels_per_point();
         let setup = &app.render_workspace.view.draft;
+        let framing_preview = image.is_none() && live::waiting_for_picture(app);
         if !feedback
+            && !framing_preview
             && ((app.render_workspace.view.method == ImageMethod::Raster && setup.exposure_ev != 0.0)
                 || setup.environment_rotation != 0.0
                 || setup.environment_intensity != 1.0)
@@ -4193,6 +4209,11 @@ pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engi
         info.disabled_reason = app.panel_contextual_disabled_reason(action);
         info.enabled = info.disabled_reason.is_none();
         return info;
+    }
+    // Outside a sketch, Dimension dimensions on an annotation plane (RFC 0025).
+    if command.id == crate::model_gdt::DIMENSION && crate::model_gdt::dimensions_on_a_plane(app) {
+        info.enabled = true;
+        info.disabled_reason = None;
     }
     // A drawing tool on the SKETCH tab kept shown outside a sketch starts one (#7904).
     if crate::workspace::starts_a_sketch(app, command.id) {

@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::frame::{self, MAX_MEMBERS};
 
@@ -930,7 +931,7 @@ fn cope_contracts_and_physical_dxf_reply_conform() {
     let p = json!({"member":"Rail", "tools":["Post"], "end":"start"});
     let schema = input_schema_for::<CopeParams>();
     assert!(conforms(schema.as_value(), schema.as_value(), &p));
-    let out = serde_json::json!({
+    let out = solidcraft_derive::json!({
         "member":"Rail", "end":"start", "units":"mm", "scale":1.0, "outer_diameter":40.0,
         "circumference":125.66370614359172, "seam":0.0, "origin":[0.0,0.0,0.0], "component":0,
         "axis":[1.0,0.0,0.0], "seam_direction":[0.0,1.0,0.0], "wrap_direction":"right_hand_about_inward_axis",

@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceParams};
 use crate::Session;
@@ -162,7 +163,7 @@ fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
 /// 40 x 30 and lies halfway up its 2, not at the origin.
 #[test]
 fn a_placed_plates_midsurface_is_where_the_plate_is() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::MeshGeom;
     // A body's own placement applies within a component (a part), as an inserted part's does.
     let mut s = Session::default();
@@ -429,12 +430,19 @@ fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts(
     // The lofted faces are reported, nothing is left out unaccounted, and no candidate failed.
     let leftovers = a.get("leftovers").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
     let reason = |r: &str| leftovers.iter().filter(|l| l.get("reason").and_then(Value::as_str) == Some(r)).count();
-    assert_eq!(reason("not_plane_or_cylinder"), 7, "{a}");
+    // The lofted faces: the fairing's one wall over its arcs, and the lug's four walls. The lug
+    // lofts the 30 x 20 rectangle to the circle of radius 8, so each long side pairs with an arc
+    // of 180 - 2 atan(10 / 15) = 112.6 degrees: two rational spans meeting at a double knot, where
+    // the arc's weight turns and the line's does not. The loft used to skin that arc as it was
+    // and SMLib parted the wall at the knot (six lug walls, seven such faces, 69 faces). The loft
+    // is now as smooth as its sections (#17014): the arc is reparametrized to be smooth there, so
+    // each side is one wall: five such faces, and the body has 67.
+    assert_eq!(reason("not_plane_or_cylinder"), 5, "{a}");
     assert_eq!(reason("unchecked"), 0, "{a}");
     let c = a.get("completeness").unwrap_or_else(|| panic!("{a}"));
     let count = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or_else(|| panic!("{k}: {c}"));
     let uncovered = c.get("uncovered").and_then(Value::as_array).map_or(0, Vec::len) as u64;
-    assert_eq!((count("faces"), count("paired") + count("rims") + uncovered), (69, 69), "{c}");
+    assert_eq!((count("faces"), count("paired") + count("rims") + uncovered), (67, 67), "{c}");
     assert_eq!((count("paired"), count("rims")), (40, 14), "{c}");
     // The confident pairs build: the sheets of the stiffened panel.
     let built = s.execute("surface.midsurface", &json!({"body": "Panel", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));

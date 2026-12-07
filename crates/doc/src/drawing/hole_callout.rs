@@ -19,23 +19,31 @@
 //!   feature made but not in the model as it is now was removed by a later feature, and reads as
 //!   failed with that reason. A bore whose wall is no longer of the feature's diameter, or whose
 //!   flat floor is no longer at its depth, was changed by a later feature that kept its faces'
-//!   names (an offset face, a scale), and reads as failed too; a drill point's cone and the
-//!   counterbore or countersink are not checked. The depth is the feature's, measured from the
-//!   face the hole starts on, which must still start it just outside its widest rim: a hole whose
-//!   start face a later cut, press-pull or boss moved or covered reads as failed. So does a
+//!   names (an offset face, a scale), and reads as failed too; a modelled tapped hole's wall may
+//!   be at its thread's own size instead, which the thread sets it to before cutting its groove
+//!   (`eval_thread.rs`); a drill point's cone and the counterbore or countersink are not checked.
+//!   The depth is the feature's, measured from the face the hole starts on, which must still
+//!   start it just outside its widest rim: a hole whose start face a later cut, press-pull or
+//!   boss moved or covered reads as failed. So does a
 //!   through hole with anything of its body on its axis as far as it drills (a later join that
-//!   closed it), and a hole whose body a later pattern or mirror copies (not supported yet). A
-//!   later `solid.move` of the hole's body is followed, so the hole is
+//!   closed it, or a plug across its mouth, which closes its start); a hole a later feature put
+//!   material in off its axis, which says where from exact levels along the hole (its start,
+//!   inside it, its exit, or its line past the exit); and a hole whose body a later pattern or
+//!   mirror copies (not supported yet). Only a later feature that may add material is
+//!   looked for in the hole's space: one that only cuts or intersects, a sketch or construction
+//!   geometry, cannot. A later `solid.move` of the hole's body is followed, so the hole is
 //!   looked for where the move put it, and `start` and `direction` are in the frame of the model
 //!   as it is now (of the hole's own component, the same for every placement of it). A body
 //!   moved any other way reads as failed.
-//! - A tapped hole takes any thread the Hole feature takes (ISO metric, UNC/UNF, G, Rp), by its
-//!   standard designation however it was typed (`m8X1` is `M8x1`, the coarse `M8x1.25` is `M8`),
-//!   with the tolerance class and hand the feature keeps (`M22x1-6H-LH`, `1/4-20 UNC-2B-LH`). With
-//!   its own thread depth, the drill gets a line of its own and the thread line that depth, both
-//!   from the face the hole starts on: the feature counts its thread from below any counterbore
-//!   or countersink, so the callout adds that recess. A thread that reaches the floor of a blind
-//!   hole is one line.
+//! - A tapped hole takes any thread the Hole feature takes (a thread of any series with an
+//!   internal side, read by the kernel's thread service: [`crate::tapped_thread`]), by the
+//!   service's designation of its size however it was typed (`m8X1` is `M8x1`, the coarse
+//!   `M8x1.25` is `M8`), with the tolerance class and hand the feature keeps (`M22x1-6H-LH`,
+//!   `1/4-20 UNC-2B-LH`), left where the designation ends in `LH` (`M8x1-LH`), as the feature
+//!   cuts it. With its own thread depth, the drill gets a line of its own and the
+//!   thread line that depth, both from the face the hole starts on: the feature counts its thread
+//!   from below any counterbore or countersink, so the callout adds that recess. A thread that
+//!   reaches the floor of a blind hole is one line.
 //! - A hole in sheet metal reads as failed, not supported yet: the sheet is rebuilt from its own
 //!   record with the hole in it, so no face is named after the hole.
 //! - `count` is the feature's holes, and with them the copies that later Patterns and Mirrors of
@@ -63,18 +71,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
-use solidcraft_kernel::bore_copies;
 
 use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
-use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Result, display_units};
+use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
 /// too, so a callout and a dimension on one sheet read alike.
@@ -139,7 +147,8 @@ pub struct HoleCallout {
     /// The tapped thread's tolerance class as the feature keeps it (`6H`, `2B`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_class: Option<String>,
-    /// The tapped thread's hand, right or left: present with `thread`.
+    /// The tapped thread's hand, right or left, as the feature cuts it (left where its designation
+    /// ends in `LH`): present with `thread`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hand: Option<ThreadHand>,
     /// The thread's depth when the feature gives it one, from the face the hole starts on as the
@@ -281,18 +290,20 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
             let Some(i) = sp.ids.iter().position(|x| x == id) else {
                 return Ok(Resolution::Lost { reason: format!("feature {} drills no hole at point `{}`", f.id, id.escape_debug()) });
             };
-            let present = sketch_points(doc, sp.sketch.0);
-            if !present.contains(id.as_str()) {
+            let at = |id: &str| point_at(doc, sp.sketch.0, id);
+            let Some(target) = at(id.as_str()) else {
                 return Ok(Resolution::Lost { reason: format!("point `{}` is gone from sketch {}", id.escape_debug(), sp.sketch.0) });
-            }
+            };
             // A Single hole drills at its first point only.
             if sp.single && i != 0 {
                 let first = sp.ids.first().map(|p| p.escape_debug().to_string()).unwrap_or_default();
                 return Ok(Resolution::Lost { reason: format!("feature {} drills only at point `{first}`", f.id) });
             }
-            // The feature drills only the points still in its sketch (#8087), so its hole is this point's
-            // place among those.
-            sp.ids[..i].iter().filter(|x| present.contains(x.as_str())).count()
+            // The feature drills only the points still in its sketch (#8087), each once under its first
+            // id (#24862), so its hole is this point's place among those.
+            let first = sp.ids.iter().position(|x| at(x.as_str()) == Some(target)).unwrap_or(i);
+            let mut drilled = BTreeSet::new();
+            sp.ids[..first].iter().filter_map(|x| at(x.as_str())).filter(|p| drilled.insert(*p)).count()
         }
         (None, Some(_)) => return Err(DocError::Invalid(format!("feature {} is placed by position: it takes no `point`", f.id))),
         (None, None) => 0,
@@ -311,7 +322,44 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, copying)
+    let may_add = later_may_add(doc, model, f.id, &|_, _| true);
+    let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
+    // Only a later feature that can have put material within `reach` of the hole's line (through
+    // `start` along `direction`, in the model as it is now) can have put any in its space.
+    let adds_near = |start: Vec3, direction: Vec3, reach: f64| {
+        may_add
+            && later_may_add(doc, model, f.id, &|now, was| {
+                now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
+            })
+    };
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, &lumps)
+}
+
+/// Whether the line through `at` along `dir` passes within `reach` of the box `b`: through the
+/// box grown by `reach` each way, which holds every point that near it. Anything it cannot
+/// decide (a value out of range) passes.
+fn line_meets_box(at: Vec3, dir: Vec3, reach: f64, b: &solidcraft_geom::Aabb3) -> bool {
+    let (p, d) = ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]);
+    let (lo, hi) = ([b.min.x - reach, b.min.y - reach, b.min.z - reach], [b.max.x + reach, b.max.y + reach, b.max.z + reach]);
+    if !p.iter().chain(&d).chain(&lo).chain(&hi).all(|v| v.is_finite()) {
+        return true;
+    }
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (((p, d), lo), hi) in p.into_iter().zip(d).zip(lo).zip(hi) {
+        if d == 0.0 {
+            if p < lo || p > hi {
+                return false;
+            }
+            continue;
+        }
+        let (a, c) = ((lo - p) / d, (hi - p) / d);
+        t0 = t0.max(a.min(c));
+        t1 = t1.min(a.max(c));
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The Patterns and Mirrors after feature `id`, as their `features` and `bodies`.
@@ -326,6 +374,44 @@ fn later_copiers<'a>(doc: &'a Document, model: &'a Model, id: u64) -> impl Itera
             _ => None,
         }
     })
+}
+
+/// Whether a feature after feature `id` may have put material where it had none: any but a
+/// sketch or construction feature, and one that only cuts or intersects (its tools take
+/// material away and add none), evaluated or suppressed. A feature that failed counts as one
+/// that may have. Of the others, only those `near` the place in question count: it is given the
+/// model just after the feature and just before it.
+fn later_may_add(doc: &Document, model: &Model, id: u64, near: &dyn Fn(&ModelState, &ModelState) -> bool) -> bool {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return true };
+    model.results.iter().skip(i + 1).filter(|r| !r.skipped).any(|r| {
+        let Some(g) = doc.feature(r.id) else { return true };
+        if g.suppressed {
+            return false;
+        }
+        if r.error.is_some() {
+            return true;
+        }
+        let removes = match &g.kind {
+            // Copies of features that only remove material remove material.
+            FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                copies_only_remove(doc, features)
+            }
+            FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => copies_only_remove(doc, features),
+            _ => matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect),
+        };
+        let marks = matches!(g.kind, FeatureKind::Sketch { .. }) || g.kind.is_construction();
+        !(removes || marks) && near(&r.state, &model.state_before(r.id))
+    })
+}
+
+/// Whether every feature a Pattern or Mirror of `features` replays only cuts or intersects (a
+/// hole's copies take material away and add none).
+fn copies_only_remove(doc: &Document, features: &[crate::FeatureId]) -> bool {
+    let sources: Vec<&Feature> = crate::eval::replayed_sources(doc, features)
+        .into_iter()
+        .filter(|g| !matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }))
+        .collect();
+    !sources.is_empty() && sources.iter().all(|g| matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect))
 }
 
 /// Whether a Pattern or Mirror after feature `id` copies the body `body` its holes are in.
@@ -382,17 +468,20 @@ fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
     .find_map(|(kind, is)| is.then_some(kind))
 }
 
-/// The ids of the points the sketch feature `sketch` has now: none when it is no sketch.
-fn sketch_points(doc: &Document, sketch: u64) -> BTreeSet<&str> {
+/// The index of the point `id` names in the sketch feature `sketch` now, as the Hole's evaluation
+/// finds it (#24862); none when it is gone or `sketch` is no sketch.
+fn point_at(doc: &Document, sketch: u64, id: &str) -> Option<usize> {
     match doc.feature(sketch).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { sketch, .. }) => sketch.points.iter().map(|p| p.id.as_str()).collect(),
-        _ => BTreeSet::new(),
+        Some(FeatureKind::Sketch { sketch, .. }) => sketch.resolve_point(id),
+        _ => None,
     }
 }
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just
 /// after the feature) and found in `after` (the model as it is now), where `motion` (of the body
-/// it is in) carried it. Failed when `after` has no face of that hole there.
+/// it is in) carried it. Failed when `after` has no face of that hole there. `may_add`: whether
+/// a later feature may have put material within a distance of the hole's line (its start and
+/// direction now) ([`later_may_add`]); with none near its space, the space is not measured.
 fn measure(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -403,9 +492,11 @@ fn measure(
     index: usize,
     motion: &dyn Fn(&str) -> Result<Mat>,
     copied: &dyn Fn(&str) -> bool,
+    may_add: &dyn Fn(Vec3, Vec3, f64) -> bool,
     copying: bool,
+    lumps: &[String],
 ) -> Result<Resolution> {
-    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, modeled, .. } = &f.kind else {
+    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     // Measured as the evaluator drills it: a hole at sketch points in its sketch's frame, meeting
@@ -414,7 +505,7 @@ fn measure(
     let frames = crate::eval::ToolFrames::install(doc, f, before);
     let (before, own) = (crate::eval::targets_as_shown(before, f, &[])?, crate::eval::targets_as_shown(own, f, &[])?);
     let before: &ModelState = &before;
-    let (holes, dir) = crate::eval::hole_spots(doc, vals, before, f)?;
+    let (holes, dir, _) = crate::eval::hole_spots(doc, vals, before, f)?;
     if holes.is_empty() || holes.len() > MAX_HOLES {
         return Err(DocError::Invalid(format!("a hole needs 1…{MAX_HOLES} points")));
     }
@@ -439,36 +530,60 @@ fn measure(
         Ok(v)
     };
     let diameter = length(diameter, "diameter")?;
-    let form = match hole {
-        HoleKind::Simple => Form::Simple,
-        HoleKind::Drilled { tip_angle } => Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? },
+    // A hole measured from its position (#21556) is called out from the face it enters.
+    let shift = crate::eval::hole_measure_shifts(doc, vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
+    let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
+    let (form, head_clearance) = match hole {
+        HoleKind::Simple => (Form::Simple, 0.0),
+        HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _ } => {
-            Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }
+            (Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }, 0.0)
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _ } => {
-            Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _, head_clearance } => {
+            let hc = match head_clearance {
+                Some(e) => {
+                    let v = crate::eval::val(vals, e, Kind::Length)?;
+                    if !(v.is_finite() && (0.0..MAX_LENGTH_MM).contains(&v)) {
+                        return Err(DocError::Invalid("the hole's countersink head clearance is not a non-negative length".into()));
+                    }
+                    v
+                }
+                None => 0.0,
+            };
+            (Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }, hc)
         }
     };
-    // Any thread the feature takes, by its standard designation however it was typed (ISO 965-1
-    // and ISO 261: `M8x1`, a coarse thread without its pitch, `M8`), with the class and hand the
-    // feature keeps. Eval refuses a class the thread doesn't take; a hand-edited file is checked
-    // again here, and a hole's thread is never both hands.
-    let tapped = match thread {
-        Some(t) => match crate::parse_tapped_thread(t).filter(|_| t.trim().len() <= 32) {
-            Some(tapped) => Some(tapped),
-            None => return Err(DocError::Invalid("the hole's thread is not one a tapped hole takes (ISO metric, UNC, UNF, G or Rp)".into())),
-        },
-        None => None,
-    };
+    // Any thread the feature takes, by the thread service's designation of its size however it was
+    // typed (ISO 965-1 and ISO 261: `M8x1`, a coarse thread without its pitch, `M8`), with the class
+    // and hand the feature keeps. Eval refuses a class the thread doesn't take; a hand-edited file
+    // is checked again here, and a hole's thread is never both hands.
+    let tapped = thread
+        .as_deref()
+        .map(crate::tapped_thread)
+        .transpose()
+        .map_err(|why| DocError::Invalid(format!("the hole's thread is not one a tapped hole takes: {why}")))?;
     let thread_class = match (thread_class, &tapped) {
         (Some(class), Some(tapped)) => {
-            tapped.check_class(class).map_err(DocError::Invalid)?;
+            tapped.check_tapped_class(class).map_err(DocError::Invalid)?;
             Some(class.clone())
         }
         _ => None,
     };
+    // A modelled tapped hole's thread sets the wall to the thread's own size before it cuts the
+    // groove (`eval_thread.rs`): to its minor diameter, the middle of the class's limits with a
+    // class, else the basic one; the wall left between the turns of the groove is there. A taper
+    // thread's hole keeps its drill, as does one of a design saved before then (`face_as_drawn`).
+    let sized = match &tapped {
+        Some(t) if *modeled && !*face_as_drawn && t.taper.is_none() => t.modelled_crest_diameter(true, thread_class.as_deref()).ok(),
+        _ => None,
+    }
+    .map(|d| d / 2.0);
+    // The hand the feature cuts its thread with (`eval_thread.rs`): the one it keeps, left where
+    // the designation ends in `LH` (`M8x1-LH`). The designation shown names the size alone, and
+    // the text writes the hand after it.
     let hand = match (&tapped, hand) {
         (Some(_), ThreadHand::Both) => return Ok(Resolution::Failed { reason: "a tapped hole's thread is right- or left-hand, never both".into() }),
+        (Some(t), _) if t.left_hand => Some(ThreadHand::Left),
         (Some(_), h) => Some(*h),
         (None, _) => None,
     };
@@ -479,6 +594,7 @@ fn measure(
     };
     // The depth from the start face: as given, or to the To Object.
     let depth = match crate::eval::hole_depth_to(before, &at, dir, &to.map(Vec3::from), depth)? {
+        Some(d) if to.is_none() => Some(length(&crate::eval::hole_depth_shifted(vals, &d, shift, "depth")?, "depth")?),
         Some(d) => Some(length(&d, "depth")?),
         None => None,
     };
@@ -487,13 +603,13 @@ fn measure(
     // thread starts, below any counterbore or countersink, so that recess is added.
     let recess = match form {
         Form::Counterbore { depth, .. } => depth,
-        Form::Countersink { diameter: sink, angle } => ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
+        Form::Countersink { diameter: sink, angle } => head_clearance + ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
         Form::Simple | Form::Drilled { .. } => 0.0,
     };
     let thread_depth = thread_depth.map(|t| t + recess).filter(|t| t.is_finite());
     // The face it starts on, named in the model before it (where the feature drilled it).
     let start_face = crate::naming::face_names_at(before, &[at]).into_iter().next().unwrap_or_default();
-    let Some(made) = bore_floor(&own, &bore, at, dir, r, depth) else {
+    let Some(made) = bore_floor(&own, &bore, at, dir, (r, sized), depth) else {
         // A sheet is rebuilt from its own record with the hole in it, so the hole's faces aren't
         // named after it.
         let reason = if in_sheet(before, at, dir, r) {
@@ -508,9 +624,9 @@ fn measure(
     drop(frames);
     let m = crate::mat_mul(&motion(&made.body)?, &frame);
     let (start, direction) = (crate::apply_point(&m, at), crate::apply_vector(&m, dir));
-    let Some(now) = bore_floor(after, &bore, start, direction, r, depth) else {
+    let Some(now) = bore_floor(after, &bore, start, direction, (r, sized), depth) else {
         let holes: Vec<Vec3> = spots.iter().map(|p| crate::apply_point(&m, *p)).collect();
-        let reason = if stray_bore(after, f.id, &holes, direction, r) {
+        let reason = if stray_bore(after, f.id, &holes, direction, sized.map_or(r, |s| s.max(r))) {
             "a later feature removed or moved the hole (only a Move of its body is followed)"
         } else {
             "a later feature removed the hole"
@@ -543,7 +659,7 @@ fn measure(
     .max(r);
     let rim = rim + 1e-3 * (1.0 + rim);
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
-        first_face(st, &bore, from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
+        first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
     let beside = made
         .outward
@@ -557,24 +673,10 @@ fn measure(
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
-    let extent = match depth {
-        Some(depth) if now.floor => Extent::Blind { depth },
-        _ => Extent::Through,
-    };
-    // A through hole has nothing of its body on its axis, as far as it drills (through all, or
-    // its depth): a later feature closed it or put material in its way.
-    let below = 1e-3 * (1.0 + r);
-    if matches!(extent, Extent::Through)
-        && let Some((hit, _)) = first_face(after, &bore, start + direction * below, direction)
-        && depth.is_none_or(|depth| hit + below < depth)
-    {
-        let deep = hit + below;
-        return Ok(Resolution::Failed {
-            reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
-        });
-    }
     // The copies later Patterns and Mirrors made of the feature's holes, each a hole where it
-    // found material: counted when it reads as this one, apart when it does not.
+    // found material: counted when it reads as this one, apart when it does not. Read before the
+    // checks of material in the hole's way below, which bores that run into each other leave
+    // meaningless.
     let copies = if copying {
         match count_copies(after, f.id, start, direction, r) {
             Ok(copies) => copies,
@@ -585,6 +687,54 @@ fn measure(
     } else {
         Copies::default()
     };
+    let extent = match depth {
+        Some(depth) if now.floor => Extent::Blind { depth },
+        _ => Extent::Through,
+    };
+    // A through hole has nothing of its body on its axis, as far as it drills (through all, or
+    // its depth): a later feature closed it or put material in its way.
+    let below = 1e-3 * (1.0 + r);
+    // The ray starts just below the start, in the hole's mouth: material there (a plug across
+    // the mouth) closes the hole at its start, and the ray, starting inside it, would read its
+    // far face as the hole's depth.
+    let mouth = start + direction * below;
+    // The hole's space reaches `wide` from its line (the counterbore's or countersink's rim, a
+    // slice across the mouth), less a hair: material farther off is none of it.
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    // The reach is the rim plus twice the hair the point tests use (`below`), so a box that
+    // touches the space anywhere is always measured; a wider reach only measures more.
+    let may_add = may_add(start, direction, wide + 2e-3 * (1.0 + wide));
+    // The bore was empty just after the feature, so with no later feature adding material the
+    // mouth is not in material and nothing is read (the exact point test is left out).
+    if may_add
+        && matches!(extent, Extent::Through)
+        && bore_bodies_and(after, &bore, lumps)
+            .iter()
+            .any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
+    {
+        return Ok(Resolution::Failed { reason: Filled::Start.reason().into() });
+    }
+    if matches!(extent, Extent::Through)
+        && let Some((hit, _)) = first_face(after, &bore, lumps, start + direction * below, direction)
+        && depth.is_none_or(|depth| hit + below < depth)
+    {
+        let deep = hit + below;
+        return Ok(Resolution::Failed {
+            reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
+        });
+    }
+    // Material a later feature put across the mouth, in the counterbore's space or in the bore, off
+    // the axis the rays above run on, is a lip or a web the callout's depth does not describe. It
+    // comes after the check above: a through hole closed at its exit by a join is the blind hole
+    // that check names, and the join's material in the hole's way is that same closure.
+    let through = matches!(extent, Extent::Through);
+    if may_add && let Some(filled) = filled_since(&own, after, &bore, lumps, (at, dir), (start, direction), r, &form, depth, through) {
+        return Ok(Resolution::Failed { reason: filled.reason().into() });
+    }
     let callout = HoleCallout {
         count: spots.len() + copies.alike,
         unlike: copies.unlike,
@@ -667,6 +817,341 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
     })
 }
 
+/// Where material a later feature put in a hole's space sits, along the hole from its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filled {
+    /// Across its mouth: it reaches the face the hole starts on.
+    Start,
+    /// In the hole, clear of its start and of a through hole's exit.
+    Inside,
+    /// Across part of a through hole's exit: it reaches the exit's farthest point from inside
+    /// the hole or from past the exit.
+    Exit,
+    /// In a through hole's line past its exit, touching none of it.
+    PastExit,
+    /// Where the material that was already in the hole's line (a through hole past its exit)
+    /// leaves the new material's place unread.
+    Unread,
+}
+
+impl Filled {
+    fn reason(self) -> &'static str {
+        match self {
+            Filled::Start => "a later feature closes part of the hole's start",
+            Filled::Inside => "a later feature puts material inside the hole",
+            Filled::Exit => "a later feature closes part of the hole's exit",
+            Filled::PastExit => "a later feature puts material in the hole's line past its exit",
+            Filled::Unread => "a later feature closes part of the hole or puts material inside it or in its line past its exit",
+        }
+    }
+}
+
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`.
+fn bore_bodies<'a>(st: &'a ModelState, prefix: &str) -> Vec<&'a crate::ModelBody> {
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect()
+}
+
+/// The bodies of `st` (B-rep) with a face whose name starts with `prefix`, and the bodies named in
+/// `lumps` ([`join_lumps`]).
+fn bore_bodies_and<'a>(st: &'a ModelState, prefix: &str, lumps: &[String]) -> Vec<&'a crate::ModelBody> {
+    st.bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && (lumps.contains(&b.name) || crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))))
+        .collect()
+}
+
+/// The bodies of the final model that are material a later Join added to the hole's own body but
+/// that the join left as a lump of its own (a plug meeting a countersink's cone along one circle
+/// is split off the body: the hole's faces are in the other lump), by name in the final model.
+///
+/// Decided by the model's lineage, never by a name or a point: a lump is a body a Join feature
+/// produced that was split off a body (`split_from`) made by the same feature as a body of the
+/// hole (`feature`), and is not one of the hole's own. A body of its own (operation new) has a
+/// feature of its own and no `split_from`, so it is never one, whatever it is called or where it is.
+fn join_lumps(doc: &Document, model: &Model, id: u64, own: &ModelState) -> Vec<String> {
+    let Some(i) = model.results.iter().position(|r| r.id == id) else { return Vec::new() };
+    // The features that made the bodies the hole feature drilled.
+    let prefix = format!("F{id}:");
+    let drilled = |b: &crate::ModelBody| crate::naming::face_names(b).iter().any(|n| n.starts_with(&prefix));
+    let made: Vec<_> = own.bodies.iter().filter(|b| !b.body.is_mesh() && drilled(b)).map(|b| b.feature).collect();
+    let is_lump = |b: &crate::ModelBody| !b.body.is_mesh() && b.split_from.is_some() && made.contains(&b.feature);
+    let mut joined = false;
+    let mut before: &ModelState = own;
+    for r in model.results.iter().skip(i + 1).filter(|r| !r.skipped) {
+        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { continue };
+        if r.error.is_none() && matches!(crate::eval::feature_op(g).0, Operation::Join) {
+            joined |= r.state.bodies.iter().any(|b| is_lump(b) && before.body(&b.name).is_none());
+        }
+        before = &r.state;
+    }
+    if !joined {
+        return Vec::new();
+    }
+    model.state().bodies.iter().filter(|b| is_lump(b) && !drilled(b)).map(|b| b.name.clone()).collect()
+}
+
+/// How far from the start `at` any point of `bodies` lies, at most: to the farthest corner of
+/// each one's exact box (solidcore-ops' `box_max_distance_to_point`), the farthest of them, so
+/// the hole's space followed this far along it leaves none of them out. `None` when no box
+/// can be measured.
+fn reach_from(bodies: &[&crate::ModelBody], at: Vec3) -> Option<f64> {
+    bodies
+        .iter()
+        .filter_map(|b| b.body.exact_bounds().ok())
+        .filter_map(|bb| {
+            let corner = |v: Vec3| [v.x, v.y, v.z];
+            solidcraft_kernel::box_max_distance_to_point(corner(bb.min), corner(bb.max), [at.x, at.y, at.z]).ok()
+        })
+        .filter(|d| d.is_finite())
+        .reduce(f64::max)
+}
+
+/// The material of `bodies` inside `tools`: each piece of it, and its volume (a failed piece
+/// counts as none).
+fn common(bodies: &[&crate::ModelBody], tools: &[solidcraft_kernel::Body]) -> (f64, Vec<solidcraft_kernel::Body>) {
+    use solidcraft_kernel::BoolOp;
+    let (mut total, mut pieces) = (0.0, Vec::new());
+    for b in bodies {
+        for tool in tools {
+            if let Ok(Some(piece)) = solidcraft_kernel::boolean(tool, &b.body, BoolOp::Intersect) {
+                total += piece.volume_at(0.0).unwrap_or(0.0).max(0.0);
+                pieces.push(piece);
+            }
+        }
+    }
+    (total, pieces)
+}
+
+/// The space a hole leaves empty, from its start `at` (drilling along `dir`) as far as `run`:
+/// the bore of radius `r`, the counterbore or countersink of `form`, and a thin slice above the
+/// start across the mouth, drawn a hair (`e`) inside the hole's faces so that its own walls and
+/// floor are not in it. Empty when the hole is too small to draw one.
+fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidcraft_kernel::Body>, f64) {
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    let e = 1e-3 * (1.0 + wide);
+    let top = e;
+    if !(wide.is_finite() && run.is_finite() && run > 4.0 * e && r > 2.0 * e) {
+        return (Vec::new(), e);
+    }
+    // The profile in (distance from the axis, height above the start).
+    let mut pts: Vec<[f64; 2]> = vec![[0.0, top]];
+    match form {
+        Form::Simple | Form::Drilled { .. } => pts.push([r - e, top]),
+        Form::Counterbore { diameter, depth: cb } => {
+            if !(*cb > 2.0 * e && *cb < run) {
+                return (Vec::new(), e);
+            }
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
+        }
+        Form::Countersink { diameter, angle } => {
+            let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
+            if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
+                return (Vec::new(), e);
+            }
+            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, 0.0], [r - e, -sink]]);
+        }
+    }
+    pts.extend([[r - e, e - run], [0.0, e - run]]);
+    (solidcraft_kernel::revolve_about_axis(at, dir, &pts), e)
+}
+
+/// How deep below its start `at` (drilling along `dir`) a through hole of radius `r` exits the
+/// bodies of `own` (the model just after the hole) that hold it, at its exit's farthest point:
+/// the deepest level of their material in a thin sleeve round the bore, `w` wide, followed as
+/// far as `reach`. `None` when no sleeve can be drawn or none of it holds material.
+fn exit_depth(own: &[&crate::ModelBody], at: Vec3, dir: Vec3, r: f64, w: f64, reach: f64) -> Option<f64> {
+    if !(reach.is_finite() && reach > 0.0 && w > 0.0) {
+        return None;
+    }
+    let tools = solidcraft_kernel::revolve_about_axis(at, dir, &[[0.0, w], [r + w, w], [r + w, -reach - w], [0.0, -reach - w]]);
+    let (_, pieces) = common(own, &tools);
+    pieces
+        .iter()
+        .filter_map(|p| solidcraft_kernel::levels_along_direction(p, at, dir).ok())
+        .map(|[_, high]| high)
+        .filter(|h| h.is_finite())
+        .reduce(f64::max)
+}
+
+/// Whether `after` (the model as it is now, the hole at `to`, moved with its body) has more
+/// material in the hole's space than `own` (the model just after the hole feature, the hole at
+/// `from`) had, and where it sits. The space runs to the hole's depth, or for a hole with none
+/// as far as its bodies reach along it, in either model; `through` is a hole that reads through.
+/// The model now is measured first: an open hole has none, and the model before is not read.
+#[allow(clippy::too_many_arguments)]
+fn filled_since(
+    own: &ModelState,
+    after: &ModelState,
+    prefix: &str,
+    lumps: &[String],
+    from: (Vec3, Vec3),
+    to: (Vec3, Vec3),
+    r: f64,
+    form: &Form,
+    depth: Option<f64>,
+    through: bool,
+) -> Option<Filled> {
+    let (was_bodies, now_bodies) = (bore_bodies(own, prefix), bore_bodies_and(after, prefix, lumps));
+    let reach = || match (reach_from(&was_bodies, from.0), reach_from(&now_bodies, to.0)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let run = depth.or_else(reach)?;
+    if prefilter_enabled() && space_clear(&now_bodies, to, r, form, run, through) {
+        return None;
+    }
+    let (tools, e) = hole_space(to.0, to.1, r, form, run);
+    let (now, pieces) = common(&now_bodies, &tools);
+    let least = 1e-6 * (1.0 + r * r);
+    if now <= least {
+        return None;
+    }
+    let (was_tools, _) = hole_space(from.0, from.1, r, form, run);
+    let (was, _) = common(&was_bodies, &was_tools);
+    if now <= was + least {
+        return None;
+    }
+    if was > least {
+        return Some(Filled::Unread);
+    }
+    // Where the new material lies along the hole, from its start, exactly.
+    let levels: Vec<[f64; 2]> = pieces.iter().filter_map(|p| solidcraft_kernel::levels_along_direction(p, to.0, to.1).ok()).collect();
+    let (Some(low), Some(high)) = (levels.iter().map(|l| l[0]).reduce(f64::min), levels.iter().map(|l| l[1]).reduce(f64::max)) else {
+        return Some(Filled::Unread);
+    };
+    if low <= 2.0 * e {
+        return Some(Filled::Start);
+    }
+    if !through {
+        return Some(Filled::Inside);
+    }
+    let Some(exit) = exit_depth(&was_bodies, from.0, from.1, r, 4.0 * e, run) else { return Some(Filled::Unread) };
+    Some(if low > exit + 2.0 * e {
+        Filled::PastExit
+    } else if high >= exit - 2.0 * e {
+        Filled::Exit
+    } else {
+        Filled::Inside
+    })
+}
+
+thread_local! {
+    static PREFILTER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prefilter_enabled() -> bool {
+    !PREFILTER_OFF.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with the exact pre-check of [`space_clear`] off on this thread, so every callout
+/// measures the hole's space with the full check. Tests use it to show that the pre-check never
+/// changes an answer.
+#[doc(hidden)]
+pub fn without_space_prefilter<R>(f: impl FnOnce() -> R) -> R {
+    let before = PREFILTER_OFF.with(|c| c.replace(true));
+    let out = f();
+    PREFILTER_OFF.with(|c| c.set(before));
+    out
+}
+
+/// `p` moved `t` along `d`.
+fn axpy(p: [f64; 3], d: [f64; 3], t: f64) -> [f64; 3] {
+    [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t]
+}
+
+/// Whether the exact geometry of `bodies` proves that none of their material lies in the space
+/// of the hole drilled at `to` (start, direction), so [`filled_since`] has nothing to measure. Only
+/// ever `true` when that is proved; any doubt (a form it does not read, a face it cannot place,
+/// a tolerance, a failure of the kernel) is `false` and the space is measured as always. It
+/// reads each body's exact box and exact record, never a mesh.
+///
+/// The space is the solid of revolution of [`hole_space`]: for a simple or drilled hole, the
+/// cylinder of radius `rho = r - e` about the axis through `at` along `a`, from `e` above the
+/// start to `run - e` below it. Let `m = e / 2`.
+///
+/// Proof. A body's material is a closed region and its boundary is its faces. Say every face
+/// of the body is at least `m` from the space. The inside of the space is connected, so it is
+/// wholly inside the material or wholly outside it, and it holds the mouth point on the axis
+/// (`e` below the start): if that point is not in the material, none of the space is, the
+/// body's share of it has no volume and `filled_since`'s boolean would return nothing. The mouth
+/// point is outside every body already for a through hole (`measure` fails the hole otherwise,
+/// before this); a blind hole is classified here, exactly. A body whose exact box is clear of the
+/// space's box has no face or material there, whatever its faces are. For the other bodies each
+/// face is placed by its exact surface, a superset of the face:
+///
+/// - a plane, when the whole space is on one side of it by more than `m` (a plane beside the
+///   hole, above it or below it);
+/// - a cylinder with an axis parallel to the hole's, when the space is inside it or outside it by
+///   more than `m` (the hole's own bore, another hole, a round corner);
+/// - a plane across the axis (the face the hole starts on, the faces at its exit), by its trim:
+///   every edge of the face (lines and circles) is more than `rho + m` from the point `c` where
+///   the plane meets the axis, so the disc of radius `rho` about `c`, which holds all of the
+///   space that is in the plane, is wholly in the face or wholly out of it, and the kernel says
+///   `c` is not on the face. A plug across the hole has a face with `c` on it, a web has an edge
+///   near `c`, so each fails here and is measured;
+/// - nothing else (cone, sphere, torus, spline, a tilted plane across the hole): not proved.
+///
+/// Faces are placed by geometry, never by name, so a feature that kept or changed the hole's face
+/// names changes nothing. Material in the mouth slice above the start, in the bore or in the
+/// stretch past the exit has a face meeting the space, or the body swallows the space (the mouth
+/// point is in it); each of those is `false`.
+fn space_clear(bodies: &[&crate::ModelBody], to: (Vec3, Vec3), r: f64, form: &Form, run: f64, mouth_open: bool) -> bool {
+    if !matches!(form, Form::Simple | Form::Drilled { .. }) {
+        return false;
+    }
+    let (at, dir) = ([to.0.x, to.0.y, to.0.z], [to.1.x, to.1.y, to.1.z]);
+    let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !((l - 1.0).abs() < 1e-6) {
+        return false;
+    }
+    let a = [dir[0] / l, dir[1] / l, dir[2] / l];
+    let e = 1e-3 * (1.0 + r);
+    if !(r.is_finite() && run.is_finite() && at.iter().all(|x| x.is_finite()) && run > 4.0 * e && r > 2.0 * e) {
+        return false;
+    }
+    let (rho, m) = (r - e, e / 2.0);
+    // The space's axis runs from `top` (e above the start) to `bottom`.
+    let (top, bottom) = (axpy(at, a, -e), axpy(at, a, run - e));
+    let reach = rho + m;
+    let lo = [top[0].min(bottom[0]) - reach, top[1].min(bottom[1]) - reach, top[2].min(bottom[2]) - reach];
+    let hi = [top[0].max(bottom[0]) + reach, top[1].max(bottom[1]) + reach, top[2].max(bottom[2]) + reach];
+    let mouth = axpy(at, a, e);
+    let mouth = Vec3::new(mouth[0], mouth[1], mouth[2]);
+    for b in bodies {
+        let body = &b.body;
+        let tol = body.tolerance();
+        if body.is_mesh() || !(tol.is_finite() && tol <= e / 8.0) {
+            return false;
+        }
+        let Ok(bb) = body.exact_bounds() else { return false };
+        if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return false;
+        }
+        let pad = 2.0 * tol + 1e-6;
+        let apart = bb.max.x + pad < lo[0]
+            || hi[0] < bb.min.x - pad
+            || bb.max.y + pad < lo[1]
+            || hi[1] < bb.min.y - pad
+            || bb.max.z + pad < lo[2]
+            || hi[2] < bb.min.z - pad;
+        if apart {
+            continue;
+        }
+        if !mouth_open && !matches!(body.classify_point(mouth), Ok(PointClass::Outside)) {
+            return false;
+        }
+        let (t, bt) = (Vec3::new(top[0], top[1], top[2]), Vec3::new(bottom[0], bottom[1], bottom[2]));
+        if !body.faces_clear_of_cylinder(t, bt, rho, m) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The cosine of the angle between unit directions `a` and `b`, through the kernel
 /// ([`affine::distance_along`] from the origin).
 fn cosine(a: Vec3, b: Vec3) -> f64 {
@@ -675,10 +1160,13 @@ fn cosine(a: Vec3, b: Vec3) -> f64 {
 
 /// The bore whose faces' names start with `prefix` ([`bore_prefix`]) at `at` (drilled along
 /// `dir`, of radius `r`, `depth` deep when blind) in `st`, and whether it keeps a floor: a face of
-/// the bore across its axis below the start, the flat bottom or the drill point. `None` when no face of that bore is there
-/// at all.
-fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth: Option<f64>) -> Option<Bore> {
+/// the bore across its axis below the start, the flat bottom or the drill point. Its wall is at `r`,
+/// or at `sized`, the radius a modelled tapped hole's thread set it to. `None` when no face of that
+/// bore is there at all.
+fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f64, Option<f64>), depth: Option<f64>) -> Option<Bore> {
     use solidcraft_kernel::FaceSurface;
+    // The widest and the narrowest radius the wall may be at.
+    let (widest, narrowest) = sized.map_or((r, r), |s| (s.max(r), s.min(r)));
     let (mut wall, mut floor, mut changed) = (false, false, false);
     let (mut body, mut outward) = (None, None);
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -698,12 +1186,16 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
                 Some(FaceSurface::Cylinder { axis, radius, .. }) if cosine(Vec3::from(axis), dir).abs() > 1.0 - 1e-6 => Some(radius),
                 _ => None,
             };
-            changed |= cylinder.is_some_and(|radius| (radius - r).abs() > 1e-4 * (1.0 + r));
+            changed |= cylinder.is_some_and(|radius| {
+                let apart = |w: f64| (radius - w).abs() > 1e-4 * (1.0 + w);
+                apart(r) && sized.is_none_or(apart)
+            });
             let v = spot.point - at;
             let along = affine::distance_along(at.into(), dir.into(), spot.point.into());
             let off = (v - dir * along).len();
-            // On this hole's axis and below its start.
-            if along <= 0.0 || off > r * 1.001 + 1e-6 {
+            // On this hole's axis and below its start (or above `at` on a coaxial cylindrical
+            // bore wall whose slanted or curved entry face rises above the entry point).
+            if off > widest * 1.001 + 1e-6 || (cylinder.is_none() && along <= 0.0) {
                 continue;
             }
             // A flat bottom or a drill point lies across the axis. Only a face of no known surface
@@ -717,7 +1209,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
                     true
                 }
                 Some(FaceSurface::Cone { axis, .. }) if cosine(Vec3::from(axis), dir).abs() > 1.0 - 1e-6 => true,
-                _ => off < r * 0.999 - 1e-6,
+                _ => off < narrowest * 0.999 - 1e-6,
             };
             if across {
                 floor = true;
@@ -736,13 +1228,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
 
 /// The first face met by the ray from `from` along `along` among the bodies of `st` that have a
 /// face of the bore whose names start with `prefix`, as its distance and its name.
-fn first_face(st: &ModelState, prefix: &str, from: Vec3, along: Vec3) -> Option<(f64, String)> {
+fn first_face(st: &ModelState, prefix: &str, lumps: &[String], from: Vec3, along: Vec3) -> Option<(f64, String)> {
     st.bodies
         .iter()
         .filter(|b| !b.body.is_mesh())
         .filter_map(|b| {
             let names = crate::naming::face_names(b);
-            if !names.iter().any(|n| n.starts_with(prefix)) {
+            if !names.iter().any(|n| n.starts_with(prefix)) && !lumps.contains(&b.name) {
                 return None;
             }
             let (hit, face) = b.body.raycast_face(from, along)?;
@@ -886,18 +1378,114 @@ fn bore_of(s: &Seen, w: &Wall, bore: bool) -> bore_copies::Bore {
     bore_copies::Bore { origin: s.on.into(), axis: s.dir.into(), radius: w.radius, ends }
 }
 
-/// How two holes stand to each other: the relation of their bores, then (when they are two) of
-/// each pair of their walls, a counterbore's and a countersink's too.
-fn relation(a: &Seen, b: &Seen) -> bore_copies::Relation {
-    use bore_copies::Relation;
-    let walls = |s: &Seen| s.walls.iter().enumerate().map(|(i, w)| bore_of(s, w, i == 0)).collect::<Vec<_>>();
-    let (wa, wb) = (walls(a), walls(b));
-    let (Some(first_a), Some(first_b)) = (wa.first(), wb.first()) else { return Relation::Apart };
-    if bore_copies::relate(first_a, first_b) == Relation::Same {
-        return Relation::Same;
+/// Conservative upper bound on `bore_copies`'s tangent tolerance (`1e-6`), used only to inflate
+/// broadphase intervals so no `RunTogether` pair can be skipped.
+const BROADPHASE_TANGENT: f64 = 1.0e-5;
+/// Conservative upper bound on `bore_copies`'s coaxial tolerance (`1e-4`), used only to inflate
+/// broadphase intervals so no `Same` pair can be skipped.
+const BROADPHASE_COAXIAL: f64 = 2.0e-4;
+/// Squared axis length bounds for the spatial broadphase (`bore_copies` uses `1e-24` as zero).
+/// Anything outside this range falls back to exact linear scanning.
+const BROADPHASE_MIN_AXIS_LEN2: f64 = 1.0e-20;
+const BROADPHASE_MAX_AXIS_LEN2: f64 = 1.0e20;
+/// Maximum finite coordinate/radius magnitude for the spatial broadphase; anything larger falls
+/// back to exact linear scanning to avoid floating-point overflow or precision loss.
+const BROADPHASE_MAX_COORD: f64 = 1.0e12;
+/// Angular chord tolerance for grouping near-identical axes into one cluster (radians).
+const AXIS_CLUSTER_CHORD_TOL: f64 = 1.0e-6;
+/// Conservative upper bound on the unoriented chord distance `min(||u - v||, ||u + v||)` between
+/// two unit axes that `bore_copies::relate` may treat as parallel (`PARALLEL_DEG` degrees).
+/// Since `2 * sin(theta / 2) <= theta`, inflating the radian limit slightly is strictly conservative.
+const PARALLEL_CHORD_LIMIT: f64 = bore_copies::PARALLEL_DEG * (std::f64::consts::PI / 180.0) * (1.0 + 1.0e-6) + 1.0e-12;
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn len2_3(a: [f64; 3]) -> f64 {
+    dot3(a, a)
+}
+
+#[inline]
+fn finite3(a: [f64; 3]) -> bool {
+    a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
+}
+
+/// Unoriented chord distance `min(||u - v||, ||u + v||)` between two unit vectors.
+#[inline]
+fn unit_chord_distance(u: [f64; 3], v: [f64; 3]) -> f64 {
+    let aligned = if dot3(u, v) < 0.0 { [-v[0], -v[1], -v[2]] } else { v };
+    len2_3(sub3(u, aligned)).sqrt()
+}
+
+/// Orthonormal basis `(e1, e2)` spanning the plane orthogonal to unit vector `u`.
+fn ortho_basis(u: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let helper = if u[0].abs() <= u[1].abs() && u[0].abs() <= u[2].abs() {
+        [1.0, 0.0, 0.0]
+    } else if u[1].abs() <= u[2].abs() {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let c1 = cross3(u, helper);
+    let l1 = len2_3(c1).sqrt();
+    if !(l1.is_finite() && l1 > 0.0) {
+        return None;
     }
-    let together = wa.iter().any(|x| wb.iter().any(|y| bore_copies::relate(x, y) == Relation::RunTogether));
-    if together { Relation::RunTogether } else { Relation::Apart }
+    let e1 = [c1[0] / l1, c1[1] / l1, c1[2] / l1];
+    let c2 = cross3(u, e1);
+    let l2 = len2_3(c2).sqrt();
+    if !(l2.is_finite() && l2 > 0.0) {
+        return None;
+    }
+    let e2 = [c2[0] / l2, c2[1] / l2, c2[2] / l2];
+    Some((e1, e2))
+}
+
+/// How two holes stand to each other using precomputed [`bore_copies::Bore`] slices: the relation
+/// of their bores, then (when they are two) of each pair of their walls, a counterbore's and a
+/// countersink's too.
+fn relation_bores(wa: &[bore_copies::Bore], wb: &[bore_copies::Bore]) -> bore_copies::Relation {
+    use bore_copies::Relation;
+    let (Some(first_a), Some(first_b)) = (wa.first(), wb.first()) else { return Relation::Apart };
+    match bore_copies::relate(first_a, first_b) {
+        Relation::Same => return Relation::Same,
+        Relation::RunTogether => return Relation::RunTogether,
+        Relation::Apart => {}
+    }
+    if wa.len() == 1 && wb.len() == 1 {
+        return Relation::Apart;
+    }
+    for (ia, x) in wa.iter().enumerate() {
+        for (ib, y) in wb.iter().enumerate() {
+            if ia == 0 && ib == 0 {
+                continue;
+            }
+            if bore_copies::relate(x, y) == Relation::RunTogether {
+                return Relation::RunTogether;
+            }
+        }
+    }
+    Relation::Apart
+}
+
+/// Whether `relation_bores(wa, wb) == Relation::Same`, which depends only on each hole's primary bore.
+#[inline]
+fn is_same_bores(wa: &[bore_copies::Bore], wb: &[bore_copies::Bore]) -> bool {
+    let (Some(first_a), Some(first_b)) = (wa.first(), wb.first()) else { return false };
+    bore_copies::relate(first_a, first_b) == bore_copies::Relation::Same
 }
 
 /// A face name's role split into its point's part (`point:<id>:` or `point-digest:<hex>:`, or none) and
@@ -1165,36 +1753,423 @@ fn is_alike(s: &Seen, own: &Seen) -> bool {
     })
 }
 
-/// The copies of the hole at `at` along `dir` (radius `r`) that later Patterns and Mirrors made of
-/// feature `id`, in `st`. A copy on the hole or on another copy is no new hole (two through holes
-/// on one axis are one, two blind ones are where they share a stretch of it); a copy over no
-/// material left no faces; a copy that is not the hole again ([`is_alike`]) is counted apart
-/// (`unlike`). Holes whose bores, counterbores or countersinks run into each other are refused:
-/// one cut is left, not the holes they were.
-fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
-    use bore_copies::Relation;
-    let seen = seen_holes(st, id)?;
+/// Finite, well-conditioned hole eligible for axis-clustered 2D spatial sweeping.
+struct RegularHole {
+    idx: usize,
+    on: [f64; 3],
+    unit_axis: [f64; 3],
+    abs_axis: [f64; 3],
+    max_radius: f64,
+}
+
+/// Group of holes whose unit axes lie within [`AXIS_CLUSTER_CHORD_TOL`] of `rep` (either sense).
+struct AxisCluster {
+    rep: [f64; 3],
+    rep_abs: [f64; 3],
+    max_chord: f64,
+    /// Indices into the sorted `regular` slice.
+    members: Vec<usize>,
+}
+
+/// One hole projected onto the 2D plane orthogonal to a cluster axis for sweep-and-prune.
+#[derive(Clone, Copy)]
+struct SweepItem {
+    hole_idx: usize,
+    x_min: f64,
+    x_max: f64,
+    x: f64,
+    y: f64,
+    pad: f64,
+    from_b: bool,
+}
+
+/// Accumulates exact `RunTogether` / `Same` checks over candidate pairs emitted by the broadphase.
+struct CopyPairState<'a> {
+    seen: &'a [Seen],
+    all_bores: &'a [bore_copies::Bore],
+    bore_ranges: &'a [std::ops::Range<usize>],
+    known_by_original: Vec<bool>,
+    same_earlier_copies: Vec<Vec<usize>>,
+}
+
+impl<'a> CopyPairState<'a> {
+    /// Evaluates unordered candidate pair `{a, b}` with exact argument ordering:
+    /// - `RunTogether` is checked on `(min, max)` exactly as the pairwise scan does.
+    /// - `Same` for a copy `s` is checked with `s` as the first argument (`relation(s, h)` or
+    ///   `relation(s, c)`), preserving any floating-point asymmetry in `bore_copies::relate`.
+    fn visit_pair(&mut self, a: usize, b: usize) -> std::result::Result<(), String> {
+        use bore_copies::Relation;
+        let (u, v) = if a < b { (a, b) } else { (b, a) };
+        let (Some(ru), Some(rv)) = (self.bore_ranges.get(u), self.bore_ranges.get(v)) else {
+            return Ok(());
+        };
+        let (Some(wu), Some(wv)) = (self.all_bores.get(ru.clone()), self.all_bores.get(rv.clone())) else {
+            return Ok(());
+        };
+        let rel_uv = relation_bores(wu, wv);
+        if rel_uv == Relation::RunTogether {
+            return Err("two of the feature's bores run into each other, so they are no longer separate holes".into());
+        }
+        let u_copy = self.seen.get(u).is_some_and(|s| s.copy);
+        let v_copy = self.seen.get(v).is_some_and(|s| s.copy);
+        if u_copy
+            && !v_copy
+            && rel_uv == Relation::Same
+            && let Some(slot) = self.known_by_original.get_mut(u)
+        {
+            *slot = true;
+        }
+        if v_copy {
+            let already_known = self.known_by_original.get(v).copied().unwrap_or(false);
+            if !already_known && is_same_bores(wv, wu) {
+                if !u_copy {
+                    if let Some(slot) = self.known_by_original.get_mut(v) {
+                        *slot = true;
+                    }
+                } else if let Some(list) = self.same_earlier_copies.get_mut(v) {
+                    list.push(u);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Direct pairwise scan for small clusters or defensive numerical fallback.
+fn direct_scan_groups(
+    regular: &[RegularHole],
+    members_a: &[usize],
+    members_b: Option<&[usize]>,
+    state: &mut CopyPairState<'_>,
+) -> std::result::Result<(), String> {
+    match members_b {
+        None => {
+            for (pos, &ra) in members_a.iter().enumerate() {
+                let Some(ha) = regular.get(ra) else { continue };
+                for &rb in members_a.iter().skip(pos + 1) {
+                    if let Some(hb) = regular.get(rb) {
+                        state.visit_pair(ha.idx, hb.idx)?;
+                    }
+                }
+            }
+        }
+        Some(mb) => {
+            for &ra in members_a {
+                let Some(ha) = regular.get(ra) else { continue };
+                for &rb in mb {
+                    if let Some(hb) = regular.get(rb) {
+                        state.visit_pair(ha.idx, hb.idx)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Conservative 2D sweep-and-prune in the plane orthogonal to `u_ref`.
+///
+/// For any pair `(a, b)` whose axes stay within chord distance `delta_max` of `u_ref`, projecting
+/// `on - centroid` onto `(e1, e2)` satisfies
+/// `||(b.on - a.on) x u_ref|| <= across(a.on, a.dir, b.on) + (||o_a|| + ||o_b||) * delta_max`
+/// (and symmetrically for `across(b.on, b.dir, a.on)`). Inflating each hole's projected radius by
+/// `max_radius * (1 + BROADPHASE_TANGENT) + BROADPHASE_COAXIAL + ||o|| * delta_max + float_eps`
+/// guarantees that no pair with `relation(a, b) != Apart` or `relation(b, a) != Apart` is pruned.
+fn sweep_projected_2d(
+    regular: &[RegularHole],
+    members_a: &[usize],
+    members_b: Option<&[usize]>,
+    u_ref: [f64; 3],
+    delta_max: f64,
+    buf: &mut Vec<SweepItem>,
+    state: &mut CopyPairState<'_>,
+) -> std::result::Result<(), String> {
+    let total_count = members_a.len() + members_b.map_or(0, <[usize]>::len);
+    if total_count < 2 {
+        return Ok(());
+    }
+    let Some((e1, e2)) = ortho_basis(u_ref) else {
+        return direct_scan_groups(regular, members_a, members_b, state);
+    };
+    let mut sum = [0.0_f64; 3];
+    for &ri in members_a.iter().chain(members_b.into_iter().flatten()) {
+        if let Some(h) = regular.get(ri) {
+            sum[0] += h.on[0];
+            sum[1] += h.on[1];
+            sum[2] += h.on[2];
+        }
+    }
+    let inv = 1.0 / (total_count as f64);
+    let centroid = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+    if !finite3(centroid) {
+        return direct_scan_groups(regular, members_a, members_b, state);
+    }
+
+    buf.clear();
+    buf.reserve(total_count);
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+
+    let mut push_group = |members: &[usize], from_b: bool| -> bool {
+        for &ri in members {
+            let Some(h) = regular.get(ri) else { continue };
+            let o = sub3(h.on, centroid);
+            let u_coord = dot3(o, e1);
+            let v_coord = dot3(o, e2);
+            let o_len = len2_3(o).sqrt();
+            let on_len = len2_3(h.on).sqrt();
+            let float_eps = 1.0e-11 * (1.0 + o_len + on_len + h.max_radius);
+            let pad = h.max_radius * (1.0 + BROADPHASE_TANGENT) + BROADPHASE_COAXIAL + o_len * delta_max + float_eps;
+            if !(u_coord.is_finite() && v_coord.is_finite() && pad.is_finite()) {
+                return false;
+            }
+            min_u = min_u.min(u_coord);
+            max_u = max_u.max(u_coord);
+            min_v = min_v.min(v_coord);
+            max_v = max_v.max(v_coord);
+            buf.push(SweepItem { hole_idx: h.idx, x_min: u_coord - pad, x_max: u_coord + pad, x: u_coord, y: v_coord, pad, from_b });
+        }
+        true
+    };
+
+    if !(push_group(members_a, false) && members_b.is_none_or(|mb| push_group(mb, true))) {
+        return direct_scan_groups(regular, members_a, members_b, state);
+    }
+
+    // Sweep along whichever projected axis has greater spread so row patterns stay linear.
+    if max_v - min_v > max_u - min_u {
+        for item in buf.iter_mut() {
+            std::mem::swap(&mut item.x, &mut item.y);
+            item.x_min = item.x - item.pad;
+            item.x_max = item.x + item.pad;
+        }
+    }
+
+    buf.sort_unstable_by(|a, b| a.x_min.total_cmp(&b.x_min));
+    let cross_only = members_b.is_some();
+    for (i, &a) in buf.iter().enumerate() {
+        for &b in buf.iter().skip(i + 1) {
+            if b.x_min > a.x_max {
+                break;
+            }
+            if cross_only && a.from_b == b.from_b {
+                continue;
+            }
+            let r_sum = a.pad + b.pad;
+            let dy = (b.y - a.y).abs();
+            if dy > r_sum {
+                continue;
+            }
+            let dx = b.x - a.x;
+            if dx * dx + dy * dy > r_sum * r_sum {
+                continue;
+            }
+            state.visit_pair(a.hole_idx, b.hole_idx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Exact copy-counting logic over pre-collected [`Seen`] holes: precomputes each hole's
+/// [`bore_copies::Bore`] descriptors once in `O(H)`, groups finite well-conditioned holes by
+/// unoriented axis, and runs a conservative 2D projected sweep-and-prune so only genuinely near
+/// parallel pairs invoke [`bore_copies::relate`].
+fn count_copies_in_seen(seen: &[Seen], at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
     let own = seen.iter().find(|s| !s.copy && coaxial(at, dir, s.on, s.dir, r)).ok_or("the hole itself is not among its bores")?;
     if let Reach::Unread(why) = &own.reach {
         return Err(format!("the hole's own depth could not be read: {why}"));
     }
-    // Bores of one diameter or another that run into each other (their axes closer than their radii
-    // together) are one cut, so no count of holes is told.
-    for (i, a) in seen.iter().enumerate() {
-        for c in seen.iter().skip(i + 1) {
-            if relation(a, c) == Relation::RunTogether {
-                return Err("two of the feature's bores run into each other, so they are no longer separate holes".into());
+
+    let total_walls: usize = seen.iter().map(|s| s.walls.len()).sum();
+    let mut all_bores: Vec<bore_copies::Bore> = Vec::with_capacity(total_walls);
+    let mut bore_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(seen.len());
+    let mut regular: Vec<RegularHole> = Vec::with_capacity(seen.len());
+    let mut fallback: Vec<usize> = Vec::new();
+
+    for (idx, s) in seen.iter().enumerate() {
+        let start = all_bores.len();
+        for (wall_i, w) in s.walls.iter().enumerate() {
+            all_bores.push(bore_of(s, w, wall_i == 0));
+        }
+        let end = all_bores.len();
+        bore_ranges.push(start..end);
+        if start == end {
+            continue;
+        }
+
+        let on: [f64; 3] = s.on.into();
+        let dir_raw: [f64; 3] = s.dir.into();
+        let len2 = len2_3(dir_raw);
+        let norm = len2.sqrt();
+        let mut is_regular = finite3(on)
+            && on[0].abs().max(on[1].abs()).max(on[2].abs()) < BROADPHASE_MAX_COORD
+            && finite3(dir_raw)
+            && len2.is_finite()
+            && len2 > BROADPHASE_MIN_AXIS_LEN2
+            && len2 < BROADPHASE_MAX_AXIS_LEN2
+            && norm.is_finite()
+            && norm > 0.0;
+        let unit_axis = if is_regular {
+            let u = [dir_raw[0] / norm, dir_raw[1] / norm, dir_raw[2] / norm];
+            if !finite3(u) || (len2_3(u) - 1.0).abs() >= 1.0e-6 {
+                is_regular = false;
+            }
+            u
+        } else {
+            [0.0; 3]
+        };
+
+        let mut max_radius = 0.0_f64;
+        if is_regular && let Some(slice) = all_bores.get(start..end) {
+            for b in slice {
+                if !(b.radius.is_finite()
+                    && b.radius >= 0.0
+                    && b.radius < BROADPHASE_MAX_COORD
+                    && finite3(b.origin)
+                    && finite3(b.axis)
+                    && b.ends.is_none_or(|[f, st]| finite3(f) && finite3(st)))
+                {
+                    is_regular = false;
+                    break;
+                }
+                max_radius = max_radius.max(b.radius);
+            }
+        }
+
+        if is_regular {
+            regular.push(RegularHole { idx, on, unit_axis, abs_axis: [unit_axis[0].abs(), unit_axis[1].abs(), unit_axis[2].abs()], max_radius });
+        } else {
+            fallback.push(idx);
+        }
+    }
+
+    let mut state = CopyPairState {
+        seen,
+        all_bores: &all_bores,
+        bore_ranges: &bore_ranges,
+        known_by_original: vec![false; seen.len()],
+        same_earlier_copies: vec![Vec::new(); seen.len()],
+    };
+
+    // Any degenerate / non-finite / huge-coordinate hole is checked linearly against all non-empty holes.
+    for (pos, &idx_a) in fallback.iter().enumerate() {
+        for &idx_b in fallback.iter().skip(pos + 1) {
+            state.visit_pair(idx_a, idx_b)?;
+        }
+        for reg in &regular {
+            state.visit_pair(idx_a, reg.idx)?;
+        }
+    }
+
+    if regular.len() >= 2 {
+        // Choose the coordinate of `|unit_axis|` with widest spread for the axis-cluster sweep.
+        let mut min_abs = [f64::INFINITY; 3];
+        let mut max_abs = [f64::NEG_INFINITY; 3];
+        for h in &regular {
+            for ((lo, hi), &val) in min_abs.iter_mut().zip(max_abs.iter_mut()).zip(&h.abs_axis) {
+                *lo = lo.min(val);
+                *hi = hi.max(val);
+            }
+        }
+        let spreads = [max_abs[0] - min_abs[0], max_abs[1] - min_abs[1], max_abs[2] - min_abs[2]];
+        let primary = if spreads[1] > spreads[0] && spreads[1] >= spreads[2] {
+            1usize
+        } else if spreads[2] > spreads[0] && spreads[2] > spreads[1] {
+            2usize
+        } else {
+            0usize
+        };
+
+        regular.sort_unstable_by(|a, b| a.abs_axis[primary].total_cmp(&b.abs_axis[primary]));
+
+        let mut clusters: Vec<AxisCluster> = Vec::new();
+        let mut active_start = 0usize;
+        for (reg_i, h) in regular.iter().enumerate() {
+            while let Some(front) = clusters.get(active_start)
+                && h.abs_axis[primary] - front.rep_abs[primary] > AXIS_CLUSTER_CHORD_TOL
+            {
+                active_start += 1;
+            }
+            let mut matched = false;
+            if let Some(window) = clusters.get_mut(active_start..) {
+                for cluster in window {
+                    if (h.abs_axis[0] - cluster.rep_abs[0]).abs() > AXIS_CLUSTER_CHORD_TOL
+                        || (h.abs_axis[1] - cluster.rep_abs[1]).abs() > AXIS_CLUSTER_CHORD_TOL
+                        || (h.abs_axis[2] - cluster.rep_abs[2]).abs() > AXIS_CLUSTER_CHORD_TOL
+                    {
+                        continue;
+                    }
+                    let chord = unit_chord_distance(cluster.rep, h.unit_axis);
+                    if chord <= AXIS_CLUSTER_CHORD_TOL {
+                        cluster.max_chord = cluster.max_chord.max(chord);
+                        cluster.members.push(reg_i);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                clusters.push(AxisCluster { rep: h.unit_axis, rep_abs: h.abs_axis, max_chord: 0.0, members: vec![reg_i] });
+            }
+        }
+
+        let mut sweep_buf: Vec<SweepItem> = Vec::new();
+
+        // Intra-cluster pairs.
+        for cluster in &clusters {
+            if cluster.members.len() < 2 {
+                continue;
+            }
+            if cluster.members.len() <= 8 {
+                direct_scan_groups(&regular, &cluster.members, None, &mut state)?;
+            } else {
+                sweep_projected_2d(&regular, &cluster.members, None, cluster.rep, cluster.max_chord + 1.0e-12, &mut sweep_buf, &mut state)?;
+            }
+        }
+
+        // Cross-cluster pairs whose axes could still lie within `PARALLEL_DEG`.
+        let cluster_pair_gap = PARALLEL_CHORD_LIMIT + 2.0 * AXIS_CLUSTER_CHORD_TOL + 1.0e-12;
+        for (k1, c1) in clusters.iter().enumerate() {
+            for c2 in clusters.iter().skip(k1 + 1) {
+                if c2.rep_abs[primary] - c1.rep_abs[primary] > cluster_pair_gap {
+                    break;
+                }
+                if (c2.rep_abs[0] - c1.rep_abs[0]).abs() > cluster_pair_gap
+                    || (c2.rep_abs[1] - c1.rep_abs[1]).abs() > cluster_pair_gap
+                    || (c2.rep_abs[2] - c1.rep_abs[2]).abs() > cluster_pair_gap
+                {
+                    continue;
+                }
+                let chord = unit_chord_distance(c1.rep, c2.rep);
+                if chord > PARALLEL_CHORD_LIMIT + c1.max_chord + c2.max_chord + 1.0e-12 {
+                    continue;
+                }
+                if c1.members.len().saturating_mul(c2.members.len()) <= 64 {
+                    direct_scan_groups(&regular, &c1.members, Some(&c2.members), &mut state)?;
+                } else {
+                    let delta_max = c1.max_chord.max(chord + c2.max_chord) + 1.0e-12;
+                    sweep_projected_2d(&regular, &c1.members, Some(&c2.members), c1.rep, delta_max, &mut sweep_buf, &mut state)?;
+                }
             }
         }
     }
-    let mut counted: Vec<&Seen> = Vec::new();
+
+    let mut is_counted = vec![false; seen.len()];
     let mut copies = Copies::default();
-    for s in seen.iter().filter(|s| s.copy) {
-        let known = seen.iter().any(|h| !h.copy && relation(s, h) == Relation::Same) || counted.iter().any(|c| relation(s, c) == Relation::Same);
+    for (i, s) in seen.iter().enumerate() {
+        if !s.copy {
+            continue;
+        }
+        let known = state.known_by_original.get(i).copied().unwrap_or(false)
+            || state.same_earlier_copies.get(i).is_some_and(|list| list.iter().any(|&c| is_counted.get(c).copied().unwrap_or(false)));
         if known {
             continue;
         }
-        counted.push(s);
+        if let Some(slot) = is_counted.get_mut(i) {
+            *slot = true;
+        }
         if is_alike(s, own) {
             copies.alike += 1;
         } else {
@@ -1202,6 +2177,17 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
         }
     }
     Ok(copies)
+}
+
+/// The copies of the hole at `at` along `dir` (radius `r`) that later Patterns and Mirrors made of
+/// feature `id`, in `st`. A copy on the hole or on another copy is no new hole (two through holes
+/// on one axis are one, two blind ones are where they share a stretch of it); a copy over no
+/// material left no faces; a copy that is not the hole again ([`is_alike`]) is counted apart
+/// (`unlike`). Holes whose bores, counterbores or countersinks run into each other are refused:
+/// one cut is left, not the holes they were.
+fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
+    let seen = seen_holes(st, id)?;
+    count_copies_in_seen(&seen, at, dir, r)
 }
 
 /// The callout's text, one line each, the count on the first: for a thread of its own depth,
@@ -1407,7 +2393,7 @@ mod tests {
     /// BTUSALLC/solidcraft issue 20: the thread's designation is the catalogue's, however typed.
     #[test]
     fn a_metric_thread_is_shown_by_its_standard_designation() {
-        let shown = |t: &str| crate::parse_tapped_thread(t).map(|t| t.designation);
+        let shown = |t: &str| crate::tapped_thread(t).ok().map(|t| t.designation);
         assert_eq!(shown(" m8x1 ").as_deref(), Some("M8x1"));
         assert_eq!(shown("M8X1").as_deref(), Some("M8x1"));
         assert_eq!(shown("M8").as_deref(), Some("M8"));
@@ -1460,5 +2446,428 @@ mod tests {
             assert!(HoleRef { feature: 1, point: Some(point.into()) }.validate().is_err(), "{point:?}");
         }
         assert!(HoleRef { feature: 1, point: Some("p3".into()) }.validate().is_ok());
+    }
+
+    /// Verbatim pre-optimization `relation(a, b)` for parity and A+B benchmarking.
+    fn naive_relation(a: &Seen, b: &Seen) -> bore_copies::Relation {
+        use bore_copies::Relation;
+        let walls = |s: &Seen| s.walls.iter().enumerate().map(|(i, w)| bore_of(s, w, i == 0)).collect::<Vec<_>>();
+        let (wa, wb) = (walls(a), walls(b));
+        let (Some(first_a), Some(first_b)) = (wa.first(), wb.first()) else { return Relation::Apart };
+        if bore_copies::relate(first_a, first_b) == Relation::Same {
+            return Relation::Same;
+        }
+        let together = wa.iter().any(|x| wb.iter().any(|y| bore_copies::relate(x, y) == Relation::RunTogether));
+        if together { Relation::RunTogether } else { Relation::Apart }
+    }
+
+    /// Verbatim pre-optimization `count_copies` core over `seen: &[Seen]` for parity and A+B benchmarking.
+    fn naive_count_copies(seen: &[Seen], at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
+        use bore_copies::Relation;
+        let own = seen.iter().find(|s| !s.copy && coaxial(at, dir, s.on, s.dir, r)).ok_or("the hole itself is not among its bores")?;
+        if let Reach::Unread(why) = &own.reach {
+            return Err(format!("the hole's own depth could not be read: {why}"));
+        }
+        for (i, a) in seen.iter().enumerate() {
+            for c in seen.iter().skip(i + 1) {
+                if naive_relation(a, c) == Relation::RunTogether {
+                    return Err("two of the feature's bores run into each other, so they are no longer separate holes".into());
+                }
+            }
+        }
+        let mut counted: Vec<&Seen> = Vec::new();
+        let mut copies = Copies::default();
+        for s in seen.iter().filter(|s| s.copy) {
+            let known = seen.iter().any(|h| !h.copy && naive_relation(s, h) == Relation::Same)
+                || counted.iter().any(|c| naive_relation(s, c) == Relation::Same);
+            if known {
+                continue;
+            }
+            counted.push(s);
+            if is_alike(s, own) {
+                copies.alike += 1;
+            } else {
+                copies.unlike += 1;
+            }
+        }
+        Ok(copies)
+    }
+
+    fn unit_vec(x: f64, y: f64, z: f64) -> Vec3 {
+        let len = (x * x + y * y + z * z).sqrt();
+        Vec3::new(x / len, y / len, z / len)
+    }
+
+    fn through_seen(on: Vec3, dir: Vec3, radius: f64, copy: bool, alike: bool) -> Seen {
+        let loops = if alike { vec![[0, 1, 1], [0, 1, 1]] } else { vec![[0, 2, 1]] };
+        Seen {
+            on,
+            dir,
+            walls: vec![Wall { radius, span: None }],
+            reach: Reach::Through,
+            faces: vec![HoleFace { part: Part::Bore, shape: Some(Shape::Cylinder { radius }), loops }],
+            copy,
+        }
+    }
+
+    fn blind_seen(on: Vec3, dir: Vec3, radius: f64, floor_t: f64, start_t: f64, copy: bool, alike: bool) -> Seen {
+        let depth = (start_t - floor_t).abs();
+        let loops = if alike { vec![[0, 1, 1], [1, 0, 1]] } else { vec![[0, 2, 1]] };
+        Seen {
+            on,
+            dir,
+            walls: vec![Wall { radius, span: Some([floor_t.min(start_t), floor_t.max(start_t)]) }],
+            reach: Reach::Blind(Blind { floor: on + dir * floor_t, start: on + dir * start_t }),
+            faces: vec![
+                HoleFace { part: Part::Bore, shape: Some(Shape::Cylinder { radius }), loops },
+                HoleFace { part: Part::Bore, shape: Some(Shape::Plane { depth, faces_up: true }), loops: vec![[1, 0, 0]] },
+            ],
+            copy,
+        }
+    }
+
+    fn counterbored_seen(
+        on: Vec3,
+        dir: Vec3,
+        bore_r: f64,
+        cbore_r: f64,
+        cbore_span: Option<[f64; 2]>,
+        reach: Reach,
+        copy: bool,
+        alike: bool,
+    ) -> Seen {
+        let loops = if alike { vec![[0, 1, 1], [1, 0, 1]] } else { vec![[0, 2, 1]] };
+        Seen {
+            on,
+            dir,
+            walls: vec![Wall { radius: bore_r, span: None }, Wall { radius: cbore_r, span: cbore_span }],
+            reach,
+            faces: vec![
+                HoleFace { part: Part::Bore, shape: Some(Shape::Cylinder { radius: bore_r }), loops },
+                HoleFace { part: Part::Counterbore, shape: Some(Shape::Cylinder { radius: cbore_r }), loops: vec![[1, 1, 1]] },
+            ],
+            copy,
+        }
+    }
+
+    fn assert_copies_parity(seen: &[Seen], at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
+        let expected = naive_count_copies(seen, at, dir, r);
+        let actual = count_copies_in_seen(seen, at, dir, r);
+        assert_eq!(actual, expected);
+        actual
+    }
+
+    #[test]
+    fn count_copies_parity_empty_single_and_unread() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        // Empty input: own hole missing.
+        let err = assert_copies_parity(&[], Vec3::new(0.0, 0.0, 0.0), z, 3.0).unwrap_err();
+        assert_eq!(err, "the hole itself is not among its bores");
+
+        // Single own hole, zero copies.
+        let one = vec![through_seen(Vec3::new(0.0, 0.0, 0.0), z, 3.0, false, true)];
+        let res = assert_copies_parity(&one, Vec3::new(0.0, 0.0, 0.0), z, 3.0).unwrap();
+        assert_eq!(res, Copies { alike: 0, unlike: 0 });
+
+        // Copy only (no non-copy original).
+        let copy_only = vec![through_seen(Vec3::new(0.0, 0.0, 0.0), z, 3.0, true, true)];
+        assert!(assert_copies_parity(&copy_only, Vec3::new(0.0, 0.0, 0.0), z, 3.0).is_err());
+
+        // Own hole with unread depth must report unread error even if other holes run together.
+        let unread = vec![
+            Seen {
+                on: Vec3::new(0.0, 0.0, 0.0),
+                dir: z,
+                walls: vec![Wall { radius: 3.0, span: None }],
+                reach: Reach::Unread("no start face".into()),
+                faces: Vec::new(),
+                copy: false,
+            },
+            through_seen(Vec3::new(1.0, 0.0, 0.0), z, 3.0, true, true),
+        ];
+        let err = assert_copies_parity(&unread, Vec3::new(0.0, 0.0, 0.0), z, 3.0).unwrap_err();
+        assert_eq!(err, "the hole's own depth could not be read: no start face");
+    }
+
+    #[test]
+    fn count_copies_parity_large_parallel_grid() {
+        let z = Vec3::new(0.0, 0.0, -1.0);
+        let r = 3.0;
+        let mut seen = Vec::new();
+        // 12x12 grid = 144 holes, mix of originals (including one placed after copies), alike & unlike copies.
+        for row in 0usize..12usize {
+            for col in 0usize..12usize {
+                let idx: usize = row * 12 + col;
+                let is_original = idx == 0 || idx == 37 || idx == 121;
+                let alike = !idx.is_multiple_of(7usize);
+                seen.push(through_seen(Vec3::new((col as f64) * 20.0, (row as f64) * 20.0, 0.0), z, r, !is_original, alike));
+            }
+        }
+        let res = assert_copies_parity(&seen, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
+        assert_eq!(res.alike + res.unlike, 141);
+        assert!(res.unlike > 0);
+
+        // 1x40 row along Y (exercises sweeping along the second projected axis) and 40x1 row along X.
+        let mut row_y = Vec::new();
+        let mut row_x = Vec::new();
+        for i in 0usize..40usize {
+            let alike = i == 0 || !i.is_multiple_of(5usize);
+            row_y.push(through_seen(Vec3::new(0.0, (i as f64) * 15.0, 0.0), z, r, i != 0, alike));
+            row_x.push(through_seen(Vec3::new((i as f64) * 15.0, 0.0, 0.0), z, r, i != 0, alike));
+        }
+        assert_eq!(assert_copies_parity(&row_y, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap(), Copies { alike: 32, unlike: 7 });
+        assert_eq!(assert_copies_parity(&row_x, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap(), Copies { alike: 32, unlike: 7 });
+    }
+
+    #[test]
+    fn count_copies_parity_mixed_tilted_and_orthogonal_axes() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let r = 2.5;
+        let mut seen = vec![through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true)];
+
+        // Orthogonal axes (+X, -X, +Y, -Y, +Z, -Z) and 45-degree tilted axes.
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            unit_vec(1.0, 1.0, 0.0),
+            unit_vec(1.0, 0.0, 1.0),
+            unit_vec(0.0, 1.0, -1.0),
+        ];
+        for (a_idx, &axis) in axes.iter().enumerate() {
+            for k in 0usize..6usize {
+                let offset = 40.0 + (a_idx as f64) * 50.0 + (k as f64) * 18.0;
+                let pos = Vec3::new(offset, (k as f64) * 45.0, (a_idx as f64) * 60.0 + (k as f64) * 31.0);
+                seen.push(through_seen(pos, axis, r, true, !k.is_multiple_of(3usize)));
+            }
+        }
+        // Radial ring of 72 axes in the YZ plane (tests non-X primary axis sweep and antiparallel pairs).
+        for step in 0usize..72usize {
+            let theta = (step as f64) * (2.0 * std::f64::consts::PI / 72.0);
+            let axis = Vec3::new(0.0, theta.cos(), theta.sin());
+            let pos = Vec3::new(300.0 + (step as f64) * 12.0, 100.0 * theta.cos(), 100.0 * theta.sin());
+            seen.push(through_seen(pos, axis, r, true, true));
+        }
+        assert_copies_parity(&seen, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
+
+        // Transitive near-parallel tilt chain (0 deg, 0.015 deg, 0.030 deg, 0.045 deg):
+        // adjacent pairs are parallel (< PARALLEL_DEG = 0.0256 deg) across distinct clusters!
+        // Place the 0.015 deg and 0.030 deg holes 400 mm apart along Z and 1.0 mm apart laterally so they run together.
+        let tilt = |deg: f64| {
+            let rad = deg.to_radians();
+            Vec3::new(rad.sin(), 0.0, rad.cos())
+        };
+        let chain_ok = vec![
+            through_seen(Vec3::new(0.0, 0.0, 0.0), tilt(0.0), r, false, true),
+            through_seen(Vec3::new(20.0, 0.0, 0.0), tilt(0.015), r, true, true),
+            through_seen(Vec3::new(40.0, 0.0, 0.0), tilt(0.030), r, true, true),
+            through_seen(Vec3::new(60.0, 0.0, 0.0), tilt(0.045), r, true, true),
+        ];
+        assert_eq!(assert_copies_parity(&chain_ok, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap(), Copies { alike: 3, unlike: 0 });
+
+        // Cross-cluster RunTogether with large axial separation (400 mm) between 0.015 deg and 0.030 deg axes.
+        let d15 = tilt(0.015);
+        let d30 = tilt(0.030);
+        let p_b = Vec3::new(20.0, 0.0, 0.0) + d15 * 400.0 + Vec3::new(1.0, 0.0, 0.0);
+        let chain_hit = vec![
+            through_seen(Vec3::new(0.0, 0.0, 0.0), tilt(0.0), r, false, true),
+            through_seen(Vec3::new(20.0, 0.0, 0.0), d15, r, true, true),
+            through_seen(p_b, d30, r, true, true),
+            through_seen(Vec3::new(80.0, 0.0, 0.0), tilt(0.045), r, true, true),
+        ];
+        assert!(assert_copies_parity(&chain_hit, Vec3::new(0.0, 0.0, 0.0), z, r).is_err());
+    }
+
+    #[test]
+    fn count_copies_parity_coaxial_duplicates_and_antiparallel() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let r = 3.0;
+        let seen = vec![
+            // Own hole at origin along +Z.
+            through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true),
+            // Coaxial duplicate on own hole with opposite-facing (-Z) axis and origin shifted by +1000 along Z.
+            through_seen(Vec3::new(0.0, 0.0, 1000.0), -z, r, true, true),
+            // Copy placed BEFORE an original at (50, 0, 0): must still be deduplicated by the later original!
+            through_seen(Vec3::new(50.0, 0.0, 200.0), -z, r, true, true),
+            // First copy at (20, 0, 0) (alike) and two coaxial duplicates of it (same & antiparallel, shifted along Z).
+            through_seen(Vec3::new(20.0, 0.0, 0.0), z, r, true, true),
+            through_seen(Vec3::new(20.0, 0.0, -500.0), -z, r, true, false),
+            through_seen(Vec3::new(20.0, 0.0, 250.0), z, r, true, true),
+            // Original at (50, 0, 0) appearing AFTER its copy at index 2.
+            through_seen(Vec3::new(50.0, 0.0, 0.0), z, r, false, true),
+            // Distinct unlike copy at (80, 0, 0).
+            through_seen(Vec3::new(80.0, 0.0, 0.0), -z, r, true, false),
+        ];
+        let res = assert_copies_parity(&seen, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
+        assert_eq!(res, Copies { alike: 1, unlike: 1 });
+
+        // Coaxial blind holes: shared stretch -> Same (dedup), disjoint opposite-face stretches -> Apart (counted).
+        let blind = vec![
+            blind_seen(Vec3::new(0.0, 0.0, 0.0), z, r, 3.0, 10.0, false, true),
+            // Coaxial with own, overlapping stretch [5, 12] -> Same.
+            blind_seen(Vec3::new(0.0, 0.0, 0.0), -z, r, -12.0, -5.0, true, true),
+            // Coaxial with own, disjoint stretch [-10, -3] -> Apart (counted!).
+            blind_seen(Vec3::new(0.0, 0.0, 0.0), z, r, -10.0, -3.0, true, true),
+            // Duplicate of the disjoint blind copy above -> Same with earlier counted copy.
+            blind_seen(Vec3::new(0.0, 0.0, 0.0), -z, r, 4.0, 9.0, true, false),
+        ];
+        let blind_res = assert_copies_parity(&blind, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
+        assert_eq!(blind_res, Copies { alike: 1, unlike: 0 });
+    }
+
+    #[test]
+    fn count_copies_parity_run_together_bores_and_counterbores() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let r = 3.0;
+
+        // Overlapping, exact tangent, and just-inside-tangent tolerance all return RunTogether error.
+        for x in [4.0, 6.0, 6.0 * (1.0 + 5.0e-7)] {
+            let hit = vec![through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true), through_seen(Vec3::new(x, 0.0, 0.0), -z, r, true, true)];
+            let err = assert_copies_parity(&hit, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap_err();
+            assert_eq!(err, "two of the feature's bores run into each other, so they are no longer separate holes");
+        }
+
+        // Just past tangent tolerance: separate holes.
+        let clear = vec![
+            through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true),
+            through_seen(Vec3::new(6.0 * (1.0 + 2.0e-5), 0.0, 0.0), -z, r, true, true),
+        ];
+        assert_eq!(assert_copies_parity(&clear, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap(), Copies { alike: 1, unlike: 0 });
+
+        // Counterbored holes: main bores apart (10 mm apart, bore_r = 3), counterbore rims overlap (cbore_r = 5.5 -> sum 11).
+        let cb_hit = vec![
+            counterbored_seen(Vec3::new(0.0, 0.0, 0.0), z, 3.0, 5.5, Some([0.0, 4.0]), Reach::Through, false, true),
+            counterbored_seen(Vec3::new(10.0, 0.0, 0.0), z, 3.0, 5.5, Some([2.0, 6.0]), Reach::Through, true, true),
+        ];
+        assert!(assert_copies_parity(&cb_hit, Vec3::new(0.0, 0.0, 0.0), z, 3.0).is_err());
+
+        // Same counterbored holes with disjoint counterbore axial spans: separate!
+        let cb_disjoint = vec![
+            counterbored_seen(Vec3::new(0.0, 0.0, 0.0), z, 3.0, 5.5, Some([0.0, 4.0]), Reach::Through, false, true),
+            counterbored_seen(Vec3::new(10.0, 0.0, 0.0), z, 3.0, 5.5, Some([10.0, 14.0]), Reach::Through, true, true),
+        ];
+        assert_eq!(assert_copies_parity(&cb_disjoint, Vec3::new(0.0, 0.0, 0.0), z, 3.0).unwrap(), Copies { alike: 1, unlike: 0 });
+    }
+
+    #[test]
+    fn count_copies_parity_degenerate_and_non_finite_fallback() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let r = 3.0;
+        let seen = vec![
+            through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true),
+            // Regular copy.
+            through_seen(Vec3::new(20.0, 0.0, 0.0), z, r, true, true),
+            // Non-unit axis (length 3.0) coaxial duplicate of (20, 0, 0).
+            through_seen(Vec3::new(20.0, 0.0, 50.0), Vec3::new(0.0, 0.0, 3.0), r, true, true),
+            // Zero axis -> fallback.
+            through_seen(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), r, true, false),
+            // NaN origin -> fallback.
+            through_seen(Vec3::new(f64::NAN, 0.0, 0.0), z, r, true, false),
+            // Infinite origin -> fallback.
+            through_seen(Vec3::new(f64::INFINITY, 0.0, 0.0), z, r, true, false),
+            // NaN axis -> fallback.
+            through_seen(Vec3::new(60.0, 0.0, 0.0), Vec3::new(0.0, f64::NAN, 1.0), r, true, false),
+            // Negative radius -> fallback.
+            through_seen(Vec3::new(80.0, 0.0, 0.0), z, -1.0, true, false),
+            // NaN radius -> fallback.
+            through_seen(Vec3::new(100.0, 0.0, 0.0), z, f64::NAN, true, false),
+            // Huge coordinate (> 1e12) -> fallback, plus a coaxial duplicate at the same huge coordinate.
+            through_seen(Vec3::new(1.0e15, 0.0, 0.0), z, r, true, true),
+            through_seen(Vec3::new(1.0e15, 0.0, 100.0), -z, r, true, true),
+            // Empty walls (both copy and non-copy).
+            Seen { on: Vec3::new(120.0, 0.0, 0.0), dir: z, walls: Vec::new(), reach: Reach::Through, faces: Vec::new(), copy: true },
+            Seen { on: Vec3::new(140.0, 0.0, 0.0), dir: z, walls: Vec::new(), reach: Reach::Through, faces: Vec::new(), copy: false },
+        ];
+        assert_copies_parity(&seen, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
+
+        // Fallback hole overlapping a regular hole must still trigger RunTogether.
+        let hit = vec![
+            through_seen(Vec3::new(0.0, 0.0, 0.0), z, r, false, true),
+            through_seen(Vec3::new(1.0e15, 0.0, 0.0), z, r, true, true),
+            through_seen(Vec3::new(1.0e15 + 2.0, 0.0, 0.0), z, r, true, true),
+        ];
+        assert!(assert_copies_parity(&hit, Vec3::new(0.0, 0.0, 0.0), z, r).is_err());
+    }
+
+    fn build_bench_seen(count: usize) -> Vec<Seen> {
+        let axes = [Vec3::new(0.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), unit_vec(1.0, 0.0, 1.0), unit_vec(0.0, 1.0, 1.0)];
+        let bases = [
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (unit_vec(1.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Vec3::new(1.0, 0.0, 0.0), unit_vec(0.0, 1.0, -1.0)),
+        ];
+        let bore_r = 3.0;
+        let cbore_r = 5.5;
+        let cols: usize = 30;
+        let mut seen: Vec<Seen> = Vec::with_capacity(count);
+        let mut per_axis_counts = [0usize; 5];
+        for i in 0usize..count {
+            let is_dup = i > 10 && i.is_multiple_of(17usize);
+            let (on, dir) = if is_dup {
+                let src = &seen[i - 10];
+                let flip = if i.is_multiple_of(2usize) { -1.0 } else { 1.0 };
+                (src.on + src.dir * 120.0, src.dir * flip)
+            } else {
+                let axis_i: usize = if i == 0 {
+                    0
+                } else if i.is_multiple_of(5usize) {
+                    (i / 5usize) % axes.len()
+                } else {
+                    0
+                };
+                let slot = per_axis_counts[axis_i];
+                per_axis_counts[axis_i] += 1;
+                let row = slot / cols;
+                let col = slot % cols;
+                let (e1, e2) = bases[axis_i];
+                let flip = if i > 0 && i.is_multiple_of(2usize) { -1.0 } else { 1.0 };
+                (e1 * ((col as f64) * 20.0) + e2 * ((row as f64) * 20.0), axes[axis_i] * flip)
+            };
+            let alike = !i.is_multiple_of(9usize);
+            if i.is_multiple_of(3usize) {
+                seen.push(counterbored_seen(on, dir, bore_r, cbore_r, Some([0.0, 4.0]), Reach::Through, i != 0, alike));
+            } else {
+                seen.push(through_seen(on, dir, bore_r, i != 0, alike));
+            }
+        }
+        seen
+    }
+
+    #[test]
+    #[ignore = "A+B performance benchmark for hole_callout::count_copies (#27244)"]
+    fn bench_hole_callout_count_copies_ab() {
+        let at = Vec3::new(0.0, 0.0, 0.0);
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let r = 3.0;
+        for &h in &[500usize, 1500usize] {
+            let seen = build_bench_seen(h);
+            let before_res = naive_count_copies(&seen, at, dir, r);
+            let after_res = count_copies_in_seen(&seen, at, dir, r);
+            assert_eq!(after_res, before_res, "parity mismatch at H={h}");
+            assert!(after_res.is_ok(), "benchmark scene must not fail with RunTogether at H={h}: {after_res:?}");
+
+            let before_iters: usize = if h <= 500 { 5 } else { 2 };
+            let after_iters: usize = if h <= 500 { 50 } else { 20 };
+
+            let t0 = std::time::Instant::now();
+            for _ in 0usize..before_iters {
+                let res = naive_count_copies(std::hint::black_box(&seen), at, dir, r);
+                std::hint::black_box(res).ok();
+            }
+            let before_ms = t0.elapsed().as_secs_f64() * 1000.0 / (before_iters as f64);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0usize..after_iters {
+                let res = count_copies_in_seen(std::hint::black_box(&seen), at, dir, r);
+                std::hint::black_box(res).ok();
+            }
+            let after_ms = t1.elapsed().as_secs_f64() * 1000.0 / (after_iters as f64);
+            let speedup = before_ms / after_ms.max(1.0e-9);
+            println!("H={h}: before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x result={after_res:?}");
+        }
     }
 }

@@ -36,12 +36,12 @@ mod rest;
 mod snap_fit;
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_values::Vec3;
 use egui::{Pos2, vec2};
 use look::{
     CARDINALS, CrossStyle, DIM, DIM_S, MARKER_ACTIVE, MARKER_HOT, RING_ACTIVE, RING_OPEN, RING_PX, RingStyle, angle_label, compass, crosshair,
     footprint, ring,
 };
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
@@ -475,7 +475,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         if arms(proj, pl.base, pl.n, bs, freedom_of(app, pl.key)).is_empty() {
             continue;
         }
-        let r = ui.interact(hit_area(bs), at(marker, "position"), sense);
+        let r = motion::handle(ui, hit_area(bs), at(marker, "position"), sense);
         let off = motion::grab(ui, at(marker, "grab"), &r, |p| Some(p - bs));
         if r.dragged() {
             crate::tool_modifiers::set_manipulator_dragging(true);
@@ -568,7 +568,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     };
     let at = |a: f64| on(a, 0.0, 0.0);
     let Some(mut gs) = at(angle) else { return };
-    let r = ui.interact(hit_area(gs), id("rotate"), egui::Sense::drag());
+    let r = motion::handle(ui, hit_area(gs), id("rotate"), egui::Sense::drag());
     let pointer_angle = |p: Pos2| match on_plane(proj, p, base, n) {
         Some(q) => Some((q - base).dot(y).atan2((q - base).dot(x))),
         None => crate::canvas::projected_rotation_angle(proj, p, base, x, y, radius, angle, (-std::f64::consts::PI, std::f64::consts::PI)),

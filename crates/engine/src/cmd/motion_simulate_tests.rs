@@ -3,7 +3,8 @@
 
 use std::f64::consts::TAU;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -114,7 +115,7 @@ fn ball_joint_reports_preserve_negative_pitch_and_whole_turn_branches() {
 #[test]
 fn ball_reporting_refuses_degrees_that_would_overflow() {
     let (s, joint) = joint_at("ball", &[0.0; 3]);
-    let (model, mut map) = super::model_of(&s, solidcore_record::Vec3::ZERO).unwrap();
+    let (model, mut map) = super::model_of(&s, solidcraft_kernel::api::record::Vec3::ZERO).unwrap();
     let trajectory = solidcraft_dynamics::simulate(&model, &solidcraft_dynamics::Settings::rk4(0.001, 0.001, 0.001)).unwrap();
     let first = &trajectory.samples[0];
     // The reusable inverse can return finite radians whose degree representation overflows.
@@ -957,4 +958,23 @@ fn joint_dynamics_alone_report_spring_and_dissipated_energy_but_no_input() {
         );
     }
     assert!(num(&samples.last().unwrap()["energy"]["dissipated"]) > 0.0, "{}", samples.last().unwrap()["energy"]);
+}
+
+#[test]
+fn a_run_with_contact_sets_enabled_warns_that_it_does_not_use_them() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Bar", 0.0);
+    let run_it = |s: &mut Session| run(s, "motion.simulate", json!({"duration":0.002, "output_interval":0.001, "gravity":[0,0,0]}));
+    let says = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|m| m.contains("does not use them"))));
+    assert!(!says(&run_it(&mut s)));
+    // Making a set turns contact sets on.
+    run(&mut s, "contact.create", json!({"occurrences": ["Frame", "Bar"]}));
+    assert!(says(&run_it(&mut s)));
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    assert!(!says(&run_it(&mut s)), "contact sets turned off say nothing");
+    run(&mut s, "contact.enable_sets", json!({}));
+    assert!(says(&run_it(&mut s)));
+    run(&mut s, "contact.disable_all", json!({}));
+    assert!(!says(&run_it(&mut s)));
 }

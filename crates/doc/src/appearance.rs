@@ -4,10 +4,10 @@
 //! it was imported with.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 use crate::Document;
 
@@ -260,6 +260,26 @@ impl AppearanceChain {
     }
 }
 
+/// Where a look a body shows comes from, when no one assigned it in this design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookSource {
+    /// The body's physical material.
+    Material,
+    /// The file the body was imported from.
+    Imported,
+}
+
+/// A look shown on a body, or on one face of it (`face`, a B-rep face index), that no one
+/// assigned in this design: [`Document::shown_unassigned_looks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLook {
+    pub look: Look,
+    pub source: LookSource,
+    /// The body's definition name (the name appearances are assigned by).
+    pub body: String,
+    pub face: Option<usize>,
+}
+
 /// The built-in appearance library: (name, colour, opacity).
 #[path = "../embedded/assets/appearances/library.rs"]
 mod defaults;
@@ -386,6 +406,52 @@ impl Document {
         looks
     }
 
+    /// The looks bodies show that no one assigned in this design (#14856): imported face colours
+    /// that no face look of the design covers, and on a body with no body or component look, its
+    /// physical material's look, else the colour it was imported with. A body look counts only
+    /// where some face has no look of its own. A body is listed by its definition name, once
+    /// however often it is placed; a body with no colour of its own gives nothing.
+    pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
+        let owners = self.model_body_components(state);
+        let overrides = self.face_overrides_by_body();
+        let mut faces_done = std::collections::HashSet::new();
+        let mut body_done = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (b, owner) in state.bodies.iter().zip(owners) {
+            let name = b.definition_name();
+            if body_done.contains(name) {
+                continue;
+            }
+            // Face looks belong to the definition; a placement's component can only change
+            // whether the body look shows.
+            let mut covered = BTreeSet::new();
+            let mut authored = Vec::new();
+            if let Some(list) = overrides.get(name) {
+                self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
+            }
+            covered.extend(authored.iter().map(|(face, _)| *face));
+            for (face, look) in self.imported_face_colors(b) {
+                if covered.insert(face) && !faces_done.contains(name) {
+                    out.push(ShownLook { look, source: LookSource::Imported, body: name.to_string(), face: Some(face) });
+                }
+            }
+            faces_done.insert(name.to_string());
+            let chain = self.body_appearance_chain(name, owner);
+            if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
+                continue;
+            }
+            body_done.insert(name.to_string());
+            let shown = match chain.material {
+                Some(look) => Some((look, LookSource::Material)),
+                None => Self::display_look_with_look(b, None).map(|look| (look, LookSource::Imported)),
+            };
+            if let Some((look, source)) = shown {
+                out.push(ShownLook { look, source, body: name.to_string(), face: None });
+            }
+        }
+        out
+    }
+
     /// Shared definition appearance for a computed occurrence body whose owning component is already known.
     pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
         self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
@@ -423,10 +489,7 @@ impl Document {
     /// assignment to the same face wins.
     pub fn face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
         let mut out = self.imported_face_colors(b);
-        for (index, look) in self.authored_face_colors(b) {
-            out.retain(|(old, _)| *old != index);
-            out.push((index, look));
-        }
+        self.apply_face_overrides(b, &mut out);
         out
     }
 
@@ -487,6 +550,11 @@ impl Document {
     }
 
     fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
+        let face_count = b.body.face_count();
+        let names_cell: std::cell::OnceCell<std::sync::Arc<crate::history_names::Names>> = std::cell::OnceCell::new();
+        let mut lookup: Option<crate::name_lookup::FaceNameLookup<'_>> = None;
+        let mut slots: Option<FaceColorSlots> = None;
+
         for f in overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
             if f.strict_name {
@@ -503,24 +571,35 @@ impl Document {
                     certificate: f.certificate.clone(),
                 };
                 let Ok(indices) = self.configuration_face_indices(b, &target) else { continue };
-                for index in indices {
-                    out.retain(|(old, _)| *old != index);
-                    out.push((index, look.clone()));
+                if !indices.is_empty() {
+                    let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
+                    for index in indices {
+                        table.set(index, look.clone());
+                    }
                 }
                 continue;
             }
-            // By name (every piece of a split face; a Split Face piece by its own name, that piece
-            // alone), else by the point.
+            // By name: the named face, every piece a later feature cut it into and the same-named
+            // pieces joined to them (a Split Face piece by its own name, that piece alone). The cap of
+            // one profile of an extrude is named by its own sides, so the other profiles' caps are
+            // not it. Else by the point.
             if let Some(n) = &f.name {
-                let hits = if crate::history_names::names_split_piece(n) {
-                    (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect()
+                let lookup = lookup.get_or_insert_with(|| {
+                    let names = names_cell.get_or_init(|| crate::naming::names(b));
+                    crate::name_lookup::FaceNameLookup::new(names)
+                });
+                let named = lookup.matching_faces(n, face_count);
+                let hits = if lookup.is_split_piece_match(n, &named) {
+                    named
+                } else if named.is_empty() {
+                    near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
                 } else {
-                    crate::naming::faces_with_stem(b, n)
+                    joined(b, lookup.faces_with_stem_slice(n), named)
                 };
                 if !hits.is_empty() {
+                    let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
                     for i in hits {
-                        out.retain(|(j, _)| *j != i);
-                        out.push((i, look.clone()));
+                        table.set(i, look.clone());
                     }
                     continue;
                 }
@@ -534,9 +613,12 @@ impl Document {
             if !f.strict_name
                 && let Some(i) = face_index_at(b, p)
             {
-                out.retain(|(j, _)| *j != i);
-                out.push((i, look));
+                slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out))).set(i, look);
             }
+        }
+
+        if let Some(table) = slots {
+            *out = table.into_vec();
         }
     }
 
@@ -550,6 +632,79 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
+/// amortized per write instead of `Vec::retain`'s `O(K)` scan.
+struct FaceColorSlots {
+    entries: Vec<Option<(usize, Look)>>,
+    slots: HashMap<usize, usize>,
+    /// Additional initial slots when imported paint listed the same face index more than once.
+    dup_slots: HashMap<usize, Vec<usize>>,
+}
+
+impl FaceColorSlots {
+    fn from_initial(initial: Vec<(usize, Look)>) -> Self {
+        let mut entries = Vec::with_capacity(initial.len());
+        let mut slots = HashMap::with_capacity(initial.len());
+        let mut dup_slots: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (face, look) in initial {
+            let pos = entries.len();
+            entries.push(Some((face, look)));
+            if let Some(prev) = slots.insert(face, pos) {
+                dup_slots.entry(face).or_default().push(prev);
+            }
+        }
+        Self { entries, slots, dup_slots }
+    }
+
+    fn set(&mut self, face: usize, look: Look) {
+        let pos = self.entries.len();
+        if let Some(prev) = self.slots.insert(face, pos) {
+            if let Some(slot) = self.entries.get_mut(prev) {
+                *slot = None;
+            }
+            if !self.dup_slots.is_empty()
+                && let Some(dups) = self.dup_slots.remove(&face)
+            {
+                for dup in dups {
+                    if let Some(slot) = self.entries.get_mut(dup) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        self.entries.push(Some((face, look)));
+    }
+
+    fn into_vec(self) -> Vec<(usize, Look)> {
+        self.entries.into_iter().flatten().collect()
+    }
+}
+
+/// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
+/// when the stored name no longer names any face, the same-named caps of separate profiles of one
+/// extrude are still left out.
+fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
+    if hits.len() < 2 {
+        return hits;
+    }
+    // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
+    let size = b.body.size();
+    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
+    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    joined(b, &hits, vec![seed])
+}
+
+/// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
+fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    let edges = &b.body.record().edges;
+    let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
+    while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
+        group.push(h);
+    }
+    group.sort_unstable();
+    group
 }
 
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
@@ -637,6 +792,36 @@ mod tests {
         let mut mixed = painted.clone();
         mixed.materials.insert("Body1".into(), "Steel".into());
         assert!(!mixed.differs_only_in_appearance(&before), "a material change is not appearance-only");
+    }
+
+    /// BUG-32 regression: on a thin body (a letter) the picked cap and the cap behind it are both
+    /// "on" the picked point within the pick tolerance; the picked one must be the one kept.
+    #[test]
+    fn near_pieces_keeps_the_picked_cap_of_a_thin_body() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        for (pick, other) in [(top, bottom), (bottom, top)] {
+            let z = if pick == top { 0.1 } else { 0. };
+            assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
+        }
+    }
+
+    /// A face found by its name brings the same-named pieces joined to it through edges (as the
+    /// stem lookup did), and not those it does not touch (the cap of another profile).
+    #[test]
+    fn joined_adds_the_touching_pieces_only() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at = |c: Vec3| faces.iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        assert_eq!(joined(&b, &[top, bottom], vec![top]), vec![top], "the bottom does not touch the top");
+        let mut want = vec![top, bottom, side];
+        want.sort_unstable();
+        assert_eq!(joined(&b, &[top, bottom, side], vec![top]), want, "the side joins both");
     }
 
     fn imported_box() -> crate::ModelBody {
@@ -909,6 +1094,344 @@ mod tests {
         assert!(material_look("Glass").is_some_and(|l| l.opacity < 1.0));
         assert_eq!(Look::custom([1, 2, 3], 7.0).opacity, 1.0);
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
+    }
+
+    fn prism_solid(sides: usize, radius: f64, height: f64) -> solidcraft_kernel::Body {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
+        let pts: Vec<Vec2> = (0..sides)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
+                Vec2::new(radius * angle.cos(), radius * angle.sin())
+            })
+            .collect();
+        let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+        solidcraft_kernel::extrude(&Plane::XY, &[region], 0.0, height).unwrap().pop().unwrap()
+    }
+
+    fn reference_apply_overrides(doc: &Document, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
+        for f in doc.appearances.faces.iter().filter(|f| f.body == b.definition_name()) {
+            let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
+            if f.strict_name {
+                let Some(name) = f.name.as_ref() else { continue };
+                let Some(origin_feature) = crate::persistent_name::made_by(name) else {
+                    continue;
+                };
+                let target = crate::config::ConfigFaceTarget {
+                    body: f.body.clone(),
+                    origin_feature,
+                    name: if crate::history_names::names_split_piece(name) { name.clone() } else { crate::naming::strip_piece(name).into() },
+                    point: f.point,
+                    certificate: f.certificate.clone(),
+                };
+                let Ok(indices) = doc.configuration_face_indices(b, &target) else { continue };
+                for index in indices {
+                    out.retain(|(old, _)| *old != index);
+                    out.push((index, look.clone()));
+                }
+                continue;
+            }
+            if let Some(n) = &f.name {
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
+                    named
+                } else if named.is_empty() {
+                    near_pieces(b, crate::naming::faces_with_stem(b, n), p)
+                } else {
+                    joined(b, &crate::naming::faces_with_stem(b, n), named)
+                };
+                if !hits.is_empty() {
+                    for i in hits {
+                        out.retain(|(j, _)| *j != i);
+                        out.push((i, look.clone()));
+                    }
+                    continue;
+                }
+                if doc.face_maker_out_of_effect(n) {
+                    continue;
+                }
+            }
+            if !f.strict_name
+                && let Some(i) = face_index_at(b, p)
+            {
+                out.retain(|(j, _)| *j != i);
+                out.push((i, look));
+            }
+        }
+    }
+
+    fn reference_face_colors(doc: &Document, b: &crate::ModelBody) -> Vec<(usize, Look)> {
+        let mut out = doc.imported_face_colors(b);
+        let mut authored = Vec::new();
+        reference_apply_overrides(doc, b, &mut authored);
+        for (index, look) in authored {
+            out.retain(|(old, _)| *old != index);
+            out.push((index, look));
+        }
+        out
+    }
+
+    #[test]
+    fn face_colors_indexed_matches_reference_across_all_name_forms_and_order() {
+        use crate::history_names::{FaceInfo, Names};
+        use std::sync::Arc;
+
+        let solid = prism_solid(20, 20.0, 10.0);
+        let face_count = solid.face_count();
+        assert_eq!(face_count, 22);
+        let measured = solid.faces(0.01).unwrap();
+        let centroid_of = |fi: usize| measured.iter().find(|f| f.index == fi).unwrap().centroid;
+        let edges = &solid.record().edges;
+        let touches = |a: usize, b: usize| {
+            a != b && edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == a) && e.uses.iter().any(|u| u.face as usize == b))
+        };
+
+        // Side faces (planar walls) each share edges only with their two adjacent walls (not caps).
+        let side_faces: Vec<usize> = measured.iter().filter(|f| f.plane_normal.is_some_and(|n| n.z.abs() < 0.1)).map(|f| f.index).collect();
+        assert_eq!(side_faces.len(), 20);
+
+        let f_piece_a = side_faces[0];
+        let f_piece_b = side_faces.iter().copied().find(|&f| touches(f_piece_a, f)).unwrap();
+        let f_piece_far =
+            side_faces.iter().copied().find(|&f| f != f_piece_a && f != f_piece_b && !touches(f_piece_a, f) && !touches(f_piece_b, f)).unwrap();
+        let used = |f: usize| f == f_piece_a || f == f_piece_b || f == f_piece_far;
+        let (f_split_in, f_split_out) = side_faces
+            .iter()
+            .copied()
+            .filter(|&a| !used(a))
+            .find_map(|a| side_faces.iter().copied().find(|&b| !used(b) && touches(a, b)).map(|b| (a, b)))
+            .unwrap();
+        let mut remaining: Vec<usize> = (0..face_count).filter(|&f| !used(f) && f != f_split_in && f != f_split_out).collect();
+        let mut take_face = || remaining.remove(0);
+
+        let f_exact = take_face();
+        let f_former = take_face();
+        let f_syn = take_face();
+        let f_alias = take_face();
+        let f_resuffixed = take_face();
+        let f_blend = take_face();
+        let f_blend_piece = take_face();
+        let f_copy1 = take_face();
+        let f_copy2 = take_face();
+        let f_index_name = take_face();
+        let f_point_only = take_face();
+        let f_legacy_point = take_face();
+        let f_untouched_imp = take_face();
+        let f_dup_untouched_imp = take_face();
+        let f_dup_overwritten_imp = take_face();
+
+        let mut face_names: Vec<String> = (0..face_count).map(|i| format!("F1:side:other{i}")).collect();
+        let mut info: Vec<FaceInfo> = vec![FaceInfo { verified: true, ..FaceInfo::default() }; face_count];
+
+        face_names[f_exact] = "F1:side:exact".into();
+        face_names[f_former] = "F1:side:former#[F7:split:in]".into();
+        info[f_former].former = Some("F1:side:former#1".into());
+        face_names[f_syn] = "F1:side:syn_live".into();
+        info[f_syn].synonyms = vec!["F1:side:syn_old".into()];
+        face_names[f_alias] = "F1:side:alias_live".into();
+        info[f_alias].aliases = vec!["F1:side:alias_old".into()];
+        face_names[f_piece_a] = "F1:side:stem4#[F1:side:n1]".into();
+        face_names[f_piece_b] = "F1:side:stem4#[F1:side:n2]".into();
+        face_names[f_piece_far] = "F1:side:stem4#[F1:side:n3]".into();
+        face_names[f_resuffixed] = "F1:side:resuf#[F1:side:b1,F1:side:b3]".into();
+        info[f_resuffixed].bounds.insert("F1:side:b1".into());
+        face_names[f_blend] = "F4:blend(F1:side:exact|F1:side:syn_live#[F2:top])".into();
+        face_names[f_blend_piece] = "F4:blend(F1:side:ba|F1:side:bb)".into();
+        info[f_blend_piece].bounds.insert("F2:top".into());
+        face_names[f_copy1] = "F1:top@F9.1".into();
+        face_names[f_copy2] = "F1:top@F9.2".into();
+        face_names[f_split_in] = "F1:side:split#[F7:split:in]".into();
+        face_names[f_split_out] = "F1:side:split#[F7:split:out]".into();
+        face_names[f_index_name] = format!("TestBody:face:{f_index_name}");
+        face_names[f_dup_overwritten_imp] = "F1:side:dup_over".into();
+
+        // Include imported paint on untouched, duplicate-untouched, duplicate-overwritten, and overridden faces.
+        let imported_faces = vec![
+            solidcraft_kernel::FacePaint { face: f_untouched_imp, color: [0.2, 0.2, 0.2], opacity: 1.0, name: Some("ImpA".into()) },
+            solidcraft_kernel::FacePaint { face: f_dup_untouched_imp, color: [0.3, 0.3, 0.3], opacity: 1.0, name: Some("ImpDup1".into()) },
+            solidcraft_kernel::FacePaint { face: f_dup_overwritten_imp, color: [0.4, 0.4, 0.4], opacity: 1.0, name: Some("ImpOver1".into()) },
+            solidcraft_kernel::FacePaint { face: f_exact, color: [0.5, 0.5, 0.5], opacity: 1.0, name: Some("ImpExact".into()) },
+            solidcraft_kernel::FacePaint { face: f_dup_untouched_imp, color: [0.35, 0.35, 0.35], opacity: 1.0, name: Some("ImpDup2".into()) },
+            solidcraft_kernel::FacePaint { face: f_dup_overwritten_imp, color: [0.45, 0.45, 0.45], opacity: 1.0, name: Some("ImpOver2".into()) },
+        ];
+        let painted_solid = solid.with_paint(Some(solidcraft_kernel::Paint { opacity: 1.0, faces: imported_faces, name: None, layer: None }));
+        let mut body = crate::ModelBody::new("TestBody".into(), painted_solid, 1);
+        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+
+        let mut doc = Document::default();
+        let make = |name: Option<&str>, point: Vec3, rgb: [u8; 3]| FaceLook {
+            body: "TestBody".into(),
+            point,
+            look: Look::custom(rgb, 1.0),
+            name: name.map(str::to_string),
+            strict_name: false,
+            certificate: None,
+        };
+
+        let look_exact_1 = Look::custom([10, 0, 0], 1.0);
+        let look_exact_2 = Look::custom([11, 0, 0], 1.0);
+        let look_former = Look::custom([20, 0, 0], 1.0);
+        let look_syn = Look::custom([30, 0, 0], 1.0);
+        let look_alias = Look::custom([40, 0, 0], 1.0);
+        let look_piece_joined = Look::custom([50, 0, 0], 1.0);
+        let look_piece_far = Look::custom([51, 0, 0], 1.0);
+        let look_resuf = Look::custom([60, 0, 0], 1.0);
+        let look_blend_new = Look::custom([70, 0, 0], 1.0);
+        let look_blend_old = Look::custom([71, 0, 0], 1.0);
+        let look_blend_piece = Look::custom([72, 0, 0], 1.0);
+        let look_copy2 = Look::custom([80, 0, 0], 1.0);
+        let look_split_in = Look::custom([90, 0, 0], 1.0);
+        let look_index = Look::custom([100, 0, 0], 1.0);
+        let look_point = Look::custom([110, 0, 0], 1.0);
+        let look_legacy = Look::custom([120, 0, 0], 1.0);
+        let look_dup_over = Look::custom([130, 0, 0], 1.0);
+
+        doc.appearances.faces = vec![
+            make(Some("F1:side:exact"), Vec3::ZERO, look_exact_1.color),
+            make(Some("F1:side:former#1"), Vec3::ZERO, look_former.color),
+            make(Some("F1:side:syn_old"), Vec3::ZERO, look_syn.color),
+            make(Some("F1:side:alias_old"), centroid_of(f_alias), look_alias.color),
+            // Named piece brings its joined sibling `f_piece_b`, not `f_piece_far`.
+            make(Some("F1:side:stem4#[F1:side:n1]"), Vec3::ZERO, look_piece_joined.color),
+            // Missing piece of same stem falls back to `near_pieces` around `f_piece_far`.
+            make(Some("F1:side:stem4#[F1:side:missing]"), centroid_of(f_piece_far), look_piece_far.color),
+            // Resuffixed piece via `Match::Stem` + `unique_resuffixed_on_body`.
+            make(Some("F1:side:resuf#[F1:side:b1,F1:side:b2]"), Vec3::ZERO, look_resuf.color),
+            // Blend stem match in new form, then overwritten in old colon form.
+            make(Some("F4:blend(F1:side:exact|F1:side:syn_live)"), Vec3::ZERO, look_blend_new.color),
+            make(Some("F4:blend:F1:side:exact|F1:side:syn_live"), Vec3::ZERO, look_blend_old.color),
+            // Blend piece match via inner qualifier + bounds.
+            make(Some("F4:blend(F1:side:ba#[F2:top]|F1:side:bb)"), Vec3::ZERO, look_blend_piece.color),
+            // Pattern copy suffix isolates `@F9.2` from `@F9.1`.
+            make(Some("F1:top@F9.2"), Vec3::ZERO, look_copy2.color),
+            // Split-piece match isolates `f_split_in` from adjacent `f_split_out`.
+            make(Some("F1:side:split#[F7:split:in]"), Vec3::ZERO, look_split_in.color),
+            // Index-based face name override.
+            make(Some(&format!("TestBody:face:{f_index_name}")), Vec3::ZERO, look_index.color),
+            // Point-only override (unnamed).
+            make(None, centroid_of(f_point_only), look_point.color),
+            // Legacy `?` name falls back to point.
+            make(Some("?F1:side:exact"), centroid_of(f_legacy_point), look_legacy.color),
+            // Missing face whose maker feature F99 is out of effect: must NOT fall back to point.
+            make(Some("F99:missing"), centroid_of(f_copy1), [250, 250, 250]),
+            // Overwrite duplicate imported paint entries for `f_dup_overwritten_imp`.
+            make(Some("F1:side:dup_over"), Vec3::ZERO, look_dup_over.color),
+            // Repeated overwrite of `f_exact`: must move `f_exact` to the very end!
+            make(Some("F1:side:exact"), Vec3::ZERO, look_exact_2.color),
+            // Override on another body: must be ignored.
+            FaceLook {
+                body: "OtherBody".into(),
+                point: Vec3::ZERO,
+                look: Look::custom([1, 2, 3], 1.0),
+                name: Some("F1:side:exact".into()),
+                strict_name: false,
+                certificate: None,
+            },
+        ];
+
+        let got = doc.face_colors(&body);
+        let want = reference_face_colors(&doc, &body);
+        assert_eq!(got, want, "indexed face_colors must match reference bit-for-bit including order");
+
+        let mut want_authored = Vec::new();
+        reference_apply_overrides(&doc, &body, &mut want_authored);
+        assert_eq!(doc.authored_face_colors(&body), want_authored, "indexed authored_face_colors must match reference bit-for-bit");
+
+        // Verify key ordering and semantic invariants explicitly.
+        assert_eq!(got[0].0, f_untouched_imp);
+        assert_eq!(got[1].0, f_dup_untouched_imp);
+        assert_eq!(got[2].0, f_dup_untouched_imp);
+        assert_eq!(got.last(), Some(&(f_exact, look_exact_2)), "last writer on f_exact moves it to the end");
+        assert!(got.iter().any(|(f, l)| *f == f_former && *l == look_former));
+        assert!(got.iter().any(|(f, l)| *f == f_syn && *l == look_syn));
+        assert!(got.iter().any(|(f, l)| *f == f_alias && *l == look_alias));
+        assert!(got.iter().any(|(f, l)| *f == f_piece_a && *l == look_piece_joined));
+        assert!(got.iter().any(|(f, l)| *f == f_piece_b && *l == look_piece_joined));
+        assert!(got.iter().any(|(f, l)| *f == f_piece_far && *l == look_piece_far));
+        assert!(got.iter().any(|(f, l)| *f == f_resuffixed && *l == look_resuf));
+        assert!(got.iter().any(|(f, l)| *f == f_blend && *l == look_blend_old));
+        assert!(got.iter().any(|(f, l)| *f == f_blend_piece && *l == look_blend_piece));
+        assert!(got.iter().any(|(f, l)| *f == f_copy2 && *l == look_copy2));
+        assert!(got.iter().any(|(f, l)| *f == f_split_in && *l == look_split_in));
+        assert!(got.iter().any(|(f, l)| *f == f_index_name && *l == look_index));
+        assert!(got.iter().any(|(f, l)| *f == f_point_only && *l == look_point));
+        assert!(got.iter().any(|(f, l)| *f == f_legacy_point && *l == look_legacy));
+        assert_eq!(got.iter().filter(|(f, _)| *f == f_dup_overwritten_imp).count(), 1);
+        assert!(got.iter().any(|(f, l)| *f == f_dup_overwritten_imp && *l == look_dup_over));
+        assert!(!got.iter().any(|(f, _)| *f == f_copy1), "F99:missing and @F9.2 must not touch f_copy1");
+        assert!(!got.iter().any(|(f, _)| *f == f_split_out), "split piece must not touch sibling f_split_out");
+    }
+
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_face_colors_overrides_scaling() {
+        use crate::history_names::{FaceInfo, Names};
+        use std::sync::Arc;
+
+        let solid = prism_solid(800, 100.0, 10.0);
+        let face_count = solid.face_count();
+        assert!(face_count >= 800, "expected >= 800 faces, got {face_count}");
+
+        let mut face_names: Vec<String> = Vec::with_capacity(face_count);
+        let mut info: Vec<FaceInfo> = Vec::with_capacity(face_count);
+        for i in 0..face_count {
+            let mut fi = FaceInfo { verified: true, ..FaceInfo::default() };
+            let name = if i.is_multiple_of(13) {
+                format!("F4:blend(F1:side:a{i}|F1:side:b{i}#[F2:top])")
+            } else if i.is_multiple_of(10) {
+                fi.former = Some(format!("F1:side:l{i}#1"));
+                format!("F1:side:l{i}#[F7:split:in]")
+            } else if i.is_multiple_of(11) {
+                fi.synonyms.push(format!("F1:side:syn{i}"));
+                format!("F1:side:l{i}")
+            } else {
+                format!("F1:side:l{i}")
+            };
+            face_names.push(name);
+            info.push(fi);
+        }
+        let mut body = crate::ModelBody::new("BenchBody".into(), solid, 1);
+        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+
+        let mut doc = Document::default();
+        for k in 0..500usize {
+            let idx = (k * 7) % 400;
+            let name = if idx.is_multiple_of(13) {
+                format!("F4:blend(F1:side:a{idx}|F1:side:b{idx})")
+            } else if idx.is_multiple_of(10) {
+                format!("F1:side:l{idx}#1")
+            } else if idx.is_multiple_of(11) {
+                format!("F1:side:syn{idx}")
+            } else {
+                format!("F1:side:l{idx}")
+            };
+            doc.appearances.faces.push(FaceLook {
+                body: "BenchBody".into(),
+                point: Vec3::ZERO,
+                look: Look::custom([(k % 251) as u8, ((k * 3) % 251) as u8, ((k * 7) % 251) as u8], 1.0),
+                name: Some(name),
+                strict_name: false,
+                certificate: None,
+            });
+        }
+
+        let start = std::time::Instant::now();
+        let mut last_len = 0usize;
+        let mut checksum = 0u64;
+        for _ in 0..20 {
+            let colors = std::hint::black_box(doc.face_colors(std::hint::black_box(&body)));
+            last_len = colors.len();
+            for (idx, look) in &colors {
+                checksum = checksum
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((*idx as u64) ^ ((look.color[0] as u64) << 16) ^ ((look.color[1] as u64) << 8) ^ (look.color[2] as u64));
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "bench_face_colors_overrides_scaling: faces={face_count} overrides={} iters=20 wall_ms={elapsed_ms:.3} out_len={last_len} checksum={checksum:#018x}",
+            doc.appearances.faces.len(),
+        );
+        assert!(last_len > 0);
     }
     mod starter_pack {
         use crate::appearance::Look;

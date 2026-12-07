@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{Mat, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 

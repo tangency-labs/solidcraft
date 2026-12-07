@@ -5,9 +5,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use super::{Drawing, MAX_DRAWING_BYTES, check_name, require};
@@ -238,6 +238,7 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
     )?;
     require(sk.equations.is_empty(), || "not supported yet: sheet sketch equations".into())?;
     require(!sk.view.three_d && !sk.view.slice, || "model-only sketch view is not a sheet sketch".into())?;
+    sk.validate_groups().map_err(|e| invalid(format!("groups: {e}")))?;
     let origin = sk.points.first().ok_or_else(|| invalid("missing sketch origin"))?;
     require(origin.id == "origin" && origin.pos == Vec2::ZERO && origin.fixed && origin.link.is_none() && origin.exprs.is_none(), || {
         "sheet sketch point zero must be its fixed local origin".into()

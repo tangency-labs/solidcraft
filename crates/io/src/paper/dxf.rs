@@ -18,14 +18,17 @@
 //! - **Fills** are their boundary loops as closed polylines: DXF has no fill this writer uses.
 //! - **Pictures** (shaded views, images) can't be lines: they are left out and counted in the
 //!   report.
+//! - **Size:** whatever a valid scene holds is written: the geometry budget is the scene's own (each
+//!   piece it draws at the most one piece can cost), not the fixed one of a DXF built from other
+//!   input. The 64 MiB output and 1,000,000-entity limits stay.
 
-use solidcore_record::Seg2;
+use cad_values::Seg2;
 use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
 
 use super::{LineRole, dashed_role};
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
-    DxfStandardWeight as StandardWeight, path_shapes, write_dxf_file,
+    DxfStandardWeight as StandardWeight, path_shapes, write_scene_dxf_file,
 };
 use crate::{IoError, Result};
 
@@ -93,6 +96,9 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
     let mut file: DxfFile<DxfShape> = DxfFile::new()?;
     let mut declared: [Option<LayerId>; 6] = [None; 6];
     let mut report = DxfReport::default();
+    // The pieces drawn, a glyph's at each place it stands: the scene's own budget, which the
+    // writer's is sized to.
+    let mut pieces = 0usize;
     let mut layer = |file: &mut DxfFile<DxfShape>, which: Layer, wide: f64| -> Result<LayerId> {
         let at = which as usize;
         if let Some(id) = declared[at] {
@@ -121,13 +127,14 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
         for item in &group.items {
             match item {
                 Item::Stroke { path, closed, width_mm, pattern } => {
+                    pieces = pieces.saturating_add(path.len());
                     let on = layer(
                         &mut file,
                         stroke_layer(*width_mm, pattern.as_ref().map(|p| p.lengths_mm.len()), wide, is_furniture(group.kind)),
                         wide,
                     )?;
                     let shapes = if *closed {
-                        let lp = solidcore_record::Loop2 { segs: path.clone() };
+                        let lp = cad_values::Loop2 { segs: path.clone() };
                         path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?
                     } else {
                         path_shapes(DxfPath::Open(path), DxfPathStyle::Polyline)?
@@ -137,6 +144,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                 Item::Fill { region } => {
                     let on = layer(&mut file, Layer::Fill, wide)?;
                     for lp in region.loops() {
+                        pieces = pieces.saturating_add(lp.segs.len());
                         push(&mut file, on, path_shapes(DxfPath::Closed(lp), DxfPathStyle::Polyline)?, None)?;
                     }
                 }
@@ -147,6 +155,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                         if lp.segs.iter().all(|s| matches!(s, Seg2::Line { a, b } if a == b)) {
                             continue;
                         }
+                        pieces = pieces.saturating_add(lp.segs.len());
                         push(&mut file, on, path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?, None)?;
                     }
                 }
@@ -154,7 +163,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
             }
         }
     }
-    Ok((write_dxf_file(&file)?, report))
+    Ok((write_scene_dxf_file(&file, pieces)?, report))
 }
 
 #[cfg(test)]

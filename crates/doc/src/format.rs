@@ -681,7 +681,7 @@ pub fn read(s: &str) -> Result<Document> {
         let d: Document =
             stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-        return finish_decode(d, drawings, Vec::new(), &[]);
+        return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
@@ -887,9 +887,10 @@ pub(crate) fn decode(
     let legacy_wires = legacy_wire_spaces(&v, version);
     DESIGN.upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    finish_decode(d, drawings, legacy_wires, &unit_words)
+    finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
 fn finish_decode(
@@ -897,6 +898,7 @@ fn finish_decode(
     drawings: Vec<crate::drawing::Drawing>,
     legacy_wires: Vec<(usize, usize)>,
     unit_words: &[String],
+    recovered: &[String],
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
@@ -1001,6 +1003,28 @@ fn finish_decode(
         }
     }
     for study in &d.assembly.studies {
+        if study.configs.len() > 256 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many configuration keys", study.name)));
+        }
+        if study.params.len() > 1024 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many parameter keys", study.name)));
+        }
+        for cfg in &study.configs {
+            if cfg.config.trim().is_empty() || cfg.config.len() > 128 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid configuration key", study.name)));
+            }
+        }
+        if study.configs.windows(2).any(|w| w[1].step < w[0].step) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has out-of-order configuration keys", study.name)));
+        }
+        for param in &study.params {
+            if param.name.trim().is_empty() || param.name.len() > 128 || param.value.trim().is_empty() || param.value.len() > 4096 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid parameter key", study.name)));
+            }
+        }
+        if study.params.windows(2).any(|w| w[1].step < w[0].step) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has out-of-order parameter keys", study.name)));
+        }
         for key in &study.keys {
             if key.exprs.len() > key.points.len() {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));
@@ -1036,6 +1060,14 @@ fn finish_decode(
         {
             sketch.prune_wire_constraints();
         }
+        // A group saved open for editing its contents (the design saved while its sketch was
+        // edited) opens closed, its members as the file lists them: no sketch is edited in a
+        // design just opened.
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            && sketch.validate_groups().is_ok()
+        {
+            sketch.close_open_groups_as_saved();
+        }
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
@@ -1051,6 +1083,7 @@ fn finish_decode(
             sketch.validate_wires().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_wire_constraints().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_patterns().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+            sketch.validate_groups().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_periodic_splines().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_knots().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_handles().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -1119,10 +1152,21 @@ fn finish_decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
+    d.recover_unit_word_params(recovered)?;
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+    // A drawing's sketch with a group saved open opens with it closed, as the design's do.
+    for drawing in &mut d.drawings {
+        if drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some()) {
+            for r in &mut std::sync::Arc::make_mut(drawing).sketches {
+                if r.sketch.open_group_now().is_some() {
+                    std::sync::Arc::make_mut(r).sketch.close_open_groups_as_saved();
+                }
+            }
+        }
+    }
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
@@ -1309,7 +1353,7 @@ mod tests {
         let mut sketch = Sketch::new();
         // Keep the issue's point ordering and line orientation, using synthetic coordinates.
         for n in 1..=15 {
-            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+            sketch.add_point(cad_values::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
         }
         sketch
             .add_curve(
@@ -1493,6 +1537,7 @@ mod tests {
                     height: "10 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box 1"),
             )
@@ -1519,6 +1564,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -2026,14 +2072,15 @@ mod tests {
             height: "twice".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let length = doc.feature(id).unwrap().param_names[0].clone();
         doc.rename_param(&length, "qqkg").unwrap();
         doc.set_param("wide", "qqkg * 2", Some("mm"), None).unwrap();
         let mut sketch = solidcraft_sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::ZERO, None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(30.0, 0.0), None).unwrap();
+        let a = sketch.add_point(cad_values::Vec2::ZERO, None).unwrap();
+        let b = sketch.add_point(cad_values::Vec2::new(30.0, 0.0), None).unwrap();
         let line = sketch.add_line_pts(a, b, None).unwrap();
         let dimension = doc.new_model_param("qqlb * 3", "mm").unwrap();
         sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 30.0 }, Some(dimension.clone())).unwrap();
@@ -2042,12 +2089,13 @@ mod tests {
         doc.set_favorite("qqg", true).unwrap();
         doc.configs.columns = vec![Column::Param("qqlb".into())];
         let row = doc.allocate_id().unwrap();
-        doc.configs.rows.push(ConfigRow { id: row, name: "Default".into(), cells: vec!["qqg * 3 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: row, name: "Default".into(), cells: vec!["qqg * 3 mm".into()] }));
         doc.configs.rules.push(ConfigRule {
             id: "r".into(),
             name: "r".into(),
             enabled: true,
             length_unit: None,
+            enforce_on_edit: false,
             condition: RuleCondition::Parameter { parameter: "qqg".into(), operator: RuleOperator::Gt, expression: "1".into() },
             effect: RuleEffect::DriveParameter { parameter: "qqlb".into(), expression: "qqg * 2 mm".into() },
         });
@@ -2068,7 +2116,7 @@ mod tests {
             data: png.into(),
             pixels: [4, 2],
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
-            center: solidcore_record::Vec2::ZERO,
+            center: cad_values::Vec2::ZERO,
             width: 40.0,
             angle: 0.0,
             opacity: 0.5,
@@ -2162,9 +2210,41 @@ mod tests {
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
     }
 
+    /// A reader that saved an affected design with the units migration already stamped must
+    /// still recover its parameter. The existing `_param` name must not be overwritten.
+    #[test]
+    fn resaved_unit_word_parameters_remain_editable() {
+        let mut doc = Document::new("resaved legacy parameters");
+        doc.set_param("old_ml", "12 mm", None, None).unwrap();
+        doc.set_param("ml_param", "7 mm", None, None).unwrap();
+        doc.set_param("twice", "2 * ml", None, None).unwrap();
+        doc.set_param("capacity", "50 ml", None, None).unwrap();
+        // Format 70 already recognises these units but predates recovery. This fixture
+        // remains older than recovery after the pending change is folded.
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("old_ml", "ml")).unwrap();
+        file["format"] = Value::from("solidcraft/70");
+        file.as_object_mut().unwrap().remove("format_pending");
+        let mut opened = read(&file.to_string()).unwrap();
+        assert!(opened.param("ml").is_none());
+        assert_eq!(opened.param_values().0["ml_param"].v, 7.0);
+        assert_eq!(opened.param_values().0["ml_param2"].v, 12.0);
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(opened.param("capacity").unwrap().expr, "50 ml");
+        assert_eq!(opened.param_values().0["capacity"], doc.param_values().0["capacity"]);
+        opened.set_param("ml_param2", "20 mm", None, None).unwrap();
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        opened.rename_param("ml_param2", "ml_len").unwrap();
+        opened.set_param("new_length", "ml_len", None, None).unwrap();
+        let (values, errors) = opened.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["new_length"].v, 20.0);
+        assert_eq!(values["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     #[test]
     fn opens_strokes_from_the_standalone_grease_pencil_patch() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_sketch::{Sketch, WireSpace};
 
         let mut document = Document::new("Studio notes");
@@ -2216,7 +2296,7 @@ mod tests {
     #[test]
     fn version_twenty_three_designs_open_and_an_edge_flange_relief_is_saved_in_twenty_four() {
         let flange = |shape: Option<&str>, size: Option<&str>| crate::FeatureKind::SheetFlange {
-            edges: vec![crate::FlangeEdge::at(solidcore_record::Vec3::ZERO)],
+            edges: vec![crate::FlangeEdge::at(cad_values::Vec3::ZERO)],
             height: "10 mm".into(),
             angle: "90 deg".into(),
             radius: None,
@@ -2329,7 +2409,7 @@ mod tests {
 
     #[test]
     fn version_nine_wire_spaces_preserve_saved_points_and_explicit_markers() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_sketch::{LinkKind, LinkSource, Sketch, WireSpace};
         let mut sketch = Sketch::new();
         sketch.add_drawn_wire(&[Vec3::new(12.0, 3.0, 4.0)]).unwrap();
@@ -2448,9 +2528,9 @@ mod tests {
                         taper: Some("0 deg".into()),
                         taper2: None,
                         corner: Default::default(),
-                        to: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 10.0))),
+                        to: Some(crate::FacePick(cad_values::Vec3::new(0.0, 0.0, 10.0))),
                         to_offset: Some("offset + 1 mm".into()),
-                        from: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 5.0))),
+                        from: Some(crate::FacePick(cad_values::Vec3::new(0.0, 0.0, 5.0))),
                         to_body_apart: false,
                         through_all2: false,
                         to2: None,
@@ -2480,6 +2560,7 @@ mod tests {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2515,7 +2596,7 @@ mod tests {
 
     #[test]
     fn saved_offset_cannot_alias_and_overwrite_its_source_geometry() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{CurveKind, Sketch};
         let mut sketch = Sketch::new();
         let center = sketch.add_point(Vec2::ZERO, None).unwrap();
@@ -2551,6 +2632,22 @@ mod tests {
         assert!(validate_design_value(&value).is_ok());
         let error = read(&value.to_string()).unwrap_err().to_string();
         assert!(error.contains("damaged design"), "{error}");
+    }
+
+    #[test]
+    fn large_extrude_cap_anchor_survives_upgrade_and_resave() {
+        let mut file: Value = serde_json::from_str(include_str!("old_cap_anchor_fixture.json")).unwrap();
+        file["name"] = Value::from("Plate");
+        file["format"] = Value::from("solidcraft/58"); // 0.44.1
+        let anchor = &mut file["features"][2]["plane"]["anchor"];
+        // An extrude-cap certificate can name up to 2,000 curves of up to 128 bytes each.
+        anchor["target"]["certificate"]["outer"] = serde_json::json!((0..2000).map(|i| format!("l{i:0127}")).collect::<Vec<_>>());
+        let expected = anchor.clone();
+
+        let upgraded = read(&file.to_string()).unwrap();
+        let reopened = read(&upgraded.to_json()).unwrap();
+        let saved = serde_json::to_value(reopened).unwrap();
+        assert_eq!(saved["features"][2]["plane"]["anchor"], expected);
     }
 
     #[test]
@@ -2659,7 +2756,7 @@ mod tests {
 
     #[test]
     fn periodic_file_validation_refuses_damaged_closed_geometry() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{CurveKind, Sketch};
         let mut sketch = Sketch::new();
         let mut pts = Vec::new();
@@ -2757,6 +2854,7 @@ mod tests {
                     height: "5".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2764,8 +2862,8 @@ mod tests {
         d.configs.columns = vec![Column::Param("width".into()), Column::Suppress(feature)];
         let ids = [d.allocate_id().unwrap(), d.allocate_id().unwrap()];
         d.configs.rows = vec![
-            ConfigRow { id: ids[0], name: "Default".into(), cells: vec!["10 mm".into(), "false".into()] },
-            ConfigRow { id: ids[1], name: "Alternate".into(), cells: vec!["width / 2 + 5 mm".into(), "yes".into()] },
+            std::sync::Arc::new(ConfigRow { id: ids[0], name: "Default".into(), cells: vec!["10 mm".into(), "false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: ids[1], name: "Alternate".into(), cells: vec!["width / 2 + 5 mm".into(), "yes".into()] }),
         ];
         d.configs.active = Some("Default".into());
         let mut legacy: Value = serde_json::from_str(&d.to_json()).unwrap();
@@ -2788,11 +2886,11 @@ mod tests {
         use crate::config::{Column, ConfigRow};
         let mut d = Document::new("configured styles");
         d.configs.columns = vec![Column::Material("Body".into()), Column::Appearance("Body".into())];
-        d.configs.rows = vec![ConfigRow {
+        d.configs.rows = vec![std::sync::Arc::new(ConfigRow {
             id: d.allocate_id().unwrap(),
             name: "Blue steel".into(),
             cells: vec!["Steel".into(), r#"{"name":"Custom blue","color":[40,90,186],"opacity":0.4}"#.into()],
-        }];
+        })];
         d.apply_configuration("Blue steel").unwrap();
         let mut value: Value = serde_json::from_str(&d.to_json()).unwrap();
         value["format"] = Value::from("solidcraft/7");
@@ -2818,7 +2916,7 @@ mod tests {
         use crate::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
         let mut d = Document::new("configured joint");
         let joint_id = d.allocate_id().unwrap();
-        let origin = Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        let origin = Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::Z, x: None };
         d.assembly.joints.push(Joint {
             id: joint_id,
             name: "Angle1".into(),
@@ -2841,8 +2939,8 @@ mod tests {
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
         d.configs.rows = vec![
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] },
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] },
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] }),
         ];
         d.apply_configuration("Free").unwrap();
         let opened = read(&d.to_json()).unwrap();
@@ -2864,6 +2962,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box1"),
             )
@@ -2872,8 +2971,8 @@ mod tests {
         d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
         d.configs.columns = vec![Column::SuppressFolder(group)];
         d.configs.rows = vec![
-            ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] },
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] },
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] }),
         ];
         d.apply_configuration("Off").unwrap();
         let opened = read(&d.to_json()).unwrap();
@@ -2884,7 +2983,7 @@ mod tests {
 
     #[test]
     fn version_seven_origin_sketch_keeps_geometry_dimension_ids_and_expressions() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("legacy origin dimensions");
         d.set_param("reach", "25 mm", Some("mm"), None).unwrap();
@@ -2915,7 +3014,7 @@ mod tests {
 
     #[test]
     fn version_eight_persistent_angle_sweep_and_slot_dimensions_roundtrip() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("persistent typed dimensions");
         let heading = d.new_model_param("45 deg", "deg").unwrap();
@@ -2954,6 +3053,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -2985,6 +3085,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3028,6 +3129,7 @@ mod tests {
             height: "10".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 
@@ -3232,12 +3334,12 @@ mod tests {
         let (values, errors) = migrated.param_values();
         assert!(errors.is_empty());
         let p = migrated.resolve_plane(&values, plane, 0).unwrap();
-        assert_eq!(p.y, solidcore_record::Vec3::Z);
-        assert_eq!(p.normal(), -solidcore_record::Vec3::Y);
-        assert_eq!(p.origin, solidcore_record::Vec3::new(0.0, -7.0, 0.0));
+        assert_eq!(p.y, cad_values::Vec3::Z);
+        assert_eq!(p.normal(), -cad_values::Vec3::Y);
+        assert_eq!(p.origin, cad_values::Vec3::new(0.0, -7.0, 0.0));
         assert_eq!(read(&migrated.to_json()).unwrap(), migrated);
         let fresh = doc.resolve_plane(&values, &crate::PlaneRef::Origin { name: "XZ".into() }, 0).unwrap();
-        assert_eq!(fresh.normal(), solidcore_record::Vec3::Y);
+        assert_eq!(fresh.normal(), cad_values::Vec3::Y);
     }
 
     #[test]
@@ -3284,7 +3386,7 @@ mod tests {
         let mut sketch = Sketch::new();
         let mut previous = 0;
         while sketch.points.len() < MAX_POINTS {
-            let i = sketch.add_point(solidcore_record::Vec2::new(0.001 * sketch.points.len() as f64, 0.0), None).unwrap();
+            let i = sketch.add_point(cad_values::Vec2::new(0.001 * sketch.points.len() as f64, 0.0), None).unwrap();
             sketch.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: previous, q: i }, None).unwrap();
             previous = i;
         }
@@ -3307,7 +3409,7 @@ mod tests {
         // pruned as the design opens, up to the ceiling; one past the ceiling is refused first, so a huge
         // list is neither built nor pruned away.
         let mut sketch = Sketch::new();
-        let v = solidcore_record::Vec3::new;
+        let v = cad_values::Vec3::new;
         let w = sketch.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], solidcraft_sketch::WireSpace::Component).unwrap();
         let p = solidcraft_sketch::WirePoint { wire: w, index: 0 };
         sketch.add_wire_constraint(solidcraft_sketch::WireConstraintKind::Fix { p, at: v(0.0, 0.0, 0.0), exprs: None }).unwrap();
@@ -3788,7 +3890,7 @@ mod tests {
     #[test]
     fn integer_valued_coordinates_are_range_checked_and_large_ids_still_load() {
         let mut sketch = solidcraft_sketch::Sketch::new();
-        sketch.add_point(solidcore_record::Vec2::new(40.0, 0.0), None).unwrap();
+        sketch.add_point(cad_values::Vec2::new(40.0, 0.0), None).unwrap();
         let mut d = Document::new("range");
         d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
         let last = |v: &Value| v["features"][0]["sketch"]["points"].as_array().map_or(0, |a| a.len() - 1);
@@ -3845,7 +3947,7 @@ mod tests {
             "orientation": {"direction": [0.0, 1.0, 0.0]}, "twist": "90 deg", "scale": "0.5"});
         let k: FeatureKind = serde_json::from_value(new.clone()).unwrap();
         let FeatureKind::SurfaceSweep { orientation, .. } = &k else { panic!("{k:?}") };
-        assert_eq!(*orientation, SweepOrientation::Direction(crate::Dir(solidcore_record::Vec3::Y)));
+        assert_eq!(*orientation, SweepOrientation::Direction(crate::Dir(cad_values::Vec3::Y)));
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
@@ -3867,7 +3969,7 @@ mod tests {
 
         let mut d = Document::new("Streaming");
         let mut sk = solidcraft_sketch::Sketch::new();
-        sk.add_point(solidcore_record::Vec2::new(12.5, 3.0), None).unwrap();
+        sk.add_point(cad_values::Vec2::new(12.5, 3.0), None).unwrap();
         d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("Sk")).unwrap();
         let base_json = d.to_json();
         assert_eq!(read(&base_json).unwrap(), d);
@@ -3973,5 +4075,85 @@ mod tests {
             "features": [],
         });
         assert!(read(&u64_max_legacy.to_string()).is_err());
+    }
+
+    #[test]
+    fn out_of_order_motion_study_configs_and_params_are_refused() {
+        let mut bad_cfg: Value = serde_json::from_str(&Document::new("bad-study-cfg").to_json()).unwrap();
+        bad_cfg["assembly"]["studies"] = serde_json::json!([{
+            "id": 1,
+            "name": "S",
+            "steps": 20,
+            "keys": [],
+            "configs": [{"step": 10, "config": "Open"}, {"step": 0, "config": "Closed"}],
+        }]);
+        let err_cfg = read(&bad_cfg.to_string()).unwrap_err().to_string();
+        assert!(err_cfg.contains("out-of-order configuration keys"), "{err_cfg}");
+
+        let mut bad_param: Value = serde_json::from_str(&Document::new("bad-study-param").to_json()).unwrap();
+        bad_param["assembly"]["studies"] = serde_json::json!([{
+            "id": 1,
+            "name": "S",
+            "steps": 20,
+            "keys": [],
+            "params": [{"step": 10, "name": "w", "value": "20 mm"}, {"step": 0, "name": "w", "value": "10 mm"}],
+        }]);
+        let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
+        assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level
+    /// design `metadata`: arbitrary other-tool numbers (including floats beyond `±MAX_REAL`) round-trip
+    /// through both current streaming reads and legacy upgrades, while every other field of a
+    /// component or link still rejects out-of-range floats and excessive nesting (#25543).
+    #[test]
+    fn component_and_link_metadata_keep_large_floats_while_other_fields_stay_bounded() {
+        let mut d = Document::new("large-meta");
+        let comp = d.add_component(Some("Linked"), 0).unwrap();
+        let meta = serde_json::json!({
+            "com.example.test": {
+                "figure": 3.1e11,
+                "negative": -2_147_483_647.0,
+                "huge": 1.0e22,
+            }
+        });
+        let parsed: crate::Metadata = serde_json::from_value(meta.clone()).unwrap();
+        d.components.iter_mut().find(|c| c.id == comp).unwrap().metadata = parsed.clone();
+        d.links.insert(comp, crate::DesignLink { path: "part.sc".into(), feature: 0, inherited_metadata: parsed.clone(), ..Default::default() });
+
+        // Current-format streaming path + check_typed_numbers.
+        let json = d.to_json();
+        let reopened = read(&json).expect("current format round-trip");
+        assert_eq!(reopened.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(reopened.links[&comp].inherited_metadata, parsed);
+
+        // Legacy-format upgrade path (decode -> validate_design_value -> check_typed_numbers).
+        let mut legacy: Value = serde_json::from_str(&json).unwrap();
+        legacy["format"] = Value::from(format_string(56));
+        legacy.as_object_mut().unwrap().remove("format_pending");
+        let upgraded = read(&legacy.to_string()).expect("legacy format round-trip");
+        assert_eq!(upgraded.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(upgraded.links[&comp].inherited_metadata, parsed);
+
+        // Non-metadata fields on components and links still reject out-of-range floats.
+        let mut bad_comp: Value = serde_json::from_str(&json).unwrap();
+        bad_comp["components"][0]["bad_extra"] = Value::from(1e10);
+        let err = read(&bad_comp.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        let mut bad_link: Value = serde_json::from_str(&json).unwrap();
+        bad_link["links"][comp.to_string()]["bad_extra"] = Value::from(-2e9);
+        let err = read(&bad_link.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        // Non-metadata fields on components and links still enforce depth limits.
+        let deep: Value = serde_json::from_str(&format!("{}1{}", "[".repeat(65), "]".repeat(65))).unwrap();
+        let mut deep_comp: Value = serde_json::from_str(&json).unwrap();
+        deep_comp["components"][0]["bad_nested"] = deep.clone();
+        assert_eq!(read(&deep_comp.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
+
+        let mut deep_link: Value = serde_json::from_str(&json).unwrap();
+        deep_link["links"][comp.to_string()]["bad_nested"] = deep;
+        assert_eq!(read(&deep_link.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
     }
 }

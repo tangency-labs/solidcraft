@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -59,7 +60,7 @@ fn finger_joint_patterns_have_matching_ends_and_one_extra_segment() {
 
 #[test]
 fn finger_joint_cuts_long_overlap_without_removing_surrounding_material() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     for clearance in [0.0, 0.2] {
@@ -145,7 +146,7 @@ fn finger_joint_defaults_to_zero_clearance() {
 
 #[test]
 fn finger_joint_clearance_is_half_on_each_side_of_each_plate() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     let mut s = crossing_blocks();
@@ -395,7 +396,7 @@ fn finger_joint_angled_cuts_go_through_the_plate() {
 
 #[test]
 fn finger_joint_patterns_separate_overlap_regions_independently() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     for (clearance, expected_a, expected_b) in [(0.0, 126.0, 189.0), (0.2, 142.08, 209.28)] {
@@ -422,7 +423,7 @@ fn finger_joint_patterns_separate_overlap_regions_independently() {
 
 #[test]
 fn finger_joint_handles_stepped_overlap_without_cutting_the_gap() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     for (bodies, inverted, a_retains_ends) in
@@ -456,7 +457,7 @@ fn finger_joint_handles_stepped_overlap_without_cutting_the_gap() {
 
 #[test]
 fn finger_joint_zero_clearance_does_not_cut_outside_a_stepped_overlap_footprint() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     let mut s = crossing_blocks();
@@ -492,7 +493,7 @@ fn finger_joint_accepts_sloped_overlap_with_rectangular_cuts() {
 
 #[test]
 fn finger_joint_sloped_footprint_can_be_cut_without_its_bounding_box() {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+    use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 3.0, 50.0)).unwrap();
@@ -664,7 +665,7 @@ fn finger_joint_accepts_a_plate_that_already_has_a_joint() {
 
 #[test]
 fn finger_joint_after_angled_joint_uses_exact_plate_normals() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass::Inside;
 
     let mut s = Session::default();

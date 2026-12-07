@@ -1,14 +1,16 @@
 //! A Single hole placed by distances from reference edges (#37): the centre sits at the typed
 //! distances from straight edges of its face, measured in the face's plane, follows the edges
 //! when the part changes (also after the design is saved and reopened), and a bad reference is
-//! refused with an error. A cylinder takes the same references for its base (#6380). A hole or
-//! a cylinder may instead go on the centre of a round edge, moved by an offset on its face (#18047).
+//! refused with an error. A cylinder takes the same references for its base (#6380), and so does a
+//! cone (#24230). A hole, a cylinder or a cone may instead go on the centre of a round edge, moved
+//! by an offset on its face (#18047).
 
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 
 use crate::{EngineError, Session};
@@ -297,6 +299,43 @@ fn cylinder(s: &Session) -> (solidcraft_doc::PointExpr, Vec<solidcraft_doc::Hole
 /// references.
 fn standing(references: Value) -> Value {
     json!({"base": [30, 25, 10], "axis": [0, 0, 1], "radius": 3, "height": 5, "operation": "join", "name": "C", "references": references})
+}
+
+#[test]
+fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
+    let left = json!({"edge": [0, 20, 10], "distance": "5"});
+    let front = json!({"edge": [25, 0, 10], "distance": "8"});
+    let refs = json!([left, front]);
+    for (command, params, name) in
+        [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs.clone()), "C"), ("solid.cone", standing_cone(refs), "K")]
+    {
+        let mut s = plate();
+        run(&mut s, command, params);
+        let names = |s: &Session| {
+            let f = s.doc.find_feature(name).unwrap();
+            f.kind
+                .inputs()
+                .into_iter()
+                .zip(&f.param_names)
+                .filter(|((label, _, _), _)| *label == "Reference distance")
+                .map(|(_, name)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let original = names(&s);
+        let [left_name, front_name] = original.as_slice() else { panic!("expected two distances: {original:?}") };
+        run(&mut s, "parameters.add", json!({"name": "left_clearance", "expression": left_name}));
+        // Old designs may have missing edge names. Pick a different point on the same left edge.
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().edge_names[0].clear();
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front, {"edge": [0, 30, 10], "distance": "5"}]}}));
+        assert_eq!(names(&s), [front_name.clone(), left_name.clone()]);
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [left]}}));
+        assert_eq!(names(&s).as_slice(), std::slice::from_ref(left_name));
+        assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "left_clearance"}))["value"], 5.0);
+        // Replacing the remaining reference with another edge must give it a fresh distance.
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front]}}));
+        assert_ne!(&names(&s)[0], left_name);
+    }
 }
 
 /// The cylinder (Ø6, from z = 10 to 15) stands about (x, y): solid on its axis and up to 2 mm
@@ -619,6 +658,36 @@ fn on_boss(offset: Value) -> Value {
 }
 
 #[test]
+fn circle_offset_parameters_follow_the_same_rim_through_a_redefine() {
+    let mut s = plate_with_boss();
+    run(&mut s, "solid.hole", on_boss(json!([1, 2])));
+    let offsets = |s: &Session| {
+        let f = s.doc.find_feature("H").unwrap();
+        f.kind
+            .inputs()
+            .into_iter()
+            .zip(&f.param_names)
+            .filter(|((label, _, _), _)| matches!(*label, "Offset X" | "Offset Y"))
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = offsets(&s);
+    assert_eq!(original.len(), 2);
+    for (rim_height, same_rim) in [(15, true), (10, false)] {
+        let mut params = on_boss(json!([2, 1]));
+        params["references"][0]["circle"] = json!([20, 23, rim_height]);
+        run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
+        if same_rim {
+            assert_eq!(offsets(&s), original);
+        } else {
+            let replaced = offsets(&s);
+            assert_eq!(replaced.len(), 2);
+            assert!(replaced.iter().all(|name| !name.is_empty() && !original.contains(name)));
+        }
+    }
+}
+
+#[test]
 fn a_hole_goes_on_the_centre_of_a_round_edge_and_follows_it() {
     let mut s = plate_with_boss();
     run(&mut s, "solid.hole", on_boss(json!([0, 0])));
@@ -714,4 +783,131 @@ fn a_cylinder_stands_on_the_centre_of_a_round_edge() {
     assert!(solid_at(&s, at(20.0, 15.0)) && solid_at(&s, at(22.0, 15.0)) && !solid_at(&s, at(24.0, 15.0)), "the pin stands on the boss's centre");
     run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
     assert!(solid_at(&s, at(30.0, 15.0)) && !solid_at(&s, at(20.0, 15.0)), "the pin follows the boss");
+}
+
+/// The last feature's base and reference edges, a cone's.
+fn cone(s: &Session) -> (solidcraft_doc::PointExpr, Vec<solidcraft_doc::HoleReference>) {
+    match &s.doc.features.last().map(|f| &f.kind) {
+        Some(FeatureKind::Cone { base, references, .. }) => (base.clone(), references.clone()),
+        other => panic!("the last feature is not a cone: {other:?}"),
+    }
+}
+
+/// A cone joined onto the plate's top (z = 10), picked at (30, 25): Ø6 at its base, Ø2 at its top,
+/// 5 high, with these references.
+fn standing_cone(references: Value) -> Value {
+    json!({"base": [30, 25, 10], "axis": [0, 0, 1], "radius": 3, "top_radius": 1, "height": 5, "operation": "join", "name": "K", "references": references})
+}
+
+/// The cone stands about (x, y): 1 mm above the plate (radius 2.6 there) it is solid on its axis
+/// and 2 mm from it, empty 3.5 mm from it in every direction.
+fn cone_at(s: &Session, x: f64, y: f64) {
+    let at = Vec3::new(x, y, 11.0);
+    for k in 0..8 {
+        let a = PI / 4.0 * f64::from(k);
+        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        assert!(solid_at(s, p(0.0)) && solid_at(s, p(2.0)), "the cone about ({x}, {y}) is solid {a} rad from +x");
+        assert!(!solid_at(s, p(3.5)), "beside the cone about ({x}, {y}) is empty {a} rad from +x");
+    }
+}
+
+#[test]
+fn a_cone_follows_its_edges_when_the_plate_changes() {
+    let mut s = plate();
+    // 10 mm from the far edge (x = len), 12 mm from the front edge (y = 0), as the cylinder's.
+    let refs = json!([{"edge": [50, 20, 10], "distance": 10}, {"edge": [25, 0, 10], "distance": "12 mm"}]);
+    run(&mut s, "solid.cone", standing_cone(refs));
+    let (base, references) = cone(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["40", "12", "10"].map(String::from), "the base keeps where the distances put it");
+    assert_eq!(references.len(), 2);
+    cone_at(&s, 40.0, 12.0);
+    let f = s.doc.find_feature("K").unwrap();
+    let id = f.id;
+    assert_eq!(f.edge_names.len(), 2, "each reference edge keeps its persistent name");
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "K"}));
+    let labels: Vec<&str> = inspected["inputs"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+    assert_eq!(labels.iter().filter(|l| **l == "Reference distance").count(), 2, "{labels:?}");
+    // The plate grows: the cone stays 10 mm from its far edge.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    cone_at(&s, 70.0, 12.0);
+    assert!(!solid_at(&s, Vec3::new(40.0, 12.0, 11.0)), "nothing stands at the old spot");
+    // A distance changed as a parameter moves it; undo and redo.
+    let d = s.doc.find_feature("K").unwrap().param_names.last().cloned().unwrap();
+    run(&mut s, "parameters.change", json!({"name": d, "expression": "20 mm"}));
+    cone_at(&s, 70.0, 20.0);
+    run(&mut s, "edit.undo", json!({}));
+    cone_at(&s, 70.0, 12.0);
+    run(&mut s, "edit.redo", json!({}));
+    cone_at(&s, 70.0, 20.0);
+    // Saved and reopened, it keeps its references and its place.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    cone_at(&t, 70.0, 20.0);
+    assert_eq!(cone(&t).1, cone(&s).1);
+    run(&mut t, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    cone_at(&t, 50.0, 20.0);
+}
+
+#[test]
+fn a_cone_without_references_stays_at_its_base() {
+    let mut s = plate();
+    run(&mut s, "solid.cone", standing_cone(json!([])));
+    assert!(cone(&s).1.is_empty());
+    assert!(!s.doc.to_json().contains("references"), "a cone without references is saved as before");
+    cone_at(&s, 30.0, 25.0);
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    cone_at(&s, 30.0, 25.0);
+}
+
+#[test]
+fn a_cone_stands_on_the_centre_of_a_round_edge() {
+    let mut s = plate_with_boss();
+    // A cone on the boss's top (z = 15), concentric with it, moved 1 mm along X.
+    let p = json!({"base": [21, 16, 15], "axis": [0, 0, 1], "radius": 3, "top_radius": 1, "height": 5, "operation": "join", "name": "Tip",
+        "references": [{"circle": [28, 15, 15], "offset": [1, 0]}]});
+    run(&mut s, "solid.cone", p);
+    let (base, _) = cone(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["21", "15", "15"].map(String::from), "the base keeps where the circle put it");
+    let at = |x: f64, y: f64| Vec3::new(x, y, 16.0);
+    assert!(solid_at(&s, at(21.0, 15.0)) && solid_at(&s, at(23.0, 15.0)) && !solid_at(&s, at(24.5, 15.0)), "the cone stands on the boss's centre");
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    assert!(solid_at(&s, at(31.0, 15.0)) && !solid_at(&s, at(21.0, 15.0)), "the cone follows the boss");
+}
+
+#[test]
+fn a_bad_cone_reference_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let edge = |p: [f64; 3], d: Value| json!({"edge": p, "distance": d});
+    for (refs, why) in [
+        (json!([edge([25.0, 30.0, 10.0], json!(5))]), "no edge"),
+        (json!([edge([0.0, 20.0, 10.0], json!(5)), edge([50.0, 20.0, 10.0], json!(5))]), "parallel"),
+        (json!([edge([0.0, 20.0, 10.0], json!(500))]), "cone's base off its face"),
+        (json!([edge([0.0, 20.0, 10.0], json!("5 deg"))]), "references"),
+    ] {
+        match s.execute("solid.cone", &standing_cone(refs.clone())) {
+            Err(EngineError::Internal(..)) | Ok(_) => panic!("{refs} is refused"),
+            Err(e) => assert!(e.to_string().contains(why), "{refs}: {e}"),
+        }
+        assert_eq!(s.doc.features.len(), before, "{refs} adds nothing");
+    }
+    let p = json!({"base": ["30 mm", "25 mm", "10 mm"], "radius": 3, "height": 5, "references": [edge([0.0, 20.0, 10.0], json!(5))]});
+    match s.execute("solid.cone", &p) {
+        Err(e) => assert!(e.to_string().contains("place a cone by its `base` given as numbers"), "{e}"),
+        Ok(_) => panic!("not with a base given as expressions"),
+    }
+    let values = crate::tests::hostile_values();
+    let mut panicked = Vec::new();
+    for v in &values {
+        for refs in [v.clone(), json!([v]), json!([{"edge": v, "distance": 5}]), json!([{"circle": v}])] {
+            for base in [json!([30, 25, 10]), v.clone()] {
+                let p = json!({"base": base, "radius": 3, "height": 5, "references": refs});
+                if let Err(EngineError::Internal(id, msg)) = s.execute("solid.cone", &p) {
+                    panicked.push(format!("{id} {p}: {msg}"));
+                }
+            }
+        }
+    }
+    assert!(panicked.is_empty(), "solid.cone panicked:\n{}", panicked.join("\n"));
 }

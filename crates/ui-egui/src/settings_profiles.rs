@@ -45,6 +45,8 @@ const MAX_ID: usize = 200;
 /// settings. Device-specific space_mouse_* and orbit_cursor stay outside profiles. Page moves
 /// and title tags never remove stored keys such as the bridge, origin names and direct interaction.
 const PROFILE_KEYS: &[&str] = &[
+    "arcball_orbit",
+    "arcball_sensitivity",
     "browser_bodies_folders",
     "browser_eye_left",
     "browser_scroll_wheel",
@@ -103,11 +105,13 @@ const PROFILE_KEYS: &[&str] = &[
     "quick_measure",
     "radial_context_menu",
     "ribbon_click_ends_tool",
+    "ribbon_help",
     "ribbon_icon_grid",
     "ribbon_labels",
     "ribbon_menus_follow_hover",
     "ribbon_menus_skip_pinned",
     "ribbon_reveal",
+    "ribbon_small_icons",
     "ribbon_tabs_only",
     "right_drag_orbits",
     "roll_key",
@@ -116,6 +120,8 @@ const PROFILE_KEYS: &[&str] = &[
     "shortcut_again_ends_tool",
     "shortcut_cycles_modes",
     "show_design_view_switcher",
+    "show_discord_button",
+    "show_donate_button",
     "show_selected_hidden_edges",
     "sketch_align_points",
     "sketch_auto_dimensions",
@@ -141,6 +147,8 @@ const PROFILE_KEYS: &[&str] = &[
     "theme_options",
     "timeline_origin_bodies",
     "toast_place",
+    "touch_twist_snap",
+    "touch_twist_turns",
     "trackpad_pan",
     "trackpad_twist_rolls",
     "trackpad_twist_turns",
@@ -494,6 +502,13 @@ fn read_file(path: &str) -> Result<Value, String> {
     }
     let text = vfs::read_to_string(path, MAX_FILE_BYTES as usize).map_err(|e| format!("{path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{path}: not a settings profile: {e}"))
+}
+
+/// Apply the profile file at `path` without keeping it in the list (the `SettingsProfile` policy).
+/// Returns the preferences that were refused; Err when the file can't be read or is not a profile.
+pub(crate) fn apply_file(app: &mut SolveApp, path: &str) -> Result<Vec<String>, String> {
+    let doc = sanitize(&read_file(path)?)?;
+    Ok(apply(app, &doc))
 }
 
 /// Add a checked profile under its name, or `name` when given, made unique; never switches to it.

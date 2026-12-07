@@ -8,20 +8,27 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod document_icons;
+mod drawing_corpus;
+mod drawing_standards;
 mod external_corpus;
 mod fast;
 mod features;
 mod i18n;
 mod icons;
 mod kernel_cases;
+mod kernel_compare;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_perf;
+mod kernel_stub;
 mod known_failing;
 mod layers;
 mod licences;
 mod lists;
 mod mesh_decisions;
+mod naming_corpus;
 mod package_includes;
 mod parallel;
 mod params;
@@ -38,6 +45,7 @@ mod test;
 mod test_nextest;
 mod typescript;
 mod ui_containers;
+mod ui_modules;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
@@ -52,11 +60,13 @@ usage: cargo xtask <command>
 
 commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
+  ui-modules      check toolkit-free modules and the shrinking inventory of in-situ surfaces
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
-                  crate gains a solidcore dependency or reference over the merge base with origin/main
-                  (on main it only warns; with no git history, over xtask/kernel-coupling.txt);
+                  crate gains a solidcore dependency or reference over the merge base with origin/main,
+                  or with REF for `layers --base REF` (on main it only warns; with no git history, over
+                  xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
@@ -66,6 +76,8 @@ commands:
   package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
+  document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
+                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
@@ -86,7 +98,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -111,6 +123,32 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
+                  --base-cli BIN: the speed and quality gate too (#26304): every case also runs on
+                  BIN, the base's build (needs --cli), and the run fails on a case this build makes
+                  dramatically slower (over 2x and 0.25 s, confirmed by more runs) or worse (2x the
+                  kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
+                  --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
+                  lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
+                  that kernel, the loopback's or the probe's feature), results in DIR (default
+                  target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
+                  no report; --strict: a case that passes with any fallback is `fallback` instead
+  naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]
+                  the naming corpus on solidcore and on NAME (loopback, probe), each design
+                  compared (identical, names differ, fails to build), the report in FILE (default
+                  target/naming-corpus-NAME.txt); --loopback-operations: the loopback's operations
+                  registered as the kernel asked first; --strict: fails unless every design is
+                  identical
+  kernel-compare DIR DIR...
+                  kernel-cases runs on several kernels (their DIRs, the reference first) joined into
+                  one table: per area and kernel, pass / refused / failed / fell back and the median
+                  seconds of the passes, then the cases whose status differs from the reference's;
+                  into target/kernel-compare/table.md and table.json
+  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
+                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
+                  incremental build next time); fails on a case dramatically slower or worse
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -128,6 +166,15 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
+                  run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
+                  front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
+                  (drawing-standards, its re-measure pass, drawing-sufficiency hook) over a public
+                  synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
+  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
+                  check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
+                  ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
+                  drawing.check. Optional passes check missing and redundant dimensions or re-measure paper values.
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -154,7 +201,13 @@ commands:
   skills          check that AGENTS.md, skills/ and .agents/skills/ cite files, `cargo xtask` commands and skills
                   that exist, that the router table lists exactly the skills there are, and that
                   AGENTS.md and new skills stay short
-  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel use exact
+  kernel-stub     the acceptance test of docs/design/kernel-layer.md §3: lists every edge from the
+                  app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
+                  solidcore crate but cad-values and, until its schema moves, solidcore-record;
+                  solidcore's adapter crates), each with its chain; with none left, cargo check of
+                  the roots' `--no-default-features --features kernel-stub` build. Fails until
+                  that build compiles. Not run in CI
+  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
@@ -208,9 +261,9 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci [--all] [--base REF]
+  ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
-                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
+                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
                   mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
@@ -227,19 +280,24 @@ fn main() -> ExitCode {
             Some(&"--paths") => cmd_solidcore_paths(rest.get(1).copied()),
             Some(&"--kernel-coupling-shrink") => cmd_kernel_coupling(true),
             Some(&"--kernel-coupling-print") => cmd_kernel_coupling(false),
-            _ => cmd_layers(),
+            _ => kernel_coupling::parse_base(&rest).and_then(cmd_layers),
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
+        Some("ui-modules") => ui_modules::run(&root(), None),
         Some("package-includes") => package_includes::run(&root()),
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
+        Some("document-icons") => document_icons::run(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
+        Some("kernel-compare") => kernel_compare::run(&rest),
+        Some("naming-corpus") => naming_corpus::run(&rest),
+        Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
         Some("action-matrix") => {
@@ -247,12 +305,15 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
+        Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
         Some("symbols") => symbols::run(&root(), &rest),
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
+        Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
@@ -357,6 +418,19 @@ pub fn cargo() -> Command {
     c
 }
 
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
+/// directory of its own (`<target>/clippy`). Sharing the tests' target directory, a clippy run
+/// after a test build (or the other way round) sometimes found `ring` changed and rebuilt it and
+/// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
+/// build on a run that changed nothing.
+pub fn clippy_workspace() -> (Command, &'static str) {
+    let mut c = cargo();
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    c.env("CARGO_TARGET_DIR", target.join("clippy"));
+    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
+}
+
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
@@ -402,7 +476,8 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
     run(c, "cargo test --profile ci -p solidcraft-cli --test action_matrix action_matrix_all")
 }
 
-fn cmd_layers() -> Result<(), String> {
+/// `cargo xtask layers [--base REF]`; `base` is the ref the kernel-coupling ratchet judges against.
+fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
@@ -446,8 +521,8 @@ fn cmd_layers() -> Result<(), String> {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
-    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
-    violations.extend(kernel_coupling_verdict(&coupling, &all)?);
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
+    violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
@@ -463,11 +538,13 @@ fn cmd_layers() -> Result<(), String> {
 }
 
 /// The kernel-coupling ratchet (xtask/src/kernel_coupling.rs): against the merge base with
-/// origin/main, so main's drift since a branch started never fails it; on main itself it only
-/// warns; with no git history, against the allowlist. Returns the failures.
+/// origin/main, or with `base_ref` (`--base REF`), so main's drift since a branch started never
+/// fails it; on main itself it only warns; with no git history, against the allowlist. Returns the
+/// failures.
 fn kernel_coupling_verdict(
     coupling: &kernel_coupling::Coupling,
     all: &std::collections::BTreeMap<String, Vec<solidcore_paths::Site>>,
+    base_ref: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let root = root();
     println!(
@@ -477,7 +554,7 @@ fn kernel_coupling_verdict(
         coupling.refs.len()
     );
     let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
-    let Some(base) = kernel_coupling::find_base(&root, on_main) else {
+    let Some(base) = kernel_coupling::find_base(&root, on_main, base_ref)? else {
         println!("no git base: judging against {}", kernel_coupling::ALLOWLIST);
         let allowlist = std::fs::read_to_string(root.join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
         let verdict = kernel_coupling::check(coupling, &allowlist);
@@ -518,7 +595,7 @@ fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
-    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     if !write {
         print!("{}", kernel_coupling::render(&now));
         return Ok(());

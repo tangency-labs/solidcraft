@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult};
 use crate::Sel;
@@ -11,7 +12,7 @@ use crate::tests::mesh_convert::imported_box;
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<MeshConvertParams>(), &["body", "name", "participants", "tolerance"]);
+    assert_keys(input_schema_for::<MeshConvertParams>(), &["body", "method", "name", "participants", "repair", "tolerance"]);
     assert_keys(input_schema_for::<MeshSectionStackParams>(), &["body", "extrude", "from", "max_sections", "name", "plane", "spacing", "to"]);
 }
 
@@ -27,6 +28,7 @@ fn strict_keeps_todays_errors() {
         ("mesh.convert", json!({"body": "Nope"})),
         ("mesh.convert", json!({"body": "Nope", "tolerance": "nonsense"})),
         ("mesh.convert", json!({"body": "Nope", "tolerance": 0.01, "name": "Rebuilt", "participants": ["*"]})),
+        ("mesh.convert", json!({"body": "Nope", "method": "reconstruct"})),
         ("mesh.section_stack", json!({"plane": "XY", "spacing": 5})),
         ("mesh.section_stack", json!({"body": "Nope", "plane": "XY", "spacing": 5})),
         ("mesh.section_stack", json!({"body": " ", "plane": "XY", "spacing": 5, "extrude": true})),

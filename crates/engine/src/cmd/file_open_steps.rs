@@ -39,6 +39,9 @@ pub struct OpenSteps {
     /// The design as a model cache another build computed has it, to show while it is
     /// evaluated here ([`Self::take_provisional`]).
     provisional: Option<Session>,
+    /// That cache, which the design keeps where its rebuild here differs from it
+    /// (`open_saved_model`).
+    stale: Option<solidcraft_doc::SavedModel>,
 }
 
 impl OpenSteps {
@@ -57,11 +60,10 @@ impl OpenSteps {
         }
         let read_only = bool_(p, "read_only").unwrap_or(false);
         let verify = bool_(p, "verify").unwrap_or(false);
-        // Stamped before it is read, as `doc.open` does.
-        let disk = solidcraft_io::design_lock::stamp(path);
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
         let file = read_design(&mut Session::default(), path, verify)?;
+        let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
@@ -82,7 +84,7 @@ impl OpenSteps {
                 provisional.disk = disk;
                 provisional
             });
-        drop(file.stale);
+        let stale = file.stale.filter(|_| !file.signed);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -107,6 +109,7 @@ impl OpenSteps {
             linked,
             linked_bodies,
             provisional,
+            stale,
         };
         Ok(Some(steps))
     }
@@ -177,7 +180,7 @@ impl OpenSteps {
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())
     }
 }
 

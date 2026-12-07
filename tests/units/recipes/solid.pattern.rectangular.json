@@ -1,0 +1,1692 @@
+[
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "distance1": "count_extent",
+        "extent1": "$V"
+      }
+    },
+    "field": ".extent1",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "count2": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "dir2": [
+          0,
+          1,
+          0
+        ],
+        "distance2": "count_extent",
+        "extent2": "$V",
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".extent2",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "offset1": "$V",
+        "reference1": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "field": ".offset1",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 0.0,
+        "text": 0.0,
+        "unit": 0.0
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "count2": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "dir2": [
+          0,
+          1,
+          0
+        ],
+        "offset2": "$V",
+        "reference2": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              0
+            ],
+            "origin": [
+              0,
+              "4 in",
+              0
+            ]
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".offset2",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 101.6,
+        "text": 101.6,
+        "unit": 101.6
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "edge": [
+            101.6,
+            "$V",
+            -25.4
+          ]
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.edge",
+    "note": "a pick on a straight edge of the stop; reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 127.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference1` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "face": [
+            101.6,
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.face",
+    "note": "a pick on the stop's -x face; reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 127.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference1` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.plane<Plane>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          0,
+          1,
+          0
+        ],
+        "reference1": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            "-4 in",
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "reference1": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            "-4 in"
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "point": [
+            101.6,
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.point",
+    "note": "refused with or without units: reference1 must pick a straight edge, planar face or plane (the GeoRef schema allows point)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference1` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "reference1": {
+          "vertex": [
+            101.6,
+            "$V",
+            -25.4
+          ]
+        }
+      }
+    },
+    "field": ".reference1<GeoRef>.vertex",
+    "note": "refused with or without units: reference1 must pick a straight edge, planar face or plane (the GeoRef schema allows vertex)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference1` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "edge": [
+            101.6,
+            "$V",
+            -25.4
+          ]
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.edge",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 127.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference2` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "face": [
+            101.6,
+            "$V",
+            0
+          ]
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.face",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 127.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference2` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.plane<Plane>.origin",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          0,
+          1,
+          0
+        ],
+        "reference2": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            "-4 in",
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "dir2": [
+          0,
+          0,
+          1
+        ],
+        "reference2": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            "-4 in"
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 6.6,
+        "text": 6.6,
+        "unit": 12.7
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "point": [
+            101.6,
+            "$V",
+            0
+          ]
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.point",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference2` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 1,
+        "count2": 2,
+        "dir1": [
+          0,
+          0,
+          1
+        ],
+        "dir2": [
+          1,
+          0,
+          0
+        ],
+        "reference2": {
+          "vertex": [
+            101.6,
+            "$V",
+            -25.4
+          ]
+        },
+        "spacing1": "1 in"
+      }
+    },
+    "field": ".reference2<GeoRef>.vertex",
+    "note": "one copy along dir1, so only the second direction (and its reference) makes the pattern",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.pattern.rectangular): invalid parameters for `solid.pattern.rectangular`: `reference2` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "-4 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stop",
+          "corner": [
+            "4 in",
+            "-2 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "spacing1": "$V"
+      }
+    },
+    "field": ".spacing1",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "count2": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "dir2": [
+          0,
+          1,
+          0
+        ],
+        "spacing1": "1 in",
+        "spacing2": "$V"
+      }
+    },
+    "field": ".spacing2",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "distance1": "count_list",
+        "spacing_list1": [
+          "$V"
+        ]
+      }
+    },
+    "field": ".spacing_list1[]",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.rectangular",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count1": 2,
+        "count2": 2,
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "dir2": [
+          0,
+          1,
+          0
+        ],
+        "distance2": "count_list",
+        "spacing1": "1 in",
+        "spacing_list2": [
+          "$V"
+        ]
+      }
+    },
+    "field": ".spacing_list2[]",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

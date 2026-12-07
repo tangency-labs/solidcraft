@@ -22,61 +22,81 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
-pub use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+/// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
+/// kernel; [`held::HeldBody::display_plan`]).
+pub use cad_mesh::DisplayPlan;
+/// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
+/// (`docs/design/kernel-layer.md` §3, "The neutral crate").
+pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+/// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
+/// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
+/// dependency of its own on the record's crate.
+pub use solidcore_record as record;
 
 pub mod affine;
-pub mod cell_grid;
+pub mod asked;
+pub mod continuity;
 pub mod curves;
-pub mod develop;
+pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
-pub mod frames;
+pub mod faces;
+pub mod foot_blend;
 pub mod hatch;
 pub mod held;
-pub mod hole_stacks;
-pub mod mesh;
+pub mod lines;
 pub mod modelling;
+pub mod nets;
 pub mod planar;
 pub mod points;
+pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
+pub mod refusals;
+pub mod regions;
+pub mod route;
 pub mod runtime;
 pub mod sections;
-pub mod shaft_spline;
 pub mod sweep;
 pub mod tessellate;
-pub mod tube_cope;
+pub mod threads;
+pub mod topology;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
-pub use cell_grid::{CellGrid, CellGridLimits};
-pub use curves::{CurveRefused, CurveSample, Curves};
+pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
+pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
-pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten, Exchange, StepRefused};
-pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+pub use exchange::{Exchange, StepRefused};
+pub use foot_blend::FootBlends;
+pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell,
-    HeldSurface, HeldTopology, StoredBody,
+    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
-pub use hole_stacks::{HoleStacks, HoleStacksRefused};
-pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
+pub use lines::Lines;
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
 };
+pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
+pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
-pub use runtime::{ErrorClass, FailureCode, Runtime};
+pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
+pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use shaft_spline::ShaftSplines;
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
-pub use tube_cope::{CopeFailed, CopeRefusal, TemplateRefusal, TubeCopes};
+pub use threads::Threads;
+pub use topology::{FaceLoop, Topologies, TopologyCounts};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +123,8 @@ pub enum OpKind {
     Sphere,
     /// A torus ([`Primitive::Torus`]).
     Torus,
+    /// A wedge ([`Primitive::Wedge`]).
+    Wedge,
     /// Planar regions extruded along their plane's normal ([`Modelling::extrude`]).
     Extrude,
     /// Planar regions turned about an axis ([`Modelling::revolve`]).
@@ -130,25 +152,16 @@ pub enum OpKind {
     Sweep,
     /// Sections lofted into a solid ([`Modelling::loft`]).
     Loft,
-    /// A cell grid planned over a profile ([`CellGrid`]).
-    CellGrid,
-    /// The exchange helpers: a STEP string, CADIR read and written ([`Exchange`]).
+    /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
-    /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
-    Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,
     /// Exact queries of a body's record ([`Queries`]).
     Query,
-    /// Hole stacks through touching bodies ([`HoleStacks`]).
-    HoleStacks,
     /// Planar helpers: sketch arcs, path turns, section corners, paper strokes ([`Planar`]).
     Planar,
     /// Hatching: line families clipped into marks, pen dots ([`hatch::Hatching`]).
     Hatch,
-    /// Frame-stock paths, member trims and gusset plates ([`Frames`]).
-    Frames,
     /// Planar projection: sketch curves between planes, edges read in a plane, outlines tidied
     /// ([`Projections`]).
     Projection,
@@ -156,12 +169,12 @@ pub enum OpKind {
     Affine,
     /// Curves queried and splines fitted ([`Curves`]).
     Curves,
-    /// Source meshes rebuilt as solids ([`Meshes`]).
-    Mesh,
-    /// Round-tube copes and their templates ([`TubeCopes`]).
-    TubeCope,
-    /// Shaft splines planned, and round faces' seats and ends ([`ShaftSplines`]).
-    ShaftSpline,
+    /// Developable surfaces laid flat, and curves carried into the flat by proved cubic pieces
+    /// ([`Developables`]).
+    Developables,
+    /// Screw threads from the catalogue: its series and sizes, the limits of size of every class,
+    /// and the tap drills ([`Threads`]).
+    Threads,
     /// DXF geometry: paths converted for a file, bounds, scales, entity checks ([`Dxf`]).
     Dxf,
     /// Blend sections: a section's frames from its points, which open sections to turn
@@ -174,6 +187,8 @@ pub enum OpKind {
     /// Bodies from profiles of curves in space: revolved, extruded, planar sheets, balls
     /// ([`Profiles`]).
     Profiles,
+    /// A face's control net read for a client to show ([`ControlNets`]).
+    ControlNets,
 }
 
 impl OpKind {
@@ -183,6 +198,7 @@ impl OpKind {
         OpKind::Cylinder,
         OpKind::Sphere,
         OpKind::Torus,
+        OpKind::Wedge,
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
@@ -196,26 +212,22 @@ impl OpKind {
         OpKind::Split,
         OpKind::Sweep,
         OpKind::Loft,
-        OpKind::CellGrid,
         OpKind::Exchange,
-        OpKind::Develop,
         OpKind::Points,
         OpKind::Query,
-        OpKind::HoleStacks,
         OpKind::Planar,
         OpKind::Hatch,
-        OpKind::Frames,
         OpKind::Projection,
         OpKind::Affine,
         OpKind::Curves,
-        OpKind::Mesh,
-        OpKind::TubeCope,
-        OpKind::ShaftSpline,
+        OpKind::Developables,
+        OpKind::Threads,
         OpKind::Dxf,
         OpKind::Sections,
         OpKind::Tessellate,
         OpKind::Runtime,
         OpKind::Profiles,
+        OpKind::ControlNets,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -225,6 +237,7 @@ impl OpKind {
             OpKind::Cylinder => "cylinder",
             OpKind::Sphere => "sphere",
             OpKind::Torus => "torus",
+            OpKind::Wedge => "wedge",
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
@@ -238,26 +251,22 @@ impl OpKind {
             OpKind::Split => "split",
             OpKind::Sweep => "sweep",
             OpKind::Loft => "loft",
-            OpKind::CellGrid => "cell_grid",
             OpKind::Exchange => "exchange",
-            OpKind::Develop => "develop",
             OpKind::Points => "points",
             OpKind::Query => "query",
-            OpKind::HoleStacks => "hole_stacks",
             OpKind::Planar => "planar",
             OpKind::Hatch => "hatch",
-            OpKind::Frames => "frames",
             OpKind::Projection => "projection",
             OpKind::Affine => "affine",
             OpKind::Curves => "curves",
-            OpKind::Mesh => "mesh",
-            OpKind::TubeCope => "tube_cope",
-            OpKind::ShaftSpline => "shaft_spline",
+            OpKind::Developables => "developables",
+            OpKind::Threads => "threads",
             OpKind::Dxf => "dxf",
             OpKind::Sections => "sections",
             OpKind::Tessellate => "tessellate",
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
+            OpKind::ControlNets => "control_nets",
         }
     }
 
@@ -268,6 +277,7 @@ impl OpKind {
             Primitive::Cylinder { .. } => OpKind::Cylinder,
             Primitive::Sphere { .. } => OpKind::Sphere,
             Primitive::Torus { .. } => OpKind::Torus,
+            Primitive::Wedge { .. } => OpKind::Wedge,
         }
     }
 }
@@ -396,7 +406,7 @@ pub trait Backend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn every_operation_has_its_own_name() {
@@ -420,6 +430,7 @@ mod tests {
         assert_eq!(OpKind::of_primitive(&Primitive::Sphere { center: o, radius: 1.0 }), OpKind::Sphere);
         assert_eq!(OpKind::of_primitive(&Primitive::Torus { center: o, major: 2.0, minor: 1.0 }), OpKind::Torus);
         assert_eq!(OpKind::of_primitive(&Primitive::Cylinder { base: o, axis: o, radius: 1.0, height: 1.0 }), OpKind::Cylinder);
+        assert_eq!(OpKind::of_primitive(&Primitive::Wedge { corner: o, size: o, top_x: [0.0; 2], top_z: [0.0, 1.0] }), OpKind::Wedge);
     }
 
     #[test]

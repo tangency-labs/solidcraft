@@ -87,11 +87,21 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- An administrator can set the hours between checks while SolidCraft stays open with the policy
+  `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
+  start stays. SolidCraft 0.54 or later.
 - Turning off **Check for updates automatically** stops the checks; only **Check now** asks.
 - Setting the environment variable `SOLIDCRAFT_UPDATE_CHECK=0` turns all checks off, for
   example on managed machines.
 - On Windows an organization can turn the checks off, or keep them on, for everyone with a
   policy: see [Managing SolidCraft in an organization](managed-deployment.md).
+- An organization can also point the checks, and the packages **Update now** downloads, at its
+  own server with the policy `UpdateFeedUrl` (SolidCraft 0.54 or later): an https address that
+  answers in the shape of GitHub's `releases/latest` (the minimal JSON is in
+  [Your own update feed](managed-deployment.md#your-own-update-feed)). Then the request above
+  goes to that address instead of GitHub, with the same `User-Agent`. Packages are still
+  verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
+  (the log says so) and tries again at the next check; GitHub is never asked.
 
 Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
 no check controls for them. The browser app updates itself: reload the page to get the latest
@@ -133,7 +143,16 @@ and SolidCraft picks the one matching how it was installed:
 | Windows installer | under Program Files, or in the folder the installer recorded (an install just for you is updated just for you, with no administrator) | `solidcraft-windows-<arch>.msi` | Run the installer |
 | Windows portable | `solidcraft-cli.exe` beside it | `solidcraft-windows-<arch>-portable.zip` | Unzip over the old copy |
 | Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
-| macOS | inside `SolidCraft.app` | `solidcraft-macos-universal.dmg` | Quit SolidCraft, then drag the new app to Applications |
+| macOS | inside `SolidCraft.app` | `solidcraft-macos-<arch>.dmg` | Quit SolidCraft, then drag the new app to Applications |
+
+On macOS, SolidCraft 0.56 and older update from `solidcraft-macos-universal.dmg`, which runs on
+both kinds of Mac. Releases still publish it beside the two new disk images for now, so those
+versions keep updating in one click.
+
+Releases from 0.58.0 on no longer attach the raw `SolidCraft-<version>-windows-x64.exe`. A
+standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its Download button
+opens the release page: download the `.msi` or the portable zip once by hand, and later versions
+update themselves.
 
 The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its

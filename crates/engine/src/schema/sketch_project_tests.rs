@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
@@ -40,7 +41,7 @@ fn error(level: ParamCheck, id: &str, p: &Value) -> Option<String> {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
+    assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<IntersectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<Include3dParams>(), &["construction", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "face"]);

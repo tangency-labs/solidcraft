@@ -1,11 +1,11 @@
 //! The body-making operations: primitives, extrude and revolve, booleans, blends and offsets
 //! ([`Modelling`]), with their inputs.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
-use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
+use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,9 @@ pub enum FilletTurn {
     /// Each turn swept where it is built, as [`FilletTurn::Swept`], and mitred where it is not:
     /// decided per corner before anything is built, so never refused where a mitre is made.
     Auto,
+    /// Every turn mitred, as [`FilletTurn::Mitre`]; only where that does not build, each turn as
+    /// [`FilletTurn::Auto`] turns it. Where the mitre builds it is the mitre, as fast.
+    MitreFirst,
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
@@ -82,6 +85,19 @@ pub enum Primitive {
         major: f64,
         /// The radius of the ring's section.
         minor: f64,
+    },
+    /// The axis-aligned box `size` from `corner`, its face at y = `size.y` spanning x in `top_x`
+    /// and z in `top_z` (each `[low, high]`, from `corner`). A span past the box flares that face
+    /// outward; a collapsed span makes it an edge; both collapsed is a pyramid, refused.
+    Wedge {
+        /// The box's corner at its lowest x, y and z.
+        corner: Vec3,
+        /// The box's lengths along x, y and z.
+        size: Vec3,
+        /// The x span of the face at y = `size.y`.
+        top_x: [f64; 2],
+        /// The z span of the face at y = `size.y`.
+        top_z: [f64; 2],
     },
 }
 
@@ -388,6 +404,9 @@ pub trait Modelling: Backend {
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Self::Form, Self::Error>;
     /// A planar region's outer loop swept along a helix.
     fn sweep_helix(&self, plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Self::Form, Self::Error>;
+    /// Everything `body` passes through as `motion` carries it (its swept volume), the body
+    /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
+    fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
     /// A solid through closed planar sections in order, following 0 to 16 guide `rails`
     /// (polylines from the first section to the last), `fit` saying how they reshape the
     /// sections between.

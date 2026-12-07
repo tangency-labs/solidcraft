@@ -193,19 +193,21 @@ Escape cancels and Enter, Tab or leaving the cell commit; Ctrl+Enter writes the 
 selected cell. Ctrl+C copies the range as Excel and Google Sheets write it (tabs, CRLF, quotes
 only where needed); Ctrl+V pastes (one value fills the range; a block below the last row adds
 rows when the source offers an add row); Ctrl+D fills down; Delete clears. Clipboard access goes
-through egui, so it works in wasm. Rows have one height and only the visible ones are built.
+through egui, so it works in wasm. Rows have one height (`table_row_height`, or `compact_table_row_height`
+with `Grid::compact`) and only the visible ones are built.
 Each cell is named "{column}, {row key}" for accessibility and publishes `grid:{id}:{row}:{column}`.
 
 ## Stage bars
 
 `StageBar` composes two clipped, horizontally scrollable rows inside the shell's
-shared floating `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
+shared `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
 stage chips with the current workspace accent, shared primary/normal buttons and
 the existing command-search editor. The second row fills the remaining card height.
 The feature supplies labels, enabled reasons and command dispatch; the kit owns
 chip geometry, row spacing, typography and colour. Stage selection is navigation;
-the kit never invents completion badges. The shared compact workspace card is 104 × 88 pt; its icon, label and caption are
-centred vertically. The stage bar is 88 pt high with an 8 pt gap from that card.
+the kit never invents completion badges. The workspace selector is 104 × 88 pt,
+with its icon, label and caption centred vertically. The 88 pt stage bar is
+separated from the selector by 8 pt in Floating and joins it in Compact.
 Its 36 pt header and 52 pt tools band share a 1 pt divider. Tools use 8 pt side
 padding, icon-text segments, icon-label actions and an information chip, all with
 `theme::Tokens` colours in both themes. Render retains its Inspector controls
@@ -246,6 +248,15 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   with a 10 pt gutter, derived from the compact 70 pt basis and spacing tokens.
   Compact rows retain their 8 pt gutter. Labels widen from the appropriate basis
   to at most 1.6 times that width and never exceed half the row.
+- A command dialog's pick boxes stand at the top of its form, except one a control shows
+  (an Extent Type's To Object, an option's Pivot, an Operation's Target Bodies): that box opens
+  right under the control.
+  The control adds the box with `set_object_accepting` (or `ModeDrafts::pick`), which marks it
+  `follows_control`, and names it on its own field with `Field::reveals`. The host presents it
+  right after that field, in a section too, so a closed section hides it. A control that keeps
+  its box out of sight for now says so with `ToolBody::hide_picks`. A box that stops showing
+  stops being the active pick. A box no field revealed is presented at the end of the form and
+  counted as `dialog:unplaced_picks`, which the form checks require to be 0.
 - `expr_row`, `hint_row`, `text_row` and `choice_row` compose `row` with the existing
   expression, hinted expression, plain text and dropdown controls. They preserve row order,
   labels, focus IDs and completion; callers keep Enter/change ownership and explicit dropdown IDs.
@@ -255,6 +266,19 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   `hint_row` for a value the form checks before it runs: with a warning, the field is outlined in
   the warning colour and the message sits under it (`warning_caption`), so colour is never the
   only cue.
+- `continuity` is the one continuity picker: every feature that meets or matches neighbouring
+  geometry at a continuity (Patch, Blend, Boundary, Match, Loft, Fillet, Extend, a sketch bridge
+  curve) chooses it here. One table names each level by its friendly name with the code after it,
+  "Position (G0)", "Tangent (G1)", "Curvature (G2)", "Curvature change (G3)", "Smooth curvature
+  change (G4)", with a hover line per level and the command word `g0` … `g4`. A feature passes the
+  run of levels it builds exactly (`continuity::Levels`); the others are hidden, never greyed. The
+  table and its portable form fields live in `solidcraft_panel_layout::continuity` (re-exported
+  as `ui_kit::continuity`), so a tool body builds the field without desktop widgets:
+  `continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]))`, with
+  the hover text from `Levels::help` (`ui_kit::continuity::help` translates it), and
+  `continuity::field_with_own` for a feature's own first option that is no level (Extend's
+  Natural). `ui_kit::continuity::row_ui` is the same choice as a plain desktop row. Per-edge rows
+  (a boundary curve's, a patch edge's) use the same labels. Per-edge rows (a boundary curve's, a patch edge's) use the same labels.
   The label of an `expr_row` or `hint_row` scrubs: dragging it sideways changes a
   literal value (`20 mm`, `45°`) by about a hundredth of its size per point, on that step's
   grid, Shift ten times finer and Ctrl/Cmd ten times coarser. It keeps the unit and decimal
@@ -291,6 +315,16 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   padded content and optional 48 pt footer. `show_with_left` pins a left action beside
   the right-aligned buttons. `show_pages` accepts declarative `WindowPage` entries
   (icon, i18n label key, optional group heading, stable handle, scroll policy and draw callback).
+  Every window drawn through `show_pages` / `show_pages_with_header` folds: the frame keeps
+  the fold state per window (in egui's memory, under the window's Id) and its title bar
+  draws a `dialog:collapse` chevron left of the close button, so the caller passes nothing.
+  While folded the window is its title bar — the search strip, the page list, the pages and
+  the footer stay hidden — with the window's width, its top-left corner and no rule under
+  the bar. `Window::unfold` expands a window again; a page opened programmatically (the
+  control channel, a search result) and a window opened again come back unfolded. Every
+  `Window` keeps its top-left when its content size changes: egui anchors a window at its
+  pivot point, which the opening placement centres, so a card that grew or shrank would
+  otherwise slide to keep its old centre.
   Its 188 pt soft page list (150 pt below a 700 pt window width) has 32 pt icon/label rows,
   selected tint/ink and a divider. Page windows use the navigation board's border/radius
   and the shared menu shadow; other windows retain their shared card surface.
@@ -387,7 +421,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | panel: `Window`, `WindowPage` | Shared card frame, header, optional page list, bounded content and footer with a left action | `form_header/footer_height`, `form_card_width`, `form_label_width`, `control_height`, `dialog_footer/rule`, `selected_bg/ink`, spacing |
 | confirm: `Confirm`, `Tone` | Modal warning/danger/info, title/message, mono detail and ghost/cancel/primary actions | `warning`, `form_error/fill`, `accent_soft`, `form_primary`, `on_accent`, `tab_on_fill_dark`, `font_subtitle`, spacing |
 | status: `completion_text` | Compact strip readout with an optional green completion tick and caller-supplied result identity | `font_small`, `control_height`, `form_ink/success/dim`, `space_4/14` |
-| metrics: `row_height`, `table_row_height`, `header_height` | Shared control/header heights | `control_height`, `space_8`, `form_header_height` |
+| metrics: `row_height`, `table_row_height`, `compact_table_row_height`, `TableDensity`, `header_height` | Shared control/table/header heights (`TableDensity::Compact` drops the extra `space_8` from `table_row_height`) | `control_height`, `space_8`, `form_header_height` |
 | layout: `scope`, `row`, `value_row` | Form styling and aligned label/control columns; `value_row` shows read-only text that wraps in the control column and grows its row to hold every line (one line keeps the 28 pt row) | `form_label_width`, `form_gap_y`, `control_*`, `font_label`, `dialog_label`, `space_4/8` |
 | `with_row_label_tooltip` | Scoped override for row labels' hover text when a description is available. Without an override, clipped labels keep their full-text tooltip. Controls keep their own tooltips. | Enclosed row tokens |
 | `caption`, `warning_caption` | Dim caption aligned beneath a control; the warning one says what is wrong with its value | `font_small`, `text_dim`, `warning`, label-column tokens |
@@ -397,14 +431,16 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `section`, `section_count`, `section_method`, `search_fold`, `divider` | Persisted small-caps disclosure with chevron, optional count or method tag and trailing hairline; `search_fold` is that row for shortcut matches during Preferences search, closed until opened; full-width rule | `control_height`, `dialog_rule`, `font_caption`, tracking, spacing |
 | `card_section` | Bordered disclosure for repeated form groups. Remembers open state and shows an optional palette-colored icon while closed. Publishes `dialog:card:{title}` and `dialog:card_header:{title}`. | `control_height`, `dialog_rule`, `control_radius`, `space_6/8`, `form_ink/dim` |
 | `icon_action` | Icon-only action with an accessible name, tooltip, enabled state and danger variant | Shared icon-label action geometry and ink tokens |
-| `list_row` | Picked item with a remove target | `control_height`, `font_label`, icon/spacing tokens |
+| `list_row`, `list_row_inked` | Picked item with a remove target; `list_row_inked` draws its text in another ink, `form_error` for a saved pick that no longer finds its geometry | `control_height`, `font_label`, `form_ink/error`, icon/spacing tokens |
 | `text`, `Text` | Hint, note, report, inline or cell text; see variants below | `font_small/label`, `text/dim/error`, `control_height`, `space_4` |
 | `text_lines` | Virtualized read-only licence/report lines, horizontal overflow | `font_small`, `text`, `control_height` |
 | fields: `field`, `hint_field`, `focused_field`, `checked_field` | Expression editors, optional empty hint or retained focus, or outlined in the warning colour when flagged; returns accepted Enter | `control_height/fill`, `form_inset`, `font_label`, `warning` |
 | `count_field`, `Count` | Expression editor for a whole-number count (a pattern's quantity) with up/down step arrows at its right edge. `Count` gives the limits and the evaluator (the design's parameters); an arrow steps the evaluated count by one within them, replacing a plain number or adjusting an expression's trailing `+ n`, and is dimmed when it can't step. Handles `dialog:<row> up` / `down`; returns accepted Enter | field tokens, `control_border`, `control_radius`, `selected_bg`, `form_ink/dim`, `space_4` |
 | `stepped_field`, `step_row` | Expression editor with up/down step arrows at its right edge for any value, and its labelled row form. `next` says what the field's own text steps to for each arrow (`1` up, `-1` down); returning None dims that arrow, so an expression can be left as typed, and `step` (such as "10 deg" or "1") names the amount in each arrow's accessible name. Handles `dialog:<row> up` / `down`; returns accepted Enter | field and row tokens, `control_border`, `control_radius`, `selected_bg`, `form_ink/dim` |
 | `text_field`, `focused_text_field` | Plain name editor, optionally retaining focus | field tokens |
-| `multiline_text_field` | Three-line plain-text row with stable focus ID | field/row tokens |
+| `scrollable_text_field` | Single-line plain-text field with horizontal wheel and trackpad scrolling | field tokens |
+| `multiline_text_field` | Vertically scrollable three-line plain-text row with stable focus ID | field/row tokens |
+| `note_field` | Plain text typed in place on the canvas (a model note at its callout): wraps at a given width and grows with its lines up to a given height, then scrolls; Shift+Enter starts a new line and a plain Enter is returned for the caller to commit | field tokens, `font_small`, `space_4` |
 | `password_field` | Stable secret editor; excludes the secret from scenario/accessibility metadata | field tokens |
 | `message_field` | Growing message editor; owner retains scroll and Enter routing | field tokens |
 | `cell_editor`, `bounded_cell_editor`, `search_field`, `library_cell` | Stable-ID inline/search editors; bounded variant caps Unicode characters; `library_cell` attaches a Library dropdown inside the editor border | field tokens, `text/error` |
@@ -416,7 +452,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `dropdown`, `dropdown_menu`, `compact_dropdown_menu` | Indexed choices or caller-supplied menu controls | `control_height`, `text_dim`, form tokens |
 | `searchable_dropdown`, `SearchOption` | Case-insensitive partial-name choices in a focused search box; Up/Down highlight and scroll to a result, Enter picks it (the current choice when unfiltered, else the first match before an arrow is used), Esc closes only the popup; optional custom-value action and pending message | dropdown tokens |
 | `swatch_picker`, `SwatchPicker` | Cached raster tiles beside option titles; complete artwork opens a searchable grid. Filtering preserves option indices, and artwork keeps its colours and aspect ratio. | `control_height`, `control_fill/border/radius`, `selected_bg/ink`, `hover`, `font_small`, spacing |
-| `search_picker`, `SearchPicker`, `SearchChoice`, `Picked` | Dropdown whose popup opens on a focused search box over rows filtered by value, label and tip, with group headings (two or more groups fold under headers with a count, the current value's open), per-row tips, an optional "use what was typed" row and a dim note; Enter picks the exact or first match, Esc closes the popup only; only the rows in view are laid out, and the popup keeps the height it opened with, the list taking what the rest leaves. Handles `{handles}`, `{handles}:search`, `{handles}:custom`, `{handles}:{value}`; returns the pick and the control's response | dropdown and field tokens, `space_16/24`, `font_small`, `text_dim`, `form_card_width` |
+| `search_picker`, `SearchPicker`, `SearchChoice`, `SearchIcon`, `Picked` | Dropdown whose popup opens on a focused search box over rows filtered by value, label, tip and aliases ("pos" finds Position), each with an optional symbol before its label (and on the closed control, `current_icon`) and an optional `disabled` reason that keeps the row listed, greyed and unpickable with the reason on hover; the caller may name the list's heading; with group headings (two or more groups fold under headers with a count, the current value's open), per-row tips, an optional "use what was typed" row and a dim note; Enter picks the exact or first match, Esc closes the popup only; only the rows in view are laid out, and the popup keeps the height it opened with, the list taking what the rest leaves. Handles `{handles}`, `{handles}:search`, `{handles}:custom`, `{handles}:{value}`; returns the pick and the control's response | dropdown and field tokens, `space_16/24`, `font_small`, `text_dim`, `form_card_width` |
 | `selection_field`, `Selection` | Selection chip with explicit `active` and `filled` state, in three looks: the active input (where the next pick goes) has a `form_primary` border and `selected_bg` tint; a filled inactive one a quiet neutral tint, a stronger neutral border and its count in `form_ink`; an empty inactive one the plain control with a dim prompt | `selected_bg/ink`, `form_primary/ink/dim`, `control_*`, `form_inset`, `space_2/8/24` |
 | `value_pair` | Paired captions/expressions; optional independent field names | row/field tokens, `space_8` |
 | `fraction_field`, `scalar_field`, `mixed_scalar_field` | Locale-aware bounded dimensionless values; scalar fields fill their control column; the mixed variant accepts a translated placeholder | form control/font tokens |
@@ -455,7 +491,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `footer`, `footer_with_left`, `Footer`, `Action`, `HeaderActions` | OK/Cancel with optional Apply, compute status or selected action; `footer_with_left` reserves a clipped left slot where `icon_label_button` truncates to fit beside the normal actions; `HeaderActions` puts the same buttons in a header row | `form_footer/button_height`, `dialog_footer/rule`, `control_*`, `accent`, spacing |
 | `keyboard` | Esc cancels, unowned Enter submits when valid | none |
 | `action_menu`, `command_menu_button` | Nested dense action menu or ribbon overflow action retaining its icon, shortcut and enabled state | form control/font tokens, `space_16`, icon palette |
-| table: `table_custom`, `Column`, `Table::headers`, `Table::group`, `Table::row`, `TableRow::cell`, `Table::add_prompt` | Left-aligned headers/cells, horizontal overflow, selected/hover rows and empty state. `table_custom` supplies header actions through `headers`; `group` adds a collapsing section band beneath that shared header (configuration previews group appearances, rule traces and effective parameters). `Column::flex` shares remaining width by weight, freezing columns at their control minimums before redistributing the remaining space; `Column::icon_only` hides the heading while retaining its automation identity. `add_prompt` is the final slim button line (normal fill, solid control border, body ink, plus icon, hover highlight) and requests a regular draft row from its owner; `Column::new(label, width)` uses label-column multiples, `min_content_width(points)` reserves measured control content; `ContentWidth::name` measures strong configuration names | label-column tokens, `control_height`, `dialog_rule/footer`, `selected_bg`, spacing |
+| table: `table_custom`, `Column`, `Table::headers`, `Table::compact`, `Table::density`, `Table::group`, `Table::row`, `TableRow::cell`, `Table::add_prompt` | Left-aligned headers/cells, horizontal overflow, selected/hover rows and empty state. `table_custom` supplies header actions through `headers`; `Table::compact` (or `Table::density(TableDensity::Compact)`) opts into denser rows (`compact_table_row_height`, matching cell padding and inline editors/dropdowns/groups/add row) without changing regular tables; `group` adds a collapsing section band beneath that shared header (configuration previews group appearances, rule traces and effective parameters). `Column::flex` shares remaining width by weight, freezing columns at their control minimums before redistributing the remaining space; `Column::icon_only` hides the heading while retaining its automation identity. `add_prompt` is the final slim button line (normal fill, solid control border, body ink, plus icon, hover highlight) and requests a regular draft row from its owner; `Column::new(label, width)` uses label-column multiples, `min_content_width(points)` reserves measured control content; `ContentWidth::name` measures strong configuration names | label-column tokens, `control_height`, `dialog_rule/footer`, `selected_bg`, spacing |
 | `name_list`, `NameList::row`, `NameRow::name`, `NameRow::cell` | A list of named rows on the table grid (the web app's stored files): the name column takes the width the other columns leave; the other columns are as wide as their widest cell, measured as drawn (a changed measurement discards the frame). A name is cut with an ellipsis, and given its full text on hover, only when it does not fit; `dialog:name:NAME:cut` reports it | `form_label_width`, `font_label`, `form_ink`, `space_8`, `table_row_height` |
 | `removable_header`, `add_column_button`, `bin_button`, `active_pill` | Hover-only column removal, labelled "+ Add column" button above the table that opens the Add Column menu, icon-only immediate deletion and active-row status. Bins preserve `dialog:button:Actions:Delete` and `:×`; header removal preserves `dialog:button:LABEL:×`. | `control_*`, `form_*`, `selected_bg`, spacing |
 | `compact_button` | Borderless stars and chevrons with enabled/selected states. | `form_close_size`, `control_*`, `form_*`, typography and spacing |

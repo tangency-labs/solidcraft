@@ -1003,6 +1003,8 @@ pub const ELEMENTS: &[Element] = &[
                     AssistantEntryState::NeedsAuth,
                     AssistantEntryState::Stopped,
                     AssistantEntryState::Waiting(3),
+                    AssistantEntryState::BusyCount(2),
+                    AssistantEntryState::UnreadDone,
                 ] {
                     let (_, response) = ui.allocate_exact_size(vec2(t.space_24 + t.space_8, t.space_24 + t.space_8), egui::Sense::click());
                     assistant_entry(ui, &response, state, false, false);
@@ -1459,12 +1461,34 @@ pub const ELEMENTS: &[Element] = &[
     element!("add_column_button", |ui, _| {
         add_column_button(ui, |_| {});
     }),
+    element!("add_row_button", |ui, _| {
+        add_row_button(ui, |_| {});
+    }),
+    element!("plus_button", |ui, _| {
+        plus_button(ui, "Add configuration");
+    }),
     element!("grid", |ui, _| {
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
+    }),
+    element!("grid_compact", |ui, _| {
+        Grid::new("gallery_grid_compact").compact().empty("Empty").show(ui, &mut GallerySheet);
     }),
     element!("table_custom", |ui, _| {
         table_custom(ui, "custom", &[Column::new("Name", 1.0)], "Empty", |ui, table| {
             table.headers(ui, |_, _| false);
+            table.add_prompt(ui, "Add parameter", "Add parameter");
+        });
+    }),
+    element!("table_compact", |ui, s| {
+        table_custom(ui, "compact_gallery", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
+            table.compact();
+            table.headers(ui, |_, _| false);
+            table.row(ui, "width", true, |row| {
+                row.cell(|ui| text(ui, "Width", Text::Cell));
+                row.cell(|ui| {
+                    cell_editor(ui, ui.scope_id().with("compact_val"), &mut s.value, "Value", false);
+                });
+            });
             table.add_prompt(ui, "Add parameter", "Add parameter");
         });
     }),
@@ -1695,6 +1719,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("name_cell_with_hint", "dialog:cell:Width", Some("dialog:cell:Width"), |ui, _| {
         name_cell_with_hint(ui, "Width", false, "Double-click to rename");
     }),
+    element!("value_cell_with_tooltip", "dialog:report:value_tip", Some("dialog:report:value_tip"), |ui, _| {
+        value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
+    }),
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
@@ -1721,6 +1748,26 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("mixed_color_field", |ui, _| {
         mixed_color_field(ui, &mut [120, 150, 180], Some(&mut 0.5), Some("Mixed"));
+    }),
+    element!("named_icon_button", |ui, _| {
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::Normal);
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::SmallSelected);
+    }),
+    element!("buffered_field", |ui, _| {
+        let mut draft = String::from("width / 2");
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+    }),
+    element!("slider_with_clamping", |ui, _| {
+        crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);
+    }),
+    element!("tree_row_with_badges", |ui, _| {
+        crate::tree::tree_row_with_badges(
+            ui,
+            ui.scope_id().with("tree_badges"),
+            &Row { label: "Body:1", fold: Some(true), ..Default::default() },
+            |_| None,
+            |_, _| 0.0,
+        );
     }),
     element!("slider", |ui, _| {
         slider(ui, &mut 0.5, 0.0..=1.0, Default::default());
@@ -1841,6 +1888,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
     }),
+    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+        let mut level = 2;
+        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
+    }),
     element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
         multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
     }),
@@ -1859,11 +1910,12 @@ pub const ELEMENTS: &[Element] = &[
                     current: "One",
                     current_value: "one",
                     hint: "Search",
-                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None }],
+                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None, ..Default::default() }],
                     custom: true,
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });
@@ -1961,6 +2013,11 @@ pub const ELEMENTS: &[Element] = &[
     element!("dropdown_picked", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             dropdown_picked(ui, "gallery_picked", &mut s.selected, &["One", "Two"]);
+        });
+    }),
+    element!("dropdown_grouped", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            dropdown_grouped(ui, "gallery_grouped", &mut s.selected, &["One", "Two"], &[(0, "Group")]);
         });
     }),
     element!("selection_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
@@ -2718,6 +2775,33 @@ fn compact_star_toggle_uses_ink_hover_and_focus_without_a_selected_square() {
     );
 }
 
+/// #26755: no bundled face draws the favourite star, so a system fallback draws it, and
+/// `Align2::CENTER_CENTER` centres that fallback's metrics box — whose ink the star does not
+/// fill — on the button, which puts the star high on machines whose fallback ink sits high.
+/// The kit centres the ink itself, so the glyph lands optically centred whatever font answers.
+/// The ellipsis stands in for the star: the test font draws it, and its ink sits far from the
+/// box's centre, which is what makes the check meaningful on every machine.
+#[test]
+fn compact_buttons_centre_glyph_ink_not_the_metrics_box() {
+    let ctx = crate::test_support::context();
+    let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            rect.set(compact_toggle(ui, "…", "Favourite", true, false).rect);
+        });
+    });
+    let text = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == "…").expect("the glyph is painted");
+    // The drift the old metrics-centred paint produced; without it this test would prove nothing.
+    let drift = text.galley.mesh_bounds.center().y - text.galley.rect.height() / 2.0;
+    assert!(drift.abs() > 1.0, "the test glyph needs ink drift, got {drift:.2} px");
+    let ink_centre = text.pos.y + text.galley.mesh_bounds.center().y;
+    assert!(
+        (ink_centre - rect.get().center().y).abs() < 0.05,
+        "the ink centre {ink_centre:.2} is not on the button centre {:?}",
+        rect.get().center()
+    );
+}
+
 /// CPU-rendered review board using the actual gallery widgets, without a window.
 #[test]
 fn material_widgets_board_in_both_themes() {
@@ -3113,4 +3197,88 @@ fn shortcuts_bare_actions_never_paint_a_background_or_border() {
         assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == target && (r.fill != egui::Color32::TRANSPARENT || r.stroke.width > 0.0))));
     }
+}
+
+/// Side-by-side regular vs compact `Grid` boards (text, editors, choice dropdowns, checks, add row)
+/// in both themes and at 100 % and 200 % UI scale, rendered on the CPU.
+/// Set `SOLIDCRAFT_COMPACT_TABLE_EVIDENCE` to a directory to keep the PNGs.
+#[test]
+fn compact_table_comparison_board_in_both_themes() {
+    use super::test_support::{raster, textures_update};
+    use std::collections::HashMap;
+    struct PinDemo;
+    impl GridSource for PinDemo {
+        fn columns(&self) -> Vec<GridColumn> {
+            vec![
+                GridColumn::new("pin", "Pin", 0.4, CellKind::ReadOnly),
+                GridColumn::new("name", "Name", 1.1, CellKind::Text).flex(),
+                GridColumn::new("dir", "Type", 1.1, CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()])).min_content_width(88.0),
+                GridColumn::new("inv", "Inv", 0.35, CellKind::Check),
+            ]
+        }
+        fn row_count(&self) -> usize {
+            20
+        }
+        fn row_key(&self, row: usize) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::Owned(format!("p{row}"))
+        }
+        fn text(&self, row: usize, col: usize) -> std::borrow::Cow<'_, str> {
+            match col {
+                0 => std::borrow::Cow::Owned((row + 1).to_string()),
+                1 => std::borrow::Cow::Owned(format!("PA{row}")),
+                2 => std::borrow::Cow::Borrowed(["Input", "Output", "Power"][row % 3]),
+                3 => std::borrow::Cow::Borrowed(if row.is_multiple_of(2) { "true" } else { "false" }),
+                _ => std::borrow::Cow::Borrowed(""),
+            }
+        }
+        fn add_row(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed("Add pin"))
+        }
+    }
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        for scale in [1.0_f32, 2.0_f32] {
+            let ctx = super::test_support::context();
+            ctx.set_pixels_per_point(scale);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 440.0));
+            let mut textures = HashMap::new();
+            let mut image = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                    scope(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(12.0);
+                            for (label, id, density) in [
+                                ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
+                                ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
+                            ] {
+                                ui.vertical(|ui| {
+                                    ui.set_width(456.0);
+                                    text(ui, label, Text::Heading(id));
+                                    egui::ScrollArea::vertical().id_salt(("board_scroll", id)).max_height(370.0).show(ui, |ui| {
+                                        Grid::new(id).density(density).show(ui, &mut PinDemo);
+                                    });
+                                });
+                                ui.add_space(16.0);
+                            }
+                        });
+                    });
+                });
+                textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+            }
+            let image = image.unwrap();
+            assert!(image.pixels().any(|p| p.0[3] != 0));
+            if let Some(dir) = std::env::var_os("SOLIDCRAFT_COMPACT_TABLE_EVIDENCE") {
+                std::fs::create_dir_all(&dir).unwrap();
+                let suffix = if scale > 1.0 { "@2x" } else { "" };
+                image.save(std::path::Path::new(&dir).join(format!("compact-table-{}{suffix}.png", if dark { "dark" } else { "light" }))).unwrap();
+            }
+        }
+    }
+    solidcraft_theme::set_dark(previous);
 }

@@ -1,8 +1,8 @@
 //! Sheet metal: rules, Flange (base, edge, contour), Path Flange, Tab, Hem, Unfold/Refold, Convert to Sheet Metal,
 //! the flat pattern (outline, bend lines, bend table) and its DXF export.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::hardware_catalog::{HOLE_TOLERANCE, HardwareKind, hardware_size, hardware_sizes_of};
 use solidcraft_doc::sheet::{self, SheetRule};
@@ -20,9 +20,9 @@ use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
     BeadParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams, ExportDxfResult,
     FlangeParams, FlatCircle, FlatHardware, FlatPatternParams, FlatPatternResult, FlatSegment, FlatShape, FoldParams, HardwareInfo,
-    HardwareKindParam, HardwareParams, HardwareResult, HemParams, LibraryRule, LibrarySource, ListedRule, ManageRulesParams, ManageRulesResult,
-    MeasureBodyParams, PathFlangeParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams, RuleLibraryResult, RuleReply,
-    RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
+    HardwareKindParam, HardwareParams, HardwareResult, HemParams, JogParams, LibraryRule, LibrarySource, ListedRule, ManageRulesParams,
+    ManageRulesResult, MeasureBodyParams, PathFlangeParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams, RuleLibraryResult,
+    RuleReply, RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -33,6 +33,7 @@ const PERFORATE_CONTRACT: TypedContract<PerforateParams> = TypedContract::new();
 const HARDWARE_CONTRACT: TypedContract<HardwareParams> = TypedContract::new();
 const HEM_CONTRACT: TypedContract<HemParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<FoldParams> = TypedContract::new();
+const JOG_CONTRACT: TypedContract<JogParams> = TypedContract::new();
 const UNFOLD_CONTRACT: TypedContract<UnfoldParams> = TypedContract::new();
 const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
 const TAB_CONTRACT: TypedContract<TabParams> = TypedContract::new();
@@ -158,6 +159,20 @@ pub static COMMANDS: &[CommandSpec] = &[
          stays?: left|right (the side of the line as drawn that stays, seen from the sheet's surface) or fixed?: [x,y,z] on the sheet, on that side \
          (default: the side with more of the sheet joined to it; decided once, as the fold is made, and kept); flip? (fold the other way); body?",
     ),
+    CommandSpec::new("sheet.jog", "Jog", crate::checked!("sheet.jog", jog)).begins_edit()
+        .at("SHEET METAL", "CREATE")
+        .icon("jog")
+        .contract(&JOG_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(
+        "line: sketch + curve (a sketch line across a flat panel; followed when the sketch changes) or points: [[x,y,z], [x,y,z]]; \
+         offset: expr (the height of the step); measure?: outside|inside|faces (what the offset is measured between: outer face to outer face, \
+         inner face to inner face, or a face to the same face; default outside); angle? (default 90 deg, both bends); radius? (default: rule); \
+         position?: start|middle|end (where the line sits in the jog, from the line toward the side that moves; default start); \
+         stays?: left|right (the side of the line as drawn that stays, seen from the sheet's surface) or fixed?: [x,y,z] on the sheet, on that side \
+         (default: the side with more of the sheet joined to it; decided once, as the jog is made, and kept); flip? (step the other way); body? - two bends and a straight wall \
+         in one feature; an offset too small for the bends is refused with the smallest that fits",
+    ),
     CommandSpec::new("sheet.unfold", "Unfold", crate::checked!("sheet.unfold", unfold)).begins_edit()
         .at("SHEET METAL", "MODIFY")
         .icon("unfold")
@@ -182,11 +197,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              body that is sheet metal already as one sheet); or, with face?: [x,y,z] on a face or its name from model.faces, \
              and faces?: [more faces], those faces and every face a bend joins to them. No face is fixed. A cylinder or cone \
              is a roll at its own radius, and a bend modelled with its radius is a bend (pick it on its roll); every sharp \
-             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends is refused; \
+             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends that doesn't \
+             close (a tube's walls) is refused, one that does (strips bent alike, side by side between two panels) is not; \
              the faces' holes become cut-outs, but engrave?: [the walls and floor of a recess in a face] makes that recess a \
              pocket of the face's panel, as deep as its floor lies; panels whose material would overlap are refused, naming \
-             them; direction?: inside (default) | outside (the side of the faces the material lies on). The body becomes the \
-             folded sheet, and sheet.flat_pattern shows its flat",
+             them; direction?: inside (default) | outside (the side of the faces the material lies on). The folded sheet takes \
+             the body's place as a body of its own, named after the body, and sheet.flat_pattern shows its flat; \
+             keep_body?: bool (true: the body stays beside the sheet, which takes the next free name, `Block (2)`, so one body \
+             can be the template for several sheets; default false). Turning it off or on later never renames the sheet",
         ),
     CommandSpec::new("sheet.recognize", "Recognize Sheet Metal", crate::checked!("sheet.recognize", recognize)).begins_edit()
         .at("SHEET METAL", "CREATE")
@@ -251,7 +269,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FLAT_PATTERN_CONTRACT)
         .output(output_schema_for::<FlatPatternResult>)
         .params(
-            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size, outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
+            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size (flat_size_mm), blank's own length × width (blank_size_mm), counter-clockwise turn in degrees to bring the blank's length horizontal (blank_angle_deg, kept to 0.01°), how its axes were chosen (blank_axes: bends|min_area), outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
         ),
     CommandSpec::new("sheet.export_dxf", "Export Flat Pattern as DXF", crate::checked!("sheet.export_dxf", export_dxf)).icon("dxf")
         .noundo()
@@ -513,6 +531,23 @@ const EDGE_RELIEF: [&str; 3] = ["corner_relief", "corner_relief_shape", "bend_re
 /// The edge flange's inputs that set where its ends stand on its edge.
 const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension", "end_extension"];
 
+/// Resolves an explicit `body` parameter for a sheet edge feature (`sheet.flange`, `sheet.hem`,
+/// `sheet.path_flange`) to its definition body name and refuses bodies outside `s.active_component`
+/// (#25467). Hidden or inactive sibling/parent components never take part.
+fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
+    let Some(given) = str_(p, "body") else { return Ok(None) };
+    let st = s.model.state();
+    let name = if st.body(given).is_some() { given.to_string() } else { s.own_body_name(given).unwrap_or_else(|| given.to_string()) };
+    if let Some(mb) = st.body(&name) {
+        let owner = s.doc.model_body_component(mb);
+        if !s.doc.component_within(owner, s.active_component) {
+            let comp = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+            return Err(bad(cmd, format!("`{name}` belongs to inactive component '{comp}': activate '{comp}' first")));
+        }
+    }
+    Ok(Some(name))
+}
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -630,7 +665,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             if s.model.state().surface_sheets.is_empty() {
                 return Err(no_sheet_body(cmd));
             }
-            let body = str_(p, "body").map(str::to_string);
+            let body = sheet_body_in_active_component(s, p, cmd)?;
             // The corner relief these flanges make, in place of the rule's; null is not given.
             let corner_relief_shape = match p.get("corner_relief_shape").filter(|v| !v.is_null()) {
                 Some(v) => Some(
@@ -815,6 +850,16 @@ pub(crate) fn fold_position(t: &str) -> Option<String> {
     Some(t.to_ascii_lowercase()).filter(|t| matches!(t.as_str(), "centerline" | "start" | "end" | "mould" | "mold"))
 }
 
+/// A jog's `measure` (in any case), lower-cased: outside, inside or faces.
+pub(crate) fn jog_measure(t: &str) -> Option<String> {
+    Some(t.to_ascii_lowercase()).filter(|t| matches!(t.as_str(), "outside" | "inside" | "faces"))
+}
+
+/// A jog's `position` (in any case), lower-cased: start, middle or end.
+pub(crate) fn jog_position(t: &str) -> Option<String> {
+    Some(t.to_ascii_lowercase()).filter(|t| matches!(t.as_str(), "start" | "middle" | "end"))
+}
+
 /// A fold's `stays` (in any case), lower-cased: left or right.
 pub(crate) fn fold_stays(t: &str) -> Option<String> {
     Some(t.to_ascii_lowercase()).filter(|t| matches!(t.as_str(), "left" | "right"))
@@ -882,6 +927,7 @@ const LONGEST_HARDWARE: f64 = 1000.0;
 /// head, a tip, a thread, a clearance fit, reference edges. `sheet.hardware` takes none of them.
 const HOLE_SHAPE_KEYS: &[&str] = &[
     "depth",
+    "measure_from",
     "type",
     "to",
     "all",
@@ -889,11 +935,13 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "cb_depth",
     "cs_diameter",
     "cs_angle",
+    "head_clearance",
     "far",
     "tip_angle",
     "bridge",
     "thread_depth",
     "thread_class",
+    "series",
     "hand",
     "modeled",
     "ease_out",
@@ -1008,6 +1056,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
+    let body = sheet_body_in_active_component(s, p, cmd)?;
     add_feature(
         s,
         p,
@@ -1016,13 +1065,13 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
             length,
             gap,
             flip: bool_(p, "flip").unwrap_or(false),
-            body: str_(p, "body").map(BodyName::from),
+            body: body.map(BodyName),
         },
     )
 }
 
-fn fold(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sheet.fold";
+/// The line of a fold or jog: a sketch line (`sketch` + `curve`) or two `points`.
+fn bend_line(s: &Session, p: &Value, cmd: &str) -> Result<(Option<SketchId>, Option<String>, Vec3, Vec3)> {
     let (sketch, curve, a, b) = match p.get("points") {
         Some(v) => {
             let (a, b) = fold_points(v).map_err(|why| bad(cmd, format!("`points` {why}")))?;
@@ -1035,7 +1084,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
             let ss = st.sketch(sk).ok_or_else(|| bad(cmd, "no such sketch"))?;
             let ci = ss.sketch.curve_index(&c).ok_or_else(|| bad(cmd, format!("no curve `{c}` in the sketch")))?;
             let (a, b) = match ss.sketch.segs(ci).as_slice() {
-                [solidcore_record::Seg2::Line { a, b }] => (ss.plane.to_world(*a), ss.plane.to_world(*b)),
+                [cad_values::Seg2::Line { a, b }] => (ss.plane.to_world(*a), ss.plane.to_world(*b)),
                 _ => return Err(bad(cmd, "the fold line must be a sketch line")),
             };
             (Some(sk), Some(c), a, b)
@@ -1044,6 +1093,12 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     if a.dist(b) < 1e-9 {
         return Err(bad(cmd, "the fold line has no length"));
     }
+    Ok((sketch.map(SketchId), curve, a, b))
+}
+
+fn fold(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sheet.fold";
+    let (sketch, curve, a, b) = bend_line(s, p, cmd)?;
     let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let radius = expr(p, "radius");
@@ -1052,14 +1107,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let position =
         fold_position(str_(p, "position").unwrap_or("centerline")).ok_or_else(|| bad(cmd, "`position` must be centerline, start, end or mould"))?;
-    let stays = match str_(p, "stays") {
-        Some(t) => match fold_stays(t).as_deref() {
-            Some("left") => Some(solidcraft_doc::FoldSide::Left),
-            Some(_) => Some(solidcraft_doc::FoldSide::Right),
-            None => return Err(bad(cmd, "`stays` must be left or right")),
-        },
-        None => None,
-    };
+    let stays = stays_param(p, cmd)?;
     // A side given says which side stays: `fixed` is then ignored, neither read nor kept, so it
     // is not checked against the sheet below.
     let fixed = match p.get("fixed") {
@@ -1068,7 +1116,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let body = str_(p, "body").map(str::to_string);
     let mut kind = FeatureKind::SheetFold {
-        sketch: sketch.map(SketchId),
+        sketch,
         curve,
         a: Position(a),
         b: Position(b),
@@ -1080,39 +1128,61 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
         stays,
         body: body.map(BodyName),
     };
-    // Which side stays is decided once, here, on the sheet as it is now: by `fixed`, else as the
-    // sheet joins on either side. The fold keeps that side and not the point, so no later edit
-    // decides it again. A fold this cannot decide keeps its point and is left to decide, or fail,
-    // as it is evaluated. It is decided on the fold as it will be evaluated: in the active
-    // component's frame, bare lengths in the design's unit.
-    if stays.is_none() {
-        let mut authored = kind.clone();
-        super::component::to_active_frame(s, &mut authored);
-        if s.doc.units.trim() != "mm" {
-            let doc = s.doc.clone();
-            for (_, e, k) in authored.inputs_mut() {
-                *e = doc.with_design_unit(e, k).into();
-            }
-        }
-        let st = s.model.state();
-        // A fixed point that touches no material of the sheet picks no side: refused, here and
-        // only here, against the sheet the fold is made on (#263).
-        if let Some(f) = fixed
-            && s.doc.fold_fixed_off_sheet(&st, &authored, s.active_component)
-        {
-            return Err(bad(
-                cmd,
-                format!("the fixed point ({:.3}, {:.3}, {:.3}) is not on the sheet: pick a point on the face of the side that stays", f.x, f.y, f.z),
-            ));
-        }
-        if let Ok(Some(side)) = s.doc.fold_side_at(&st, &authored, s.active_component)
-            && let FeatureKind::SheetFold { stays, fixed, .. } = &mut kind
-        {
-            *stays = Some(side);
-            *fixed = None;
+    settle_side(s, &mut kind, cmd)?;
+    add_feature(s, p, kind)
+}
+
+/// A fold's or a jog's `stays`: left or right of its line as drawn.
+fn stays_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FoldSide>> {
+    Ok(match str_(p, "stays") {
+        Some(t) => match fold_stays(t).as_deref() {
+            Some("left") => Some(solidcraft_doc::FoldSide::Left),
+            Some(_) => Some(solidcraft_doc::FoldSide::Right),
+            None => return Err(bad(cmd, "`stays` must be left or right")),
+        },
+        None => None,
+    })
+}
+
+/// Which side of a new fold or jog stays is decided once, here, on the sheet as it is now: by
+/// `fixed`, else as the sheet joins on either side. The feature keeps that side and not the
+/// point, so no later edit decides it again. One this cannot decide keeps its point and is left
+/// to decide, or fail, as it is evaluated. It is decided on the feature as it will be evaluated:
+/// in the active component's frame, bare lengths in the design's unit.
+fn settle_side(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
+    let fixed = match kind {
+        FeatureKind::SheetFold { stays: None, fixed, .. } | FeatureKind::SheetJog { stays: None, fixed, .. } => *fixed,
+        _ => return Ok(()),
+    };
+    let mut authored = kind.clone();
+    super::component::to_active_frame(s, &mut authored);
+    if s.doc.units.trim() != "mm" {
+        let doc = s.doc.clone();
+        for (_, e, k) in authored.inputs_mut() {
+            *e = doc.with_design_unit(e, k).into();
         }
     }
-    add_feature(s, p, kind)
+    let st = s.model.state();
+    // A fixed point that touches no material of the sheet picks no side: refused, here and only
+    // here, against the sheet the feature is made on (#263).
+    if let Some(f) = fixed
+        && s.doc.fold_fixed_off_sheet(&st, &authored, s.active_component)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "the fixed point ({:.3}, {:.3}, {:.3}) is not on the sheet: pick a point on the face of the side that stays",
+                f.0.x, f.0.y, f.0.z
+            ),
+        ));
+    }
+    if let Ok(Some(side)) = s.doc.fold_side_at(&st, &authored, s.active_component)
+        && let FeatureKind::SheetFold { stays, fixed, .. } | FeatureKind::SheetJog { stays, fixed, .. } = kind
+    {
+        *stays = Some(side);
+        *fixed = None;
+    }
+    Ok(())
 }
 
 /// `sheet.bead`: formed beads along straight sketch lines on a planar panel of a sheet.
@@ -1182,11 +1252,54 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
-    add_feature(
-        s,
-        p,
-        FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: str_(p, "body").map(BodyName::from) },
-    )
+    let body = sheet_body_in_active_component(s, p, cmd)?;
+    add_feature(s, p, FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: body.map(BodyName) })
+}
+
+fn jog(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sheet.jog";
+    let (sketch, curve, a, b) = bend_line(s, p, cmd)?;
+    let offset = req_expr(cmd, p, "offset")?;
+    check_expr(s, &offset, Kind::Length, cmd, "offset")?;
+    // A value that is not one of the words, or not text at all, is refused, never read as the default.
+    let measure = match p.get("measure") {
+        None | Some(Value::Null) => "outside".to_string(),
+        Some(v) => v.as_str().and_then(jog_measure).ok_or_else(|| bad(cmd, "`measure` must be outside, inside or faces"))?,
+    };
+    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    let radius = expr(p, "radius");
+    if let Some(r) = &radius {
+        check_expr(s, r, Kind::Length, cmd, "radius")?;
+    }
+    let position = match p.get("position") {
+        None | Some(Value::Null) => "start".to_string(),
+        Some(v) => v.as_str().and_then(jog_position).ok_or_else(|| bad(cmd, "`position` must be start, middle or end"))?,
+    };
+    // As for a fold: a side given says which side stays, and `fixed` is then ignored.
+    let stays = stays_param(p, cmd)?;
+    let fixed = match p.get("fixed") {
+        Some(v) if stays.is_none() => Some(vec3(v).ok_or_else(|| bad(cmd, "`fixed` must be a point [x, y, z]"))?),
+        _ => None,
+    };
+    let mut kind = FeatureKind::SheetJog {
+        sketch,
+        curve,
+        a: Position(a),
+        b: Position(b),
+        offset,
+        measure,
+        angle,
+        radius,
+        position,
+        flip: bool_(p, "flip").unwrap_or(false),
+        fixed: fixed.map(Position),
+        stays,
+        body: str_(p, "body").map(|b| BodyName(b.to_string())),
+    };
+    // As for a fold: a new jog refuses a fixed point off the sheet (#263).
+    settle_side(s, &mut kind, cmd)?;
+    add_feature(s, p, kind)
 }
 
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1247,10 +1360,28 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let direction = material_side_of(p, cmd)?;
     let rule = rule_param(s, p, cmd)?;
+    let keep_body = match p.get("keep_body") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(bad(cmd, "`keep_body` must be true or false")),
+    };
+    // The sheet is a body of its own, named after the body unless the body is kept: then the body
+    // keeps its name, and the sheet takes the next free one (`Block (2)`). Both are kept on the
+    // feature, so turning Keep Original Body off or on later never renames the sheet.
+    let mut named = None;
+    if keep_body && p.get("body_name").is_none() && p.get("body_names").is_none() {
+        let state = s.model.state();
+        let free = |n: &str| state.body(n).is_none() && !s.doc.reserved_body_names.contains(n);
+        let sheet = (2..10_000).map(|i| format!("{body} ({i})")).find(|n| free(n)).ok_or_else(|| bad(cmd, "no free body name for the sheet"))?;
+        let mut q = p.clone();
+        q["body_names"] = json!([sheet, body]);
+        named = Some(q);
+    }
+    let p = named.as_ref().unwrap_or(p);
     let (body, bends): (BodyName, Vec<Position>) = (BodyName(body), bends.into_iter().map(Position).collect());
     let kind = match picked.split_first() {
-        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction },
-        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction },
+        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body },
+        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body },
     };
     add_feature(s, p, kind)
 }
@@ -1337,8 +1468,9 @@ fn measure(s: &Session, cmd: &str, body: &str, face: Option<Vec3>, skip: &[Vec3]
 /// The rule `name` made from body `body` for Recognize (#6748), added to the design's rules: the
 /// body's own thickness, and the inside radius most of its modelled bends have (of two as many,
 /// the smaller; the active rule's where none is modelled), each read to 1e-9 mm as the body's
-/// thickness is. Its K-factor, reliefs and gaps are the active rule's: a folded body shows none of
-/// them. A name taken already is refused.
+/// thickness is, and the gap its flanges stand apart at a corner where that is less than the active
+/// rule's (a wider gap would cut them back). Its K-factor and reliefs are the active rule's: a
+/// folded body shows none of them. A name taken already is refused.
 fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Option<FacePick>, skip: &[FacePick]) -> Result<String> {
     if s.doc.sheet.rules.iter().any(|r| r.name == name) || name == SheetRule::steel().name {
         return Err(bad(cmd, format!("there is a sheet metal rule `{name}` already: pass it as `rule`, or name the new one otherwise")));
@@ -1356,6 +1488,13 @@ fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Opti
     rule.thickness = format!("{} mm", m.thickness);
     if let Some(r) = common {
         rule.bend_radius = format!("{r} mm");
+    }
+    // The gap the body's flanges stand apart at a corner, where that is less than the active
+    // rule's: a gap wider cuts them back (#24293).
+    let (vals, _) = s.doc.param_values();
+    let own_gap = s.model.state().body(body).and_then(|mb| s.doc.recognized_gap(&vals, &rule, mb, face.map(|f| f.0), &skip));
+    if let Some(g) = own_gap {
+        rule.gap = format!("{} mm", (g * 1e9).round() / 1e9);
     }
     let doc = s.doc_mut();
     if doc.sheet.rules.len() >= 1000 {
@@ -1668,8 +1807,20 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
     let hole_shapes: Vec<FlatShape> = sk.regions.iter().flat_map(|r| &r.holes).map(loop_shape).collect();
-    let bends: Vec<Value> = sk
-        .bend_infos()
+    let bend_infos = sk.bend_infos();
+    let bend_lines: Vec<[Vec2; 2]> = bend_infos.iter().map(|b| [b.start, b.end]).collect();
+    let (blank_size_mm, blank_angle_deg, blank_axes) = match solidcraft_doc::develop::blank_bounds(&sk.regions, &bend_lines) {
+        Some(b) => (
+            [b.length, b.width],
+            b.angle_deg,
+            match b.axes {
+                solidcraft_doc::develop::BlankAxes::Bends => "bends",
+                solidcraft_doc::develop::BlankAxes::MinArea => "min_area",
+            },
+        ),
+        None => ([size.x.max(size.y), size.x.min(size.y)], 0.0, "min_area"),
+    };
+    let bends: Vec<Value> = bend_infos
         .iter()
         .map(|b| {
             json!({"bend": b.index, "angle_deg": b.angle_deg, "included_angle_deg": b.included_angle_deg(), "radius": b.radius, "direction": if b.up { "up" } else { "down" },
@@ -1708,7 +1859,8 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
         .iter()
         .map(|r| json!({"roll": r.index, "panel": r.panel, "radius": r.radius, "angle_deg": r.angle_deg, "length": r.length, "width": r.width}))
         .collect();
-    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor, "flat_size_mm": [size.x, size.y, sk.thickness],
+    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor,
+        "flat_size_mm": [size.x, size.y, sk.thickness], "blank_size_mm": blank_size_mm, "blank_angle_deg": blank_angle_deg, "blank_axes": blank_axes,
         "cutout_shapes": hole_shapes, "pockets": pockets, "bends": bends, "roll_lines": roll_lines, "roll_table": roll_table, "unfolded": sk.unfolded,
         "perforations": perforations, "bend_zones": bend_zones, "rolls": sk.rolls});
     if summary {
@@ -1723,10 +1875,11 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     }
     // Press-in hardware: what each mounting hole is for, where it is in the flat (as read).
     let hardware: Vec<FlatHardware> = sk
-        .hardware_holes()
+        .hardware_copies()
         .into_iter()
-        .map(|h| FlatHardware {
+        .map(|(h, copy)| FlatHardware {
             feature: h.feature,
+            copy,
             kind: kind_param(h.kind),
             thread: h.thread.clone(),
             length: h.length,
@@ -1765,8 +1918,8 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
 
 /// The flat-pattern caller's historical whole-circle compatibility bound.
 /// Keep this local: generic Loop2 recognition and DXF path admission stay strict.
-fn loop_circle(lp: &solidcore_record::Loop2) -> Option<(Vec2, f64)> {
-    use solidcore_record::Seg2;
+fn loop_circle(lp: &cad_values::Loop2) -> Option<(Vec2, f64)> {
+    use cad_values::Seg2;
     let Some(Seg2::Arc { center, radius, sweep, .. }) = lp.segs.first() else { return None };
     let total: f64 = lp.segs.iter().filter_map(|s| if let Seg2::Arc { sweep, .. } = s { Some(*sweep) } else { None }).sum();
     let circular = lp.segs.iter().all(
@@ -1777,11 +1930,11 @@ fn loop_circle(lp: &solidcore_record::Loop2) -> Option<(Vec2, f64)> {
 
 /// Admit every original piece, style and input budget before this caller's legacy merge.
 /// The selected CIRCLE still passes the shared converter's final representation checks.
-fn flat_loop_shapes(lp: &solidcore_record::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
+fn flat_loop_shapes(lp: &cad_values::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
     use solidcraft_io::{DxfPath, IoError, admit_path, path_shapes};
     admit_path(DxfPath::Closed(lp), style)?;
     if let Some((c, r)) = loop_circle(lp) {
-        let circle = solidcore_record::Loop2::circle(c, r);
+        let circle = cad_values::Loop2::circle(c, r);
         return path_shapes(DxfPath::Closed(&circle), style).map_err(|error| match error {
             IoError::Invalid(reason) => IoError::Invalid(format!("caller-compatible CIRCLE from {} source pieces: {reason}", lp.segs.len())),
             other => other,
@@ -1792,8 +1945,8 @@ fn flat_loop_shapes(lp: &solidcore_record::Loop2, style: solidcraft_io::DxfPathS
 
 /// A loop's exact shape for the flat pattern JSON: a circle, or its lines and arcs (other
 /// curves as point lists at the flat pattern's 0.001 mm tolerance).
-fn loop_shape(lp: &solidcore_record::Loop2) -> FlatShape {
-    use solidcore_record::Seg2;
+fn loop_shape(lp: &cad_values::Loop2) -> FlatShape {
+    use cad_values::Seg2;
     let pt = |v: Vec2| [v.x, v.y];
     if let Some((center, radius)) = loop_circle(lp) {
         return FlatShape::Circle { circle: FlatCircle { center: pt(center), radius } };
@@ -1814,12 +1967,14 @@ fn loop_shape(lp: &solidcore_record::Loop2) -> FlatShape {
 
 /// Summary outlines use the same bounded line/arc fitter as DXF export, but
 /// retain the original traversal direction of the fitted segments.
-fn summary_outline_shape(lp: &solidcore_record::Loop2) -> Result<FlatShape> {
+fn summary_outline_shape(lp: &cad_values::Loop2) -> Result<FlatShape> {
     if lp.is_line_arc() {
         return Ok(loop_shape(lp));
     }
+    // proved when the work runs certified (Certify Geometry), sampled when it runs fast
+    let certify = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
     let fitted = lp
-        .fit_arcs(solidcraft_kernel::PLANAR_FIT_TOL)
+        .fit_arcs_within(solidcraft_kernel::PLANAR_FIT_TOL, certify)
         .filter(|p| !p.segs.is_empty() && p.is_line_arc())
         .ok_or_else(|| bad("sheet.flat_pattern", "outline could not be fitted to lines and arcs within tolerance"))?;
     Ok(loop_shape(&fitted))
@@ -1834,7 +1989,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json_with_summary(&sk, summary)
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -1842,7 +1997,13 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<Value> {
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json(&sk)
+    at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
+/// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
+fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+    solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
 /// How the flat DXF writes the curves that are neither lines nor circular arcs.
@@ -1996,6 +2157,16 @@ fn hardware_note(h: &solidcraft_doc::sheet::SheetHardware) -> String {
 /// `o.curves` says. A DXF profile writes it its own way: its layer, colour and linetype for each
 /// role, and the roles it turns off left out.
 fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, profile: Option<&solidcraft_io::DxfExportProfile>) -> Result<String> {
+    at_design_rigor(s, || surface_dxf_at(s, sk, o, profile))
+}
+
+/// [`surface_dxf`] at the thread's rigor.
+fn surface_dxf_at(
+    s: &Session,
+    sk: &solidcraft_doc::SurfaceSheet,
+    o: &DxfOptions,
+    profile: Option<&solidcraft_io::DxfExportProfile>,
+) -> Result<String> {
     let sk = &sk.shown();
     let rule = s.doc.sheet_rule(Some(&sk.rule));
     let display = sheet::AngleDisplay::parse(&rule.angle_display).unwrap_or_default();
@@ -2030,7 +2201,7 @@ fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, p
 /// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
 struct FlatDrawing {
     body: String,
-    regions: Vec<solidcore_record::Region2>,
+    regions: Vec<cad_values::Region2>,
     pockets: Vec<solidcraft_doc::sheet::SheetPocket>,
     letters: sheet::Letters,
     perforation: Vec<(Vec2, f64)>,
@@ -2081,7 +2252,7 @@ impl FlatDrawing {
             .iter()
             .enumerate()
             .map(|(j, r)| {
-                let probe = r.outer.segs.first().map(solidcore_record::Seg2::mid);
+                let probe = r.outer.segs.first().map(cad_values::Seg2::mid);
                 probe.is_some_and(|p| regions.iter().enumerate().any(|(i, other)| i != j && other.outer.contains(p)))
             })
             .collect();
@@ -2506,6 +2677,9 @@ mod face_names_tests;
 #[cfg(test)]
 #[path = "sheet_parity_tests.rs"]
 mod parity_tests;
+#[cfg(test)]
+#[path = "sheet_surface_jog_tests.rs"]
+mod surface_jog_tests;
 #[cfg(test)]
 #[path = "sheet_surface_tab_tests.rs"]
 mod surface_tab_tests;

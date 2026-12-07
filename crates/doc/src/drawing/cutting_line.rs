@@ -10,8 +10,8 @@
 //! - The kept side is a region of the parent's plane ([`CuttingLine::kept`]), the shape a cutting
 //!   tool is extruded from.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
@@ -162,7 +162,7 @@ impl CuttingLine {
     }
 
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
-    fn first_way(&self) -> (Vec2, Vec2) {
+    pub fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {
             [a, b, ..] => (*a, *b),
             _ => (Vec2::ZERO, Vec2::X),
@@ -219,14 +219,14 @@ impl CuttingLine {
 
     /// The line a body is cut along when it cannot tell a step no longer than `tol` from none
     /// (`ModelBody::section_closing`, scaled to the part): this one with each such step closed
-    /// (solidcore's [`solidcraft_kernel::section::close_short_segments`]). The leg after it is
+    /// (solidcore's [`solidcraft_feature_drawing::ops::section_reach::close_short_segments`]). The leg after it is
     /// moved onto the line of the leg before (by `tol` at most) and the cut is made as if the
     /// step were not there. A line closed to two points is one
     /// straight cut, a full section's. A line whose closed points no longer make a cutting line
     /// is refused, in those words.
     pub fn closed_within(&self, tol: f64) -> Result<CuttingLine> {
         let points: Vec<[f64; 2]> = self.points.iter().map(|p| [p.x, p.y]).collect();
-        let closed = solidcraft_kernel::section::close_short_segments(&points, tol);
+        let closed = solidcraft_feature_drawing::ops::section_reach::close_short_segments(&points, tol);
         if closed == points {
             return Ok(self.clone());
         }

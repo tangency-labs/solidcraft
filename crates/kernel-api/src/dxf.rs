@@ -3,7 +3,7 @@
 //! the original piece indices, admission rules and precision checks; the values here are plain
 //! data in the record's vectors, and refusals carry the kernel's words.
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::Backend;
 

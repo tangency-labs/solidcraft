@@ -22,15 +22,14 @@
 //! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::brep::{Face as RecordFace, Loop as Bounds, Shell};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
+use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::Result as DocResult;
@@ -338,8 +337,8 @@ fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, 
 /// others are read at their inner points (a line at its middle), where a face it left holds them
 /// apart from its outline, which its loops draw only to their pcurves' rounding.
 pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
-    let (ra, rb) = (was.record(), now.record());
-    let (qa, qb) = (Query::new(ra), Query::new(rb));
+    let (qa, qb) = (Query::of(was), Query::of(now));
+    let (ra, rb) = (qa.record(), qb.record());
     let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(was).union(&bounds(now));
@@ -738,7 +737,7 @@ pub(crate) fn shadow(
 ) -> Result<Vec<Region2>, String> {
     let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
-    let wall = |f: usize, face: &solidcore_record::brep::Face| -> Option<Wall> {
+    let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
         let surface = SurfaceEval::new(&face.surface).ok()?;
         // Its side from a point of its edges where the record's own normal is had.
         let sign = face.loops.iter().find_map(|l| {
@@ -1202,8 +1201,8 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Loop2, Region2, Vec2, Vec3};
-    use solidcraft_develop::{Query, Rigid3, Surface};
+    use cad_values::{Loop2, Region2, Vec2, Vec3};
+    use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;
@@ -1248,7 +1247,7 @@ mod tests {
         let slab = Slab::new(&surface, Rigid3::IDENTITY, 2.0);
         let rec = body.record();
         let first = rec.edges.first().expect("a box has edges");
-        let curve = solidcraft_geom::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
+        let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
         let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));

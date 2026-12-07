@@ -4,6 +4,9 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state, ribbon_pressed};
+#[cfg(test)]
+use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -13,9 +16,8 @@ pub use crate::workspace::TABS;
 
 /// Planned Drawing tools stay unavailable to the engine, but reviewed option layouts can open.
 /// Execution availability remains entirely owned by the engine command.
-fn can_start(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
-    crate::render_workspace::interactive_command_info(app, command).enabled
-        || (crate::drawing_workspace::active(app) && crate::drawing_workspace::can_open_options(command.id))
+pub(crate) fn can_start(app: &SolveApp, info: &solidcraft_engine::CommandInfo) -> bool {
+    info.enabled || (crate::drawing_workspace::active(app) && crate::drawing_workspace::can_open_options(info.id))
 }
 
 /// A planned Drawing tool with a working options panel is a working tool, drawn and described as
@@ -39,7 +41,7 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 
 /// The groups that leave what is open (the sketch, the active component, the edit), pinned at
 /// the ribbon's right end when last: labelled Exit, their own buttons never shown pressed.
-fn exit_panel(tab: &str, panel: &str) -> bool {
+pub(crate) fn exit_panel(tab: &str, panel: &str) -> bool {
     matches!((tab, panel), ("SKETCH", "FINISH SKETCH") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING"))
 }
 
@@ -88,16 +90,52 @@ fn running_command(app: &SolveApp) -> Option<String> {
     }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool or dialog is open, or it turned on
-/// the view analysis on now (one at a time, `Session::active_analysis`), its tool running or not.
-pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || app.session.active_analysis() == Some(id)
+/// A window or panel with a place of its own, open beside the tool and the command dialog (one
+/// each): Parameters beside Extrude. While it is open the buttons of `commands`, which open it,
+/// show pressed, and one of them clicked again closes it as its close button does.
+struct OpenWindow {
+    commands: &'static [&'static str],
+    open: fn(&SolveApp) -> bool,
+    close: fn(&mut SolveApp),
 }
 
-/// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
-/// its tool runs, since `persistent_ribbon_pressed` alone decides how its effect is shown.
-fn ribbon_shows_pressed(app: &SolveApp, id: &str) -> bool {
-    if persistent_available(app, id) { running_command(app).as_deref() == Some(id) } else { shows_pressed(app, id) }
+/// The windows and panels a command opens in a place of its own. A panel that moves into the
+/// panel runtime keeps its row here, with the panel's visibility as `open`.
+const OPEN_WINDOWS: &[OpenWindow] = &[
+    OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
+    OpenWindow {
+        commands: &["document.metadata", "document.metadata.set"],
+        open: |app| app.design_properties.is_some(),
+        close: |app| app.design_properties = None,
+    },
+    OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
+    OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
+    OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
+    OpenWindow {
+        commands: &["view.shots_strip"],
+        open: |app| app.preferences.render_shots_strip,
+        close: |app| {
+            let _ = app.run("view.shots_strip", json!({"visible": false}));
+        },
+    },
+];
+
+/// The window of [`OPEN_WINDOWS`] that command `id` opened and that is open now.
+fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
+    OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
+}
+
+pub(crate) fn state_overlay(app: &SolveApp) -> StateOverlay {
+    StateOverlay {
+        running: running_command(app),
+        open: OPEN_WINDOWS.iter().filter(|w| (w.open)(app)).flat_map(|w| w.commands.iter().map(|id| (*id).to_owned())).collect(),
+    }
+}
+
+/// Query the engine with the same live facts supplied to the ribbon.
+#[cfg(test)]
+pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
+    command_state(&app.session, &state_overlay(app), id).pressed
 }
 
 /// An application-bar chip for something on offer (Update) at the right of `span` (the bar's free
@@ -555,12 +593,20 @@ pub enum FileAction {
     New,
     /// Make a drawing of the open design and show its first sheet in Drawing.
     NewDrawing,
+    /// A new design saved as a part (`.scprt`): Linked design.
+    NewPart,
+    /// A new design saved as an assembly (`.scasm`): Linked design.
+    NewAssembly,
+    /// Pick a part or assembly file and keep a new drawing of it in a drawing file (`.scdwg`).
+    NewDrawingFile,
     /// Pick a design or an exchange file to open.
     Open,
     /// Save the active design, asking for a path when needed.
     Save,
     /// Save the active design under another name.
     SaveAs,
+    /// Save every open design that has unsaved changes and a writable file path.
+    SaveAll,
     /// Undo the active design's last command.
     Undo,
     /// Redo the active design's last undone command.
@@ -599,6 +645,7 @@ impl FileAction {
             Self::NewDrawing
                 | Self::Save
                 | Self::SaveAs
+                | Self::SaveAll
                 | Self::Revert
                 | Self::Undo
                 | Self::Redo
@@ -612,7 +659,7 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => !app.session.undo.is_empty(),
+            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
@@ -638,6 +685,9 @@ impl FileAction {
         match self {
             Self::New => crate::documents::new_design(app),
             Self::NewDrawing => new_drawing(app),
+            Self::NewPart => crate::new_linked::new_part(app),
+            Self::NewAssembly => crate::new_linked::new_assembly(app),
+            Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
             Self::Open => app.pick_open(|app, path| {
                 if let Some(path) = path {
                     app.open_chosen_file(&path);
@@ -645,6 +695,7 @@ impl FileAction {
             }),
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
+            Self::SaveAll => save_all(app),
             Self::Undo => drop(app.run("edit.undo", json!({}))),
             Self::Redo => drop(app.run("edit.redo", json!({}))),
             Self::SaveJson => save_as_with_extension(app, "json"),
@@ -717,14 +768,19 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         item.tip = tip.map(str::to_string);
         item
     };
-    // Insert, Save and Export act on the design, which Home hides.
+    // Home hides the document. Actions that need it are disabled there.
     let shown = design_shown(app);
+    let open_drawing = crate::drawing_workspace::active(app) && app.session.open_drawing.is_some();
     // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
+    // Linked design: parts, assemblies and drawings in files of their own.
+    rows.push(row("new_part", tr!(app, "ui.new_part"), "", "new", FileAction::NewPart.enabled(app)));
+    rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
+    rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
@@ -747,7 +803,12 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
+    rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
+    // Package writes a new file on disk; the browser build has no folder to write it in.
+    if !cfg!(target_arch = "wasm32") {
+        rows.push(row("package", &format!("{}…", tr!(app, "cmd.file.package")), "", "save", shown));
+    }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
     }
@@ -813,6 +874,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if !plugin_exports.is_empty() {
         exports.push(sub("file.menu.additional_formats", tr!(app, "file_menu.additional_formats"), "export", plugin_exports));
     }
+    if open_drawing {
+        rows.push(row("drawing.export", &format!("{}…", tr!(app, "ui.drawing_export.title")), &key("drawing.export"), "export", shown));
+    }
     rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
     rows.push(row(
         "file.send_to_slicer",
@@ -822,11 +886,16 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         shown && crate::dialogs_save_mesh::available(app),
     ));
     // Print stays directly accessible when a drawing is open.
-    if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
+    if open_drawing {
         rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "export", true));
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
+    // The open drawing's own settings, beside the design's: only while a drawing is open in Drawing.
+    if crate::drawing_workspace::drawing_settings::available(app) {
+        let id = crate::drawing_workspace::drawing_settings::COMMAND;
+        rows.push(row(id, &format!("{}…", tr!(app, "cmd.drawing_set")), "", "settings", shown));
+    }
     rows.push(row("file.verify", tr!(app, "cmd.file.verify"), &key("file.verify"), "shield", shown && app.session.path.is_some()));
     rows.push(Item::sep());
     let mut settings = vec![
@@ -878,6 +947,7 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
         "file.export_obj" => "file.export_obj",
         "file.export_urdf" => "file.export_urdf",
         "file.save_as" => "save_as",
+        "file.package" => "package",
         "doc.open" => "open",
         _ => return None,
     })
@@ -911,6 +981,9 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "ui.appBarCustomize" => app.start(id),
         "new" => FileAction::New.run(app),
         "new_drawing" => FileAction::NewDrawing.run(app),
+        "new_part" => FileAction::NewPart.run(app),
+        "new_assembly" => FileAction::NewAssembly.run(app),
+        "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
@@ -925,10 +998,13 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
-        "drawing.print" => app.start(id),
+        "drawing.export" | "drawing.print" => app.start(id),
+        "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
+        "package" => crate::dialogs_package::open(app),
+        "save_all" => FileAction::SaveAll.run(app),
         "revert" => FileAction::Revert.run(app),
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
@@ -998,24 +1074,73 @@ pub fn save(app: &mut SolveApp) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
-    if app.session.path.is_some() {
-        // Read-only, or changed on disk since it was opened: Save As, or a question, instead.
-        if crate::open_elsewhere::check_save(app) {
-            crate::save_job::start(app, "file.save", provenance_params(app));
-        }
-    } else {
+    if app.disk_prompt {
+        return;
+    }
+    if app.session.path.is_none() {
         save_as(app);
+    } else if app.session.read_only {
+        app.set_status(tr!("document.read_only_save"), false);
+        save_copy(app);
+    } else {
+        crate::save_job::start(app, "file.save", provenance_params(app));
     }
 }
 
+/// Save every open tab that is dirty and already has a writable file path.
+pub fn save_all(app: &mut SolveApp) {
+    crate::save_job::start_all(app);
+}
+
 pub(crate) fn save_as(app: &mut SolveApp) {
-    save_as_with_extension(app, solidcraft_engine::io::DESIGN_EXT);
+    // Drawing shows a drawing kept in a drawing file of its own: Save As writes that file anew.
+    if crate::drawing_workspace::active(app)
+        && let Some(id) = app.session.open_drawing
+        && let Some(file) = app.session.drawing_files.get(&id).cloned()
+    {
+        save_drawing_file_as(app, id, &file);
+        return;
+    }
+    save_as_with_extension(app, own_design_extension(app));
+}
+
+/// The extension Save As offers: the open file's own when it is one a design is saved as today
+/// (`.sc`, `.scprt` or `.scasm`, which hold the same design), a new part's or assembly's
+/// (`Session::save_extension`), else `.sc`.
+fn own_design_extension(app: &SolveApp) -> &'static str {
+    let own = app.session.path.as_deref().and_then(|path| std::path::Path::new(path).extension()).and_then(|e| e.to_str());
+    let fresh = if app.session.path.is_none() { app.session.save_extension } else { None };
+    solidcraft_engine::io::SAVED_DESIGN_EXTS
+        .iter()
+        .copied()
+        .find(|ext| own.or(fresh).is_some_and(|own| own.eq_ignore_ascii_case(ext)))
+        .unwrap_or(solidcraft_engine::io::DESIGN_EXT)
+}
+
+/// Save As for a drawing kept in the drawing file `file`: a new `.scdwg` the drawing is kept in
+/// from then on (`drawing.save_file`); the design and the old file stay as they are.
+fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| app.session.save_as_name());
+    let name = format!("{stem}.{}", solidcraft_engine::io::DRAWING_EXT);
+    app.pick_save(&name, &[solidcraft_engine::io::DRAWING_EXT], move |app, path| {
+        let Some(path) = path else { return };
+        let params = json!({"path": path, "drawing": solidcraft_engine::doc::ids::encode(id)});
+        match app.run("drawing.save_file", params) {
+            Ok(saved) => {
+                let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                app.home.add_recent(&written);
+                let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
+                app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    });
 }
 
 /// Save As offering a copy's name ("Bracket copy"), so the file it is a copy of is kept.
 pub(crate) fn save_copy(app: &mut SolveApp) {
     let name = tr!("document.copy_name", name = &app.session.save_as_name());
-    save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+    save_as_named(app, &name, own_design_extension(app));
 }
 
 /// Save As offers the open file's own name, not the name stored in the design (#8329).
@@ -1040,7 +1165,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
         return;
     }
     let name = format!("{name}.{extension}");
-    app.pick_save(&name, &[solidcraft_engine::io::DESIGN_EXT, "json"], |app, path| {
+    app.pick_save(&name, &solidcraft_engine::io::formats::DESIGN_SAVE_EXTS, |app, path| {
         // A save under way answers a closing tab when it ends.
         if let Some(path) = path
             && {
@@ -1088,8 +1213,28 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
+        "sdf" => export_sdf_folder(app),
         _ => export_as(app, ext, None),
     }
+}
+
+/// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
+/// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
+/// `textures/` in it. The format is named, as the path has no extension to name it.
+fn export_sdf_folder(app: &mut SolveApp) {
+    let body = crate::export_name::first_body(app);
+    let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
+    app.pick_save(&name, &[], move |app, path| {
+        let Some(path) = path else { return };
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", json!({"path": path, "format": "sdf"})) {
+            Ok(result) => {
+                let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
+                exported(app, &folder, &result);
+            }
+            Err(e) => app.set_status(e, true),
+        }
+    });
 }
 
 /// Each format's own export command, started from its key, command search or the File menu,
@@ -1152,8 +1297,10 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
-        if let Ok(result) = app.run("file.export", params) {
-            exported(app, &path, &result);
+        // A refused export says why on the status line (`run` reports nothing by itself).
+        match app.run("file.export", params) {
+            Ok(result) => exported(app, &path, &result),
+            Err(e) => app.set_status(e, true),
         }
     });
 }
@@ -1162,57 +1309,38 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+    use crate::i18n::LocaleNames as _;
+
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
     let warnings = listed("warnings");
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     for warning in &warnings {
-        let text = crate::i18n::tr_diagnostic(warning);
+        let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
-    let mut line = format!("Exported {shown}");
-    if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
-    }
+    let mut line = if let Some(first) = warnings.first() {
+        tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
+    } else {
+        format!("Exported {shown}")
+    };
     let skipped = listed("skipped");
     if !skipped.is_empty() {
-        line.push_str(&format!(" (skipped {})", skipped.join(", ")));
+        line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
     }
     app.set_localized_status(line, false);
 }
 
-/// Commands opt into persistent presentation; the engine status list remains the only truth.
-const PERSISTENT_COMMANDS: &[&str] = &[
-    "inspect.accessibility",
-    "inspect.continuity",
-    "inspect.curvature_map",
-    "inspect.draft",
-    "inspect.environment_map",
-    "inspect.section",
-    "inspect.zebra",
-];
-
-/// Component Colors is a plain on/off display setting: it shows pressed like the effects above,
-/// but is no status item (nothing to clear with Esc), so it stays out of the list.
-const COMPONENT_COLORS: &str = "inspect.colored_components";
-
-fn persistent_command(id: &str) -> bool {
-    PERSISTENT_COMMANDS.contains(&id) || id == COMPONENT_COLORS
-}
-
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
-    persistent_command(id) && (id != "inspect.section" || app.preferences.viewport_section_status)
+    state::persistent_available(id, app.preferences.viewport_section_status)
 }
 
 pub(crate) fn persistent_pressed(app: &SolveApp, id: &str) -> bool {
     app.preferences.persistent_ribbon_pressed
         && persistent_available(app, id)
-        && if id == COMPONENT_COLORS {
-            app.session.colored_components.is_some()
-        } else {
-            app.session.status_items().iter().any(|item| item.command == id)
-        }
+        && command_state(&app.session, &StateOverlay::default(), id).checked == Some(true)
 }
 
 /// The text a ribbon button's width is measured from. A command's is its own label, as the
@@ -1247,8 +1375,7 @@ const KEPT_WITH_TOOL: &[&str] = &["inspect.section"];
 
 pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> String {
     let info = crate::render_workspace::interactive_command_info(app, command);
-    let label = crate::workspace::ribbon_button_label(command);
-    app.tr_command(command.id, if label == command.label { info.label } else { label }).to_string()
+    app.tr_command(command.id, button_label(command, info.label)).to_string()
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
@@ -1331,12 +1458,17 @@ const TAB_HANDLES: ribbon::TabHandles<'static> =
     ribbon::TabHandles { tab: "tab:", tab_rect: "toolbar_tab:", add: "ribbon:add_tab", action: "ribbon:" };
 
 /// The Render workspace's job buttons after the search field.
-const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
+pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
+
+/// Plugin workspaces draw a separate, manifest-owned ribbon.
+pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
+    if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
+}
 
 /// Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
-    let ids = crate::workspace::visible_tabs(app);
+    let ids = builtin_ribbon_tabs(app);
     let labels: Vec<String> = ids.iter().map(|tab| ribbon_label(app, tab)).collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
@@ -1410,15 +1542,11 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     clicked
 }
 
-pub(crate) fn shell_layout(app: &SolveApp) -> crate::ui_kit::LayoutMode {
-    if crate::render_workspace::active(app) { crate::ui_kit::LayoutMode::Floating } else { app.ui.layout }
-}
-
 pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Cards {
     if crate::render_workspace::active(app) {
-        crate::ui_kit::StageBar::cards(available)
+        crate::ui_kit::StageBar::cards(available, app.ui.layout)
     } else {
-        crate::ui_kit::Cards::new(available, shell_layout(app), reserved_height(app), WORKSPACE_WIDTH)
+        crate::ui_kit::Cards::new(available, app.ui.layout, reserved_height(app), WORKSPACE_WIDTH)
     }
 }
 
@@ -1466,15 +1594,23 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     }
     crate::workspace::sync_context(app);
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let height = ribbon_height(app.preferences.ribbon_labels);
-    let margin = Container::for_layout(layout, Surface::Chrome).gap();
+    let render = crate::render_workspace::active(app);
+    let (height, margin) = if render {
+        (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
+    } else {
+        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+    };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
     let available = Rect::from_min_max(egui::pos2(content.left(), top - slide), content.right_bottom());
-    let cards = crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH);
-    let r = if floating {
+    let cards = if render {
+        crate::ui_kit::StageBar::cards(available, layout)
+    } else {
+        crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH)
+    };
+    let r = if floating || render {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
     } else {
         Rect::from_min_size(available.min, vec2(content.width(), height))
@@ -1513,23 +1649,24 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
 pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     crate::workspace::sync_context(app);
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
+    let use_card_bounds = floating || crate::render_workspace::active(app);
     let folded = tabs_only(app);
     if !folded {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
     let cards = shell_cards(app, available);
-    let height = if floating { cards.bottom - available.top() } else { reserved_height(app) };
+    let height = if use_card_bounds { cards.bottom - available.top() } else { reserved_height(app) };
     let fill = if floating { Color32::TRANSPARENT } else { t.toolbar };
     let host = Container::for_layout(layout, Surface::Chrome);
     let ribbon = host.edge("sc_toolbar", Edge::Top);
     let frame = host.edge_frame(fill);
     let mut tab_click = None;
     let chrome = host.show_edge(ui, ribbon.exact_size(height).show_separator_line(false), frame, |ui| {
-        let r = if floating { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
-        let ws = if floating { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
+        let r = if use_card_bounds { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
+        let ws = if use_card_bounds { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
         tab_click = ribbon_contents(app, ui, RibbonShape { floating, cards, r, ws, folded });
     });
     if floating {
@@ -1551,7 +1688,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// Escape is pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let full = ribbon_height(app.preferences.ribbon_labels);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
@@ -1586,6 +1723,9 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     // A panel's drop-down, a menu or a dragged button keep the panels open while the pointer is
     // on them, away from the panels.
     let busy = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")).is_some())
+        || ui_kit::Menu::any_open(&ctx)
+        || ctx.any_popup_open()
+        || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
     let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
@@ -1673,10 +1813,13 @@ struct RibbonPanels {
     /// The last panel is an exit group, pinned at the right.
     exit: bool,
     running: Option<String>,
+    /// Galleries of small icons (the `ribbon_small_icons` preference).
+    small_icons: bool,
 }
 
 impl RibbonPanels {
-    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
+    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter) -> Self {
+        let overlay = state_overlay(app);
         let labels = app.preferences.ribbon_labels;
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
@@ -1687,10 +1830,7 @@ impl RibbonPanels {
                 let finish = exit_panel(tab, panel);
                 let in_gallery = |c: &&'static solidcraft_engine::CommandSpec| crate::toolbar_custom::in_gallery(app, tab, panel, c.id);
                 let button = |c: &'static solidcraft_engine::CommandSpec| {
-                    // Only the family's default pin follows the part's choice. Explicitly pinned
-                    // variants remain exact commands, including in customised toolbars.
-                    let family = crate::sketch_families::family(c.id).filter(|f| sketch_create && f.commands.first().copied() == Some(c.id));
-                    let selected = family.and_then(|f| app.preferences.sketch_variants.selected(f)).unwrap_or(c);
+                    let (family, selected) = ribbon_button(app, tab, panel, c);
                     let info = crate::render_workspace::interactive_command_info(app, selected);
                     let persistent = persistent_available(app, selected.id);
                     let size = if labels {
@@ -1699,20 +1839,18 @@ impl RibbonPanels {
                         let width = if family.is_some() { 50.0 } else { 40.0 };
                         ButtonSize { width, min_width: width }
                     };
-                    let button_label = crate::workspace::ribbon_button_label(selected);
                     PanelButton {
                         pinned: c,
                         selected,
                         family,
                         covers: crate::sketch_families::family(c.id).filter(|_| sketch_create).map_or(&[], |f| f.commands),
-                        label: app.tr_command(selected.id, if button_label == selected.label { info.label } else { button_label }).to_string(),
+                        label: app.tr_command(selected.id, button_label(selected, info.label)).to_string(),
                         name: app.tr_command(selected.id, info.label).to_string(),
-                        icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
+                        icon: button_icon(selected.id, info.icon),
                         size,
-                        enabled: can_start(app, selected),
-                        pressed: (ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed))
-                            || (selected.id == "view.shots_strip" && app.preferences.render_shots_strip)
-                            || (selected.id == "view.parts_library" && app.preferences.library_open),
+                        enabled: can_start(app, &info),
+                        pressed: ribbon_pressed(&app.session, &overlay, selected.id, app.preferences.viewport_section_status)
+                            && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1742,8 +1880,8 @@ impl RibbonPanels {
                         name: app.tr_command(c.id, info.label).to_string(),
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
-                        enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id) || (c.id == "view.parts_library" && app.preferences.library_open),
+                        enabled: can_start(app, &info),
+                        pressed: ribbon_pressed(&app.session, &overlay, c.id, app.preferences.viewport_section_status),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -1756,11 +1894,10 @@ impl RibbonPanels {
                     .into_iter()
                     .map(|c| {
                         let info = crate::render_workspace::interactive_command_info(app, c);
-                        let checked =
-                            (persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed).then(|| persistent_pressed(app, c.id));
+                        let checked = info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed);
                         let mut item = ui_kit::Item::action(c.id, info.label, info.icon)
                             .key(&crate::keymap::display_starting(app, c.id).unwrap_or_default())
-                            .on_if(can_start(app, c));
+                            .on_if(can_start(app, &info));
                         item.checked = checked;
                         item.tip = persistent_hint(app, c, info.enabled);
                         item
@@ -1809,7 +1946,13 @@ impl RibbonPanels {
             buttons,
             all,
         });
-        RibbonPanels { panels, plugins, exit, running: if app.preferences.ribbon_reveal { running } else { None } }
+        RibbonPanels {
+            panels,
+            plugins,
+            exit,
+            running: if app.preferences.ribbon_reveal { overlay.running } else { None },
+            small_icons: app.preferences.ribbon_small_icons,
+        }
     }
 
     fn row<'a>(
@@ -1884,6 +2027,7 @@ impl RibbonPanels {
                 }))
                 .collect(),
             labels,
+            small_icons: self.small_icons,
             accent,
             exit: self.exit,
             reveal,
@@ -1957,12 +2101,52 @@ pub(crate) const RIBBON_HANDLES: ribbon::Handles<'static> = ribbon::Handles {
 };
 
 /// One panel of a tab: its name, every command and the buttons it shows.
-type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Vec<&'static solidcraft_engine::CommandSpec>);
+pub(crate) type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Vec<&'static solidcraft_engine::CommandSpec>);
+
+/// Ordered sections, all menu commands and promoted buttons, before the host fits its width.
+pub(crate) fn ribbon_panels(app: &SolveApp, tab: &str) -> Vec<PanelList> {
+    crate::toolbar_custom::panel_lists_for(app, tab)
+        .into_iter()
+        .filter(|(panel, _, _)| panel_shown(app, tab, panel))
+        .map(|(panel, mut cmds, promote)| {
+            let promote =
+                if tab == "SKETCH" && panel == "CREATE" && !app.preferences.sketch_construction_lines { promote.saturating_sub(1) } else { promote };
+            if !app.preferences.sketch_construction_lines {
+                cmds.retain(|c| solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
+            }
+            let mut shown = crate::toolbar_custom::buttons(app, tab, panel, &cmds, promote);
+            // Gallery cells are painted together after the large buttons, in their order.
+            let cells = crate::toolbar_custom::gallery_cells(app, tab, panel, &shown);
+            shown.sort_by_key(|c| cells.iter().position(|g| g.id == c.id).map_or(0, |i| i + 1));
+            (panel, cmds, shown)
+        })
+        .collect()
+}
+
+/// The default sketch family pin follows its remembered variant. An explicit variant pin stays exact.
+pub(crate) fn ribbon_button(
+    app: &SolveApp,
+    tab: &str,
+    panel: &str,
+    c: &'static solidcraft_engine::CommandSpec,
+) -> (Option<&'static crate::sketch_families::Family>, &'static solidcraft_engine::CommandSpec) {
+    let family = crate::sketch_families::family(c.id).filter(|f| tab == "SKETCH" && panel == "CREATE" && f.commands.first().copied() == Some(c.id));
+    (family, family.and_then(|f| app.preferences.sketch_variants.selected(f)).unwrap_or(c))
+}
+
+pub(crate) fn button_label<'a>(command: &'a solidcraft_engine::CommandSpec, current: &'a str) -> &'a str {
+    let label = crate::workspace::ribbon_button_label(command);
+    if label == command.label { current } else { label }
+}
+
+pub(crate) fn button_icon(id: &str, icon: &'static str) -> &'static str {
+    if id == "sketch.finish" { "finish" } else { icon }
+}
 
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
     let labels = app.preferences.ribbon_labels;
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
@@ -2047,8 +2231,6 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         // Panels.
         let tab = app.ui.tab.clone();
-        // The command whose tool or dialog is open right now, shown pressed in the toolbar.
-        let running = running_command(app);
         // The command the search points out (#7287): a preview while a result is hovered, or the
         // short pulse after starting one.
         let now = ui.input(|i| i.time);
@@ -2080,35 +2262,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             && !ribbon::dragging(ui.ctx());
         // Every panel with all its buttons (the user's pins have no cap); a toolbar too narrow
         // for them narrows the buttons, then trims panels into their drop-down and the » menu.
-        let lists: Vec<_> = crate::toolbar_custom::panel_lists_for(app, &tab)
-            .into_iter()
-            .filter(|(panel, _, _)| panel_shown(app, &tab, panel))
-            .map(|(panel, mut cmds, promote)| {
-                let promote = if tab == "SKETCH" && panel == "CREATE" && !app.preferences.sketch_construction_lines {
-                    promote.saturating_sub(1)
-                } else {
-                    promote
-                };
-                if !app.preferences.sketch_construction_lines {
-                    cmds.retain(|c| solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
-                }
-                let mut shown = crate::toolbar_custom::buttons(app, &tab, panel, &cmds, promote);
-                // Gallery cells are painted together after the large buttons, in reading order.
-                if tab == "SKETCH" && panel == "CONSTRAIN" {
-                    shown.sort_by_key(|c| {
-                        if crate::toolbar_custom::in_gallery(app, &tab, panel, c.id) {
-                            crate::workspace::CONSTRAINT_GALLERY
-                                .iter()
-                                .position(|id| *id == c.id)
-                                .map_or(crate::workspace::CONSTRAINT_GALLERY.len() + 1, |i| i + 1)
-                        } else {
-                            0
-                        }
-                    });
-                }
-                (panel, cmds, shown)
-            })
-            .collect();
+        let lists = ribbon_panels(app, &tab);
         let right = r.right();
         if crate::workspace::visible_tabs(app).is_empty() {
             // Every tab is hidden: the ribbon says how to bring them back.
@@ -2116,7 +2270,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ribbon::text(ui, at, tr!(app, "ui.toolbar_tabs_hidden"), t.font_body, t.text_dim, false);
             crate::scenario::publish_handle("ribbon:tabs_hidden", at);
         }
-        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter, running.clone());
+        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter);
         let more_tip = solidcraft_ui_text::tr_label("More toolbar panels");
         let accent = crate::workspace::tab_accent(&t, &tab);
         let mut row = panels.row(accent, labels, reveal.as_ref().map(|r| ribbon::Reveal { id: r.id, preview: r.preview, strength: pulse }), more_tip);
@@ -2159,7 +2313,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         for d in &mut out.buttons {
             let deferred = d.deferred.take();
             if let Some(b) = panels.plugin_button(d) {
-                let _ = d.response.clone().backing_on_hover_text(&b.name);
+                let _ = plugin_tooltip(app, d.response.clone(), b);
                 if d.split.as_ref().is_some_and(|arrow| arrow.clicked()) {
                     out.actions.push(ribbon::Action::Run { id: b.id.clone(), rect: d.whole, place: ribbon::Place::Button });
                 }
@@ -2233,25 +2387,14 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                         continue;
                     }
                     let Some(command) = solidcraft_engine::find_command(&id) else { continue };
-                    match place {
-                        ribbon::Place::Button => {
-                            if persistent_available(app, command.id)
-                                && app.preferences.persistent_ribbon_pressed
-                                && let Some(d) = out.buttons.iter().find(|d| !d.cell && d.whole == rect)
-                            {
-                                d.response.request_focus();
-                            }
-                            if !end_running_tool(app, command.id) {
-                                app.start_pinned(command.id, Some(rect));
-                            }
-                        }
-                        ribbon::Place::Cell => {
-                            if !end_running_tool(app, command.id) {
-                                app.start_at(command.id, Some(rect));
-                            }
-                        }
-                        ribbon::Place::More => app.start_at(command.id, Some(rect)),
+                    if matches!(place, ribbon::Place::Button)
+                        && persistent_available(app, command.id)
+                        && app.preferences.persistent_ribbon_pressed
+                        && let Some(d) = out.buttons.iter().find(|d| !d.cell && d.whole == rect)
+                    {
+                        d.response.request_focus();
                     }
+                    RibbonPlace::from(place).activate_at(app, command.id, Some(rect));
                 }
                 ribbon::Action::Menu { id, at } => {
                     if let Some(command) = solidcraft_engine::find_command(&id) {
@@ -2319,16 +2462,19 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             // A hovered search result in this drop-down opens it on its row, under the search sheet.
             let previewed = g.previewed && !open;
             if open || previewed {
-                let cmds = if collapsed || trimmed { menu_commands(cmds, shown) } else { cmds.clone() };
-                let cmds = if app.preferences.ribbon_menus_skip_pinned { skip_on_ribbon(cmds, &on_ribbon) } else { cmds };
+                let cmds = panel_menu_commands(app, cmds, shown, &on_ribbon, collapsed || trimmed);
                 let items = command_menu_items(app, &tab, panel, &cmds);
                 if let Some(revealed) = reveal.as_ref().filter(|revealed| revealed.preview) {
                     ui_kit::Menu::reveal(ui.ctx(), popup_id, &items, revealed.id);
                 }
-                let output = if open {
-                    ui_kit::Menu::popup(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items, opened)
-                } else {
-                    ui_kit::Menu::preview(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items)
+                // Large icons (#4739, #25167): the same items in a grid, with the same output.
+                let grid = app.preferences.ribbon_icon_grid && *panel != "SELECT";
+                let anchor = ui_kit::MenuAnchor::Rect(lr);
+                let output = match (open, grid) {
+                    (true, false) => ui_kit::Menu::popup(ui.ctx(), popup_id, anchor, &items, opened),
+                    (false, false) => ui_kit::Menu::preview(ui.ctx(), popup_id, anchor, &items),
+                    (true, true) => ui_kit::Menu::grid_popup(ui.ctx(), popup_id, anchor, &items, opened, &GRID_PIN),
+                    (false, true) => ui_kit::Menu::grid_preview(ui.ctx(), popup_id, anchor, &items, &GRID_PIN),
                 };
                 if let Some(rect) = output.rect {
                     popup_rect = Some(rect);
@@ -2342,7 +2488,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 if !sketch_create {
                     placed.retain(|(id, _)| crate::toolbar_custom::movable_in_menu(&tab, panel, id));
                     if let Some(layer) = output.rows.first().map(|(_, response)| response.layer_id)
-                        && let Some((id, before)) = menu_drop(ui, &placed, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
+                        && let Some((id, before)) = menu_drop(ui, &placed, grid, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
                     {
                         menu_move = Some((*panel, id, before));
                     }
@@ -2467,7 +2613,9 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
     let mark = crate::agent_chat::assistant_mark(app);
     let tip = crate::agent_chat::assistant_tip(app, mark);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tip));
-    let state = assistant_state(app);
+    // Built once for the mark and the card.
+    let overview = crate::agent_chat::tab_status::assistant_overview(app);
+    let state = crate::agent_chat::overview::entry_state_of(app, &overview);
     app_bar::paint_item(
         ui,
         at,
@@ -2476,21 +2624,18 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
         app_bar::item_opacity(ui.ctx(), "assistant"),
         "assistant",
     );
-    if resp.backing_on_hover_text(tip).clicked() && !customizing {
+    // The overview card replaces the tooltip while it is shown.
+    let ctx = ui.ctx().clone();
+    let card = crate::agent_chat::overview::show(app, &ctx, at, &resp, customizing, &overview);
+    let clicked = if card { resp.clicked() } else { resp.backing_on_hover_text(tip).clicked() };
+    if clicked && !customizing {
         crate::agent_chat::toggle(app);
     }
 }
 
+/// The button's mark: the shown design's own, or what the other designs' Assistants add to it.
 pub(crate) fn assistant_state(app: &SolveApp) -> crate::ui_kit::AssistantEntryState {
-    use crate::agent_chat::AssistantMark;
-    match crate::agent_chat::assistant_mark(app) {
-        AssistantMark::Quiet => crate::ui_kit::AssistantEntryState::Quiet,
-        AssistantMark::Ready => crate::ui_kit::AssistantEntryState::Ready,
-        AssistantMark::Busy => crate::ui_kit::AssistantEntryState::Busy,
-        AssistantMark::NeedsAuth | AssistantMark::NoDesign => crate::ui_kit::AssistantEntryState::NeedsAuth,
-        AssistantMark::Stopped => crate::ui_kit::AssistantEntryState::Stopped,
-        AssistantMark::Waiting(count) => crate::ui_kit::AssistantEntryState::Waiting(count),
-    }
+    crate::agent_chat::overview::entry_state(app)
 }
 
 /// Command `c` as a menu row: its label, shortcut, check mark and hover text.
@@ -2505,26 +2650,18 @@ struct RowData {
     hint: bool,
 }
 
-fn dropdown_checkable(app: &SolveApp, id: &str) -> bool {
-    id == "view.shots_strip" || (persistent_available(app, id) && app.preferences.persistent_ribbon_pressed)
-}
-
 impl RowData {
     fn new(app: &SolveApp, c: &'static solidcraft_engine::CommandSpec) -> Self {
         let info = crate::render_workspace::interactive_command_info(app, c);
         let label = app.tr_command(c.id, info.label).to_string();
         let checked = if c.id == "view.shots_strip" {
-            Some(app.preferences.render_shots_strip)
+            command_state(&app.session, &state_overlay(app), c.id).checked
         } else {
-            dropdown_checkable(app, c.id).then(|| persistent_pressed(app, c.id))
+            info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed)
         };
         let shortcut = crate::keymap::display_starting(app, c.id).unwrap_or_default();
         // A disabled row says why; a documented command also shows its help (#2758).
-        let reason = if crate::drawing_workspace::active(app) && c.planned.is_some() {
-            coming_soon(app, c).then(|| tr!(app, "ui.drawing_ribbon.planned"))
-        } else {
-            info.disabled_reason.as_deref().filter(|_| !info.enabled).map(|reason| app.tr_label(reason))
-        };
+        let reason = ribbon_disabled_reason(app, c, info.disabled_reason.as_deref().filter(|_| !info.enabled)).map(|reason| app.tr_label(reason));
         let (tip, help, hint) = match persistent_hint(app, c, info.enabled) {
             Some(hint) => (Some(hint), None, true),
             None => (
@@ -2533,7 +2670,7 @@ impl RowData {
                 false,
             ),
         };
-        RowData { label, shortcut, checked, enabled: can_start(app, c), icon: info.icon, tip, help, hint }
+        RowData { label, shortcut, checked, enabled: can_start(app, &info), icon: info.icon, tip, help, hint }
     }
 }
 
@@ -2571,39 +2708,32 @@ fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::Command
 
 const SKETCH_CHAMFERS: &[&str] = &["sketch.chamfer.equal_distance", "sketch.chamfer.distance_angle", "sketch.chamfer.two_distance"];
 
-fn is_sketch_chamfer(id: &str) -> bool {
-    SKETCH_CHAMFERS.contains(&id)
+/// Menu order and grouping before rows acquire their widgets, tooltips and drag handles.
+pub(crate) enum MenuPart {
+    Command(&'static solidcraft_engine::CommandSpec),
+    Heading(&'static str),
+    Separator,
+    Family { key: &'static str, label: &'static str, alias: String, variants: Vec<&'static solidcraft_engine::CommandSpec> },
 }
 
-/// The Chamfer submenu of Sketch › Modify: its modes in a fixed order, the first one's icon.
-fn sketch_chamfer_item(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Option<ui_kit::Item> {
-    let variants: Vec<_> = SKETCH_CHAMFERS.iter().filter_map(|id| commands.iter().find(|c| c.id == *id).copied()).collect();
-    let first = variants.first()?;
-    let mut item = ui_kit::Item::submenu("sketch_chamfer_family", tr!(app, "ui.chamfer"), first.icon, command_items(app, &variants));
-    item.aliases.push("modify_family:Chamfer".to_owned());
-    Some(item)
-}
-
-fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<MenuPart> {
+    let variants = |ids: &[&str]| ids.iter().filter_map(|id| commands.iter().find(|c| c.id == *id).copied()).collect::<Vec<_>>();
+    let mut items = Vec::new();
     if panel == "SELECT" {
-        return selection_filter_items(app);
+        return items;
     }
     if tab == "SKETCH" && panel == "CREATE" {
-        let mut items = Vec::new();
         for family in crate::sketch_families::FAMILIES {
-            let variants = family.commands.iter().filter_map(|id| commands.iter().find(|command| command.id == *id).copied()).collect::<Vec<_>>();
-            if let Some(first) = variants.first() {
-                let mut item =
-                    ui_kit::Item::submenu(family.label, solidcraft_ui_text::tr_label(family.label), first.icon, command_items(app, &variants));
-                item.aliases.push(format!("create_family:{}", family.label));
-                items.push(item);
+            let variants = variants(family.commands);
+            if !variants.is_empty() {
+                items.push(MenuPart::Family { key: family.label, label: family.label, alias: format!("create_family:{}", family.label), variants });
             }
         }
-        let rest = commands.iter().copied().filter(|command| crate::sketch_families::family(command.id).is_none()).collect::<Vec<_>>();
-        if !items.is_empty() && !rest.is_empty() {
-            items.push(ui_kit::Item::sep());
+        let mut rest = commands.iter().copied().filter(|command| crate::sketch_families::family(command.id).is_none()).peekable();
+        if !items.is_empty() && rest.peek().is_some() {
+            items.push(MenuPart::Separator);
         }
-        items.extend(command_items(app, &rest));
+        items.extend(rest.map(MenuPart::Command));
         return items;
     }
     let grouped = if panel == "CONSTRUCT" && !app.preferences.construct_menu_groups {
@@ -2613,32 +2743,55 @@ fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'stat
     };
     let grouped = crate::toolbar_custom::order_grouped(app, tab, panel, grouped);
     let loose = crate::workspace::ungrouped(tab, panel, commands);
-    let chamfer_menu = tab == "SKETCH" && panel == "MODIFY";
-    let mut items = Vec::new();
     let mut loose_started = false;
     let mut chamfer_shown = false;
     for (heading, command) in grouped {
         if !loose_started && loose.contains(&command.id) {
             if !items.is_empty() {
-                items.push(ui_kit::Item::sep());
+                items.push(MenuPart::Separator);
             }
             loose_started = true;
         }
-        // Sketch › Modify groups the three chamfer modes in one Chamfer submenu (#10180), where
-        // the first of them would be.
-        if chamfer_menu && is_sketch_chamfer(command.id) {
+        if tab == "SKETCH" && panel == "MODIFY" && SKETCH_CHAMFERS.contains(&command.id) {
             if !chamfer_shown {
-                items.extend(sketch_chamfer_item(app, commands));
+                items.push(MenuPart::Family {
+                    key: "sketch_chamfer_family",
+                    label: "ui.chamfer",
+                    alias: "modify_family:Chamfer".into(),
+                    variants: variants(SKETCH_CHAMFERS),
+                });
                 chamfer_shown = true;
             }
-            continue;
+        } else {
+            if let Some(heading) = heading {
+                items.push(MenuPart::Heading(heading));
+            }
+            items.push(MenuPart::Command(command));
         }
-        if let Some(heading) = heading {
-            items.push(ui_kit::Item::heading(&group_heading_text(heading)));
-        }
-        items.extend(command_items(app, &[command]));
     }
-    if items.is_empty() {
+    items
+}
+
+fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+    if panel == "SELECT" {
+        return selection_filter_items(app);
+    }
+    let mut items = Vec::new();
+    for part in menu_parts(app, tab, panel, commands) {
+        match part {
+            MenuPart::Command(c) => items.extend(command_items(app, &[c])),
+            MenuPart::Heading(label) => items.push(ui_kit::Item::heading(&group_heading_text(label))),
+            MenuPart::Separator => items.push(ui_kit::Item::sep()),
+            MenuPart::Family { key, label, alias, variants } => {
+                if let Some(first) = variants.first() {
+                    let mut item = ui_kit::Item::submenu(key, &group_heading_text(label), first.icon, command_items(app, &variants));
+                    item.aliases.push(alias);
+                    items.push(item);
+                }
+            }
+        }
+    }
+    if items.is_empty() && !(tab == "SKETCH" && panel == "CREATE") {
         items.push(ui_kit::Item::action("unavailable", solidcraft_ui_text::tr_label("Not available yet"), "").on_if(false));
     }
     items
@@ -2686,15 +2839,60 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     } else if item.id == "selection_lasso" {
         app.ui.lasso_select = !app.ui.lasso_select;
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
-        app.start_at(command.id, rect);
+        RibbonPlace::Menu.activate_at(app, command.id, rect);
     } else {
         crate::context_menu::run_item(app, item, rect.map_or(egui::Pos2::ZERO, |rect| rect.left_bottom()));
     }
 }
 
+/// A menu choice remembers a variant. A dedicated pin leaves that choice alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RibbonPlace {
+    Button,
+    Gallery,
+    Menu,
+}
+
+impl From<ribbon::Place> for RibbonPlace {
+    fn from(place: ribbon::Place) -> Self {
+        match place {
+            ribbon::Place::Button => Self::Button,
+            ribbon::Place::Cell => Self::Gallery,
+            ribbon::Place::More => Self::Menu,
+        }
+    }
+}
+
+impl RibbonPlace {
+    fn activate_at(self, app: &mut SolveApp, id: &str, opener: Option<Rect>) {
+        if self != Self::Menu && end_running_tool(app, id) {
+            return;
+        }
+        match self {
+            Self::Button => app.start_pinned(id, opener),
+            Self::Gallery | Self::Menu => app.start_at(id, opener),
+        }
+    }
+
+    pub(crate) fn activate(self, app: &mut SolveApp, id: &str) {
+        if id == "document.units" && app.viewport.context_menu.is_some() && app.menu.target == crate::context_menu::Target::Units {
+            crate::context_menu::close(app);
+            return;
+        }
+        self.activate_at(app, id, None);
+    }
+}
+
+/// The corner pin of a large-icon drop-down's icon stands for these context actions.
+const GRID_PIN: ui_kit::GridPin<'static> = ui_kit::GridPin { pin: "ui.toolbarPin", unpin: "ui.toolbarRemove", handle: "dropdown_pin:" };
+
+/// A command of this drop-down dragged over it (#5080): a marker shows where it would go, before
+/// or after the command under the pointer (the nearer side: across in the large-icon grid, up or
+/// down in the list), and on release it goes there.
 fn menu_drop(
     ui: &egui::Ui,
     placed: &[(&'static str, Rect)],
+    grid: bool,
     group_of: &dyn Fn(&str) -> usize,
     layer: egui::LayerId,
 ) -> Option<(&'static str, Option<&'static str>)> {
@@ -2702,7 +2900,7 @@ fn menu_drop(
     let dragged = placed.iter().map(|(id, _)| *id).find(|id| *id == payload.id)?;
     let pointer = ui.ctx().pointer_latest_pos()?;
     let (at, &(target, rect)) = placed.iter().enumerate().find(|(_, (_, r))| r.is_positive() && r.contains(pointer))?;
-    let mut after = pointer.y > rect.center().y;
+    let mut after = if grid { pointer.x > rect.center().x } else { pointer.y > rect.center().y };
     let mut at = at;
     let mut rect = rect;
     // A command stays within its group: over another group's command, the marker shows at its
@@ -2718,9 +2916,14 @@ fn menu_drop(
     let t = Tokens::get();
     let painter = ui.ctx().layer_painter(layer);
     let stroke = Stroke::new(2.0, t.accent);
-    let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
-    painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
-    crate::scenario::publish_handle("menu_drop_marker", pos2(rect.left(), rect.center().y));
+    if grid {
+        let x = if after { rect.right() - 1.0 } else { rect.left() + 1.0 };
+        painter.line_segment([pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)], stroke);
+    } else {
+        let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+        painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
+    }
+    crate::scenario::publish_handle("menu_drop_marker", pos2(if grid { rect.center().x } else { rect.left() }, rect.center().y));
     if !ui.input(|i| i.pointer.any_released()) {
         return None;
     }
@@ -2730,6 +2933,40 @@ fn menu_drop(
 
 /// Registry parameter syntax is not a user-facing description. Reuse existing catalog prose
 /// where present; other commands intentionally show only their name and registered shortcut.
+/// The command's icon in a ribbon tooltip.
+const TOOLTIP_ICON: f32 = 32.0;
+
+/// Source label (or message ID) for the disabled ribbon tooltip.
+pub(crate) fn ribbon_disabled_reason<'a>(app: &SolveApp, command: &solidcraft_engine::CommandSpec, disabled: Option<&'a str>) -> Option<&'a str> {
+    if crate::drawing_workspace::active(app) && command.planned.is_some() {
+        coming_soon(app, command).then_some("ui.drawing_ribbon.planned")
+    } else {
+        disabled
+    }
+}
+
+/// A plugin command's tooltip, laid out as a built-in command's: its icon and name, then its
+/// description (left out with the tool descriptions, Preferences › Layout › Tooltips). A button
+/// without a description (a group's) keeps its name alone.
+fn plugin_tooltip(app: &SolveApp, response: egui::Response, button: &crate::plugin_menu::RibbonButton) -> egui::Response {
+    let Some(description) = button.description.as_deref().filter(|_| app.preferences.ribbon_help) else {
+        return response.backing_on_hover_text(&button.name);
+    };
+    response.backing_on_hover_ui(|ui| {
+        let t = Tokens::get();
+        let name_width = ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
+        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + 12.0));
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
+            crate::icons::paint_icon(ui.painter(), icon, &button.icon, 1.0);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(name_width, 20.0), Sense::hover());
+            ribbon::text(ui, rect.center(), &button.name, t.font_heading, t.text, true);
+        });
+        ui.add(egui::Label::new(description).wrap());
+    })
+}
+
 fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft_engine::CommandSpec, disabled: Option<&str>) -> egui::Response {
     if let Some(hint) = persistent_hint(app, command, disabled.is_none() && response.enabled() && command.info(&app.session).enabled) {
         return response.backing_on_hover_text(hint);
@@ -2747,8 +2984,12 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
                 ui.painter().layout_no_wrap(key.to_string(), FontId::monospace(solidcraft_theme::Tokens::get().font_body), t.text_dim).size().x + 24.0
             })
             .unwrap_or(0.0);
-        ui.set_width(280.0_f32.max(name_width + key_width + 12.0));
+        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + key_width + 12.0));
         ui.horizontal(|ui| {
+            // The command's icon at full size, also for the small gallery cells.
+            let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
+            crate::icons::paint_icon(ui.painter(), icon, command.icon, 1.0);
+            ui.add_space(4.0);
             let (rect, _) = ui.allocate_exact_size(vec2(name_width, 20.0), Sense::hover());
             ribbon::text(ui, rect.center(), name, t.font_heading, t.text, true);
             if let Some(key) = crate::keymap::display_for(app, command.id) {
@@ -2780,19 +3021,17 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
             "render.export" => Some(tr!(app, "render.output_format_status")),
             _ => None,
         };
-        if let Some(description) = description {
+        // The tool descriptions can be left out (Preferences › Layout › Tooltips).
+        let help = app.preferences.ribbon_help;
+        if let Some(description) = description.filter(|_| help) {
             ui.add(egui::Label::new(description).wrap());
         }
         // The tool's own help, when it has one (#2758).
-        if let Some(help) = crate::command_help::help(command.id) {
+        if let Some(help) = crate::command_help::help(command.id).filter(|_| help) {
             ui.add(egui::Label::new(egui::RichText::new(help).color(t.text_dim)).wrap());
             crate::command_help::illustration(ui, command.id);
         }
-        let reason = if crate::drawing_workspace::active(app) && command.planned.is_some() {
-            coming_soon(app, command).then(|| tr!(app, "ui.drawing_ribbon.planned"))
-        } else {
-            disabled.map(|reason| app.tr_label(reason))
-        };
+        let reason = ribbon_disabled_reason(app, command, disabled).map(|s| app.tr_label(s));
         if let Some(reason) = reason {
             ui.add(egui::Label::new(egui::RichText::new(reason).color(t.text_dim)).wrap());
         }
@@ -2827,6 +3066,19 @@ fn reveal_tooltip(app: &SolveApp, ui: &egui::Ui, rect: Rect, command: &solidcraf
 /// A group heading's text: its name in the interface language, as written.
 fn group_heading_text(label: &str) -> String {
     if label.starts_with("ui.") { solidcraft_ui_text::tr_by_id(label) } else { solidcraft_ui_text::tr_label(label) }.to_string()
+}
+
+/// Menu placements for the buttons the host has room to show. The catalog describes
+/// the full-size row. A narrower host can place additional pins in overflow.
+pub(crate) fn panel_menu_commands(
+    app: &SolveApp,
+    commands: &[&'static solidcraft_engine::CommandSpec],
+    pins: &[&'static solidcraft_engine::CommandSpec],
+    visible: &[&str],
+    trimmed: bool,
+) -> Vec<&'static solidcraft_engine::CommandSpec> {
+    let menu = if trimmed { menu_commands(commands, pins) } else { commands.to_vec() };
+    if app.preferences.ribbon_menus_skip_pinned { skip_on_ribbon(menu, visible) } else { menu }
 }
 
 /// A drop-down's commands without those the ribbon shows as buttons (`ribbon_menus_skip_pinned`),
@@ -2893,8 +3145,9 @@ pub(crate) fn selection_filter(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does.
-/// Returns whether anything was closed.
+/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does, else closes the
+/// window `id` opened ([`OPEN_WINDOWS`]) as its close button does. Returns whether anything was
+/// closed.
 pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
@@ -2908,13 +3161,18 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
         crate::dialogs::cancel(app);
         return true;
     }
+    if let Some(window) = open_window(app, id) {
+        (window.close)(app);
+        return true;
+    }
     false
 }
 
-/// A click on the lit button of the tool or dialog that is running ends it, as a toggle does,
-/// so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the running
-/// tool's button ends it" off, the click starts the tool again, as it did before. Returns whether
-/// it was ended. A persistent analysis button already turns its analysis off its own way.
+/// A click on the lit button of the tool, dialog or window that is open ends it, as a toggle
+/// does, so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the
+/// running tool's button ends it" off, the click starts the command again, as it did before.
+/// Returns whether it was ended. A persistent analysis button already turns its analysis off its
+/// own way.
 fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
 }
@@ -2961,6 +3219,17 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     true
 }
 
+/// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
+/// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
+pub(crate) fn finish_tool(app: &mut SolveApp) {
+    // Bounded: a tool that keeps itself after Esc must not hang the frame.
+    for _ in 0..4 {
+        if app.tool.is_none() || !cancel_unfinished(app) {
+            break;
+        }
+    }
+}
+
 /// Global keyboard shortcuts (when no text field has focus).
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
@@ -3004,7 +3273,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     ran.push(index);
                 }
             }
-            drop_shortcut_text(ctx, &ran);
+            drop_shortcut_events(ctx, &ran, &[]);
         }
         app.last_escape = None;
         app.viewport.key_hold = None;
@@ -3072,8 +3341,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || ui_kit::Menu::any_open(ctx)
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
-        || crate::hole_presets::name_prompt_open(ctx, app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(ctx, app.dialog.as_ref());
+        || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
     let inline_editor = crate::dim_view::editing();
     if !popup_owner
         && app.viewport_status.open_key.is_some()
@@ -3102,6 +3371,44 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
+    // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
+    // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
+    // design even while one of those fields has the keyboard (#24744, #26206).
+    if !popup_owner
+        && !inline_editor
+        && !chat_owner
+        && app.dialog.is_none()
+        && !app.ui.palette_open
+        && !app.prefs_window.shell.open
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && design_shown(app)
+        && !crate::drawing_workspace::active(app)
+        && !crate::render_workspace::active(app)
+        && (crate::browser_search::field_focused(ctx) || crate::sketch_dims::unlocked_box_focused(app, ctx))
+    {
+        let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
+        let mut handled = Vec::new();
+        for press in presses {
+            // Leave ordinary typing and AltGr input in the filter.
+            if !press.raw.command || press.raw.alt {
+                continue;
+            }
+            let key = crate::keymap::key_name(press.key, press.raw);
+            let commands = crate::keymap::commands_for(app, &key);
+            if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
+                drop(app.run(id, json!({})));
+                handled.push((press.key, press.raw));
+            }
+        }
+        if !handled.is_empty() {
+            let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
+            ctx.input_mut(|input| {
+                input.events.retain(keep);
+                input.raw.events.retain(keep);
+            });
+            return;
+        }
+    }
     if popup_owner
         || inline_editor
         || chat_owner
@@ -3120,11 +3427,6 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
-    // A quick chord can press and release all modifiers in one frame. Dispatch each key
-    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
-    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867).
-    let keys: Vec<_> =
-        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
     crate::prefs::take_theme_paste(app, ctx);
     // Home hides the design: only New, Open and Preferences work there.
@@ -3136,15 +3438,34 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    if shown {
-        crate::edit_clipboard::handle(app, ctx);
+    let clipboard_resets = if shown {
+        crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
-    }
+        Vec::new()
+    };
+    let mut next_reset = 0usize;
+    // A quick chord can press and release all modifiers in one frame. Dispatch each key
+    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
+    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
+    // their own events so `drop_shortcut_events` indices stay aligned with `i.events`.
+    let keys: Vec<_> =
+        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let mut consumed = Vec::new();
+    let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
+        while clipboard_resets.get(next_reset) == Some(&index) {
+            app.last_escape = None;
+            next_reset += 1;
+        }
         use egui::Key;
+        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+            ran.push(index);
+            consumed.push(index);
+            continue;
+        }
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
         }
@@ -3193,7 +3514,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Alt+1 to Alt+9 show the shown design's first to ninth view (Ctrl+1 to Ctrl+7 keep
-        // turning the view cube).
+        // turning the view).
         if shown
             && mods.alt
             && !mods.command
@@ -3339,6 +3660,21 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     continue;
                 }
+                // Two quick presses in Annotate mode finish it too, keeping what was done in it,
+                // with the same preference as a sketch.
+                if again
+                    && !repeat
+                    && app.tool.is_none()
+                    && app.dialog.is_none()
+                    && crate::workspace::focused_sketch(app).is_none()
+                    && app.session.annotating()
+                {
+                    app.last_escape = None;
+                    if let Err(why) = app.run("annotation.finish", json!({})) {
+                        app.set_status(why, true);
+                    }
+                    continue;
+                }
                 // A dialog that has accumulated places (Move/Copy's point to point "To"): the
                 // first Esc empties those lists and keeps the dialog open (#24375), so the
                 // places are cancellable instead of the press cancelling something older.
@@ -3351,6 +3687,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
+                } else if crate::thickness_job::cancel(app) {
+                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                    // nothing in front takes the press; the bodies it measured stay coloured.
+                    app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
                 } else if app.session.has_selection() || app.session.active_sketch.is_none() {
@@ -3392,13 +3732,18 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
-    drop_shortcut_text(ctx, &ran);
+    if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        app.last_escape = None;
+    }
+    drop_shortcut_events(ctx, &ran, &consumed);
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
 /// the command opens could take it later in the frame, as a window drawn after this one does.
 /// `ran` counts the frame's key presses from 0, in order.
-fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
+/// A consumed press likewise cannot trigger a second handler later in the frame (e.g. Enter
+/// bound to Undo must not also commit an Insert Point chain). Match the exact event index.
+fn drop_shortcut_events(ctx: &egui::Context, ran: &[usize], consumed: &[usize]) {
     if ran.is_empty() {
         return;
     }
@@ -3407,8 +3752,9 @@ fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
         events.retain(|event| match event {
             egui::Event::Key { pressed: true, .. } => {
                 typed_by_shortcut = ran.contains(&presses);
+                let keep = !consumed.contains(&presses);
                 presses += 1;
-                true
+                keep
             }
             egui::Event::Text(_) if typed_by_shortcut => {
                 typed_by_shortcut = false;
@@ -3641,6 +3987,7 @@ mod header_report_tests {
         h.app.home.open = true;
         assert!(!FileAction::Save.enabled(&h.app));
         assert!(!FileAction::SaveAs.enabled(&h.app));
+        assert!(!FileAction::SaveAll.enabled(&h.app));
         assert!(FileAction::New.enabled(&h.app));
         assert!(FileAction::Open.enabled(&h.app));
         assert!(FileAction::Settings.enabled(&h.app));
@@ -3706,6 +4053,42 @@ mod header_report_tests {
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
     }
 
+    /// File › Export SDF Model… offers the model's name with no `.sdf` ending and no file type:
+    /// the name given is the model's folder, with `model.sdf` and `model.config` in it and the
+    /// meshes in its `meshes/` folder.
+    #[test]
+    fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push((name.to_string(), extensions.iter().map(|e| e.to_string()).collect()));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().name = "Bracket".into();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
+        let folder = h.dir.join("Bracket");
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
+        assert!(folder.join("model.config").is_file());
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
+        assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
+
+        // A refused export says why on the status line: a regular file where the folder goes.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, b"x").unwrap();
+        run_file_row(&mut h.app, "file.export_sdf");
+        h.frames(3);
+        h.settle();
+        let (line, _, error) = h.app.status.clone().expect("a status line");
+        assert!(error && line.contains("is a file"), "{line}");
+        assert_eq!(std::fs::read(&folder).unwrap(), b"x", "nothing written over it");
+    }
+
     /// What an exporter leaves out is said on the status line, and each warning stays in Messages
     /// once the chip has faded; an export with nothing left out still says just where it went.
     #[test]
@@ -3718,7 +4101,16 @@ mod header_report_tests {
         });
         exported(&mut h.app, "part.3dm", &result);
         let (line, _, error) = h.app.status.clone().expect("a status line");
-        assert_eq!(line, "Exported part.3dm with 2 warning(s): Pin: written as its mesh, without its name or colour (skipped Hidden)");
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(
+            language,
+            "ui.exported_with_warnings",
+            path = "part.3dm",
+            count = "2",
+            warning = "Pin: written as its mesh, without its name or colour"
+        );
+        assert_eq!(line, expected + skipped.as_str());
         assert!(!error, "a warning, not a failure");
         let messages: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
@@ -3747,7 +4139,10 @@ mod header_report_tests {
         assert_eq!(line, format!("Exported {path}"));
         exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(language, "ui.exported_with_warnings", path = &path, count = "1", warning = &stitch);
+        assert_eq!(line, expected + skipped.as_str());
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
@@ -3767,7 +4162,10 @@ mod header_report_tests {
         FileAction::Save.run(&mut h.app);
         h.frames(3);
         h.settle();
-        assert_eq!(offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())), Some(("Bracket.sc", vec!["sc".to_string(), "json".to_string()])));
+        assert_eq!(
+            offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())),
+            Some(("Bracket.sc", ["sc", "scprt", "scasm", "json"].map(String::from).to_vec()))
+        );
         assert!(h.dir.join("Bracket.sc").is_file(), "a new design is saved as .sc");
 
         // A design from an earlier release.
@@ -3791,6 +4189,17 @@ mod header_report_tests {
         let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
         assert!(name.ends_with(".sc"), "Save As offers .sc: {name}");
         assert!(h.dir.join(&name).is_file() && old.is_file(), "Save As leaves the .solidcraft file as it was");
+
+        // A part file's Save As keeps its type: the same design, saved as a part again.
+        let part = h.dir.join("Part copy.scprt");
+        std::fs::copy(h.dir.join(&name), &part).unwrap();
+        h.app.run("doc.open", json!({"path": part.to_string_lossy()})).unwrap();
+        FileAction::SaveAs.run(&mut h.app);
+        h.frames(3);
+        h.settle();
+        let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
+        assert!(name.ends_with(".scprt"), "Save As offers the part's own type: {name}");
+        assert!(h.app.session.path.as_deref().is_some_and(|p| p.ends_with(".scprt")));
     }
 
     #[test]
@@ -3861,6 +4270,7 @@ mod header_report_tests {
             FileAction::Command("file.insert_step"),
             FileAction::Save,
             FileAction::SaveAs,
+            FileAction::SaveAll,
             FileAction::SaveJson,
             FileAction::ExportMesh("stl"),
             FileAction::Export("step"),
@@ -3975,7 +4385,7 @@ mod header_report_tests {
         // Ctrl elsewhere — through the shared chord label, not a literal.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S")];
+        let want = [("new", "Ctrl+N"), ("open", "Ctrl+O"), ("save", "Ctrl+S"), ("save_as", "Ctrl+Shift+S"), ("save_all", "Ctrl+Alt+S")];
         for (id, chord) in want {
             let row = file_rows(&h.app).into_iter().find(|item| item.id == id).expect("the File menu has the row");
             assert_eq!(row.shortcut, crate::ui_kit::chord_label(chord), "the {id} row names its key for the platform");
@@ -4225,6 +4635,40 @@ mod header_report_tests {
         assert!(h.widget("Save As…").is_some(), "the File menu has a Save As row");
     }
 
+    /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening
+    /// Save As, and the File menu shows Save All with its shortcut.
+    #[test]
+    fn ctrl_alt_s_saves_all_open_tabs_without_switching_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("Ctrl+Alt+S must not open a Save As picker")));
+        let first_path = h.dir.join("first.solidcraft");
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.run("file.save_as", json!({"path":first_path})).unwrap();
+        h.app.run("solid.box", json!({"length":5,"width":6,"height":7})).unwrap();
+        assert!(h.app.session.is_dirty());
+
+        crate::documents::new_design(&mut h.app);
+        let second_path = h.dir.join("second.solidcraft");
+        h.app.run("solid.box", json!({"length":8,"width":9,"height":10})).unwrap();
+        h.app.run("file.save_as", json!({"path":second_path})).unwrap();
+        h.app.run("solid.box", json!({"length":11,"width":12,"height":13})).unwrap();
+        let active_uid = h.app.session.uid;
+
+        h.frames(3);
+        h.step(&json!({"key":"S","cmd":true,"alt":true})).unwrap();
+        h.frames(3);
+        h.settle();
+
+        assert_eq!(h.app.session.uid, active_uid, "Ctrl+Alt+S must preserve the active tab");
+        assert!(!h.app.session.is_dirty(), "active tab must be clean after Ctrl+Alt+S");
+        assert!(h.app.docs.background().all(|s| !s.is_dirty()), "saved background tab must be clean after Ctrl+Alt+S");
+        let spec = solidcraft_engine::find_command("file.save_all").expect("file.save_all is a command");
+        assert_eq!(spec.shortcut, Some("Ctrl+Alt+S"), "the File menu shows the shortcut of Save All");
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+        assert!(h.widget("Save All").is_some(), "the File menu has a Save All row");
+    }
+
     fn captured_frame(h: &mut crate::scenario::Harness) {
         let token = h.app.shots.token;
         crate::issue_report::receive(&mut h.app, token, std::sync::Arc::new(egui::ColorImage::new([2, 2], vec![Color32::GREEN; 4])));
@@ -4302,6 +4746,7 @@ mod header_report_tests {
             notes: String::new(),
             page: "https://example.invalid/release".to_string(),
             assets: Vec::new(),
+            from_feed: false,
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);
@@ -4622,7 +5067,7 @@ mod header_report_tests {
         h.app.run("sketch.line", json!({"points":[[0,0],[20,0]]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
-        h.app.cam.target = solidcore_record::Vec3::new(10.0, 0.0, 0.0);
+        h.app.cam.target = cad_values::Vec3::new(10.0, 0.0, 0.0);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         for point in [[0, 0, 0], [20, 0, 0], [10, 5, 0]] {
@@ -4895,7 +5340,11 @@ mod dropdown_tests {
             let before = order(&mut h);
             let at_box = crate::scenario::handle_at("dropdown:solid.box").unwrap();
             // The near side of Box: its left in the grid, its top in the list.
-            let to = at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0);
+            let to = if grid {
+                at_box - vec2(ui_kit::Menu::GRID_CELL / 4.0, 0.0)
+            } else {
+                at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0)
+            };
             let from = crate::scenario::handle_at("dropdown:solid.sphere").unwrap();
             h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 30, "hold_end": 10}));
             h.frames(4);
@@ -4926,9 +5375,14 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
                 h.frames(4);
-                assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
-                h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
-                h.frames(4);
+                if grid {
+                    // The grid shows every mode under the Chamfer heading, as it shows families.
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "{id} is an icon of the grid");
+                } else {
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
+                    h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
+                    h.frames(4);
+                }
                 h.step(&json!({"click":{"handle":format!("dropdown:{id}")}})).unwrap();
                 let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
                     crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
@@ -4955,6 +5409,28 @@ mod dropdown_tests {
             let at = usable.iter().position(|item| item.id == "sketch_chamfer_family").expect("Chamfer is a usable row");
             h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
             h.frames(4);
+            if grid {
+                // In the grid each mode is an icon: Right steps through the enabled icons in order.
+                let enabled: Vec<_> = items
+                    .iter()
+                    .flat_map(|item| if item.children.is_empty() { vec![item] } else { item.children.iter().collect() })
+                    .filter(|item| item.enabled && !item.is_sep() && !item.is_heading())
+                    .collect();
+                let at = enabled.iter().position(|item| item.id == SKETCH_CHAMFERS[0]).expect("the first mode is an icon");
+                for _ in 0..=at {
+                    h.step(&json!({"key":"ArrowRight"})).unwrap();
+                }
+                h.frames(2);
+                let hot: Vec<String> = crate::scenario::handles("dropdown_hot:").into_iter().map(|(id, _)| id).collect();
+                assert_eq!(hot, [format!("dropdown_hot:{}", SKETCH_CHAMFERS[0])], "Right reaches the first mode");
+                h.step(&json!({"key":"Enter"})).unwrap();
+                let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+                    crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
+                    _ => None,
+                });
+                assert_eq!(command, Some(SKETCH_CHAMFERS[0]), "Enter starts the focused icon's mode");
+                continue;
+            }
             h.step(&json!({"key":"Home"})).unwrap();
             for _ in 0..at {
                 h.step(&json!({"key":"ArrowDown"})).unwrap();
@@ -5196,31 +5672,147 @@ mod dropdown_tests {
         assert_eq!(group_heading_text("Edges"), "Edges", "written as named, not in capitals");
     }
 
-    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list, as
-    /// large icons in rows of at most five; arrow keys move across and down; a click starts the
-    /// command, and a drag pins it, as from the list (#4739).
+    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list as
+    /// large icons, at most three rows high; arrow keys move across and down; a click starts the
+    /// command and closes the drop-down (#4739, #25167).
     #[test]
-    fn the_legacy_grid_preference_uses_the_shared_command_list() {
+    fn the_icon_grid_shows_the_lists_commands_and_acts_like_it() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":1000}));
-        let mut previous = None;
-        for legacy in [false, true] {
-            h.app.preferences.ribbon_icon_grid = legacy;
+        let open = |h: &mut crate::scenario::Harness| {
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+            (menu, crate::scenario::handles("dropdown:"))
+        };
+        let (_, list) = open(&mut h);
+        let ys = list.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ys.len(), list.len(), "the list keeps one command per row");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(!h.app.preferences.ribbon_icon_grid, "the list stays the default");
+        h.call("ui.prefs", json!({"ribbon_icon_grid": true}));
+        assert!(h.app.preferences.ribbon_icon_grid);
+        let (menu, grid) = open(&mut h);
+        let ids = |rows: &[(String, egui::Pos2)]| {
+            let mut ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&grid), ids(&list), "the grid shows the list's commands");
+        assert!(grid.len() > ui_kit::Menu::GRID_COLUMNS * ui_kit::Menu::GRID_ROWS, "MODEL CREATE is a big menu: {grid:?}");
+        for (id, at) in &grid {
+            assert!(menu.contains(*at), "{id} at {at:?} is outside the drop-down {menu:?}");
+        }
+        let ys: std::collections::BTreeSet<i32> = grid.iter().map(|(_, at)| at.y.round() as i32).collect();
+        assert!(ys.len() <= ui_kit::Menu::GRID_ROWS, "at most {} rows, growing to the right: {ys:?}", ui_kit::Menu::GRID_ROWS);
+
+        let hot = |h: &mut crate::scenario::Harness, key: &str| {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            let hot = crate::scenario::handles("dropdown_hot:");
+            let [(_, at)] = hot.as_slice() else { panic!("one highlighted icon after {key}: {hot:?}") };
+            *at
+        };
+        let first = hot(&mut h, "ArrowRight");
+        let second = hot(&mut h, "ArrowRight");
+        assert!(second.x > first.x && (second.y - first.y).abs() < 1.0, "Right moves along the row: {first:?} → {second:?}");
+        let below = hot(&mut h, "ArrowDown");
+        assert!(below.y > second.y, "Down moves to the row below: {second:?} → {below:?}");
+
+        h.step(&json!({"click":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
+    }
+
+    /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
+    /// opened near the window's right edge (Construct), whose groups stack or move left to fit.
+    #[test]
+    fn every_icon_of_a_grid_drop_down_is_shown() {
+        for width in [1600, 1000] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":width,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
+            h.frames(4);
+            let specs = solidcraft_engine::command_specs();
+            for panel in ["CREATE", "MODIFY", "CONSTRUCT"] {
+                let Some(handle) = [format!("panel:MODEL:{panel}"), format!("collapsed:MODEL:{panel}")]
+                    .into_iter()
+                    .find(|handle| crate::scenario::handle_at(handle).is_some())
+                else {
+                    continue;
+                };
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(6);
+                let (commands, _) = crate::workspace::layout("MODEL", panel, &specs).unwrap();
+                let shown = crate::scenario::handles("dropdown:");
+                let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+                assert_eq!(shown.len(), commands.len(), "{width}: MODEL {panel}: every command is an icon: {shown:?}");
+                for (id, at) in &shown {
+                    assert!(menu.contains(*at), "{width}: {id} at {at:?} is inside the drop-down {menu:?}");
+                }
+                h.step(&json!({"key":"Escape"})).unwrap();
+                h.frames(3);
+            }
+        }
+    }
+
+    /// A quick click on a grid icon's corner, where its pin appears after a rest, starts the
+    /// command instead of pinning it; after the rest the pin pins it and the drop-down stays open.
+    #[test]
+    fn the_grid_pin_takes_clicks_only_after_a_rest() {
+        let open = |h: &mut crate::scenario::Harness| {
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
             h.frames(4);
             h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
             h.frames(4);
-            let rows = crate::scenario::handles("dropdown:");
-            assert!(!rows.is_empty());
-            let ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-            if let Some(previous) = &previous {
-                assert_eq!(&ids, previous);
-            }
-            previous = Some(ids);
-            let ys = rows.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(ys.len(), rows.len(), "each shared command occupies its own row");
-            h.step(&json!({"key":"Escape"})).unwrap();
+        };
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        let corner = vec2(ui_kit::Menu::GRID_CELL / 2.0 - 7.0, -ui_kit::Menu::GRID_CELL / 2.0 + 7.0);
+        let at = crate::scenario::handle_at("dropdown:solid.box").unwrap() + corner;
+        h.step(&json!({"click":[at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_none(), "not pinned");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "the command starts");
+
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+        h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), "pinned from its corner");
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_some(), "the drop-down stays open");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "pinning does not run the command");
+    }
+
+    /// Sketch › Create in the grid shows every variant of each family (Line, Rectangle, …) as an
+    /// icon, where the list keeps its family submenus; a click starts the tool.
+    #[test]
+    fn sketch_create_in_the_grid_shows_every_variant() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        h.app.preferences.ribbon_icon_grid = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        let cells: Vec<String> = crate::scenario::handles("dropdown:").into_iter().map(|(id, _)| id).collect();
+        for id in ["sketch.line", "sketch.rectangle.center", "sketch.circle.three_point", "sketch.arc.tangent", "sketch.polygon.edge", "sketch.point"]
+        {
+            assert!(cells.iter().any(|c| *c == format!("dropdown:{id}")), "{id} is an icon of the grid: {cells:?}");
         }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.rectangle.center"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"), "and starts the tool");
     }
 
     /// A right-click on a drop-down's command, in the list and in the grid, opens its menu:
@@ -5254,10 +5846,16 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
                 h.frames(3);
-                h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
-                h.frames(3);
-                let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
-                h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                if grid {
+                    // The grid has no ⋯: its corner pin takes a click after a rest.
+                    h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+                    h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
+                    h.frames(3);
+                    let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
+                    h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                }
                 h.frames(3);
                 h.step(&json!({"key":"Escape"})).unwrap();
                 assert_eq!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), pinned, "grid {grid}");
@@ -5302,9 +5900,7 @@ mod dropdown_tests {
         h.frames(4);
         h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
         h.frames(4);
-        h.step(&json!({"move":{"handle":"dropdown:solid.loft"}})).unwrap();
-        h.frames(3);
-        h.step(&json!({"click":{"handle":"dropdown_more:solid.loft"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dropdown:solid.loft"},"button":"right"})).unwrap();
         h.frames(3);
         h.step(&json!({"widget":"Pin to Toolbar"})).unwrap();
         h.frames(3);
@@ -5619,6 +6215,68 @@ mod dropdown_toggle_tests {
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
     }
 
+    /// Every window open lights the button of the command that opened it, not only the tool or
+    /// command dialog: Parameters open beside Extrude lights both. A second click on a lit
+    /// window's button closes it as its close button does; with the preference off, it opens
+    /// the command again.
+    #[test]
+    fn every_open_window_shows_its_button_pressed_and_a_second_click_closes_it() {
+        use super::{end_running_tool, shows_pressed};
+        use crate::SolveApp;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"w","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"w","width":10,"height":10})).unwrap();
+        h.app.ui.tab = "SOLID".into();
+        h.settle();
+        let lit = |h: &Harness| ["parameters.change", "solid.extrude"].map(|id| shows_pressed(&h.app, id));
+        assert_eq!(lit(&h), [false, false]);
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_some(), "the first click opens Parameters");
+        assert_eq!(lit(&h), [true, false], "Parameters' button lights while its window is open");
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+        assert_eq!(lit(&h), [true, true], "Parameters beside Extrude: both buttons lit");
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_none(), "the second click closes Parameters");
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+        assert_eq!(lit(&h), [false, true]);
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none());
+        // The old way, behind the preference: the click opens the window afresh.
+        h.app.preferences.ribbon_click_ends_tool = false;
+        for _ in 0..2 {
+            h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+            h.frames(3);
+            assert!(h.app.params.is_some(), "with the preference off, a click on the lit button keeps Parameters open");
+        }
+        h.app.preferences.ribbon_click_ends_tool = true;
+        // The other windows with a place of their own light and close the same way.
+        let open: [(&str, fn(&SolveApp) -> bool); 4] = [
+            ("document.metadata", |app| app.design_properties.is_some()),
+            ("document.inspect", |app| app.design_report.is_some()),
+            ("view.parts_library", |app| app.preferences.library_open),
+            ("sketch.inspect", |app| app.sketch_report.is_some()),
+        ];
+        for (id, is_open) in open {
+            if id == "sketch.inspect" {
+                h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+                h.settle();
+            }
+            h.app.start(id);
+            h.frames(3);
+            assert!(is_open(&h.app) && shows_pressed(&h.app, id), "{id}: open and lit");
+            assert!(end_running_tool(&mut h.app, id), "{id}: the second click closes it");
+            h.frames(3);
+            assert!(!is_open(&h.app) && !shows_pressed(&h.app, id), "{id}: closed and no longer lit");
+        }
+    }
+
     /// A tool pinned into the Finish Sketch group, the one at the ribbon's right edge, shows
     /// pressed while it runs like any other tool button; only Finish and Cancel never do, not
     /// even under a press.
@@ -5753,6 +6411,81 @@ mod dropdown_toggle_tests {
         assert!(!h.app.ui.ribbon_open, "leaving still closes the overlay");
     }
 
+    /// #25585: in Ribbon Tabs Only mode, moving the pointer below the expanded ribbon into a
+    /// split-button's variant dropdown keeps the ribbon and dropdown open so the user can choose
+    /// a variant; choosing a variant, dismissing outside, or switching tabs still closes cleanly.
+    #[test]
+    fn ribbon_tabs_only_keeps_split_button_dropdown_open_below_ribbon() {
+        for layout in ["compact", "floating"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+            h.app.run("sketch.create", json!({ "plane": "XY" })).unwrap();
+            h.app.start("view.ribbon_tabs_only");
+            h.frames(3);
+            assert!(h.app.preferences.ribbon_tabs_only);
+            assert_eq!(h.app.ui.tab, "SKETCH");
+
+            // Open the Sketch tab overlay and Rectangle's split-button dropdown.
+            let tab = rect_of("toolbar_tab:SKETCH").unwrap().center();
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            assert!(h.app.ui.ribbon_open, "{layout}: Sketch panels open");
+            let open_rect = rect_of("ribbon:open").unwrap();
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: Rectangle variants dropdown opens");
+
+            // Pick a variant row that sits below the expanded ribbon's outline.
+            let row = rect_of("menu:sketch.rectangle.center")
+                .or_else(|| rect_of("menu:sketch.rectangle.edge_center"))
+                .expect("Rectangle variant row published");
+            assert!(row.center().y > open_rect.bottom(), "{layout}: variant row {row:?} must lie below ribbon {open_rect:?}");
+
+            // Moving the pointer onto that row must keep both the ribbon overlay and dropdown open.
+            h.step(&json!({"move": [row.center().x, row.center().y]})).unwrap();
+            h.frames(3);
+            assert!(h.app.ui.ribbon_open, "{layout}: ribbon stays open while pointer is in split dropdown");
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: split dropdown stays open below ribbon");
+
+            // Clicking the variant starts it and closes both dropdown and ribbon overlay.
+            h.step(&json!({"click": [row.center().x, row.center().y]})).unwrap();
+            h.frames(2);
+            assert!(!h.app.ui.ribbon_open, "{layout}: choosing a variant closes the ribbon overlay");
+            assert!(!crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: choosing a variant closes the dropdown");
+            assert!(
+                h.app.tool.as_ref().is_some_and(|t| matches!(t.cmd, "sketch.rectangle.center" | "sketch.rectangle.edge_center")),
+                "{layout}: chosen rectangle variant started: {:?}",
+                h.app.tool.as_ref().map(|t| t.cmd)
+            );
+
+            // Reopen the split dropdown and dismiss it by clicking empty canvas below the ribbon.
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx));
+            let away = h.app.viewport.rect.unwrap().center() + egui::vec2(200.0, 200.0);
+            h.step(&json!({"click": [away.x, away.y]})).unwrap();
+            h.frames(2);
+            assert!(!crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: outside click closes dropdown");
+            assert!(!h.app.ui.ribbon_open, "{layout}: outside click closes ribbon overlay");
+
+            // Reopen the split dropdown, switch to another tab, then leave the ribbon.
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            let other = rect_of("toolbar_tab:MODEL").unwrap().center();
+            h.step(&json!({"click": [other.x, other.y]})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.ui.tab, "MODEL");
+            h.step(&json!({"move": [away.x, away.y]})).unwrap();
+            h.frames(3);
+            assert!(!h.app.ui.ribbon_open, "{layout}: leaving after tab switch still closes overlay");
+        }
+    }
+
     /// A drop-down row's help tooltip names the key the command runs from now, not its default.
     #[test]
     fn a_drop_down_row_tooltip_names_a_rebound_key() {
@@ -5804,7 +6537,7 @@ mod app_bar_tests {
         let examine = |h: &crate::scenario::Harness| {
             let mut result = None;
             crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
-                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter());
                 let plugin = data.plugins.as_ref().expect("plugins stay accessible on the Model tab");
                 result = Some((
                     plugin.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
@@ -7332,11 +8065,16 @@ mod ribbon_gallery_tests {
         assert_eq!(rect_of(&button).unwrap().height(), full.height());
         // Settings saved before the gallery could change load with the default gallery.
         let mut older = h.app.toolbar_custom.prefs();
-        older.as_object_mut().unwrap().remove("gallery_buttons");
+        older.as_object_mut().unwrap().remove("small");
         let mut loaded = crate::toolbar_custom::ToolbarCustom::default();
         loaded.load(&older);
         assert_eq!(loaded.panels, h.app.toolbar_custom.panels);
-        assert!(loaded.in_gallery("SKETCH", "CONSTRAIN", id, true));
+        assert!(loaded.is_small("SKETCH", "CONSTRAIN", id, false, true));
+        // Settings saved when only the constraint gallery could change keep its large buttons.
+        older["gallery_buttons"] = json!({"DESIGN/SKETCH": [id]});
+        loaded.load(&older);
+        assert!(!loaded.is_small("SKETCH", "CONSTRAIN", id, false, true));
+        assert_eq!(loaded.small, h.app.toolbar_custom.small);
         crate::toolbar_custom::reset(&mut h.app, "MODEL");
         h.frames(2);
         assert!(rect_of(&cell_handle).is_none());
@@ -7344,6 +8082,64 @@ mod ribbon_gallery_tests {
         h.frames(3);
         assert_eq!(rect_of(&cell_handle), Some(cell));
         assert_eq!(count(), original_count);
+    }
+
+    /// #6165: the small-icon ribbon adds galleries of small icons to the sketch panels; the
+    /// standard ribbon stays as it was.
+    #[test]
+    fn the_small_icon_ribbon_adds_galleries_and_the_standard_one_stays_as_it_was() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1800,"height":900}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(3);
+        let cell = vec2(24.0, 20.0);
+        // Standard: the large buttons and the constraint gallery people know, nothing else.
+        assert!(rect_of("button:sketch.ellipse").is_none());
+        assert!(rect_of("button:sketch.constraint.concentric").is_none());
+        let trim = rect_of("button:sketch.trim").map(|r| r.height());
+        assert!(trim.is_some_and(|h| h > cell.y));
+        h.app.preferences.ribbon_small_icons = true;
+        h.frames(3);
+        for id in ["sketch.ellipse", "sketch.extend", "sketch.constraint.concentric", "sketch.intersect"] {
+            assert_eq!(rect_of(&format!("button:{id}")).map(|r| r.size()), Some(cell), "{id}");
+        }
+        assert_eq!(rect_of("button:sketch.trim").map(|r| r.height()), trim);
+        // Filled column by column: the second cell is under the first.
+        let [a, b] = ["sketch.constraint.horizontal_vertical", "sketch.constraint.coincident"].map(|id| rect_of(&format!("button:{id}")).unwrap());
+        assert!((a.left() - b.left()).abs() < 0.5 && b.top() > a.bottom());
+        // Every command of a gallery is pinned, so its menu offers Show Large.
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "SKETCH", "sketch.ellipse").is_some());
+    }
+
+    /// #6165: any button switches between large and small from its menu; the choice is kept with
+    /// the preferences, and Reset Toolbar restores the default sizes.
+    #[test]
+    fn a_button_switches_between_large_and_small_and_reset_restores_it() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1800,"height":900}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(3);
+        let cell = vec2(24.0, 20.0);
+        assert_eq!(rect_of("button:sketch.constraint.equal").map(|r| r.size()), Some(cell));
+        let items = crate::toolbar_custom::command_items(&h.app, "sketch.constraint.equal");
+        let size = items.iter().find(|i| i.id == "ui.toolbarSize").and_then(|i| i.params.clone());
+        assert_eq!(size, Some(json!({"command": "sketch.constraint.equal", "small": false})));
+        crate::toolbar_custom::run(&mut h.app, "ui.toolbarSize", &json!({"command": "sketch.constraint.equal", "small": false}));
+        h.frames(2);
+        assert!(rect_of("ribbon:constraint:sketch.constraint.equal").is_none());
+        assert!(rect_of("button:sketch.constraint.equal").is_some_and(|r| r.height() > cell.y));
+        // A large button made small joins the gallery after its fixed cells.
+        crate::toolbar_custom::set_small(&mut h.app, "SKETCH", "sketch.dimension", true);
+        h.frames(2);
+        assert_eq!(rect_of("button:sketch.dimension").map(|r| r.size()), Some(cell));
+        // Kept with the preferences.
+        let mut loaded = crate::toolbar_custom::ToolbarCustom::default();
+        loaded.load(&h.app.toolbar_custom.prefs());
+        assert_eq!(loaded, h.app.toolbar_custom);
+        crate::toolbar_custom::reset(&mut h.app, "SKETCH");
+        h.frames(2);
+        assert_eq!(rect_of("button:sketch.constraint.equal").map(|r| r.size()), Some(cell));
+        assert!(h.app.toolbar_custom.small.is_empty());
     }
 
     #[test]
@@ -7459,8 +8255,8 @@ mod fill_width_tests {
             let rect = Rect::from_min_size(pos2(0.0, 42.0), vec2(900.0, 650.0));
             let expected = crate::shell::panel_bounds(&h.app, rect);
             for fraction in [0.0, 0.2, 1.0, 0.0] {
-                let _ =
-                    h.ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, rect.max)), ..Default::default() }, |ui| {
+                h.ctx
+                    .run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, rect.max)), ..Default::default() }, |ui| {
                         pop_out_ribbon(&mut h.app, ui, rect, fraction, false, None);
                         assert_eq!(crate::shell::panel_bounds(&h.app, rect), expected);
                         assert_eq!(h.app.shell.ribbon_overlay.is_some(), fraction > 0.0);
@@ -7474,7 +8270,43 @@ mod fill_width_tests {
                                 assert_eq!(overlay.right(), rect.right() - gap);
                             }
                         }
-                    });
+                    })
+                    .drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn pop_out_render_stage_bar_follows_layout_without_reserving_view_bounds() {
+        use crate::ui_kit::LayoutMode;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::workspace::enter(&mut h.app, "render").unwrap();
+        h.app.shell.cards.clear();
+        let view = Rect::from_min_size(pos2(0.0, 42.0), vec2(900.0, 650.0));
+        let screen = Rect::from_min_max(egui::Pos2::ZERO, view.max);
+        for (layout, gap) in [(LayoutMode::Docked, 0.0), (LayoutMode::Floating, 8.0)] {
+            h.app.ui.layout = layout;
+            for labels in [false, true] {
+                h.app.preferences.ribbon_labels = labels;
+                crate::scenario::clear_handles();
+                h.ctx
+                    .run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        pop_out_ribbon(&mut h.app, ui, view, 1.0, false, None);
+                    })
+                    .drop_without_applying_deltas();
+                let switcher = crate::scenario::rect_of("workspace_switcher").unwrap();
+                let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+                assert_eq!(switcher.size(), vec2(104.0, 88.0));
+                assert_eq!(switcher.min, view.min + vec2(gap, gap));
+                assert_eq!(bar.top(), switcher.top());
+                assert_eq!(bar.height(), switcher.height());
+                assert_eq!(bar.left(), switcher.right() + gap);
+                assert_eq!(bar.right(), view.right() - gap);
+                assert_eq!(h.app.shell.ribbon_overlay, Some(switcher.union(bar)));
+                assert!(crate::shell::covered(&h.app, bar.center()));
+                assert_eq!(crate::shell::panel_bounds(&h.app, view), view);
             }
         }
     }
@@ -7613,7 +8445,6 @@ mod fill_width_tests {
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":900}));
         crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.create");
-        crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.brush_3d");
         assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "sketch.create").is_none());
         h.frames(3);
         assert!(crate::scenario::handle_at("button:sketch.create").is_none(), "New Sketch is no longer a full button");
@@ -8195,7 +9026,7 @@ mod persistent_ribbon_tests {
     }
 
     #[test]
-    fn persistent_menu_tracks_all_six_analysis_replacements_queries_and_failed_activation() {
+    fn persistent_menu_tracks_every_analysis_replacement_queries_and_failed_activation() {
         let mut h = harness();
         h.app.session.execute("inspect.section", &json!({"plane":"YZ","at":3})).unwrap();
         let cut = h.app.session.section.clone();
@@ -8205,7 +9036,11 @@ mod persistent_ribbon_tests {
             h.app.session.execute("view.status_items", &json!({})).unwrap();
             assert!(h.app.session.execute("inspect.draft", &json!({"pull":[0,0,0]})).is_err());
             assert_eq!(h.app.session.status_items(), before);
-            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility") { "CHECK" } else { "SURFACE QUALITY" };
+            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.overhang" | "inspect.thickness") {
+                "CHECK"
+            } else {
+                "SURFACE QUALITY"
+            };
             open_status_menu(&mut h, panel);
             assert_status_menu(&h, id, true, Some(egui::accesskit::Toggled::True));
             assert_eq!(h.app.session.section, cut, "analysis replacement leaves Section independent");

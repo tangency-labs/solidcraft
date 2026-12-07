@@ -4,8 +4,9 @@
 //! is read on its own and only read; nothing is copied.
 //!
 //! An application asks this for the places two parts could be joined (a weld's joint picking)
-//! and computes nothing itself; [`Body::open_stretches`] tells it where a third part stands on
-//! such a place.
+//! and computes nothing itself: [`contacts`] gives every such place between two bodies, and
+//! [`Body::open_stretches`] (or [`open_stretches_among`] for several) tells it where a third
+//! part stands on one.
 
 use std::collections::HashMap;
 
@@ -70,6 +71,8 @@ pub struct OpenStretch {
     pub t: [f64; 2],
     /// Its two ends on the run.
     pub run: [[f64; 3]; 2],
+    /// The gap at its two ends, taken along the run from the run's own.
+    pub gap: [f64; 2],
 }
 
 impl Body {
@@ -147,33 +150,33 @@ impl Body {
     }
 
     /// The stretches of `run` (another body's contact, from [`Body::edges_on_faces`] or
-    /// [`flush_edges`]) that this body leaves open beside it, `air` that contact's own
-    /// ([`q::open_stretches`]): where this body does not stand on it. All of it when this body
-    /// keeps clear. This body is only read.
+    /// [`flush_edges`], or a stretch of one this gave) that this body leaves open beside it,
+    /// `gap` and `air` that contact's own ([`q::open_stretches`]): where this body does not stand
+    /// on it, with the gap at each stretch's ends. All of it when this body keeps clear. This
+    /// body is only read.
     ///
     /// # Errors
-    /// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate that is
-    /// not finite; the kernel's error (a run of no length among them).
+    /// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate or gap
+    /// that is not finite; the kernel's error (a run of no length among them).
     pub fn open_stretches(
         &self,
         run: [[f64; 3]; 2],
+        gap: [f64; 2],
         air: [f64; 3],
         tol: f64,
     ) -> Result<Vec<OpenStretch>> {
-        let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
-        if !(tol.is_finite() && tol > 0.0 && run.iter().all(|&p| finite(p)) && finite(air)) {
-            return Err(Error::Argument);
-        }
+        check_stretch_args(run, gap, air, tol)?;
         let run = run.map(point);
         let air = point(air);
         let open = with_body("open_stretches", self, |k, b| {
-            q::open_stretches(k, b, run, air, tol).map(Ok)
+            q::open_stretches(k, b, run, gap, air, tol).map(Ok)
         })??;
         Ok(open
             .into_iter()
             .map(|o| OpenStretch {
                 t: o.t,
                 run: o.run.map(array),
+                gap: o.gap,
             })
             .collect())
     }
@@ -204,6 +207,145 @@ pub fn flush_edges(a: &SideEdges, b: &SideEdges, reach: f64, tol: f64) -> Vec<Fl
             })
         })
         .collect()
+}
+
+/// How two bodies meet along a [`Contact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    /// An edge of one body on a planar face of the other, in an open inside corner
+    /// ([`Body::edges_on_faces`]).
+    InsideCorner,
+    /// An edge of each body side by side, the faces beside them flush ([`flush_edges`]).
+    Flush,
+}
+
+/// A place where two bodies meet along a straight run ([`contacts`]), in record indices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    /// Whether it is an inside corner or flush edges.
+    pub kind: ContactKind,
+    /// `(body, face)`, the body 0 or 1 as given to [`contacts`]. Inside corner: the face the
+    /// edge lies on, then the face beside the edge rising from it. Flush: the two flush faces,
+    /// body 0's first.
+    pub faces: [(usize, usize); 2],
+    /// `(body, edge)`: the edge lying on the other body (inside corner), body 0's edge (flush).
+    pub edge: (usize, usize),
+    /// The stretch where the bodies meet, its two ends.
+    pub run: [[f64; 3]; 2],
+    /// The gap across the contact at the run's ends; negative where the bodies overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space beside it, for
+    /// [`Body::open_stretches`].
+    pub air: [f64; 3],
+}
+
+/// Every contact between two bodies within `reach`, each given with its order: inside corners
+/// first (body 0's edges on body 1's faces, then body 1's on body 0's), then flush edges. A
+/// corner found along an edge of each body (two plates edge to edge) is given once, from body
+/// 0's edge. Both bodies are only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0 or a `tol` that is not
+/// finite and positive; the kernel's error.
+pub fn contacts(
+    body0: (&Body, &Order),
+    body1: (&Body, &Order),
+    reach: f64,
+    tol: f64,
+) -> Result<Vec<Contact>> {
+    let sides0 = body0.0.side_edges(body0.1, tol)?;
+    let sides1 = body1.0.side_edges(body1.1, tol)?;
+    let mut found: Vec<Contact> = Vec::new();
+    for (x, edges, (faces, order)) in [(0, &sides0, body1), (1, &sides1, body0)] {
+        for j in faces.edges_on_faces(order, edges, reach, tol)? {
+            let (on, rising) = ((1 - x, j.face), (x, j.rising));
+            // The same two faces already found from the other body's edge: one corner.
+            if found.iter().any(|f| f.faces == [rising, on]) {
+                continue;
+            }
+            found.push(Contact {
+                kind: ContactKind::InsideCorner,
+                faces: [on, rising],
+                edge: (x, j.edge),
+                run: j.run,
+                gap: j.gap,
+                air: j.air,
+            });
+        }
+    }
+    for j in flush_edges(&sides0, &sides1, reach, tol) {
+        found.push(Contact {
+            kind: ContactKind::Flush,
+            faces: [(0, j.flush[0]), (1, j.flush[1])],
+            edge: (0, j.edges[0]),
+            run: j.run,
+            gap: j.gap,
+            air: j.air,
+        });
+    }
+    Ok(found)
+}
+
+/// The stretches of a contact's `run` (from [`contacts`]) that every body of `others` leaves
+/// open beside it, [`Body::open_stretches`] by each in turn on what the ones before left; `gap`
+/// and `air` the contact's own, each stretch's `t` along `run`. All of it when `others` is empty,
+/// none when one of them stands on all of it. The bodies are only read.
+///
+/// # Errors
+/// As [`Body::open_stretches`]: [`Error::Argument`] for a `tol` that is not finite and positive
+/// or a coordinate or gap that is not finite, also when `others` is empty.
+pub fn open_stretches_among(
+    others: &[&Body],
+    run: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    tol: f64,
+) -> Result<Vec<OpenStretch>> {
+    check_stretch_args(run, gap, air, tol)?;
+    let mut pieces = vec![OpenStretch {
+        t: [0.0, 1.0],
+        run,
+        gap,
+    }];
+    for other in others {
+        let mut kept = Vec::new();
+        for piece in pieces {
+            let [s, e] = piece.t;
+            for open in other.open_stretches(piece.run, piece.gap, air, tol)? {
+                kept.push(OpenStretch {
+                    t: open.t.map(|t| along(s, e, t)),
+                    ..open
+                });
+            }
+        }
+        pieces = kept;
+    }
+    Ok(pieces)
+}
+
+/// Fraction `t` of the piece from fraction `s` to fraction `e` of a run, as a fraction of the run.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a fraction of a fraction the kernel gave, not a geometric quantity (docs/layers.md)"
+)]
+fn along(s: f64, e: f64, t: f64) -> f64 {
+    s + t * (e - s)
+}
+
+/// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate or gap that is
+/// not finite: the arguments [`Body::open_stretches`] and [`open_stretches_among`] take.
+fn check_stretch_args(run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<()> {
+    let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
+    if tol.is_finite()
+        && tol > 0.0
+        && run.iter().all(|&p| finite(p))
+        && finite(air)
+        && gap.iter().all(|g| g.is_finite())
+    {
+        Ok(())
+    } else {
+        Err(Error::Argument)
+    }
 }
 
 /// Each id's first place in `list`.

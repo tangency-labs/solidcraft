@@ -549,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
@@ -564,6 +568,13 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
+
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
 job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
@@ -571,8 +582,8 @@ job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archi
 install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
-answered yet, oldest first, from any connection, including a timed-out one whose connection has
-since closed:
+answered yet, oldest first, from any connection, including one whose connection has since
+closed:
 
 ```text
 {"id":1,"method":"control.running","token":"…"}
@@ -597,17 +608,26 @@ an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
+older than this field leaves it out.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
 `dir`, `ui.render`, `ui.screenshot`) must then lie inside one of those folders after `..` and
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
-The app adds its own recovery folder and, when it lies safely inside the home folder and not in
-a hidden folder, the open design's folder (whose hidden files stay out of reach). With
-`allow_paths`, `design_folders: ["/abs/folder", …]` (at most 16) names folders the agent opened
-or saved a design in; each counts on the open design folder's terms. The bridged
-MCP server sends its folders this way on every request ([mcp.md](mcp.md)). Without
-`allow_paths` file paths are not limited: a client holding the token can do what the user can.
+The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
+(at most 16) names folders the agent opened or saved a design in; each counts on the open design
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
+bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+assistant turn, the app also adds the open design's folder when it lies safely inside the home or
+temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
+outside the caller's folders, commands that read, edit, export, render, or replace the active
+design are refused (`… outside the folders this caller may use …`); `document.list`,
+`document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
+`file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
+its own folders. The bridged MCP server sends its folders this way on every request
+([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
+can do what the user can.
 
 `engine.execute`, `engine.batch` and `engine.script` may carry `param_check: "off" | "warn" |
 "strict"` in their `params`: the commands of that request are checked against their typed
@@ -681,9 +701,9 @@ a menu (neither describes the open one).
 | `document.revision` | — | `{document_id, revision}`: the active design's id and a number that moves whenever the design changes, for programs that follow it ([Following the design](#following-the-design)) |
 | `document.selection` | — | `{selection}`: what the user has selected, as the block of text the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items with the rest counted); `null` when nothing is selected. The MCP server adds it to every tool reply |
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
-| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
+| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
-| `document.export` | — | `{name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `revision` is the one `document.revision` answers for this state. Only reads |
+| `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
 
@@ -909,6 +929,14 @@ closes or is saved (#21184):
 - Lines are coalesced, not sent per frame: at most about ten a second, and changes made faster
   (a parameter dragged) are followed by one line with the latest. Once the design stops
   changing, the last line names it as it is.
+- While a sketch drag is open, each `design.changed` line also has `"in_progress": true` (#25965).
+  A drag is open from its first `sketch.drag` frame with `live: true` until `sketch.drag_end`.
+  A drag in the window and one sent over the channel both count. Another command that changes
+  the design also ends the drag. During a drag, the features after the sketch are as last
+  evaluated. When the drag ends, the app evaluates the model and sends one more line without
+  `in_progress`, even when `revision` did not move. Act on that line to act on finished edits only.
+  A client that ignores `in_progress` gets the same lines, plus that last one. The
+  `control.subscribe` reply also has `"in_progress": true` when it comes during a drag.
 - An event has `event` and `params` and no `id`; every reply still has its request's `id`. Each
   event is a whole line of its own, between replies, never inside one. Ignore events you don't
   know.
@@ -944,6 +972,37 @@ closes or is saved (#21184):
   before the events it still gets. The client then reads `ui.documents` again to catch up.
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which
   writes no file), or quitting the app, which closes the connection instead.
+
+A client that keeps its own copy of the design can ask which features changed, so that it reads
+only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
+lines then also carries `changes`:
+
+```text
+{"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
+→ {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"changes":{"since":3,"features":{"created":[{"id":12,"component":3}],"changed":[{"id":7,"component":0}],"deleted":[{"id":9,"component":3}]}}}}
+```
+
+- `since` is the revision the changes are counted from: the last one this connection was told
+  of.
+- `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
+  timeline order, deleted in the order the features had. Read each named feature with
+  `timeline.inspect`.
+- Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
+  for the root. A deleted feature carries the component it was in.
+- A feature is changed when its definition changed, or a parameter value it reads. A feature
+  moved to another component is changed, and carries its new component. A feature that only
+  rebuilds, because a feature before it changed, is not listed. Neither is a feature that only
+  moved in the timeline, nor a move of the rollback marker.
+- A line may carry three empty lists: the design changed in a way no feature definition shows,
+  such as what is shown or hidden.
+- `features` is the only kind of change in `changes` for now. Later versions may add other kinds
+  beside it. A client must ignore a kind it does not know.
+- `changes` is null when the app does not know the changes: the line names another design (a
+  tab switched or a design opened), or the connection fell more than 64 revisions behind. The
+  client then reads the design again, for example with `document.export`.
+- An app older than this sends no `changes`, whatever the client asked. A connection that did
+  not ask gets the lines as before.
 
 ### Example: driving a hinge and reading its angle (#17909)
 
@@ -1147,6 +1206,8 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 
 | Method | Params | Notes |
 |---|---|---|
+| `ui.describe` | `module?`, `all?: false` | Returns the module frame, desktop host capabilities, module trees and translated strings. Set `all: true` to include registered hidden modules. |
+| `ui.intent` | `{node,instance,act,phase}` or `{intents:[…]}` | Posts to the desktop intent queue. The reply carries the applying frame, one outcome per input in order and the effects returned for those inputs. |
 | `ui.inspect` | — | UI state, pending file picker (`file_picker_busy`; compatibility alias `file_dialog_open`, no path), what is hidden (`visibility`: bodies, origin and construction items, sketches, joints (`hidden_joints`, joint ids); set it with the `browser.visibility` command; and what is drawn below 100% opacity (`opacity`); set that with `browser.opacity`), viewport rect, camera, the active tool (its command id), the open dialog (`dialog`, below, or else the "Recover unsaved design?" prompt shown after an unclean exit as `{kind: "recover_unsaved", title, designs: [{id, name, path, features, saved_at, autosaved}], actions: ["recover", "discard", "later"]}`, answered with `ui.recover`), the windows open beside the model (`windows`, each named by what opens it: the `ui.start` command `parameters.change`, `document.metadata`, `sketch.inspect`, `assembly.bom` or `material.properties.validate`, or the `ui.help` item `about`, `updates`, `shortcuts`, `crashes`, `report`, or `messages`), what is under the pointer (`hover`, in the form of a selection item: `{"type": "edge", "body", "index", "mid", "point"}`, or null), the status line (`status`: text and whether it is an error), renderer, timings, what the GPU drew last frame (`draw`: `draw_calls`, `triangles`, `line_segments`, `supersampled`, and `gpu`: the GPU time of the view's own render passes in a recent frame, `{span_us, slowest, slowest_us, passes, each}` (the span from the first pass's start to the last one's end, the longest pass by its label and its time, how many passes had valid timestamps, and `each`: every pass asked to be timed in order as `{pass, us}`: `us` is the pass's share of the span, from the end of the passes before it (or its own start, if later) to its end, as a tiled GPU starts a pass before the one before it has finished; null where the device gave no valid timestamps for it, as when a driver merges the pass into the one before it), only while the frame-rate readout (`show_frame_rate`) is on and the device has timestamp queries, else null; `draw` is null without a GPU) and the graphics `adapter`, live preview (`active`, `busy`, `error`, `ms`, bodies it stands in for), and in the Drawing workspace the sheet page (`sheet_page`, null without a drawing open): `drawing`, `sheet`, `size_mm`, `zoom` (1 is 100 %, true size), `points_per_mm`, `true_size_points_per_mm`, `visible_mm` ([x0, y0, x1, y1] on paper), `sheet_colour`, `paper` and `ink` as shown, the scene's `generation`, each view's state (`views`: `view`, `status`, `out_of_date`, `words`), the views whose first lines are still being worked out and show Projecting… (`waiting_views`), `working`, what is under the pointer (`hover`: `object`, `kind`, `on_edge`, and `lit` when it is drawn in the accent colour, as a sketch shows what the pointer is over) and why the sheet is drawn coarser (`error`) |
 | `ui.set` | any `UiState` field (`tab`, `perspective`, `showGrid`, `dark`, `layout`, `pickMode` (the selection mode `select.mode` sets: `faces`, `bodies`, `features`, `parts`, `components` or `sketch`; the older flags are each about one mode: `pickComponents: true` sets `parts`, `pickBodies: true` sets `bodies` (components first), and `false` goes back to `faces` from its own mode; any other value is refused; a `pickMode` beside them wins), …), and the browser's view of the design, saved with it: `showOrigin` (the Origin folder's eye), `showSketches` (the design's Sketches folder, `c0/sketches` in `hiddenFolders`), `hiddenBodies`, `hiddenOrigin`, `hiddenSketches`, `shownSketches`, `hiddenJoints`, `hiddenFolders`, `hiddenProfiles`, `shownDims`, `lockedBodies` (whole lists; `browser.visibility` changes single items) | `dark: false` switches to the light theme; `layout: "floating"` (default) or `"compact"` (`"docked"` is also accepted) selects the transient shell layout without saving a preference. Scenarios use `{"call":"ui.set","params":{"layout":"docked"}}` |
 | `ui.view` | `view`: `front`, `back`, `top`, `bottom`, `left`, `right`, `iso`, `home`, `fit`; `animate` (bool, default false: snap) | `home` goes to the design's own Home view when it keeps one (`view.set_home`), else to the iso view framing the model. On the drawing sheet page: `fit` and `home` show the whole sheet, `actual_size` shows it at 100 % (true size); other views are refused |
@@ -1154,7 +1215,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.start` | `command`, `params?` | like a toolbar click: starts the sketch tool or dialog for the command. `params` sets what the dialog opens on, and nothing runs until OK: `joint.drive` takes `joint` (id or name of a joint that can move; without it, the joint picked in the browser, else the first drivable joint — Drive Joints filters out rigid, suppressed, and fully constrained 0-DOF joints, and opening on one shows why it has nothing to drive, with an Edit Joint or Edit Constraint button on rigid or constrained joints, handle `drive:edit_joint`) and `values` (numbers in degrees or millimetres, or expressions); `motion.study` takes `study` (id or name), which opens that study to edit and chart; `plugin.edit` takes `plugin`, `entry` and stored `params`, opening the normal plugin form with those values and picks and returning `plugin_form: {plugin, entry}` (see `docs/plugins.md`). `solid.extrude` and `solid.revolve` take `sketch` (id or name): what Extrude and Revolve on the sketch's menu do, the sketch's regions picked and the sketch shown while the dialog is open, even when an earlier feature uses it. For ordinary dialog start parameters, a command that takes no params is refused before it starts; a start parameter the dialog doesn't take is refused and the dialog closes. For `plugin.edit`, malformed opening requests are refused, but invalid stored values inside `params`, including picks that no longer resolve, stay in the open form as field errors for correction and keep Apply disabled. Replies what it opened: `tool`, `dialog` and `windows` as `ui.inspect` gives them, `status` (where a command that starts nothing says why), and `pending: true` when the start waits for the history to compute and opens on a later frame |
 | `ui.click` | `x`, `y` (screen points), `button?`: left/right/middle, `shift?`, `ctrl?`, `double?` | real pointer input |
 | `ui.move` | `x`, `y`, `shift?`, `alt?`, `ctrl?`, `cmd?` | pointer movement without a button; modifiers apply until the next synthetic move/click; a move with omitted modifiers releases them. With `nav: "touchpad"`, Shift pans and Alt/Option orbits. |
-| `ui.drag` | `x0`, `y0`, `x1`, `y1`, `via?`, `button?`, `shift?`, `ctrl?`, `steps?`, `hold?`, `hold_end?` | press, move, release; `via` is a list of `[x, y]` points passed through on the way (`steps` moves to each); a left drag on the model is a box selection (left to right: window, right to left: crossing), or with `lassoSelect` on (`ui.set`, the SELECT panel's Lasso) a freehand lasso that takes what is wholly inside it; with OpenSCAD navigation, plain left-drag on empty space orbits, Shift+left-drag box-selects, and drags starting on sketch geometry edit it; `hold` keeps the button down that many frames first (a right press-and-hold opens the marking menu, releasing over a direction picks it), `hold_end` that many frames at the end (a sketch drag shows its snap) |
+| `ui.drag` | `x0`, `y0`, `x1`, `y1`, `via?`, `button?`, `chord?`, `chord_tap?`, `shift?`, `ctrl?`, `steps?`, `hold?`, `hold_end?` | press, move, release; `via` is a list of `[x, y]` points passed through on the way (`steps` moves to each); a left drag on the model is a box selection (left to right: window, right to left: crossing), or with `lassoSelect` on (`ui.set`, the SELECT panel's Lasso) a freehand lasso that takes what is wholly inside it; with OpenSCAD navigation, plain left-drag on empty space orbits, Shift+left-drag box-selects, and drags starting on sketch geometry edit it; `hold` keeps the button down that many frames first (a right press-and-hold opens the marking menu, releasing over a direction picks it), `hold_end` that many frames at the end (a sketch drag shows its snap); `chord` names a second button (`left`, `right` or `middle`) held for the whole drag alongside the first, which under a preset with middle-drag chords does the chord's mode (NX: pan or zoom, CATIA: orbit); `chord_tap` presses and releases that button at once, which under CATIA switches the rest of the middle drag to zoom |
 | `ui.menu` | `x?`, `y?`, `target?`, `close?` | with a point: open a context menu there as a right-click would (the viewport's marking menu, a browser menu with `target: {"type": "body", "name"} \| {"type": "sketch", "id"} \| {"type": "component", "id"}`, or a History bar feature's with `{"type": "timeline", "feature": id}`; on a drawing's sheet, the sheet's menu on the view, dimension or note there: Edit, Delete, the tools, Undo and Redo); a target the design doesn't have is refused (`no body \`Name\``); without: the open menu (`radial` and `items`: id, label, shortcut, enabled, icon, placeholder, and `children` for a row that opens a flyout; blank icons on headings/separators have `placeholder: false`) |
 | `ui.icon_audit` | `reset?`, `stop?` | `reset: true` enables collection on the UI thread and clears previous requests; returns `{requested: [{name, master, placeholder}]}` sorted by requested id. Each read drains names collected since the previous read/reset. Collection stays enabled until `stop: true` (which returns pending names before disabling it). Includes aliases, variable/table ids and cached paints. |
 | `ui.menuPick` | `item`: id or label | runs an item of the open menu or of any of its flyouts, as clicking it does; a row that only opens a flyout is refused |
@@ -1170,11 +1231,11 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.handles` | `prefix?` | the handles drawn last frame, `[{name, x, y}]`: toolbar buttons and drop-down items `toolbar:<command id>` (the button alone: `button:<command id>`; a drop-down row: `dropdown:<command id>`, highlighted `dropdown_hot:<command id>`, its ⋯ menu button `dropdown_more:<command id>`, a grid icon's pin `dropdown_pin:<command id>`; Customize Toolbar's check boxes `customize:<command id>`), ribbon tabs `tab:<name>` (MODEL, SURFACE, ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW, SHEET METAL, WELDMENTS; contextual SKETCH; workspace RENDER), the toolbar menu button `ribbon:add_tab`, the hint when every tab is hidden `ribbon:tabs_hidden`, Preferences tab check boxes `prefs:toolbar_tab:<NAME>`, panel labels `panel:<tab>:<panel>` (also `ribbon:section:<TAB>:<SECTION>`), document overflow list `tab:overflow`, workspace column `ribbon:workspace`, command-search launcher `ribbon:search`, browser rows `row:<label>`, where each row's depth puts it `indent:<label>`, and fold arrows `fold:<label>` (a Section Analysis plane's row is `row:Section <id>` and its eye `eye:Section <id>`, by its `inspect.section` id, in every language), manipulator handles; signed-axis tips `axis_view:z`, `axis_view:-y`; the custom navigator's controls `navigator:control:home` (and other actions); Preferences navigator picker `prefs:navigator`, options `prefs:navigator:Signed axes` and `prefs:navigator:Custom`; in the Motion Study dialog, where the chart puts its first and last step `motion:chart_start` and `motion:chart_end`, the Check collisions button `motion:check` and each collision found `motion:collision:<n>`; with Placement handles on, the move marker of an open placement dialog `<tool>:position` and its ring `<tool>:rotate` (`rest`, `boss`, `snap_fit`, `emboss`; `primitive:position` for Box, Cylinder, Cone, Sphere, Torus and Coil, which have no ring); with `hole_moves` on, a Single hole's markers `hole:<n>` |
 | `ui.editFolder` | `folder` (id or name) | Edit Holes on a History folder that holds holes only: one Hole dialog, filled in from its first hole, whose OK gives every hole in the folder the fields changed there. Replies as `ui.start` does |
 | `ui.editFeature` | `feature` (id or name) | what double-clicking a timeline item does: rolls back to it and opens its dialog filled in (sketches open in sketch mode). Items without an edit dialog show a status message naming their kind and saying there is nothing to edit; no command palette opens. Replies as `ui.start` does, with `dialog: null` for these items and the restored history `marker` |
-| `ui.scroll` | `x`, `y`, `delta?`, `ctrl?`, `unit?`: `point` \| `line` | wheel zoom at the cursor. `ctrl: true` replays a Ctrl+wheel pinch (Ctrl held and the wheel in points); `unit` selects the wheel unit and defaults to points with `ctrl` and lines without it. `delta` is in points either way. Invalid units or coordinates outside the finite screen-coordinate range are rejected before queuing input |
+| `ui.scroll` | `x`, `y`, `delta?`, `ctrl?`, `alt?`, `hold_modifiers?`, `unit?`: `point` \| `line` | wheel zoom at the cursor. `ctrl: true` replays a Ctrl+wheel pinch (Ctrl held and the wheel in points); `unit` selects the wheel unit and defaults to points with `ctrl` and lines without it. `delta` is in points either way. `alt: true` sends Alt with the wheel; `hold_modifiers: true` retains explicit modifiers across calls for a continuous gesture. Omitted/false releases them as before; `ui.move` with omitted modifiers releases a held gesture. Invalid units or coordinates outside the finite screen-coordinate range are rejected before queuing input |
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1191,8 +1252,8 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `engine.execute` → `view.layout` | `mode`: `floating` or `compact` | Apply and save the workspace layout without opening a dialog, changing the design, resetting the camera or cancelling its active tool. General preferences expose the same choice; `ui.prefs {"layout":"compact"}` also saves it. |
 | `engine.execute` → `ui.appBarReset` | `{}` → `{reset:true}` | Restore the default application bar layout with the current quick-access commands. Works without an open design, opens no dialog and preserves the community and Assistant visibility preferences. Also available as Reset App Bar in command search and through `ui.start`. Standalone headless sessions validate the request only. |
 | `engine.execute` → `ui.appBarCustomize` | `{}` → `{available:true}` | Validate access to the application bar editor without opening a window or changing a design. Use an interactive `ui.start` to toggle Customize App Bar tray edit mode; also available in File, command search and the bar's context menu. The tray edits the saved item list live: drag to or along the bar, drag below it to hide, or use Default/Minimal/Full/Compact presets. Custom is derived from the saved list and changes nothing when clicked. Parts library (the documents button, `|||`) is movable and hideable; the repeatable Separator and Space tiles create unique saved objects. Default and Full restore the two saved dividers; Compact omits dividers. Minimal shows Start: Space, File, Separator, Save, Undo, Redo, Separator, Space; End: Space, Help, Settings. Its object ids are fresh; preset matching compares their kinds and positions, ignoring numeric suffixes. All neighbouring items, including the End stack and window buttons, share a four-point gap. Spaces are eleven points wide and have no line; their background is visible only while editing. Separators occupy one point normally and eleven while editing, with a centred line. Edit cards only paint into existing gaps, inflate by at most four points, and do not affect item positions or the thirty-four-point bar height. The only edit-mode layout change is separator width. Mode changes animate retained items unless the window was resized. File is movable and always shown. Done or Escape finishes; Escape during a drag cancels that drag. |
-| `engine.execute` → `browser.expand_all` | `path?`: occurrence ids; `component?`: id; omit both for the whole tree | Open every Browser row under that scope, including folders that start closed (Origin, Named Views, Features). Display only: not saved in the design, not an undo step. |
-| `engine.execute` → `browser.collapse_all` | same | Close those rows. The design row stays open when the whole tree is collapsed. |
+| `engine.execute` → `browser.expand_all` | `path?`: occurrence ids; `component?`: id; `folder?`: `bodies`\|`sketches`\|`construction`; `group?`: id; omit all for the whole tree | Open every Browser row under that scope, including folders that start closed (Origin, Named Views, Features). Default shortcut: `Alt+Shift+E`. Display only: not saved in the design, not an undo step. |
+| `engine.execute` → `browser.collapse_all` | same | Close those rows. The row it starts from (the design row for the whole tree) stays open. Default shortcut: `Alt+Shift+C`. |
 | `engine.execute` → `view.history_layout` | `width?`, `dock?`: `bottom`, `left`, `under_browser`, `browser`, `collapsed?` | Update the History panel in the shared layout without changing the design. `browser` shows features in the Browser in place of a separate panel. |
 | `ui.agent_chat` | `features?`, `toolbar_button?`, `connect_at_start?` and `open_at_start?` (connect the agent started last, and open the panel, when SolidCraft starts; both off by default, never with `--control`), `instructions?` (the custom instructions every new chat's system note carries, Preferences → AI; at most 4000 characters are kept), `permissions?` (`ask`, `edits`, `all`), `add_agent?` ({`name`, `kind`: `acp`, `api` or `anthropic` (`api` is OpenAI-compatible, `anthropic` Anthropic-compatible), `command` or `base_url` + `model` + `request_timeout_s?` (seconds one model request may take, 300 by default, rounded and clamped to 30 to 3600), `allow_insecure_http?` (OpenAI-compatible endpoints only; false by default; explicitly permits sending the key over unencrypted HTTP to this endpoint, without opening a confirmation dialog), `openai_responses?` (defaults to false and selects Responses for kind `api`)}; no keys), `add_dialog?` (`installed`, `custom`, `api`, `anthropic`, or `false` to close), `edit_dialog?` (the id of an agent you added: the same dialog filled with what it holds, as its **Edit** button opens it; the key is never shown), `default_agent?`, `agent?` (the conversation's agent, by id), `mode?` (the agent's own mode), `provider?` (which provider's group the model picker opens first, when the models come from several), `model?` (one of its models, or see below), `open?`, `toggle?` (true: show or hide the panel as its button does, unfolding a folded one), `side?` (`left` or `right`), `minimized?`, `width?` (placement of the open shared Assistant), `popped?` (in its own window), `picker?`, `refresh?`, `connect?`, `stop?`, `attach?`: a file's path (a picture, a text file or a CAD file, for the next message; CAD files are imported at once; to a coding agent, any file or a folder, which goes by its path), `remove_file?` (index of a file on the next message), `send?`: text (files alone make a message too), `send_input?` (true: send what is in the message box, as Enter does), `attach_view?`, `attach_selection?`, `pick?` (true: open the context picker), `pick_at?` (with `pick`: the character of the message box its pill goes to; the end by default), `permission?`: an option id or `"cancel"` (the newest question of the agent's own), `approve?`: true, false or `"always"` (the oldest request held for Allow/Deny), `cancel?` (Stop: the queue stays), `send_now?` (stop the running step, then send the queued messages), `remove_pending?` (index), `new_chat?` (clear the chat, new session), `undo?` (the last message's changes) | the chat's state: `features`, `agents` (found and added), `currentAgent`, `state` (off, starting, ready, busy, auth, exited, failed: the agent never got ready, and Connect reads Retry), `connectAtStart`, `openAtStart`, `instructions`, `lastAgent` (the agent started last), `popped`, `window` (its place and size), `agent`, `modes`, `mode`, `models`, `model`, `modelWarning` (the model capability warning text, or `null` when unknown or tool support is reported; checked asynchronously and never blocks sending), `turnWarning` (the latest completed turn's no-tool notice, otherwise `null`; cleared on the next turn or new chat), `providers` (`name` and `count` of each, empty with one provider), `provider` (the one listed), `authMethods`, `toolsPort`, `pid`, `waiting`, `turn`, `pending` (queued messages, with their `files`), `input` (the message box's text, picks as `«n: …»` marks), `pills` (what the marks in the box stand for), `picked` (the same items as one list of `label` and `detail`, as before the pills), `attachments` (the files on the next message, by name), `loading` (pictures still being read for it, by name), `stopped`, `detection` and the conversation (`items`). With `features` off only the settings apply. Desktop only; see [Agent chat](agent-chat.md) |
 | `ui.resize` | `width`, `height` | |
@@ -1262,6 +1323,37 @@ API endpoint, to an agent with a model option, and to a legacy agent that listed
 leaves its previous model and adds a notice. `modelsNote` says why an endpoint's models could not be
 listed, or is `null`.
 
+### Described UI
+
+Use the stable `NodeId` and the module's `instance` from `ui.describe` to address an item.
+The response's `caps` describe the desktop host the agent is driving. Visible modules use
+the last module frame's settled trees. Hidden modules are described on demand. The trees
+keep their message IDs and arguments. Look up an ID in `strings` for the text in the current
+locale, with its arguments applied. If the returned trees use the same ID with different
+arguments, its entry is the translated template and each occurrence carries its own arguments.
+Label-keyed handles such as `dialog:<label>` will be retired over time.
+
+With the status bar enabled and a design open, read the status line, activate its Units
+action using the reported instance, then read the updated tree.
+
+```jsonl
+{"id":1,"method":"ui.describe","params":{"module":"status"}}
+{"id":2,"method":"ui.intent","params":{"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"}}
+{"id":3,"method":"ui.describe","params":{"module":"status"}}
+```
+
+Wait for each reply. The second reports `{"results":[{"node":"status/units","outcome":"handled"}],"effects":[],"frame":12}`
+if frame 12 routed the activation to the module. A module can ignore an activation after
+checking current state. A disabled catalog command and a command that starts can both
+return `handled` with no effects. To confirm execution, check the resulting UI or command state.
+In the third reply the `status/units` action has
+`pressed: true` while the Units menu is open. Sending the activation again closes it.
+
+An obsolete instance reports `stale`, an unknown target reports `unroutable`, and an
+invalid module description reports `invalid`. Malformed input produces an error before
+any member of the batch is posted. Adjacent live sets for the same node and instance
+coalesce across producers. Earlier previews report `handled` with no effects.
+
 ### The Assistant bridge
 
 Six desktop-only methods let an external client (the MCP tools `assistant_list`, `assistant_read`,
@@ -1306,7 +1398,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `browser_hover_shows_origin` (default true: an Origin plane, axis or point row under the pointer in the browser, the design's or a part's, shows that item in the view, and a hidden one only while the pointer is on its row, its eye and saved visibility unchanged and not pickable, #15658; false: only an origin plane already drawn lights up, as before; Preferences › Design › Origin)
 - `browser_scroll_wheel` (`automatic` default, `always_zoom` or `always_pan`; browser only; small vertical steps pan in automatic and always pan, and automatic shows a one-time notice offering always zoom when the first scrolls look like a steady smooth-scroll mouse wheel; always zoom treats unmodified vertical scroll as a wheel, so two-finger pan needs Shift or the navigation modifiers)
 - `browser_wheel_hint_dismissed` (default false; browser only: true once the one-time scroll-wheel notice was answered "Don't ask again"; no control in Preferences)
-- `check_updates` (default true; [updates](book/src/guide/updates.md)). When the organization's policy sets it ([managed deployment](book/src/guide/managed-deployment.md)), the reply has `policy: {locked: ["check_updates"], check_updates: bool, settings: {check_updates: bool}}` with the value in force (any policy adds that object, with `organization` when it names one; `locked` lists every setting it sets, `settings` their values in force and `off` the features it turns off: `easyprint`, `problem_reports`), `check_updates` itself stays the person's stored choice, and a request that changes it is refused
+- `check_updates` (default true; [updates](book/src/guide/updates.md)). When the organization's policy sets it ([managed deployment](book/src/guide/managed-deployment.md)), the reply has `policy: {locked: ["check_updates"], check_updates: bool, settings: {check_updates: bool}}` with the value in force (any policy adds that object, with `organization` when it names one; `locked` lists every setting it sets, `settings` their values in force and `off` the features it turns off: `crash_reports`, `easyprint`, `problem_reports`), `check_updates` itself stays the person's stored choice, and a request that changes it is refused
 - `color_vision` (`off` (default), `protan`, `deutan`, `tritan`: colour vision modes, #778)
 - `constraint_glyph_scale` (1…3, default 1: how large the open sketch's constraint glyphs are drawn, a multiple of their 15-pixel badge, letter and icon included; Preferences › Sketch › Constraint glyph size, #10794)
 - `default_units`
@@ -1376,7 +1468,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `mcp_compact` (default false): compact tool output for agents bridged to this app through the MCP server (Preferences › AI › Agents through MCP; the server reads it with `mcp.options`; [MCP compact output](mcp.md#compact-output))
 - `middle_double_click` (`home` (default), `fit`, `off`)
 - `msaa`
-- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
+- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
@@ -1417,6 +1509,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `right_drag_orbits` (default true; false: a right drag the mouse preset would orbit leaves the camera alone, #6492)
 - `nav_button_map` (default `{}`: every button follows the mouse mapping): what dragging a button does, by `left`, `middle`, `right`, `extra1` (side back), `extra2` (side forward) or `button6` to `button16` (the further buttons of a mouse with many), as `orbit`, `pan`, `zoom` or `none`, after any keys held (`shift+`, `ctrl+`, `alt+`), e.g. `{"extra1": "orbit", "extra2": "shift+pan"}`. A mapped button replaces the preset's bindings for it; a plain click on a side button still goes Back
 - `save_prompt_one_at_a_time` (default false: closing several tabs or quitting with more than one unsaved design asks once, in one "Save changes to N designs?" list; true restores one "Save changes?" prompt per design, #11680)
+- `saved_model_compression` (`balanced` (default), `fastest` or `smallest`: how hard a save from the window compresses the saved model, Deflate level 6, 1 or 9; a save that gives `cache_level` keeps its own; nothing is shown on a save, #19988)
 - `scale_bar` (default false: a bar in the view's bottom left corner and the length it stands for, a round number in the design's units that changes with the zoom; in a perspective view the label says the length holds at the view's centre; the rect `view:scale_bar`; #375). Not in Preferences: the navigation bar's View menu turns it on and off (its row's handle `view:scale_bar_toggle`), and `view.scale_bar {enabled: bool}` sets the same preference.
 - `select_hidden_edges` (default false: v0.30.1 visible-only edge picking; true allows ordinary edge picks through faces in any visual style, including Fillet and Chamfer inputs; hidden bodies and section-clipped edges stay excluded)
 - `select_other_hidden` (default true: Select Other includes hidden geometry near the pointer; false restores the original visible-only list under the pointer)

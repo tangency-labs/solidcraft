@@ -1521,7 +1521,7 @@ mod tests {
         let motion = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [7.0, -4.0, 9.0, 1.0]];
         let old_body = state.bodies[0].clone();
         state.bodies[0] = state.body_in_frame(&old_body, &motion).unwrap();
-        assert_eq!(state.bodies[0].source_transform, motion);
+        assert_eq!(*state.bodies[0].source_transform, motion);
         let (rotated, rotated_cage) = changed.recompute(&rebased, &state).unwrap();
         for id in 0..changed_cage.points.len() {
             assert!(rotated.rest[id].dist(crate::apply_point(&motion, changed.rest[id])) < 1e-9);
@@ -1637,8 +1637,8 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_geom::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_geom::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);
@@ -1778,7 +1778,7 @@ mod tests {
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
         let state = model.state();
-        assert_eq!(state.bodies[0].source_transform, crate::rigid(Vec3::new(7.0, -4.0, 9.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2));
+        assert_eq!(state.bodies[0].support_frame(), crate::rigid(Vec3::new(7.0, -4.0, 9.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2));
         let (changed, cage) = profile.recompute(&definition, &state).unwrap();
         for id in 0..profile.rest.len() {
             assert!(changed.rest[id].dist(crate::apply_point(&motion, profile.rest[id])) < 1e-9);
@@ -1791,6 +1791,7 @@ mod tests {
                 faces: vec![crate::FacePick(bottom_center)],
                 body: Some(crate::BodyName("Support".into())),
                 heal: false,
+                grow: false,
             },
             None,
         )
@@ -1799,7 +1800,7 @@ mod tests {
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
         let modified = model.state();
         assert!(modified.bodies[0].is_surface());
-        assert_eq!(modified.bodies[0].source_transform, state.bodies[0].source_transform);
+        assert_eq!(modified.bodies[0].support_frame(), state.bodies[0].support_frame());
         let (support, face) = profile.resolve(&modified).unwrap();
         let support_center = crate::apply_point(&motion, Vec3::new(0.0, 0.0, 2.0));
         assert_eq!(crate::appearance::face_index_at(support, support_center), Some(face));

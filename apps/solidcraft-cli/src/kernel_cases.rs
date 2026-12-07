@@ -10,9 +10,23 @@ use solidcraft_engine::geom::prelude::*;
 use crate::oracle::{ABS_FRAC, Checks, REL_TOL, totals, v3};
 use crate::{read_json, recipe};
 
-/// The kernel the cases run on: solidcore, the only one.
+/// The kernel the cases run on: the one `SOLIDCRAFT_KERNEL` names (`cargo xtask kernel-cases
+/// --kernel NAME`), else solidcore.
 fn kernel() -> String {
-    "solidcore".into()
+    let asked = std::env::var(solidcraft_engine::kernel::held_kernel::KERNEL_ENV).ok();
+    asked.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| "solidcore".into())
+}
+
+/// An error when `SOLIDCRAFT_KERNEL` names a kernel this build has none of: the cases would run
+/// on solidcore under that kernel's name. The router's own (solidcore, the loopback, Open
+/// CASCADE) and the kernels this binary is built with ([`crate::compiled_kernels`]) are known.
+fn kernel_known() -> Result<(), String> {
+    let name = kernel();
+    let built_in = ["solidcore", "loopback", "occt"].contains(&name.as_str());
+    if built_in || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
+        return Ok(());
+    }
+    Err(format!("kernel-cases: SOLIDCRAFT_KERNEL={name}: this build has no such kernel, so the cases would run on solidcore"))
 }
 
 /// How many cases a chain of `base` recipes may go through (a ladder case builds on the one
@@ -59,14 +73,69 @@ fn scratch(area: &str, name: &str) -> Result<String, String> {
 
 /// Chord tolerance of the mesh a `watertight` case is checked on (mm).
 const MESH_TOL: f64 = 0.01;
+/// Chord tolerance of the mesh counted in `mesh` for a case that does not ask for `watertight` and
+/// names no `tolerance.mesh_mm` (mm). Two builds are compared on the same tolerance, so it only has
+/// to show a mesh opening up or growing many times; 0.01 mm costs a fine thread a second or more.
+const TALLY_TOL: f64 = 0.1;
+
+/// The meshes of a case's bodies, summed: how many triangles they have, their open and
+/// over-shared edges (as `open_edges` counts them) and how many bodies could not be meshed.
+#[derive(Default)]
+struct MeshTally {
+    triangles: u64,
+    open_edges: u64,
+    over_shared_edges: u64,
+    unmeshed: u64,
+}
+
+impl MeshTally {
+    fn to_json(&self) -> Value {
+        json!({
+            "triangles": self.triangles, "open_edges": self.open_edges,
+            "over_shared_edges": self.over_shared_edges, "unmeshed": self.unmeshed,
+        })
+    }
+}
+
+/// The profiler is one switch for the whole process. Tests that run in parallel threads take this
+/// lock around any use of it (a case's recording here, a `read_session` that must not see it on),
+/// so one test never reads the switch while another has it on.
+#[cfg(test)]
+pub(crate) fn profiler_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The work a case's commands did, as the profiler counted it: `spans`, how many times each span
+/// ran (`"<category> <name>"`), and `calls`, those counts summed per category (`solidcore` is
+/// every call into the kernel). Unlike a time, a count does not depend on the machine or how busy
+/// it is, so two builds' counts compare exactly. `self_ms`, each span's own time (less the spans
+/// inside it) in ms: where a slowdown's time went. `None` in a build without the profiler.
+fn work(spent: &solidcraft_engine::profile::Report) -> Option<Value> {
+    if !spent.compiled {
+        return None;
+    }
+    let mut spans = std::collections::BTreeMap::new();
+    let mut self_ms = std::collections::BTreeMap::new();
+    let mut calls: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for r in &spent.rows {
+        let name = format!("{} {}", r.category, r.name);
+        *self_ms.entry(name.clone()).or_insert(0.0f64) += r.self_time.as_secs_f64() * 1e3;
+        *spans.entry(name).or_insert(0u64) += r.count;
+        *calls.entry(r.category).or_insert(0) += r.count;
+    }
+    // A tenth of a millisecond is finer than any run repeats.
+    let self_ms: std::collections::BTreeMap<String, f64> = self_ms.into_iter().map(|(k, ms)| (k, (ms * 10.0).round() / 10.0)).collect();
+    Some(json!({"calls": calls, "spans": spans, "self_ms": self_ms}))
+}
 
 /// A mesh's edges used by one triangle only (open) and by more than two (over-shared). Vertices
 /// closer than `weld` (mm) are one vertex: a mesh repeats a vertex for each face, and faces
 /// meeting at an edge may place it a rounding error apart.
-fn open_edges(positions: &[solidcore_record::Vec3], triangles: &[[u32; 3]], weld: f64) -> (usize, usize) {
+fn open_edges(positions: &[cad_values::Vec3], triangles: &[[u32; 3]], weld: f64) -> (usize, usize) {
     use std::collections::HashMap;
     let weld = if weld.is_finite() && weld > 0.0 { weld } else { 1e-4 };
-    let cell = |p: &solidcore_record::Vec3| [p.x, p.y, p.z].map(|x| (x / weld).floor() as i64);
+    let cell = |p: &cad_values::Vec3| [p.x, p.y, p.z].map(|x| (x / weld).floor() as i64);
     // Union-find over positions, joining each vertex with any within `weld` in the 27 cells round it.
     let mut parent: Vec<usize> = (0..positions.len()).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -126,7 +195,7 @@ const SEAM_ANGLE_DEG: f64 = 1.0;
 /// the patch's boundary, where its neighbours' own G1 seams end and no surface is G2 to both),
 /// with how many seams and stations clear there were. An error where the seams can't be measured.
 fn curvature_jumps(body: &solidcraft_engine::kernel::Body, near: [f64; 3], within: f64, clear: f64) -> Result<Value, String> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let tol =
         solidcraft_engine::kernel::ContinuityTolerances { gap_mm: 1e-3, angle_deg: SEAM_ANGLE_DEG, curvature_per_mm: 0.0, ..Default::default() };
     let report = solidcraft_engine::kernel::seam_diagnostics(body, &[], SEAM_SAMPLES, tol).map_err(|e| e.to_string())?;
@@ -183,7 +252,7 @@ fn continuity_seams(b: &solidcraft_engine::doc::ModelBody, edges: &Value) -> Res
     if let Some(points) = edges.as_array() {
         let picks = points
             .iter()
-            .map(|p| v3(p).map(|[x, y, z]| solidcraft_engine::kernel::EdgePick::Point(solidcore_record::Vec3::new(x, y, z))))
+            .map(|p| v3(p).map(|[x, y, z]| solidcraft_engine::kernel::EdgePick::Point(cad_values::Vec3::new(x, y, z))))
             .collect::<Option<Vec<_>>>()
             .ok_or("continuity `edges` points must each be [x,y,z]")?;
         let picked = solidcraft_engine::kernel::pick_edges(&b.body, &picks).map_err(|e| e.to_string())?;
@@ -481,8 +550,8 @@ fn output_checks(c: &mut Checks, want: &Value, out: &str, results: &[Value], rel
 /// The word a `surface_types` check names a face's surface by, as the record holds it: an
 /// analytic kind, `ball_patch` (a corner's patch on a sphere), `bspline` (a B-spline or NURBS
 /// surface), `revolution` (a revolved curve) or `blend` (a round by its definition, on its net).
-fn surface_word(s: &solidcore_record::brep::Surface) -> &'static str {
-    use solidcore_record::brep::Surface as S;
+fn surface_word(s: &solidcraft_engine::kernel::api::record::brep::Surface) -> &'static str {
+    use solidcraft_engine::kernel::api::record::brep::Surface as S;
     match s {
         S::Plane { .. } | S::PlaneThrough { .. } => "plane",
         S::Cylinder { .. } => "cylinder",
@@ -501,8 +570,8 @@ fn surface_word(s: &solidcore_record::brep::Surface) -> &'static str {
 /// the modelled range), the lower first, so a surface parameterised the other way round reads the
 /// same. `None` for a surface that is not a B-spline. A blend face is read on its net, its NURBS
 /// form.
-fn spline_shape(s: &solidcore_record::brep::Surface) -> Option<[[u64; 2]; 2]> {
-    use solidcore_record::brep::Surface as S;
+fn spline_shape(s: &solidcraft_engine::kernel::api::record::brep::Surface) -> Option<[[u64; 2]; 2]> {
+    use solidcraft_engine::kernel::api::record::brep::Surface as S;
     let (u, v, nu, nv) = match s {
         S::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len(), points.first().map_or(0, Vec::len)),
         S::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous.first().map_or(0, Vec::len)),
@@ -557,7 +626,7 @@ const CONSTRUCT_DIR_TOL: f64 = 1e-6;
 /// parallel to `normal` (either way) and which passes within `tol` of `through`. An axis or plane
 /// is graded as the line or plane it is, never by the origin it happens to keep.
 fn check_construction(s: &solidcraft_engine::Session, want: &Value, tol: f64, c: &mut Checks) {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::view::{construction_axes, construction_planes, construction_points};
     let Some(named) = want.as_object() else {
         c.push("construction", json!("`construction` must map names to {point} | {axis} | {plane}"), json!("an object"), false);
@@ -741,6 +810,15 @@ fn check_case_in(
     }
     let mut s = solidcraft_engine::Session::default();
     s.set_validation(validation);
+    // The commands' work as the profiler counts it (see `work`); recording costs one span per
+    // kernel call, well under the run's timing noise.
+    #[cfg(test)]
+    let profiler = profiler_lock();
+    let recording = solidcraft_engine::profile::enabled();
+    solidcraft_engine::profile::set_enabled(true);
+    let mark = solidcraft_engine::profile::mark();
+    // The fallbacks counted before this case: the process counts across every case it runs.
+    let fell_before: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks().into_iter().collect();
     let clock = std::time::Instant::now();
     if capture.is_some() {
         solidcraft_engine::kernel::smlib_trace::start();
@@ -756,6 +834,26 @@ fn check_case_in(
     }
     // The commands' own time, without process start or grading: the ladder's timing golden.
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
+    // On another kernel, what of the commands' work fell back to solidcore, by kind (the rig's
+    // `--strict` grades on it); nothing on solidcore.
+    let fallbacks: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks()
+        .into_iter()
+        .filter_map(|(what, n)| {
+            let own = n.saturating_sub(fell_before.get(&what).copied().unwrap_or(0));
+            (own > 0).then_some((what, own))
+        })
+        .collect();
+    if !fallbacks.is_empty() {
+        out["fallbacks"] = json!(fallbacks);
+    }
+    // Grading is not the commands' work: recording stops here unless it was on before the case.
+    let spent = mark.report();
+    solidcraft_engine::profile::set_enabled(recording);
+    #[cfg(test)]
+    drop(profiler);
+    if let Some(w) = work(&spent) {
+        out["work"] = w;
+    }
     let answers = match (ran, may_refuse) {
         (Err(e), _) if crashed(&e.to_string()) => {
             out["status"] = json!("crash");
@@ -811,16 +909,32 @@ fn check_case_in(
     // body), else one per body.
     let want_shells = want["shells"].as_u64();
     let mut shells = 0u64;
+    let mut mesh_tally = MeshTally::default();
     // What the faces lie on and the edges only one face uses, over every body, as the records
     // hold them: for `surface_types`, `splines` and `boundary_edges`.
     let (mut kinds, mut spline_faces, mut boundary) = (std::collections::BTreeSet::new(), Vec::new(), 0u64);
+    // The largest edge or vertex tolerance the results carry (mm): the gap their kernel had to
+    // declare, the comparison table's accuracy measure (`docs/design/kernel-layer.md` §8).
+    let mut worst_tolerance = 0.0f64;
+    // The largest gap the shared check measures in the results (mm), whatever they declare: the
+    // table's measured accuracy. `None` once a result cannot be measured.
+    let mut worst_gap = Some(0.0f64);
     for b in &world.bodies {
         let record = b.body.record();
+        let declared = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
+        worst_tolerance = declared.filter(|t| t.is_finite()).fold(worst_tolerance, f64::max);
+        if !b.body.is_mesh() {
+            worst_gap = match solidcraft_engine::kernel::largest_gap(&b.body) {
+                Ok(gap) => worst_gap.map(|w| gap.map_or(w, |g| if g.is_nan() { f64::INFINITY } else { w.max(g) })),
+                Err(_) => None,
+            };
+        }
         for f in &record.faces {
             kinds.insert(surface_word(&f.surface));
             // A blend's or a sweep's net is its NURBS form: the spline check reads its degrees there.
             let net = match &f.surface {
-                solidcore_record::brep::Surface::Blend { .. } | solidcore_record::brep::Surface::Sweep { .. } => f.nurbs.as_ref(),
+                solidcraft_engine::kernel::api::record::brep::Surface::Blend { .. }
+                | solidcraft_engine::kernel::api::record::brep::Surface::Sweep { .. } => f.nurbs.as_ref(),
                 _ => None,
             };
             spline_faces.extend(spline_shape(net.unwrap_or(&f.surface)));
@@ -841,10 +955,28 @@ fn check_case_in(
             "faces": m.merged.faces, "edges": m.merged.edges, "vertices": m.merged.vertices,
         }));
         shells += m.shells as u64;
+        // Every body's mesh, graded by `watertight` where the case asks and always counted in
+        // `mesh`: how dense the output is and whether it is closed, which a comparison of two
+        // builds reads (a mesh that turns 15 times denser or opens up is a regression, #25995).
+        // One mesh serves both, at the case's tolerance, else the watertight check's, else a
+        // coarser one that is enough to compare.
+        let default_tol = if want["watertight"].as_bool() == Some(true) { MESH_TOL } else { TALLY_TOL };
+        let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(default_tol);
+        let meshed = b.body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(tol)).map(|mesh| {
+            let (open, over) = open_edges(&mesh.positions, &mesh.triangles, want["tolerance"]["weld_mm"].as_f64().unwrap_or(1e-4));
+            (mesh.triangles.len(), open, over)
+        });
+        match &meshed {
+            Ok((triangles, open, over)) => {
+                mesh_tally.triangles += *triangles as u64;
+                mesh_tally.open_edges += *open as u64;
+                mesh_tally.over_shared_edges += *over as u64;
+            }
+            Err(_) => mesh_tally.unmeshed += 1,
+        }
         if want["watertight"].as_bool() == Some(true) {
-            let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(MESH_TOL);
-            let (open, over) = match b.body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(tol)) {
-                Ok(mesh) => open_edges(&mesh.positions, &mesh.triangles, want["tolerance"]["weld_mm"].as_f64().unwrap_or(1e-4)),
+            let (open, over) = match meshed {
+                Ok((_, open, over)) => (open, over),
                 Err(e) => {
                     c.push("watertight", json!(format!("{}: {e}", b.name)), json!("no open edges"), false);
                     continue;
@@ -915,6 +1047,7 @@ fn check_case_in(
         "body_count": got.body_count, "faces": got.faces, "edges": edges, "vertices": vertices,
         "volume_mm3": got.volume, "area_mm2": got.area,
     });
+    out["mesh"] = mesh_tally.to_json();
     let has = |k: &str| want.get(k).is_some_and(|v| !v.is_null());
     let rel = want["tolerance"]["rel"].as_f64().unwrap_or(REL_TOL);
     let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
@@ -978,6 +1111,8 @@ fn check_case_in(
     }
     out["status"] = json!(if c.pass { "pass" } else { "fail" });
     out["checks"] = json!(c.list);
+    out["worst_tolerance"] = json!(worst_tolerance);
+    out["worst_gap"] = json!(worst_gap);
     out
 }
 
@@ -1027,6 +1162,7 @@ fn failures(results: &[Value]) -> Option<String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    kernel_known()?;
     let dirs: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if dirs.is_empty() {
         return Err("kernel-cases: give one or more case directories (each with recipe.json and expected.json)".into());
@@ -1043,6 +1179,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("kernel-cases: --validation= must be each_step, each_feature or off, not `{m}`"))?,
         None => solidcraft_engine::kernel::Validation::default(),
     };
+    // `--certify=off`: the cases' designs are built as a design with "Certify geometry" off is
+    // (sampled bounds), for comparing the two; default on, every proof (the rig's own mode).
+    match args.iter().find_map(|a| a.strip_prefix("--certify=")) {
+        None | Some("on") => {}
+        Some("off") => solidcraft_engine::kernel::rigor::follow_designs(),
+        Some(m) => return Err(format!("kernel-cases: --certify= must be on or off, not `{m}`")),
+    }
     // `--export=DIR`: each case's kernel operations, their input records and its expected values
     // go to DIR/<area>/<case>.json, the corpus for solidcore's rig.
     let export = args.iter().find_map(|a| a.strip_prefix("--export=")).map(std::path::PathBuf::from);
@@ -1078,6 +1221,88 @@ mod tests {
         d.to_string_lossy().to_string()
     }
 
+    /// The work is counted per span and per category from the profiler's rows, every row once,
+    /// and a build without the profiler reports none rather than zeros.
+    #[test]
+    fn work_counts_each_span_and_sums_them_per_category() {
+        use solidcraft_engine::profile::{Report, Row};
+        let row = |category, name, count| Row { category, name, count, self_time: std::time::Duration::from_micros(1234 * count), ..Row::default() };
+        let spent = Report {
+            compiled: true,
+            rows: vec![
+                row("solidcore", "smlib_boolean", 3),
+                row("kernel", "boolean", 3),
+                row("solidcore", "check", 2),
+                row("command", "solid.box", 1),
+            ],
+            ..Report::default()
+        };
+        let w = work(&spent).unwrap();
+        // Own time per span, to a tenth of a millisecond: 3 × 1.234 ms.
+        assert_eq!(w["self_ms"]["solidcore smlib_boolean"], 3.7);
+        assert_eq!(w["self_ms"]["command solid.box"], 1.2);
+        assert_eq!(w["calls"], json!({"command": 1, "kernel": 3, "solidcore": 5}));
+        assert_eq!(w["spans"]["solidcore smlib_boolean"], 3);
+        assert_eq!(w["spans"]["solidcore check"], 2);
+        assert_eq!(w["spans"].as_object().map(|o| o.len()), Some(4));
+        assert!(work(&Report::default()).is_none());
+    }
+
+    /// A case's mesh counts sum over its bodies; a body that can't be meshed is counted apart.
+    #[test]
+    fn the_mesh_tally_reports_every_count() {
+        let t = MeshTally { triangles: 120, open_edges: 2, over_shared_edges: 1, unmeshed: 1 };
+        assert_eq!(t.to_json(), json!({"triangles": 120, "open_edges": 2, "over_shared_edges": 1, "unmeshed": 1}));
+    }
+
+    /// A case run through the rig carries its work and its mesh: a closed box makes 12 triangles
+    /// (two per side) with no open edge, and its commands call into the kernel.
+    #[test]
+    fn a_case_reports_its_work_and_mesh() {
+        let root = std::env::temp_dir().join(format!("kc-work-{}", std::process::id()));
+        let dir = case_dir(
+            &root,
+            "box",
+            &json!({"commands": [{"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}}]}),
+        );
+        std::fs::write(format!("{dir}/expected.json"), json!({"source": "analytic", "volume_mm3": 1000.0, "faces": 6}).to_string()).unwrap();
+        let r = check_case(&dir, None, solidcraft_engine::kernel::Validation::default(), None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r["status"], "pass", "{r}");
+        assert_eq!(r["mesh"]["triangles"], 12, "{r}");
+        assert_eq!((&r["mesh"]["open_edges"], &r["mesh"]["over_shared_edges"], &r["mesh"]["unmeshed"]), (&json!(0), &json!(0), &json!(0)));
+        // Other tests run cases at the same time and switch the process-wide profiler too, so only
+        // the shape is checked here; the rig runs one case per process.
+        if solidcraft_engine::profile::COMPILED {
+            assert!(r["work"]["calls"].is_object() && r["work"]["spans"].is_object(), "{r}");
+        }
+    }
+
+    /// The mesh counted for a case is at the case's own tolerance when it names one, at the
+    /// watertight check's when it asks for one (one mesh serves both), and coarser otherwise, so
+    /// counting costs little: the same cylinder gives fewer triangles without `watertight`.
+    #[test]
+    fn the_counted_mesh_is_coarse_unless_the_case_asks() {
+        let root = std::env::temp_dir().join(format!("kc-tally-{}", std::process::id()));
+        let triangles = |name: &str, want: Value| {
+            let dir = case_dir(
+                &root,
+                name,
+                &json!({"commands": [{"command": "solid.cylinder", "params": {"base": [0, 0, 0], "radius": 20, "height": 10}}]}),
+            );
+            std::fs::write(format!("{dir}/expected.json"), want.to_string()).unwrap();
+            let r = check_case(&dir, None, solidcraft_engine::kernel::Validation::default(), None);
+            assert_eq!(r["mesh"]["open_edges"], 0, "{r}");
+            r["mesh"]["triangles"].as_u64().unwrap()
+        };
+        let coarse = triangles("coarse", json!({"source": "analytic", "faces": 3}));
+        let watertight = triangles("watertight", json!({"source": "analytic", "faces": 3, "watertight": true}));
+        let named = triangles("named", json!({"source": "analytic", "faces": 3, "tolerance": {"mesh_mm": 0.1}}));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(coarse < watertight, "{coarse} vs {watertight}");
+        assert_eq!(named, coarse, "0.1 mm named is the default's 0.1 mm");
+    }
+
     #[test]
     fn base_commands_run_first_through_the_chain() {
         let root = std::env::temp_dir().join(format!("kernel-cases-base-{}", std::process::id()));
@@ -1099,7 +1324,7 @@ mod tests {
     /// either order of directions, spans only where given, and every face must be accounted for.
     #[test]
     fn splines_match_degrees_and_spans_in_either_order() {
-        use solidcore_record::brep::Surface;
+        use solidcraft_engine::kernel::api::record::brep::Surface;
         let knots = |p: usize, spans: usize| -> Vec<f64> {
             let mut k = vec![0.0; p + 1];
             k.extend((1..spans).map(|i| i as f64));
