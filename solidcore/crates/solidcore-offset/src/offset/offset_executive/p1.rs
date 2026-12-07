@@ -1390,8 +1390,10 @@ impl OffsetExecutive {
     /// B-spline surface. All nets are built before any face is
     /// changed; each face is then notified (`PRE_EDIT`), given the new surface's
     /// natural domain and the surface (`SmBrep::ReplaceSurface`, old surface to the
-    /// deleted list, UV trim curves rebuilt) and notified again (`POST_EDIT`), in
-    /// face order. Not upstream: then each of those faces' seam edges gets the net's iso
+    /// deleted list; not upstream: the face's UV trims are kept, being trims on the net
+    /// too, and only uses without one get a new drop, the kept trims' edges and vertices
+    /// raised by the net's bound, [`raise_kept_trims_by_net_bounds`]) and notified again
+    /// (`POST_EDIT`), in face order. Not upstream: then each of those faces' seam edges gets the net's iso
     /// curve along the seam as its curve ([`seams_onto_iso_curves`]). `notifications` must
     /// be keyed by `brep`'s identities.
     ///
@@ -1422,17 +1424,21 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, _) =
+            let (approximation, bound) =
                 offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
-            // remember face/surface pair
-            fix.push((f, approximation));
+            // remember face/surface pair, with the net's bound off the exact offset
+            fix.push((f, approximation, bound));
         }
 
         // for every face that had an approximate surface built for an exact offset
         // surface
         let mut replaced = Vec::new();
+        // the edges and vertices of kept trims, with their tolerances before any raise and the
+        // largest net bound of a face whose trim they hold (`raise_kept_trims_by_net_bounds`)
+        let mut kept_edges: BTreeMap<EdgeId, (f64, f64)> = BTreeMap::new();
+        let mut kept_vertices: BTreeMap<VertexId, (f64, f64)> = BTreeMap::new();
         let mut state = NotifyState::from_kernel_stores(notifications);
-        for (f, new_surface) in fix {
+        for (f, new_surface, bound) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
                 let face_ref = (env.key_of)(EntityRef::Face(f));
                 // SM_NO_GET_BREP is NULL in the pinned reference
@@ -1467,6 +1473,17 @@ impl OffsetExecutive {
                 )?;
                 for (eu, trim) in kept {
                     brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
+                    if let Some(e) = eu::edge(brep, eu)? {
+                        let tolerance = brep.edge(e)?.tolerance;
+                        let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                        entry.1 = entry.1.max(bound);
+                        let (v0, v1) = edge::start_end_vertices(brep, e)?;
+                        for v in [v0, v1].into_iter().flatten() {
+                            let tolerance = brep.vertex(v)?.tolerance;
+                            let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
+                            entry.1 = entry.1.max(bound);
+                        }
+                    }
                 }
                 // the uses without a trim get one, and the vertices their gaps (upstream's
                 // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
@@ -1489,6 +1506,8 @@ impl OffsetExecutive {
             })?;
             replaced.push(f);
         }
+
+        raise_kept_trims_by_net_bounds(brep, &kept_edges, &kept_vertices)?;
 
         // not upstream: each replaced face's seams onto its net's seam
         for f in replaced {
@@ -5013,6 +5032,35 @@ fn iso_between_vertices(
         }
     }
     Ok(Some(iso))
+}
+
+/// Not upstream (#27699): the tolerances that cover a kept trim on its face's net. A trim kept
+/// across the swap is the same curve `c` in the same `(u, v)`, and the net `N` is within its
+/// bound `b` of the implicit offset `S` at every parameter (`offset_sheet_surface`'s bound: the
+/// certified one, or with "Certify geometry" off the one the construction states). So for every
+/// `t`, `|N(c(t)) - C(t')| <= |N(c(t)) - S(c(t))| + |S(c(t)) - C(t')| <= b + g`, `C` the edge's
+/// curve and `g` the trim's gap on `S`, which the edge's tolerance `e` covered: the gap on the
+/// net is covered by `e + b`. A vertex at a kept trim's end moves the same way, and the check
+/// passes a vertex gap up to half its tolerance: `v + 2 b`. An edge (vertex) on several replaced
+/// faces takes the largest of their bounds, over its tolerance from before any raise here
+/// (`kept_edges`, `kept_vertices`: entity -> (tolerance before, largest bound)). Tolerances
+/// only grow.
+fn raise_kept_trims_by_net_bounds(
+    brep: &mut Brep,
+    kept_edges: &BTreeMap<EdgeId, (f64, f64)>,
+    kept_vertices: &BTreeMap<VertexId, (f64, f64)>,
+) -> Result<()> {
+    for (&e, &(before, bound)) in kept_edges {
+        if bound.is_finite() && bound > 0.0 {
+            edge::set_tolerance(brep, e, before + bound, true, false)?;
+        }
+    }
+    for (&v, &(before, bound)) in kept_vertices {
+        if bound.is_finite() && bound > 0.0 {
+            vertex::set_tolerance(brep, v, before + 2.0 * bound, true, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// The UV trims the uses of face `f`'s loops hold, each with its use.
