@@ -285,7 +285,7 @@ fn picked(pick: &GroovePick<'_>, part: JointPart) -> Result<Vec<usize>> {
     if faces.is_empty() {
         return Err(GrooveRefusal::Invalid("no groove face picked"));
     }
-    if faces.iter().chain([&pick.outer]).any(|&f| f >= pick.part.record().faces.len()) {
+    if faces.iter().chain([&pick.outer]).any(|&f| f >= pick.part.topology().face_count()) {
         return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have"));
     }
     if faces.contains(&pick.outer) {
@@ -681,7 +681,7 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
     if options.depth.is_some() || options.second_face.is_some() {
         return Err(GrooveRefusal::Invalid("a groove on a backing strip is filled whole from the strip: no depth or second face"));
     }
-    if backing.face >= backing.part.record().faces.len() {
+    if backing.face >= backing.part.topology().face_count() {
         return Err(GrooveRefusal::Invalid("a backing face the strip does not have"));
     }
     let (picks, parts, through) = stem_first(picks)?;
@@ -790,7 +790,7 @@ impl Joint {
 /// groove faces, and only where it runs alongside the stem.
 fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: f64) -> Result<Joint> {
     let second = if through {
-        if picks[1].outer >= picks[1].part.record().faces.len() {
+        if picks[1].outer >= picks[1].part.topology().face_count() {
             return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have"));
         }
         vec![picks[1].outer]

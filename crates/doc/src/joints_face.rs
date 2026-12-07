@@ -627,7 +627,7 @@ fn end_named(b: &ModelBody, face: usize, own: &RoundFace, name: &str) -> Option<
 fn alignment_face<'a>(doc: &Document, st: &'a ModelState, component: u64, name: &str) -> Result<(&'a ModelBody, usize)> {
     let mut found = None;
     for body in component_bodies(doc, st, component) {
-        for index in 0..body.body.record().faces.len() {
+        for index in 0..body.body.topology().face_count() {
             if crate::naming::face_has_name(body, index, name) {
                 if !crate::naming::face_name_exact(body, index) {
                     return Err(DocError::Invalid("alignment needs an exact persistent face identity".into()));
@@ -661,13 +661,12 @@ fn alignment_edge<'a>(doc: &Document, st: &'a ModelState, component: u64, name: 
         faces.push(face);
     }
     let body = owning.ok_or_else(|| DocError::Invalid("alignment edge has no incident face".into()))?;
-    let mut found = body.body.record().edges.iter().enumerate().filter(|(_, e)| {
-        let mut uses: Vec<_> = e.uses.iter().map(|u| u.face as usize).collect();
-        uses.sort_unstable();
-        uses.dedup();
+    let topology = body.body.topology();
+    let mut found = (0..topology.edge_count()).filter(|&e| {
+        let uses = topology.edge_faces(e);
         uses.len() == faces.len() && faces.iter().all(|f| uses.contains(f))
     });
-    let (edge, _) = found.next().ok_or_else(|| DocError::Invalid("alignment edge no longer exists".into()))?;
+    let edge = found.next().ok_or_else(|| DocError::Invalid("alignment edge no longer exists".into()))?;
     if found.next().is_some() {
         return Err(DocError::Invalid("alignment edge identity is ambiguous".into()));
     }

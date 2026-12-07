@@ -57,7 +57,7 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse) -> Resul
     }
     let operand = owners.iter().position(|&face| face == site.face).ok_or_else(|| invalid("missing exact Collapse sheet owner"))?;
     let old = source.sheets.get(operand).ok_or_else(|| invalid("missing exact Collapse sheet"))?;
-    if old.record().faces.iter().any(|face| !matches!(face.surface, Surface::Plane { .. })) {
+    if (0..old.topology().face_count()).any(|face| !matches!(old.face_exact(face).map(|f| f.surface), Some(Surface::Plane { .. }))) {
         return Err(invalid("refined Collapse currently requires an exact planar leaf"));
     }
     if old.face_count() != 1 {

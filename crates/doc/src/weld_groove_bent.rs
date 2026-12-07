@@ -299,7 +299,7 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
 
 /// Whether `pick` is a T joint's through part: its one groove face is its one outer face, in range.
 fn through(pick: &BentPick<'_>) -> bool {
-    matches!((pick.faces, pick.outer), ([f], [o]) if f == o && *f < pick.part.record().faces.len())
+    matches!((pick.faces, pick.outer), ([f], [o]) if f == o && *f < pick.part.topology().face_count())
 }
 
 /// The picks' faces checked: some groove and outer faces, all the part's, none both.
@@ -307,7 +307,7 @@ fn checked(pick: &BentPick<'_>, part: JointPart) -> Result<()> {
     if pick.faces.is_empty() || pick.outer.is_empty() {
         return Err(GrooveRefusal::Invalid("no groove or outer face picked").into());
     }
-    let n = pick.part.record().faces.len();
+    let n = pick.part.topology().face_count();
     if pick.faces.iter().chain(pick.outer).any(|&f| f >= n) {
         return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have").into());
     }
