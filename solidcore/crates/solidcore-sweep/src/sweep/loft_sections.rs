@@ -3334,8 +3334,10 @@ fn same_cyclic_order(places: &[Vec<(f64, f64)>], live: &[usize], count: usize) -
         }
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         let gap = 2.0 * MIN_EDGE + total * 1e-9;
+        // From the last point round to the first. The span is taken off the length, rather than
+        // the first point added to it, so that a length near the largest float cannot overflow.
         let wrap_gap = match (ranked.first(), ranked.last()) {
-            (Some(a), Some(b)) => a.0 + total - b.0,
+            (Some(a), Some(b)) => total - (b.0 - a.0),
             _ => return false,
         };
         let spaced = ranked
@@ -3356,6 +3358,8 @@ fn same_cyclic_order(places: &[Vec<(f64, f64)>], live: &[usize], count: usize) -
             return false;
         }
     }
+    #[cfg(test)]
+    count_checked(|c| c.same_order += 1);
     true
 }
 
@@ -3373,12 +3377,21 @@ struct CheckedCounts {
     turns: u64,
     /// Live points ranked round a section.
     ranked: u64,
+    /// Times three or more live points were found in the same order round every section, and
+    /// the triples were not tried.
+    same_order: u64,
 }
 
 #[cfg(test)]
 thread_local! {
-    static CHECKED_COUNTS: std::cell::Cell<CheckedCounts> =
-        const { std::cell::Cell::new(CheckedCounts { near: 0, turns: 0, ranked: 0 }) };
+    static CHECKED_COUNTS: std::cell::Cell<CheckedCounts> = const {
+        std::cell::Cell::new(CheckedCounts {
+            near: 0,
+            turns: 0,
+            ranked: 0,
+            same_order: 0,
+        })
+    };
 }
 
 #[cfg(test)]

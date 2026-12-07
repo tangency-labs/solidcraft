@@ -153,7 +153,6 @@ pub(super) fn checked_points_reference(
     Ok(same)
 }
 
-#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod parity {
     use super::*;
@@ -289,9 +288,10 @@ mod parity {
     #[test]
     fn random_inputs_give_the_same_result_as_before() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let (mut ok, mut same, mut err) = (0, 0, 0);
+        let (mut ok, mut same, mut err, mut shortcut) = (0, 0, 0, 0);
         for _ in 0..30_000 {
             let c = case(&mut rng);
+            CHECKED_COUNTS.with(Cell::take);
             match compare(&c) {
                 Ok(s) => {
                     ok += 1;
@@ -299,9 +299,42 @@ mod parity {
                 }
                 Err(_) => err += 1,
             }
+            // The same order found round two sections or more, the triples not tried.
+            if c.0.len() >= 2 && CHECKED_COUNTS.with(Cell::take).same_order > 0 {
+                shortcut += 1;
+            }
         }
-        // The cases reach both the valid and the refused, and connectors that are one.
-        assert!(ok > 1_000 && err > 1_000 && same > 100, "{ok} {err} {same}");
+        // The cases reach both the valid and the refused, connectors that are one, and lofts
+        // whose order is told without trying the triples.
+        assert!(
+            ok > 1_000 && err > 1_000 && same > 100 && shortcut > 0,
+            "{ok} {err} {same} {shortcut}"
+        );
+    }
+
+    /// A loop so long that its length plus a place on it is past the largest float: the gap
+    /// round the end is still told, and points that nearly close the loop are not taken as
+    /// well apart.
+    #[test]
+    fn a_loop_near_the_largest_float_is_not_taken_as_well_apart() {
+        let total = f64::MAX;
+        // Round the end, from the last point to the first: 1e298 + 1.8e296, under the gap
+        // the check asks for (about 1.8e299, the margin for rounding at this length).
+        let (first, last) = (1e298, f64::MAX * (1.0 - 1e-12));
+        assert!((first + total - last).is_infinite());
+        let places = [
+            vec![(first, total); 2],
+            vec![(total / 2.0, total); 2],
+            vec![(last, total); 2],
+        ];
+        assert!(!same_cyclic_order(&places, &[0, 1, 2], 2));
+        // The same three points with room round the end are still well apart.
+        let places = [
+            vec![(first, total); 2],
+            vec![(total / 2.0, total); 2],
+            vec![(total * 0.75, total); 2],
+        ];
+        assert!(same_cyclic_order(&places, &[0, 1, 2], 2));
     }
 
     /// The error variants that the random cases reach: each one was first in the same place.
@@ -439,6 +472,7 @@ mod parity {
         assert_eq!(new.near, 0);
         assert_eq!(new.turns, 0);
         assert_eq!(new.ranked, 60 * 8);
+        assert_eq!(new.same_order, 1);
         assert!(old.turns > 500 * new.ranked);
     }
 
