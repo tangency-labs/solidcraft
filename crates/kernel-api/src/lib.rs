@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
+/// kernel; [`held::HeldBody::display_plan`]).
+pub use cad_mesh::DisplayPlan;
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

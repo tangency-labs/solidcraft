@@ -399,6 +399,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's display plan at the same tolerances as [`HeldBody::tessellate`]: every face's
+    /// triangulation in its own parameters with the surfaces to evaluate it on
+    /// ([`cad_mesh::DisplayPlan`]), so a GPU viewport evaluates the surfaces itself. Faces are
+    /// numbered as the record the body exports numbers them; a plan of a kernel that names
+    /// faces by its own ids ([`HeldBody::topology`]) is not used. `None`: the kernel gives no
+    /// plan, and the viewport draws the body's triangles.
+    fn display_plan(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<std::sync::Arc<dyn cad_mesh::DisplayPlan>, BackendError>> {
+        None
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first. A kernel that
     /// gives its topology ([`HeldBody::topology`]) names each face by its id there, which the
     /// router numbers; one that gives none, by its index in the record it exports. `None`: the

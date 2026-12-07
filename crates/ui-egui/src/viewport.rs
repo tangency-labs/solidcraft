@@ -1901,16 +1901,16 @@ fn drawn_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
     opaque: bool,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     let shaded = app.ui.visual_style != 2;
     (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess))
         .then(|| match refined(app, b) {
-            Some((plan, _)) => Some(plan),
+            Some((plan, _)) => Some(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>),
             None if repeated_copy(app, b) => None,
             None => b.gpu_plan_at(crate::prefs::drawn_quality(app)),
         })
         .flatten()
-        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(plan).is_ok())
+        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
 }
 
 /// The faces an end can be, by body (its place in the world state) ([`member_ends`]), with the
@@ -8835,8 +8835,8 @@ struct HoverBlock {
     block: crate::gpu::SceneBlock,
     /// Whole bodies the model draws from their plans: reused like the block when the camera
     /// moves (they are the model's own evaluated triangles, not a copy of them).
-    hover_planned: Vec<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>>,
-    selected_planned: Vec<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>>,
+    hover_planned: Vec<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>>,
+    selected_planned: Vec<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>>,
     /// CPU-built bodies: their triangles in the model scene's blocks, reused the same way.
     hover_blocks: Vec<crate::gpu::BlockTris>,
     selected_blocks: Vec<crate::gpu::BlockTris>,
@@ -8868,7 +8868,7 @@ fn highlight_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     if crate::render_workspace::active(app) {
         return None;
     }
@@ -8883,16 +8883,20 @@ fn highlight_plan(
 fn wireframe_highlight_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     if app.ui.visual_style != 2 || crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return None;
     }
     app.viewport
         .gpu
         .is_some_and(|g| g.tess)
-        .then(|| refined(app, b).map(|(plan, _)| plan).or_else(|| b.gpu_plan_at(crate::prefs::drawn_quality(app))))
+        .then(|| {
+            refined(app, b)
+                .map(|(plan, _)| plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>)
+                .or_else(|| b.gpu_plan_at(crate::prefs::drawn_quality(app)))
+        })
         .flatten()
-        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(plan).is_ok())
+        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
 }
 
 /// Whether the model draws a whole body opaque on the GPU, rather than building it on the CPU:
@@ -16484,7 +16488,7 @@ mod tests {
         let bx = st.body("Box").unwrap().clone();
         let q = solidcraft_engine::doc::display_quality::current();
         let box_plan = bx.gpu_plan_at(q).unwrap();
-        assert!(rounded.gpu_plan_at(q).unwrap().faces.iter().any(|f| !f.poles.is_empty()), "the round reaches a higher-order pole");
+        assert!(rounded.gpu_plan_at(q).unwrap().faces().iter().any(|f| !f.poles.is_empty()), "the round reaches a higher-order pole");
         for refined in [false, true] {
             if refined {
                 assert!(app.viewport.lod.lock().unwrap().force(&rounded, q, 1));
