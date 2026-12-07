@@ -676,7 +676,7 @@ fn bench_warm_caches_three_level_assembly_reopen() {
             let mut s = Session::default();
             run(&mut s, "doc.open", json!({"path": path}));
             // Clear in-process READS to simulate a fresh SolidCraft process running Update Links.
-            super::READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
             let t0 = Instant::now();
             run(&mut s, "component.update_links", json!({}));
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
