@@ -1749,20 +1749,15 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
             // Parallel planes parallel to a world plane give a midplane in that world plane's frame: its origin on the world axis
             // and not at the point the planes were picked, and its axes the world's. A sketch on it then keeps its world place (#18260).
-            let na = pa.normal();
-            let frame = if na.z.abs() > 1.0 - 1e-6 {
-                Some(Plane::XY)
-            } else if na.x.abs() > 1.0 - 1e-6 {
-                Some(Plane::YZ)
-            } else if na.y.abs() > 1.0 - 1e-6 {
-                Some(Plane::XZ)
-            } else {
-                None
-            };
-            Ok(match frame {
-                Some(frame) => frame.offset(m.origin.dot(frame.normal())),
-                None => m,
-            })
+            // Use the kernel's own parallelism check (`planes_meet`, linear in sin(angle)) rather than a cosine threshold,
+            // which snapped planes tilted by up to ~0.0014 rad (~0.08 deg) onto a world axis (#27437).
+            let frame = [Plane::XY, Plane::YZ, Plane::XZ]
+                .into_iter()
+                .find(|world| matches!(kernel::datum::planes_meet(&m, world), Err(kernel::KernelError::Datum(DatumRefusal::ParallelPlanes))));
+            match frame {
+                Some(frame) => Ok(kernel::datum::plane_through_point(&frame, m.origin)?),
+                None => Ok(m),
+            }
         }
         PlaneRef::TwoEdges { a, b } => kernel::datum::plane_through_lines(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::PlaneTwoEdges, e)),
         PlaneRef::AxisPoint { axis, point: at } => {

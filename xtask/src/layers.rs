@@ -167,8 +167,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "kernel-services"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
-    &["smlib", "kernel-solidcore", "kernel"],
-    &["step", "kernel-solidcore", "kernel"],
+    // the adapter uses smlib and step; the router uses only the adapter
+    &["smlib", "kernel-solidcore"],
+    &["step", "kernel-solidcore"],
+    &["kernel-solidcore", "kernel"],
     &["kernel", "sketch"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
@@ -629,10 +631,10 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 }
 
 /// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
-/// "The neutral crate"): plain values a kernel and the app both name. They live there only so
+/// "The neutral crate"): plain values and the display mesh a kernel and the app both name. They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1289,6 +1291,9 @@ mod tests {
     fn only_the_router_names_a_kernel_adapter() {
         let adapter = "solidcraft-kernel-solidcore";
         assert!(check(&[c(ROUTER_CRATE, &[(adapter, Normal, true), ("solidcraft-kernel-api", Normal, true)])]).is_empty());
+        // the router reaches solidcore's wrapper only through the adapter
+        assert!(!check(&[c(ROUTER_CRATE, &[("solidcraft-smlib", Normal, true)])]).is_empty());
+        assert!(check(&[c(adapter, &[("solidcraft-smlib", Normal, true)])]).is_empty());
         for kind in [Normal, Dev, Build] {
             let v = check(&[c("solidcraft-doc", &[(adapter, kind, true)])]);
             assert!(v.iter().any(|v| matches!(v, Violation::AdapterOutsideRouter { krate, .. } if krate == "solidcraft-doc")), "{kind:?}: {v:?}");

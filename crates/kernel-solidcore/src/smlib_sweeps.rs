@@ -2801,10 +2801,11 @@ mod imp {
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
         connected: bool,
     ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, leaves, connected)
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected)
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -2824,9 +2825,12 @@ mod imp {
         Ok(frames.map(crate::LoftEndFrame::of))
     }
 
-    /// Both ends of a loft as the skin without conditions leaves them.
-    const PLAIN_ENDS: [solidcore_ops::sweep::LoftLeave; 2] =
-        [solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }, solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }];
+    /// Both ends of a loft as the skin without conditions leaves them, only passing through
+    /// their sections.
+    const PLAIN_ENDS: ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]) = (
+        [solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }, solidcore_ops::sweep::LoftLeave { angle: 0.0, strength: 1.0 }],
+        [solidcore_ops::sweep::LoftEnd::Free; 2],
+    );
 
     /// [`loft`] with every piece a curve of its own, whatever its [`Piece::joins_previous`] says:
     /// what a loft through joined pieces is measured against.
@@ -2850,15 +2854,25 @@ mod imp {
     /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
     /// keeps each section's start where a section's plane turns from the one before, as with
     /// `leaves`; without, it moves that start to the one nearest the section before, as it
-    /// always did.
+    /// always did. With `ends` not both free (#20545; `leaves` then at their default and no
+    /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
+    /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
     fn loft_through(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         curves: &[Vec<Curve>],
         degree: u32,
-        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
         connected: bool,
     ) -> Result<Body> {
+        if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
+            let made = solidcore_ops::sweep::loft_with_ends(curves, true, ends).map_err(|e| match e {
+                solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+                e => KernelError::Failed(format!("loft: {e}")),
+            })?;
+            let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
+            return loft_roles(body_from_record(&record, "loft")?, sections, first);
+        }
         if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
             let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
