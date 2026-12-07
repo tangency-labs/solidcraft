@@ -104,6 +104,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
@@ -918,7 +919,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             records: Some(records),
             body_index: None,
         },
-        warnings: Vec::new(),
+        warnings: imp.warnings.clone(),
         import: imp,
     })
 }

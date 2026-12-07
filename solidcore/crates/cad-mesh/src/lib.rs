@@ -3,7 +3,8 @@
 //! drawn. Data and presentation only: what a mesh measures (volume, a ray's hits, inside) is the
 //! kernel's, never decided from a display mesh. A kernel and its applications name the same type,
 //! so an application that talks to its kernel through an interface needs no kernel crate for it;
-//! `solidcore-tess` re-exports it under its own paths.
+//! `solidcore-tess` re-exports it under its own paths. The display plan a GPU evaluates is here too,
+//! as data a viewport reads ([`plan`]).
 //!
 //! Like `cad-values`, this crate computes no geometric quantity (clippy `disallowed-methods`,
 //! this crate's `clippy.toml`).
@@ -12,6 +13,12 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+
+pub mod plan;
+pub mod tolerance;
+
+pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule};
+pub use tolerance::{DISPLAY_ANGLE, MeshTolerance};
 
 /// Counts accepted by a consumer of display buffers and their face labels.
 #[derive(Clone, Copy, Debug)]

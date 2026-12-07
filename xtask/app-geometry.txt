@@ -23,7 +23,6 @@ crates/doc/src/construct.rs:edge_point_at_pick dot,normalized
 crates/doc/src/construct.rs:face_axis_ends cross,dot
 crates/doc/src/construct.rs:lies_on_mesh closest_on_triangle
 crates/doc/src/construct.rs:plane dot
-crates/doc/src/construct.rs:resolve_geo_plane cross,dot,normalized
 crates/doc/src/construct.rs:straight_direction normalized
 crates/doc/src/document.rs:AlignFrame::resolve normalized
 crates/doc/src/document.rs:Document::resolve_plane_in cross,dot,normalized
@@ -866,7 +865,6 @@ crates/kernel-solidcore/src/blend.rs:Section::opens_at normalized
 crates/kernel-solidcore/src/blend.rs:Section::parallel cross,normalized
 crates/kernel-solidcore/src/blend.rs:Section::through_circle dot,normalized
 crates/kernel-solidcore/src/blend.rs:Section::through_point dot
-crates/kernel-solidcore/src/blend.rs:chain_of dot
 crates/kernel-solidcore/src/blend.rs:concave_round_centre dot
 crates/kernel-solidcore/src/blend.rs:convex_at cross,dot
 crates/kernel-solidcore/src/blend.rs:curve_derivative cross,dot,normalized
@@ -1346,7 +1344,7 @@ crates/ui-egui/src/sketch_dims.rs:effective dot
 crates/ui-egui/src/sketch_dims.rs:line_input_positions dot
 crates/ui-egui/src/sketch_dims.rs:live cross,dot
 crates/ui-egui/src/sketch_dims.rs:on_curve_axis dot
-crates/ui-egui/src/sketch_display.rs:display_segs dot,normalized
+crates/ui-egui/src/sketch_display.rs:display_segs_of dot,normalized
 crates/ui-egui/src/sketch_line_arc.rs:follow_pointer distance
 crates/ui-egui/src/sketch_modify_ui.rs:sketch_dir dot,normalized
 crates/ui-egui/src/sketch_text_handles.rs:follow atan2,dot

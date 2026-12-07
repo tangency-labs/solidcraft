@@ -6,6 +6,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::*;
 use solidcraft_geom::brep::{eval, form};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Projections as _;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn segment(a: f64, b: f64) -> Curve2 {
@@ -1262,7 +1263,7 @@ fn edges_sharing_one_big_spline_are_read_from_one_budget() {
     let n = 131_072;
     for (p, reads) in [(3usize, 40usize), (16, 9)] {
         let unit = n * (p + 1) * 2;
-        assert_eq!(crate::projection::NET_WORK / unit, reads, "degree {p}");
+        assert_eq!(solidcore_ops::spline_projection::NET_WORK / unit, reads, "degree {p}");
         let big = big_circle_spline(n, p);
         let domain = (n - p) as f64;
         let mut edges: Vec<(Curve, [f64; 2])> = (0..300u32)
@@ -1301,7 +1302,7 @@ fn parts_of_one_big_spline_draw_on_the_budget_they_are_given() {
     let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
     let (n, p) = (131_072usize, 3usize);
     let unit = n * (p + 1) * 2;
-    let reads = crate::projection::NET_WORK / unit;
+    let reads = solidcore_ops::spline_projection::NET_WORK / unit;
     assert_eq!(reads, 40);
     let big = big_circle_spline(n, p);
     let domain = (n - p) as f64;
@@ -1311,19 +1312,19 @@ fn parts_of_one_big_spline_draw_on_the_budget_they_are_given() {
     };
     let at = |t: f64| eval::CurveEval::new(&big).unwrap().point(t).unwrap();
     let tol = 1e-3;
-    let mut nets = crate::projection::NET_WORK;
+    let mut nets = solidcore_ops::spline_projection::NET_WORK;
     let done = (0..300u32)
         .filter(|i| {
             let range = part(*i);
             let ends = [at(range[0]), at(range[1])];
-            crate::projection::project_curve_within(&big, range, true, ends, &plane, tol, &mut 262_144, &mut nets).is_some()
+            crate::backend::Solidcore.project_curve_within(&big, range, true, ends, &plane, tol, &mut 262_144, &mut nets).is_some()
         })
         .count();
     assert_eq!(done, reads, "parts read");
-    assert_eq!(nets, crate::projection::NET_WORK - reads * unit, "the budget left");
+    assert_eq!(nets, solidcore_ops::spline_projection::NET_WORK - reads * unit, "the budget left");
     let range = part(0);
     let ends = [at(range[0]), at(range[1])];
-    assert!(crate::projection::project_curve(&big, range, true, ends, &plane, tol, &mut 262_144).is_none(), "no budget, no big net");
+    assert!(crate::backend::Solidcore.project_curve(&big, range, true, ends, &plane, tol, &mut 262_144).is_none(), "no budget, no big net");
 }
 
 /// The whole edges of one big net: see [`parts_of_one_big_spline_draw_on_the_budget_they_are_given`].
@@ -1374,7 +1375,7 @@ fn a_whole_edge_of_a_huge_net_is_refused_before_the_work() {
         let domain = (n - p) as f64;
         let body = edges_only(&[(big, [0.3 * domain, 0.7 * domain])]);
         let start = std::time::Instant::now();
-        let mut nets = crate::projection::NET_WORK;
+        let mut nets = solidcore_ops::spline_projection::NET_WORK;
         let r = body.projected_edge_within(&plane, 0, 200_000, 1e6, &mut nets);
         (r, start.elapsed())
     };
@@ -1387,7 +1388,7 @@ fn a_whole_edge_of_a_huge_net_is_refused_before_the_work() {
     let (r, _) = refused(9_501, 3);
     assert!(r.is_err(), "one control over the bound is refused");
     let body = edges_only(&[(big_circle_spline(9_500, 3), [1000.5, 2500.5])]);
-    let r = body.projected_edge_within(&plane, 0, 200_000, 1e6, &mut crate::projection::NET_WORK.clone());
+    let r = body.projected_edge_within(&plane, 0, 200_000, 1e6, &mut solidcore_ops::spline_projection::NET_WORK.clone());
     assert!(matches!(r, Ok(Some(_))), "the bound itself is read: {r:?}");
     let (r, _) = refused(4_096, 3);
     assert!(matches!(r, Ok(Some(_))), "4096 controls, as the reader always took, is read: {r:?}");
@@ -1407,22 +1408,22 @@ fn a_stretch_of_a_big_net_pays_its_merge_from_the_shared_budget() {
     let at = |t: f64| eval::CurveEval::new(&big).unwrap().point(t).unwrap();
     let range = [1499.1, 3497.9];
     let ends = [at(range[0]), at(range[1])];
-    let mut nets = crate::projection::NET_WORK;
-    let pieces = crate::projection::project_curve_within(&big, range, true, ends, &plane, 1e-3, &mut 262_144, &mut nets).unwrap();
+    let mut nets = solidcore_ops::spline_projection::NET_WORK;
+    let pieces = crate::backend::Solidcore.project_curve_within(&big, range, true, ends, &plane, 1e-3, &mut 262_144, &mut nets).unwrap();
     let read_only = nets;
-    assert_eq!(read_only, crate::projection::NET_WORK - 5_000 * 4 * 2, "one read of the net");
-    let paid = crate::projection::classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut nets).unwrap();
+    assert_eq!(read_only, solidcore_ops::spline_projection::NET_WORK - 5_000 * 4 * 2, "one read of the net");
+    let paid = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut nets).unwrap();
     assert_eq!(nets, read_only - 3_999_996, "the merge's units");
     // A budget one unit short classifies it unmerged and takes nothing.
     let mut short = 3_999_995;
-    let unmerged = crate::projection::classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut short).unwrap();
+    let unmerged = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut short).unwrap();
     assert_eq!(short, 3_999_995);
     // The part as it was read is the 1998 + 4 = 2002 controls counted above; the merge, which
     // is what the budget pays for, takes knots from it (it may not add any).
-    let controls = |all: &[crate::projection::Projection]| -> usize {
+    let controls = |all: &[solidcore_record::projection::Projection]| -> usize {
         all.iter()
             .map(|p| match p {
-                crate::projection::Projection::Spline { spline, .. } => spline.points.len(),
+                solidcore_record::projection::Projection::Spline { spline, .. } => spline.points.len(),
                 _ => 0,
             })
             .sum()
@@ -1430,7 +1431,7 @@ fn a_stretch_of_a_big_net_pays_its_merge_from_the_shared_budget() {
     assert_eq!(controls(&unmerged), 2_002, "unmerged is the part as it was read");
     assert!(controls(&paid) < 2_002, "the paid merge takes knots out: {}", controls(&paid));
     // The plain form has no budget: it merges, as the paid form does.
-    let plain = crate::projection::classify_pieces(&plane, &pieces, 200_000, 1e6).unwrap();
+    let plain = crate::backend::Solidcore.classify_pieces(&plane, &pieces, 200_000, 1e6).unwrap();
     assert_eq!(format!("{plain:?}"), format!("{paid:?}"));
 }
 
@@ -1464,8 +1465,8 @@ fn many_whole_edges_of_a_big_net_pay_for_the_merge_from_one_budget() {
     let merge = 1500 * (1500 + p + 1);
     let per_edge = reads + merge;
     assert_eq!((reads, merge, per_edge), (152_000, 2_256_000, 2_408_000));
-    assert_eq!(crate::projection::NET_WORK, 17_301_504 + 5_000 * 5_000);
-    assert_eq!(crate::projection::NET_WORK / per_edge, 17);
+    assert_eq!(solidcore_ops::spline_projection::NET_WORK, 17_301_504 + 5_000 * 5_000);
+    assert_eq!(solidcore_ops::spline_projection::NET_WORK / per_edge, 17);
     let edges: Vec<(Curve, [f64; 2])> = (0..18).map(|_| (big.clone(), part)).collect();
     let body = edges_only(&edges);
     // One edge's units read one edge and are spent exactly.
@@ -1477,13 +1478,13 @@ fn many_whole_edges_of_a_big_net_pay_for_the_merge_from_one_budget() {
     assert!(matches!(body.projected_edge_within(&plane, 0, 200_000, 1e6, &mut nets), Ok(Some(_))));
     assert_eq!(nets, merge - 1);
     // A whole body's budget pays 17 merges, then reads the 18th without one.
-    let mut nets = crate::projection::NET_WORK;
+    let mut nets = solidcore_ops::spline_projection::NET_WORK;
     let read: Vec<bool> = (0..edges.len()).map(|e| matches!(body.projected_edge_within(&plane, e, 200_000, 1e6, &mut nets), Ok(Some(_)))).collect();
     assert!(read.iter().all(|r| *r), "every edge is read: {read:?}");
     assert_eq!(nets, 1_213_504);
     // The whole domain is dearer than the whole budget to merge: read, unmerged.
     let whole = edges_only(&[(big_circle_spline(n, p), [0.0, (n - p) as f64])]);
-    let mut nets = crate::projection::NET_WORK;
+    let mut nets = solidcore_ops::spline_projection::NET_WORK;
     assert!(matches!(whole.projected_edge_within(&plane, 0, 200_000, 1e6, &mut nets), Ok(Some(_))));
-    assert_eq!(nets, crate::projection::NET_WORK - reads);
+    assert_eq!(nets, solidcore_ops::spline_projection::NET_WORK - reads);
 }

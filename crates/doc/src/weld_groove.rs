@@ -52,7 +52,7 @@
 //!
 //! A groove on a backing strip ([`groove_weld_on_backing`], T50) is filled through to the strip's
 //! face and stops there: the strip's fusion zone is not modelled, and the strip is the same whether
-//! it stays on or comes off. Flare-V and flare-bevel grooves come later.
+//! it stays on or comes off. Flare-bevel and flare-V grooves are [`crate::weld_flare`]'s.
 //!
 //! A groove face whose end is not square to the joint (a plate end cut at an angle) is read where
 //! its whole section is present ([`groove_weld`]): past that the section shrinks, so the joint is

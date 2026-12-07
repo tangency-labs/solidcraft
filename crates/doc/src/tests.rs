@@ -26,6 +26,7 @@ mod weld_tests {
                 field: true,
                 tail: None,
             }),
+            symbol_place: None,
         }
     }
     #[test]
@@ -38,6 +39,18 @@ mod weld_tests {
         assert!(back.next_item_id().unwrap() > 42);
         let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.welds.is_empty());
+    }
+    /// A symbol moved in the 3D view (T309) is saved with its weld and read back; one never moved
+    /// saves nothing; a place out of range is refused when read.
+    #[test]
+    fn a_weld_symbol_s_place_round_trips_and_is_checked() {
+        let mut doc = Document::new("Placed");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("symbol_place"));
+        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3) });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
+        assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -3152,6 +3165,70 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
     assert!(built.x.dist(Vec3::X) < 1e-9 && built.y.dist(Vec3::Y) < 1e-9, "the midplane takes the world XY frame: {built:?}");
 }
 
+/// #27437: two parallel planes tilted slightly from a world axis (e.g. 1e-6 to 1e-3 rad) must
+/// keep their tilted midplane rather than snapping onto the axis-aligned world plane through the
+/// world origin.
+#[test]
+fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin() {
+    use solidcraft_geom::PlaneGeom;
+
+    let st = ModelState::default();
+    for tilt in [1e-6, 1e-4, 1e-3, 1.04e-3, 1e-2] {
+        let n = Vec3::new(1.0, tilt, 0.0).normalized().unwrap();
+        let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+        let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+        let mut doc = Document::new("tilted-midplane");
+        let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+        let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+        let mid = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Midplane {
+                        a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                        b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                        old_frame: false,
+                    },
+                },
+                Some("M"),
+            )
+            .unwrap();
+        let vals = doc.param_values().0;
+        let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+        let expected = solidcraft_kernel::datum::midplane(&pa, &pb).unwrap();
+        assert!(built.normal().dist(n) < 1e-12, "tilt={tilt}: expected normal {n:?}, got {:?} (origin {:?})", built.normal(), built.origin);
+        assert!(built.origin.dist(expected.origin) < 1e-9, "tilt={tilt}: expected origin {:?}, got {:?}", expected.origin, built.origin);
+        // Must sit halfway between A and B along the tilted normal.
+        let da = (pa.origin - built.origin).dot(n);
+        let db = (pb.origin - built.origin).dot(n);
+        assert!((da + db).abs() < 1e-9, "tilt={tilt}: midplane not halfway between A ({da}) and B ({db})");
+    }
+
+    // Parallel planes with only floating-point rounding noise off a world axis still take that
+    // world plane's frame (#18260).
+    let n = Vec3::new(1.0, 1e-15, 0.0).normalized().unwrap();
+    let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+    let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+    let mut doc = Document::new("world-aligned-midplane");
+    let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+    let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+    let mid = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Midplane {
+                    a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                    b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                    old_frame: false,
+                },
+            },
+            Some("M"),
+        )
+        .unwrap();
+    let vals = doc.param_values().0;
+    let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+    assert!(built.origin.dist(Vec3::new(21.5, 0.0, 0.0)) < 1e-9, "world-aligned midplane origin on X axis: {built:?}");
+    assert!(built.x.dist(Plane::YZ.x) < 1e-9 && built.y.dist(Plane::YZ.y) < 1e-9, "world-aligned midplane takes YZ frame: {built:?}");
+}
+
 /// #18260: a design saved before the midplane took a world plane's frame keeps it. The pending
 /// format change marks every midplane of an older design, so the sketch drawn on it opens
 /// where it was drawn; a design saved now takes the world plane's frame.
@@ -3714,6 +3791,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
             None,
         )

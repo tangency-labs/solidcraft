@@ -19,7 +19,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use super::{R, Unsupported};
 
