@@ -2783,6 +2783,27 @@ impl Session {
         self.doc = Arc::new(doc);
     }
 
+    /// Make `doc` the design exactly as `*doc_mut() = doc` does, without first copying a
+    /// shared document only to overwrite the copy. Unlike [`Session::set_doc`], a design nothing
+    /// else holds keeps its address, as it does through `doc_mut`: an address kept as a plain
+    /// number (the crash journal's last design) sees the same thing either way.
+    ///
+    /// Same effects, case by case, after the same `forget_document_caches`:
+    /// - no other `Arc` and no `Weak`: `Arc::get_mut` answers exactly when `Arc::make_mut`
+    ///   would not copy, and the value is overwritten in place, as the assignment does;
+    /// - other `Arc`s: `make_mut` copied to a new allocation that the assignment then
+    ///   overwrote; here `doc` goes to a new allocation, and the other holders keep the old one;
+    /// - `Weak`s only: `make_mut` moved the value to a new allocation, leaving the old one to
+    ///   the `Weak`s, which no longer upgrade, and the assignment dropped the moved value; here
+    ///   the old value is dropped with its last `Arc`, and the `Weak`s no longer upgrade either.
+    fn replace_doc(&mut self, doc: Document) {
+        self.forget_document_caches();
+        match Arc::get_mut(&mut self.doc) {
+            Some(live) => *live = doc,
+            None => self.doc = Arc::new(doc),
+        }
+    }
+
     /// Before the document changes: the placement index keeps the document alive with its
     /// answers; let it go, so an in-place edit stays in place (a shared handle would clone the
     /// document to a new address behind the crash journal's back, #7502) and no stale lookup
@@ -3571,7 +3592,7 @@ impl Session {
             let state = self.model.state();
             let mut doc = (*self.doc).clone();
             if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() && doc != *self.doc {
-                *self.doc_mut() = doc;
+                self.replace_doc(doc);
             }
         }
         self.revision += 1;
@@ -6620,6 +6641,8 @@ pub fn script_steps(script: &Value) -> Result<&Vec<Value>> {
 mod boolean_regression_tests;
 #[cfg(test)]
 mod browser_find_tests;
+#[cfg(test)]
+mod component_pattern_refresh_tests;
 #[cfg(test)]
 mod computed_commands_tests;
 #[cfg(test)]
