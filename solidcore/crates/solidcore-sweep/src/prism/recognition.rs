@@ -125,9 +125,18 @@ fn conic_local_construction(
         let local_center = local_midpoint - product;
         let left = local_midpoint - local_center;
         let right = db - local_midpoint;
-        if ![da, db, sum, local_midpoint, product, local_center, left, right]
-            .into_iter()
-            .all(f64::is_finite)
+        if ![
+            da,
+            db,
+            sum,
+            local_midpoint,
+            product,
+            local_center,
+            left,
+            right,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
         {
             return None;
         }

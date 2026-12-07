@@ -6,7 +6,7 @@ use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::curves::{RationalCurveRef, RimError, RimPiece};
+use solidcraft_kernel_api::curves::{EllipseArc, RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 use solidcraft_kernel_services::brep::eval::CurveEval;
 
@@ -125,6 +125,11 @@ impl Curves for Solidcore {
 
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused> {
         curve_fit::curve_distance(a, b).map_err(refused)
+    }
+
+    fn conic_ellipse_arc(&self, a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+        let arc = solidcore_ops::prism::conic_ellipse(a, apex, b, w)?;
+        Some(EllipseArc { center: arc.center, major: arc.major, ratio: arc.ratio, start: arc.start, end: arc.end })
     }
 
     fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {

@@ -2669,7 +2669,8 @@ mod recognition {
                         assert!((arc.major.length_hypot() - 3.0).abs() < 1e-12, "{arc:?}");
                         assert!((arc.ratio - 2.0 / 3.0).abs() < 1e-12, "{arc:?}");
                         assert!(
-                            ((arc.end - arc.start).abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+                            ((arc.end - arc.start).abs() - std::f64::consts::FRAC_PI_2).abs()
+                                < 1e-12,
                             "{arc:?}"
                         );
                     }
@@ -2684,11 +2685,7 @@ mod recognition {
         // from the origin. Each quarter, either way round, is the arc from its start to its end
         // on that ellipse: its centre, semi-axes and end points within 1e-12 of the drawn ones.
         let mut declined = Vec::new();
-        for center in [
-            Vec2::ZERO,
-            Vec2::new(50.0, 30.0),
-            Vec2::new(-123.4, 87.6),
-        ] {
+        for center in [Vec2::ZERO, Vec2::new(50.0, 30.0), Vec2::new(-123.4, 87.6)] {
             for degrees in (0..360).step_by(5) {
                 let turn = f64::from(degrees).to_radians();
                 let (cos, sin) = (det::cos(turn), det::sin(turn));
