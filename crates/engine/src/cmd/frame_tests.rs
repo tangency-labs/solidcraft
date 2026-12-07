@@ -5044,6 +5044,69 @@ fn an_overlap_piece_of_a_line_with_no_pin_is_found() {
     assert_eq!(member_of(&s, fid, "T (2) · T").as_deref(), Some("pair2>pair1"));
 }
 
+/// The sharp 200 × 90 channel (web 7, flanges 14) of the turned-rail tests.
+fn rail_channel() -> Value {
+    json!({"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14, "root_radius": 0})
+}
+
+/// Frame Member `Rails` on the line (0, 0)…(600, 0) of the sketch `Rail path`: [`rail_channel`] with its top right on
+/// the line, so the rail `Rail` lies in y −90…0, z −200…0, its web at y −90…−83 and its open side at y = 0. `more`
+/// joins the command's parameters.
+fn channel_rail(s: &mut Session, more: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["rail"]}));
+    run(s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "Rail path", "profile": rail_channel(), "anchor": "top_right", "name": "Rails", "body_name": "Rail"});
+    if let (Some(p), Value::Object(more)) = (p.as_object_mut(), more) {
+        p.extend(more);
+    }
+    run(s, "frame.member", p);
+}
+
+/// The rail's top face, as the view picks it.
+fn rail_top(s: &mut Session) -> Value {
+    let rail = measured(s, "Rail");
+    face_pick(s, "Rail", [450.0, (rail.2[1] + rail.3[1]) / 2.0, rail.3[2]], [0.0, 0.0, 1.0])
+}
+
+/// Frame Member `B`, Butt with Fit Ends, in a 177.8 × 101.2 I-beam with its top right on the line (300, 400)…(300, −90):
+/// the line ends flush with the rail's far side, y = −90. The bodies whose names start with `B`.
+fn beam_to_rail(s: &mut Session) -> Vec<Measured> {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Later"}));
+    run(s, "sketch.line", json!({"points": [[300, 400], [300, -90]]}));
+    run(s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 177.8, "width": 101.2, "web": 4.8, "flange": 7.9, "root_radius": 0});
+    run(s, "frame.member", json!({"sketch": "Later", "profile": beam, "anchor": "top_right", "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    named(s, "B")
+}
+
+/// The one body of B, running y `lo`…400.
+fn assert_one_beam_from(bs: &[Measured], lo: f64) {
+    assert_eq!(bs.len(), 1, "one beam, nothing past the rail: {bs:?}");
+    let b = &bs[0];
+    assert!((b.2[1] - lo).abs() < 1e-6 && (b.3[1] - 400.0).abs() < 1e-6, "B runs y {}…{}, not {lo}…400: {b:?}", b.2[1], b.3[1]);
+}
+
+/// An I-beam fitted to a channel rail that a Rotate step turned half round: the rail's web now faces the beam, at
+/// y −7…0, and its open side the other way. The beam's end stops on the web's back, y = 0, as one body; it used to run
+/// on through the web and out past the rail's far side as a second piece (`B · Rail`). Unturned, the open side faces
+/// the beam, which runs into it to the web, y = −83.
+#[test]
+fn a_later_end_fits_to_an_earlier_member_turned_by_a_rotate_step() {
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({}));
+    assert_one_beam_from(&beam_to_rail(&mut s), -83.0);
+
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({}));
+    let top = rail_top(&mut s);
+    run(&mut s, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+    let rail = measured(&mut s, "Rail");
+    // Turned about its centre, the rail keeps its place; its web moves to y −7…0 (its centre of mass with it).
+    assert!(near3(rail.2, [0.0, -90.0, -200.0]) && near3(rail.3, [600.0, 0.0, 0.0]) && rail.4[1] > -45.0, "{rail:?}");
+    assert_one_beam_from(&beam_to_rail(&mut s), 0.0);
+}
+
 #[test]
 fn fit_ends_fits_a_later_frame_to_an_earlier_short_end_piece() {
     // The rail at y = −120 cuts the brace (300, −200)…(300, 200) in its first quarter: its short piece `T (2)` runs
