@@ -2,8 +2,8 @@
 use super::*;
 use crate::kernel;
 use solidcraft_feature_forms::fitting::{EdgeChart, PatchChart};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::services::brep::eval::CurveEval;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

@@ -2055,7 +2055,7 @@ fn project_to_surface_along_the_curves_sketch() {
                 assert!((e.z - 10.0).abs() < tol || (e.z - 30.0).abs() < tol, "{}: {e:?}", w.id);
             }
             for c in &w.exact {
-                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&c.curve).unwrap();
                 for k in 0..=32 {
                     let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
                     assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0, "{}: {p:?}", w.id);

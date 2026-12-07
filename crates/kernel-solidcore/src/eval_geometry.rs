@@ -6,10 +6,10 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve, Loop};
 use solidcraft_geom::{
-    brep::eval::CurveEval,
     prelude::*,
     tess::{EvalCurve, EvalSurface},
 };
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 /// An exact edge and its oriented original parameter interval.
 #[derive(Clone, Debug)]
