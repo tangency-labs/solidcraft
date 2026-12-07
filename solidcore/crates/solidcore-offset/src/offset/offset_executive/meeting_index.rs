@@ -61,11 +61,11 @@ struct Cells {
     /// Added to the window of offsets.
     margin: f64,
     /// The cells' faces, by normal cell, sorted by offset then index.
-    cells: BTreeMap<[i64; 3], Vec<(f64, usize)>>,
+    by_normal: BTreeMap<[i64; 3], Vec<(f64, usize)>>,
     /// Offset faces left out of the cells.
     wild: Vec<usize>,
     /// Per face: whether it is in the cells.
-    in_cells: Vec<bool>,
+    indexed: Vec<bool>,
 }
 
 /// The pair search over `walls` (see the module).
@@ -154,10 +154,10 @@ impl<'a> MeetingIndex<'a> {
         let width = 2.0 * widest;
         let mut cells: BTreeMap<[i64; 3], Vec<(f64, usize)>> = BTreeMap::new();
         let mut wild = Vec::new();
-        let mut in_cells = Vec::new();
+        let mut indexed = Vec::new();
         let mut scale = 0.0f64;
         for (k, (w, bound)) in walls.iter().zip(&bounds).enumerate() {
-            in_cells.push(bound.is_some());
+            indexed.push(bound.is_some());
             if bound.is_some() {
                 let offset = -w.at.dot(w.inward);
                 scale = scale.max(w.at.max_dimension());
@@ -176,9 +176,9 @@ impl<'a> MeetingIndex<'a> {
         margin.is_finite().then_some(Cells {
             width,
             margin,
-            cells,
+            by_normal: cells,
             wild,
-            in_cells,
+            indexed,
         })
     }
 
@@ -188,7 +188,7 @@ impl<'a> MeetingIndex<'a> {
         let (Some(a), Some(cells)) = (self.walls.get(i), self.cells.as_ref()) else {
             return (i + 1..n).collect();
         };
-        if !cells.in_cells.get(i).copied().unwrap_or(false) {
+        if !cells.indexed.get(i).copied().unwrap_or(false) {
             return (i + 1..n).collect();
         }
         let mut out: Vec<usize> = cells.wild.iter().copied().filter(|&j| j > i).collect();
@@ -207,7 +207,7 @@ impl<'a> MeetingIndex<'a> {
                         cy.saturating_add(dy),
                         cz.saturating_add(dz),
                     ];
-                    let Some(members) = cells.cells.get(&key) else {
+                    let Some(members) = cells.by_normal.get(&key) else {
                         continue;
                     };
                     let start = members.partition_point(|&(u, _)| u < lo);

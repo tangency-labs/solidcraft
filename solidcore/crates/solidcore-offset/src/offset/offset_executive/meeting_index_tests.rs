@@ -100,7 +100,7 @@ fn random_walls(rng: &mut Rng, n: usize, tolerance: f64, wall: f64) -> Vec<Plana
                 let t = tolerance * rng.unit() * 3.0 / 10.0;
                 m = (m + Vec3::new(t, -t, t)).unitize_or_z();
             }
-            1 => m = m * (1.0 + 1.0e-12 * rng.unit()),
+            1 => m *= 1.0 + 1.0e-12 * rng.unit(),
             _ => {}
         }
         let g = |rng: &mut Rng| (rng.below(8) as f64) * wall;
@@ -149,7 +149,7 @@ fn a_gap_exactly_at_the_tolerance_pairs_as_before() {
     let mut kept = 0;
     for steps in -6..=6i32 {
         for sign in [-1.0, 1.0] {
-            let mut gap = 2.0 * wall_h + sign * tolerance;
+            let mut gap: f64 = 2.0 * wall_h + sign * tolerance;
             for _ in 0..steps.unsigned_abs() {
                 let up = (steps > 0) == (gap > 0.0);
                 gap = f64::from_bits(if up {
@@ -197,7 +197,8 @@ fn normals_exactly_at_the_angular_bound_pair_as_before() {
     let size = 5.0;
     let mut kept = 0;
     for k in 0..40 {
-        let tilt = tolerance / size * (0.9 + 0.005 * k as f64);
+        // the joint box reaches z = 2 + size: D = 2 + size
+        let tilt = tolerance / (size + 2.0) * (0.9 + 0.005 * f64::from(k));
         let a = Point3::new(0.0, 0.0, 0.0);
         let b = Point3::new(0.0, 0.0, 2.0);
         let mid = Point3::new(0.0, 3.0, 1.0);
@@ -342,7 +343,7 @@ fn ribbed(ribs: u32, wall_h: f64) -> Vec<PlanarWall> {
     let mut out = Vec::new();
     let mut floor_edges = Vec::new();
     for k in 0..ribs {
-        let x = 10.0 * k as f64;
+        let x = 10.0 * f64::from(k);
         let w = 2.0 * wall_h;
         let (l, r, bl, br) = (4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3);
         let side = |x: f64| Extent3d {
@@ -382,7 +383,7 @@ fn ribbed(ribs: u32, wall_h: f64) -> Vec<PlanarWall> {
     }
     let floor = Extent3d {
         min: Point3::new(0.0, 0.0, 0.0),
-        max: Point3::new(10.0 * ribs as f64, length, 0.0),
+        max: Point3::new(10.0 * f64::from(ribs), length, 0.0),
     };
     out.push(plane(
         0,
