@@ -333,31 +333,32 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
     super::measure_shape::slot_from_faces(shape, pts, &surfaces)
 }
 
-fn body_tris_and_volume(body: &solidcraft_doc::ModelBody, definitions: &solidcraft_doc::ModelState) -> Option<(Vec<[Vec3; 3]>, bool, Option<f64>)> {
-    let closed = body.is_closed();
-    let m = body.mesh();
-    let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
-    let volume = if !closed {
-        None
-    } else {
-        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-        // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
-        // the display mesh's, which runs inside every curved face. A perforated sheet has no
-        // other volume; any other body the kernel cannot measure keeps its mesh's, so a
-        // selection of it is still described.
-        let v = match super::inspect::measure_body(body, Some(definitions)) {
-            Ok(measured) => measured.volume,
-            Err(_) if !perforated => m.measure().volume,
-            Err(_) => return None,
-        };
-        Some(v)
-    };
-    Some((tris, closed, volume))
-}
-
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
     let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
+    let body_tris_and_volume = |body: &solidcraft_doc::ModelBody,
+                                definitions: &solidcraft_doc::ModelState|
+     -> Option<(Vec<[Vec3; 3]>, bool, Option<f64>)> {
+        let closed = body.is_closed();
+        let m = body.mesh();
+        let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
+        let volume = if !closed {
+            None
+        } else {
+            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
+            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
+            // the display mesh's, which runs inside every curved face. A perforated sheet has no
+            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
+            // selection of it is still described.
+            let v = match super::inspect::measure_body(body, Some(definitions)) {
+                Ok(measured) => measured.volume,
+                Err(_) if !perforated => m.measure().volume,
+                Err(_) => return None,
+            };
+            Some(v)
+        };
+        Some((tris, closed, volume))
+    };
     match sel {
         Sel::Plane { name } => {
             let (point, normal) = plane_named(s, name)?;
