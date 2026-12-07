@@ -1027,8 +1027,19 @@ impl<'a> SurfaceToSurfaceMap<'a> {
             let m2 = Ivl::from(v3_dot(r, e2v).mig());
             (m1 * m1 + m2 * m2).lo
         };
-        // `map_point` compares its residual with the tolerance in floats: leave it room.
-        let miss2 = round_up(tol * tol * (1.0 + 1e-6));
+        // `map_point` accepts a float residual up to `tol`, and that residual can sit below
+        // the exact one by the evaluator's rounding, which grows with the coordinates. So a
+        // piece is excluded only when its exact residual passes `tol` plus that rounding.
+        let Some(Some(prep)) = self.base_prep.get() else {
+            return Ok(false);
+        };
+        let far = x.iter().fold(0.0_f64, |m, i| m.max(i.mag()));
+        let slip = prep.float_residual_error(Ivl::new(u0, u1), Ivl::new(v0, v1), far);
+        let miss = round_up(tol + slip);
+        if !miss.is_finite() {
+            return Ok(false);
+        }
+        let miss2 = round_up(miss * miss);
         let inside = |pc: [f64; 4]| {
             pc[0] >= big[0].lo && pc[1] <= big[0].hi && pc[2] >= big[1].lo && pc[3] <= big[1].hi
         };
@@ -1039,6 +1050,7 @@ impl<'a> SurfaceToSurfaceMap<'a> {
         let mut work = vec![[u0, u1, v0, v1]];
         let mut budget: usize = 1024;
         while let Some(pc) = work.pop() {
+            k.check_cancelled(OP_MAP)?;
             if inside(pc) {
                 continue;
             }
@@ -1419,6 +1431,43 @@ impl<'a> PreparedSurface<'a> {
             form_slack,
             min_span,
         }))
+    }
+
+    /// A bound on the float rounding of a point the surface's evaluator returns over `u`×`v`,
+    /// plus that of `hit - P` and its two dot products for any `P` within `far` of the origin
+    /// per coordinate. Rounding scales with the terms summed, not the result: the control net
+    /// for a spline (a rational point is a positive-weight average of it), the terms of
+    /// `o + su u + sv v` for a plane. Infinite when a weight isn't positive.
+    pub(crate) fn float_residual_error(&self, u: Ivl, v: Ivl, far: f64) -> f64 {
+        let (scale, ops) = match self {
+            Self::Plane(pl) => {
+                let o = v3_pt(pl.position().origin());
+                let su = v3_scale(v3_vec(pl.position().x_axis()), Ivl::from(pl.uv_scale().x));
+                let sv = v3_scale(v3_vec(pl.position().y_axis()), Ivl::from(pl.uv_scale().y));
+                let term = |a: Ivl, b: Ivl, c: Ivl| a.mag() + (b * u).mag() + (c * v).mag();
+                let scale = term(o.x, su.x, sv.x)
+                    .max(term(o.y, su.y, sv.y))
+                    .max(term(o.z, su.z, sv.z));
+                (scale, 32)
+            }
+            Self::Nurbs { nurbs, .. } => {
+                let mut net = 0.0_f64;
+                for c in nurbs.pw.chunks_exact(4) {
+                    let &[xw, yw, zw, w] = c else {
+                        return f64::INFINITY;
+                    };
+                    if !(w.is_finite() && w > 0.0) {
+                        return f64::INFINITY;
+                    }
+                    // Both the weighted and the plain coordinates: the evaluator rounds both.
+                    for a in [xw, yw, zw] {
+                        net = net.max(a.abs()).max((a / w).abs());
+                    }
+                }
+                (net, 32 + 8 * (nurbs.p + nurbs.q))
+            }
+        };
+        round_up(gamma(ops) * 2.0 * (scale + far))
     }
 
     pub(crate) fn jet_ivl(&self, u: Ivl, v: Ivl, order: usize) -> Result<Option<SurfaceJetIvl>> {
