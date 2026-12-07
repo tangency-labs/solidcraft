@@ -9,6 +9,8 @@ thread_local! {
     /// scan of every edge for every edge made quadratic (#3745), counted for the test that checks
     /// it stays linear, whatever else the machine is doing (#9901).
     pub(crate) static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a picking index cache entry was created on this thread (#28226).
+    pub(crate) static PICK_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The angle, in radians (2°), a tangent chain continues through: the most two edges at a shared
@@ -505,8 +507,8 @@ impl MeshGeom for Mesh {
         if self.seams.is_empty() || self.edge_faces.is_empty() {
             return vec![face];
         }
-        let adj = seam_face_adj(self);
-        surface_patch_from_adj(&adj, face)
+        let index = mesh_pick_index(self);
+        surface_patch_from_adj(index.seam_adj(self), face)
     }
 
     fn circular_rim(&self, edge: usize) -> Vec<usize> {
@@ -522,21 +524,22 @@ impl MeshGeom for Mesh {
         let radius = center.dist(a);
         let normal = n.normalized().unwrap_or(Vec3::ZERO);
         let tol = (radius * 1e-6).max(1e-9);
-        let mut rim = self.tangent_chain(edge, TANGENT_CHAIN);
+        let index = mesh_pick_index(self);
+        let mut rim = tangent_chain_with_index(self, &index, edge, TANGENT_CHAIN);
         if rim.len() < 2 || !radius.is_finite() {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
         // Seam-connected patches partition faces into disjoint components, so two faces belong to
         // the same patch iff their component's canonical representative (minimum face id) matches.
-        let mut seam_adj: Option<std::collections::HashMap<usize, Vec<usize>>> = None;
+        let mut seam_adj: Option<&std::sync::Arc<std::collections::HashMap<usize, Vec<usize>>>> = None;
         let mut patch_rep: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut sides = |i: usize| -> Option<Vec<usize>> {
             let fs = self.edge_faces.get(i)?;
             let mut s: Vec<usize> = if self.seams.is_empty() {
                 fs.iter().map(|&f| f as usize).collect()
             } else {
-                let adj = seam_adj.get_or_insert_with(|| seam_face_adj(self));
+                let adj = *seam_adj.get_or_insert_with(|| index.seam_adj(self));
                 fs.iter()
                     .map(|&f| {
                         let f = f as usize;
@@ -610,98 +613,17 @@ impl MeshGeom for Mesh {
     }
 
     fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize> {
-        // (end point, direction leaving the edge there). A polyline's end chord leans inward
-        // on a curve by half the turn to the next chord; extrapolating the two end chords
-        // recovers the curve's end tangent.
-        let end_dir = |p0: Vec3, p1: Vec3, p2: Option<Vec3>| -> Option<Vec3> {
-            let u1 = (p0 - p1).normalized()?;
-            match p2.and_then(|p2| (p1 - p2).normalized()) {
-                Some(u2) => (u1 * 1.5 - u2 * 0.5).normalized(),
-                None => Some(u1),
-            }
-        };
-        let ends = |i: usize| -> Option<[(Vec3, Vec3); 2]> {
-            let p = self.edges.get(i)?;
-            let n = p.len();
-            let (a, a1, a2) = (*p.first()?, *p.get(1)?, p.get(2).copied().filter(|_| n > 2));
-            let (b, b1) = (*p.last()?, *p.get(n.checked_sub(2)?)?);
-            let b2 = n.checked_sub(3).and_then(|k| p.get(k)).copied();
-            Some([(a, end_dir(a, a1, a2)?), (b, end_dir(b, b1, b2)?)])
-        };
-        let size = self.bounds().diagonal().max(1e-9);
-        let tol = size * 1e-7;
-        let cos = max_angle.cos();
-        let mut chain = vec![e];
-        let mut face_tris: Option<FaceTriIndex> = None;
-        if smooth_seam(self, e, cos, Some(&mut face_tris)) {
-            return chain;
-        }
-        // The edges by the grid cell of each end, so each step looks only at the edges that end
-        // near it (#3745: scanning every edge for every edge of a long helical chain held a hover
-        // for seconds). Cells are twice the join tolerance: two ends within it share a cell or
-        // touch neighbouring ones.
-        let mut at_end = EndpointGrid::try_new(tol, self.edges.len());
-        if let Some(grid) = &mut at_end {
-            'index: for (i, p) in self.edges.iter().enumerate() {
-                for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
-                    if !grid.insert_dedup(*q, i) {
-                        at_end = None;
-                        break 'index;
-                    }
-                }
-            }
-        }
-        let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
-        let mut seam_cache: Vec<Option<bool>> = vec![None; self.edges.len()];
-        let mut todo = vec![e];
-        while let Some(cur) = todo.pop() {
-            let Some(ce) = ends(cur) else { continue };
-            // The edges with an end near one of `cur`'s, in edge order (as a scan of every edge
-            // meets them).
-            let mut near: Vec<usize> = Vec::new();
-            let indexed = at_end.as_ref().is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
-            if indexed {
-                near.sort_unstable();
-                near.dedup();
-            } else {
-                near.clear();
-                near.extend(0..self.edges.len());
-            }
-            for i in near {
-                #[cfg(test)]
-                CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
-                if in_chain.contains(&i) || !self.edge_pickable(i) {
-                    continue;
-                }
-                let is_smooth_seam = seam_cache.get(i).copied().flatten().unwrap_or_else(|| {
-                    let v = smooth_seam(self, i, cos, Some(&mut face_tris));
-                    if let Some(slot) = seam_cache.get_mut(i) {
-                        *slot = Some(v);
-                    }
-                    v
-                });
-                if is_smooth_seam {
-                    continue;
-                }
-                let Some(ne) = ends(i) else { continue };
-                // Smooth: leaving `cur` at a shared end continues into `i` (opposite directions).
-                let smooth = ce.iter().any(|(p, d)| ne.iter().any(|(q, dn)| p.dist(*q) < tol && d.dot(-*dn) > cos));
-                if smooth && chain.len() < 10_000 {
-                    chain.push(i);
-                    in_chain.insert(i);
-                    todo.push(i);
-                }
-            }
-        }
-        chain
+        let index = mesh_pick_index(self);
+        tangent_chain_with_index(self, &index, e, max_angle)
     }
 
     fn bounds(&self) -> Aabb3 {
-        let mut b = Aabb3::EMPTY;
-        for p in &self.positions {
-            b.add(*p);
+        if self.positions.len() > 128
+            && let Some(index) = try_cached_mesh_pick_index(self)
+        {
+            return index.bounds(self);
         }
-        b
+        compute_bounds(self)
     }
 
     fn measure(&self) -> MeshMeasure {
@@ -993,8 +915,104 @@ impl FaceTriIndex {
     }
 }
 
+fn compute_bounds(mesh: &Mesh) -> Aabb3 {
+    let mut b = Aabb3::EMPTY;
+    for p in &mesh.positions {
+        b.add(*p);
+    }
+    b
+}
+
+fn build_endpoint_grid(mesh: &Mesh, tol: f64) -> Option<EndpointGrid<usize>> {
+    let mut at_end = EndpointGrid::try_new(tol, mesh.edges.len())?;
+    for (i, p) in mesh.edges.iter().enumerate() {
+        for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
+            if !at_end.insert_dedup(*q, i) {
+                return None;
+            }
+        }
+    }
+    Some(at_end)
+}
+
+fn tangent_chain_with_index(mesh: &Mesh, index: &CachedMeshIndex, e: usize, max_angle: f64) -> Vec<usize> {
+    // (end point, direction leaving the edge there). A polyline's end chord leans inward
+    // on a curve by half the turn to the next chord; extrapolating the two end chords
+    // recovers the curve's end tangent.
+    let end_dir = |p0: Vec3, p1: Vec3, p2: Option<Vec3>| -> Option<Vec3> {
+        let u1 = (p0 - p1).normalized()?;
+        match p2.and_then(|p2| (p1 - p2).normalized()) {
+            Some(u2) => (u1 * 1.5 - u2 * 0.5).normalized(),
+            None => Some(u1),
+        }
+    };
+    let ends = |i: usize| -> Option<[(Vec3, Vec3); 2]> {
+        let p = mesh.edges.get(i)?;
+        let n = p.len();
+        let (a, a1, a2) = (*p.first()?, *p.get(1)?, p.get(2).copied().filter(|_| n > 2));
+        let (b, b1) = (*p.last()?, *p.get(n.checked_sub(2)?)?);
+        let b2 = n.checked_sub(3).and_then(|k| p.get(k)).copied();
+        Some([(a, end_dir(a, a1, a2)?), (b, end_dir(b, b1, b2)?)])
+    };
+    let size = index.bounds(mesh).diagonal().max(1e-9);
+    let tol = size * 1e-7;
+    let cos = max_angle.cos();
+    let mut chain = vec![e];
+    if smooth_seam(mesh, e, cos, Some(index)) {
+        return chain;
+    }
+    // The edges by the grid cell of each end, so each step looks only at the edges that end
+    // near it (#3745: scanning every edge for every edge of a long helical chain held a hover
+    // for seconds). Cells are twice the join tolerance: two ends within it share a cell or
+    // touch neighbouring ones.
+    let at_end = index.endpoint_grid(mesh, tol);
+    let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+    let mut seam_cache: Vec<Option<bool>> = vec![None; mesh.edges.len()];
+    let mut todo = vec![e];
+    while let Some(cur) = todo.pop() {
+        let Some(ce) = ends(cur) else { continue };
+        // The edges with an end near one of `cur`'s, in edge order (as a scan of every edge
+        // meets them).
+        let mut near: Vec<usize> = Vec::new();
+        let indexed = at_end.as_ref().is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
+        if indexed {
+            near.sort_unstable();
+            near.dedup();
+        } else {
+            near.clear();
+            near.extend(0..mesh.edges.len());
+        }
+        for i in near {
+            #[cfg(test)]
+            CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
+            if in_chain.contains(&i) || !mesh.edge_pickable(i) {
+                continue;
+            }
+            let is_smooth_seam = seam_cache.get(i).copied().flatten().unwrap_or_else(|| {
+                let v = smooth_seam(mesh, i, cos, Some(index));
+                if let Some(slot) = seam_cache.get_mut(i) {
+                    *slot = Some(v);
+                }
+                v
+            });
+            if is_smooth_seam {
+                continue;
+            }
+            let Some(ne) = ends(i) else { continue };
+            // Smooth: leaving `cur` at a shared end continues into `i` (opposite directions).
+            let smooth = ce.iter().any(|(p, d)| ne.iter().any(|(q, dn)| p.dist(*q) < tol && d.dot(-*dn) > cos));
+            if smooth && chain.len() < 10_000 {
+                chain.push(i);
+                in_chain.insert(i);
+                todo.push(i);
+            }
+        }
+    }
+    chain
+}
+
 /// Whether the two faces at edge `i` meet tangentially there (a smooth seam, with no corner).
-fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<FaceTriIndex>>) -> bool {
+fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, cache: Option<&CachedMeshIndex>) -> bool {
     if mesh.sharp_edges.get(i).copied().unwrap_or(false) {
         return false;
     }
@@ -1007,36 +1025,240 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
     }
     let Some(p) = mesh.edges.get(i) else { return false };
     let (Some(&first), Some(&mid)) = (p.first(), p.get(p.len() / 2)) else { return false };
-    let index = face_tris.map(|slot| {
-        let idx: &FaceTriIndex = slot.get_or_insert_with(|| {
-            let count = mesh.triangles.len().min(mesh.tri_face.len());
-            FaceTriIndex::build(&mesh.tri_face[..count])
-        });
-        idx
-    });
+    let owned_cache;
+    let index = match cache {
+        Some(c) => c.face_tris(mesh),
+        None => {
+            owned_cache = mesh_pick_index(mesh);
+            owned_cache.face_tris(mesh)
+        }
+    };
     let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-        let best = match index {
-            Some(index) => index
-                .for_face(f)
-                .iter()
-                .filter_map(|&ti| mesh.triangles.get(ti))
-                .flat_map(|t| t.iter().copied())
-                .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
-                .min_by(|x, y| x.0.total_cmp(&y.0)),
-            None => mesh
-                .triangles
-                .iter()
-                .zip(&mesh.tri_face)
-                .filter(|(_, tf)| **tf == f)
-                .flat_map(|(t, _)| t.iter().copied())
-                .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
-                .min_by(|x, y| x.0.total_cmp(&y.0)),
-        };
-        best.and_then(|(_, n)| n.normalized())
+        index
+            .for_face(f)
+            .iter()
+            .filter_map(|&ti| mesh.triangles.get(ti))
+            .flat_map(|t| t.iter().copied())
+            .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .and_then(|(_, n)| n.normalized())
     };
     let both = [first, mid];
     let sample = if p.len() == 2 { &both[..] } else { std::slice::from_ref(&mid) };
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
+}
+
+const MESH_PICK_CACHE_CAP: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BufferTag {
+    ptr: usize,
+    len: usize,
+}
+
+impl BufferTag {
+    fn of<T>(slice: &[T]) -> Self {
+        Self { ptr: slice.as_ptr() as usize, len: slice.len() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshCacheKey {
+    positions: BufferTag,
+    normals: BufferTag,
+    triangles: BufferTag,
+    tri_face: BufferTag,
+    edges: BufferTag,
+    seams: BufferTag,
+    sharp_edges: BufferTag,
+    edge_faces: BufferTag,
+    fingerprint: u64,
+}
+
+#[inline]
+fn mix_u64(h: &mut u64, v: u64) {
+    *h = h.wrapping_add(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    *h ^= *h >> 30;
+}
+
+#[inline]
+fn mix_vec3(h: &mut u64, p: Vec3) {
+    mix_u64(h, p.x.to_bits());
+    mix_u64(h, p.y.to_bits());
+    mix_u64(h, p.z.to_bits());
+}
+
+fn hash_slice_samples<T>(h: &mut u64, slice: &[T], mut hash_item: impl FnMut(&mut u64, &T)) {
+    let len = slice.len();
+    mix_u64(h, len as u64);
+    if len <= 128 {
+        for item in slice {
+            hash_item(h, item);
+        }
+        return;
+    }
+    for item in slice.iter().take(16) {
+        hash_item(h, item);
+    }
+    let mid_start = 16;
+    let mid_len = len - 32;
+    for k in 0..32 {
+        if let Some(item) = slice.get(mid_start + (k * mid_len) / 32) {
+            hash_item(h, item);
+        }
+    }
+    for item in slice.iter().rev().take(16) {
+        hash_item(h, item);
+    }
+}
+
+impl MeshCacheKey {
+    fn from_mesh(mesh: &Mesh) -> Self {
+        let mut h = 0x517c_c1b7_2722_0a95u64;
+        hash_slice_samples(&mut h, &mesh.positions, |h, p| mix_vec3(h, *p));
+        hash_slice_samples(&mut h, &mesh.triangles, |h, t| {
+            mix_u64(h, ((t[0] as u64) << 32) | (t[1] as u64));
+            mix_u64(h, t[2] as u64);
+        });
+        hash_slice_samples(&mut h, &mesh.tri_face, |h, f| mix_u64(h, *f as u64));
+        hash_slice_samples(&mut h, &mesh.seams, |h, b| mix_u64(h, *b as u64));
+        hash_slice_samples(&mut h, &mesh.sharp_edges, |h, b| mix_u64(h, *b as u64));
+        hash_slice_samples(&mut h, &mesh.edges, |h, e| {
+            mix_u64(h, e.as_ptr() as usize as u64);
+            mix_u64(h, e.len() as u64);
+            if let Some(&p) = e.first() {
+                mix_vec3(h, p);
+            }
+            if let Some(&p) = e.get(e.len() / 2) {
+                mix_vec3(h, p);
+            }
+            if let Some(&p) = e.last() {
+                mix_vec3(h, p);
+            }
+        });
+        hash_slice_samples(&mut h, &mesh.edge_faces, |h, ef| {
+            mix_u64(h, ef.as_ptr() as usize as u64);
+            mix_u64(h, ef.len() as u64);
+            for &f in ef.iter().take(4) {
+                mix_u64(h, f as u64);
+            }
+        });
+        Self {
+            positions: BufferTag::of(&mesh.positions),
+            normals: BufferTag::of(&mesh.normals),
+            triangles: BufferTag::of(&mesh.triangles),
+            tri_face: BufferTag::of(&mesh.tri_face),
+            edges: BufferTag::of(&mesh.edges),
+            seams: BufferTag::of(&mesh.seams),
+            sharp_edges: BufferTag::of(&mesh.sharp_edges),
+            edge_faces: BufferTag::of(&mesh.edge_faces),
+            fingerprint: h,
+        }
+    }
+}
+
+/// Per-mesh derived picking indices cached across repeated `surface_patch`, `circular_rim`,
+/// `tangent_chain`, and `tangent_join` queries (#28226).
+struct CachedMeshIndex {
+    bounds: std::sync::OnceLock<Aabb3>,
+    seam_adj: std::sync::OnceLock<std::sync::Arc<std::collections::HashMap<usize, Vec<usize>>>>,
+    face_tris: std::sync::OnceLock<std::sync::Arc<FaceTriIndex>>,
+    endpoint_grid: std::sync::OnceLock<(u64, std::sync::Arc<Option<EndpointGrid<usize>>>)>,
+}
+
+impl CachedMeshIndex {
+    fn new() -> Self {
+        Self {
+            bounds: std::sync::OnceLock::new(),
+            seam_adj: std::sync::OnceLock::new(),
+            face_tris: std::sync::OnceLock::new(),
+            endpoint_grid: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn bounds(&self, mesh: &Mesh) -> Aabb3 {
+        *self.bounds.get_or_init(|| compute_bounds(mesh))
+    }
+
+    fn seam_adj(&self, mesh: &Mesh) -> &std::sync::Arc<std::collections::HashMap<usize, Vec<usize>>> {
+        self.seam_adj.get_or_init(|| std::sync::Arc::new(seam_face_adj(mesh)))
+    }
+
+    fn face_tris(&self, mesh: &Mesh) -> &std::sync::Arc<FaceTriIndex> {
+        self.face_tris.get_or_init(|| {
+            let count = mesh.triangles.len().min(mesh.tri_face.len());
+            std::sync::Arc::new(FaceTriIndex::build(&mesh.tri_face[..count]))
+        })
+    }
+
+    fn endpoint_grid(&self, mesh: &Mesh, tol: f64) -> std::sync::Arc<Option<EndpointGrid<usize>>> {
+        let tol_bits = tol.to_bits();
+        let (cached_bits, cached_grid) = self.endpoint_grid.get_or_init(|| (tol_bits, std::sync::Arc::new(build_endpoint_grid(mesh, tol))));
+        if *cached_bits == tol_bits { std::sync::Arc::clone(cached_grid) } else { std::sync::Arc::new(build_endpoint_grid(mesh, tol)) }
+    }
+}
+
+#[derive(Default)]
+struct MeshPickCache {
+    stamp: u64,
+    entries: std::collections::HashMap<MeshCacheKey, (u64, std::sync::Arc<CachedMeshIndex>)>,
+}
+
+impl MeshPickCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp
+    }
+
+    fn get(&mut self, key: &MeshCacheKey) -> Option<std::sync::Arc<CachedMeshIndex>> {
+        let stamp = self.next_stamp();
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = stamp;
+        Some(std::sync::Arc::clone(&entry.1))
+    }
+
+    fn get_or_insert(&mut self, key: MeshCacheKey) -> (std::sync::Arc<CachedMeshIndex>, bool) {
+        let stamp = self.next_stamp();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = stamp;
+            return (std::sync::Arc::clone(&entry.1), false);
+        }
+        if self.entries.len() >= MESH_PICK_CACHE_CAP
+            && let Some(evict_key) = self.entries.iter().min_by_key(|(_, (used, _))| *used).map(|(k, _)| *k)
+        {
+            self.entries.remove(&evict_key);
+        }
+        let created = std::sync::Arc::new(CachedMeshIndex::new());
+        self.entries.insert(key, (stamp, std::sync::Arc::clone(&created)));
+        (created, true)
+    }
+}
+
+static MESH_PICK_CACHE: std::sync::OnceLock<std::sync::Mutex<MeshPickCache>> = std::sync::OnceLock::new();
+
+fn pick_cache_mutex() -> &'static std::sync::Mutex<MeshPickCache> {
+    MESH_PICK_CACHE.get_or_init(|| std::sync::Mutex::new(MeshPickCache::default()))
+}
+
+fn try_cached_mesh_pick_index(mesh: &Mesh) -> Option<std::sync::Arc<CachedMeshIndex>> {
+    let key = MeshCacheKey::from_mesh(mesh);
+    let mut cache = pick_cache_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(&key)
+}
+
+fn mesh_pick_index(mesh: &Mesh) -> std::sync::Arc<CachedMeshIndex> {
+    let key = MeshCacheKey::from_mesh(mesh);
+    let (index, built) = {
+        let mut cache = pick_cache_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        cache.get_or_insert(key)
+    };
+    #[cfg(test)]
+    if built {
+        PICK_INDEX_BUILDS.with(|n| n.set(n.get() + 1));
+    }
+    #[cfg(not(test))]
+    let _ = built;
+    index
 }
 
 pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
@@ -1121,4 +1343,217 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
 fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
     cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    fn pick_builds() -> usize {
+        PICK_INDEX_BUILDS.with(Cell::get)
+    }
+
+    fn build_picking_fixture() -> Mesh {
+        let arcs = 12usize;
+        let steps = 4usize;
+        let total = arcs * steps;
+        let radius = 15.0;
+        let pt = |k: usize| {
+            let a = std::f64::consts::TAU * (k % total) as f64 / total as f64;
+            Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+        };
+        let cap_face = arcs as u32;
+        let mut m = Mesh::default();
+        // Seed triangles and normals for wall faces (0..arcs) and cap face (arcs).
+        for k in 0..arcs {
+            let p0 = pt(k * steps);
+            let p1 = pt(k * steps + steps);
+            let top = Vec3::new(0.0, 0.0, 0.0);
+            let base = m.positions.len() as u32;
+            m.positions.extend_from_slice(&[p0, p1, p0 + Vec3::new(0.0, 0.0, 5.0), top]);
+            let radial = Vec3::new(p0.x, p0.y, 0.0).normalized().unwrap_or(Vec3::X);
+            m.normals.extend_from_slice(&[radial, radial, radial, Vec3::Z]);
+            m.triangles.push([base, base + 1, base + 2]);
+            m.tri_face.push(k as u32);
+            m.triangles.push([base, base + 1, base + 3]);
+            m.tri_face.push(cap_face);
+        }
+        // Circular rim edges (0..arcs): sharp edges between wall faces (0..arcs) and cap_face.
+        for k in 0..arcs {
+            m.edges.push((0..=steps).map(|s| pt(k * steps + s)).collect());
+            m.edge_faces.push(vec![k as u32, cap_face]);
+            m.seams.push(false);
+            m.sharp_edges.push(true);
+            m.smooth_edges.push(false);
+        }
+        // Hidden seam edges (arcs..2*arcs) connecting wall faces into one cylindrical surface patch.
+        for k in 0..arcs {
+            let base = pt(k * steps);
+            m.edges.push(vec![base, base + Vec3::new(0.0, 0.0, 2.5), base + Vec3::new(0.0, 0.0, 5.0)]);
+            m.edge_faces.push(vec![k as u32, ((k + 1) % arcs) as u32]);
+            m.seams.push(true);
+            m.sharp_edges.push(false);
+            m.smooth_edges.push(false);
+        }
+        // Unflagged edge at the end to exercise FaceTriIndex inside smooth_seam / tangent_join.
+        m.edges.push(vec![Vec3::new(100.0, 0.0, 0.0), Vec3::new(105.0, 0.0, 0.0), Vec3::new(110.0, 0.0, 0.0)]);
+        m.edge_faces.push(vec![0, cap_face]);
+        m.seams.push(false);
+        m.sharp_edges.push(false);
+        m.smooth_edges.push(false);
+        m
+    }
+
+    #[test]
+    fn pick_index_cache_reuses_across_queries_and_rebuilds_on_buffer_change() {
+        let mesh = Arc::new(build_picking_fixture());
+        let seam_edge = 12usize;
+        let unflagged_edge = 24usize;
+        let before = pick_builds();
+
+        let cold_patch = mesh.surface_patch(0);
+        assert_eq!(pick_builds() - before, 1, "first query builds one cache entry");
+        let cold_rim = mesh.circular_rim(0);
+        let cold_chain = mesh.tangent_chain(0, TANGENT_CHAIN);
+        let cold_join = mesh.tangent_join(unflagged_edge, TANGENT_CHAIN);
+        let cold_rim_join = mesh.tangent_join(0, TANGENT_CHAIN);
+        assert_eq!(pick_builds() - before, 1, "subsequent query types share the same cache entry");
+        assert_eq!(cold_patch, (0..12).collect::<Vec<_>>());
+        assert_eq!(cold_rim, (0..12).collect::<Vec<_>>());
+        assert_eq!(cold_chain.len(), 12);
+
+        for iter in 0..20 {
+            let edge = iter % 12;
+            let face = iter % 12;
+            assert_eq!(mesh.surface_patch(face), cold_patch);
+            assert_eq!(mesh.circular_rim(edge), cold_rim);
+            if edge == 0 {
+                assert_eq!(mesh.tangent_chain(0, TANGENT_CHAIN), cold_chain);
+            } else {
+                let mut chain = mesh.tangent_chain(edge, TANGENT_CHAIN);
+                chain.sort_unstable();
+                let mut expected_chain = cold_chain.clone();
+                expected_chain.sort_unstable();
+                assert_eq!(chain, expected_chain);
+            }
+            assert_eq!(mesh.tangent_join(unflagged_edge, TANGENT_CHAIN), cold_join);
+            assert_eq!(mesh.tangent_join(edge, TANGENT_CHAIN), cold_rim_join);
+        }
+        assert_eq!(pick_builds() - before, 1, "PICK_INDEX_BUILDS must stay 1 across 20 consecutive queries");
+
+        // Cloned mesh has distinct Vec buffers -> one new build, identical outputs.
+        let mut cloned = (*mesh).clone();
+        assert_eq!(cloned.surface_patch(0), cold_patch);
+        assert_eq!(pick_builds() - before, 2);
+        assert_eq!(cloned.circular_rim(0), cold_rim);
+        assert_eq!(cloned.tangent_chain(0, TANGENT_CHAIN), cold_chain);
+        assert_eq!(cloned.tangent_join(unflagged_edge, TANGENT_CHAIN), cold_join);
+        assert_eq!(pick_builds() - before, 2);
+
+        // In-place sharp_edges flip (without ptr/len change) must invalidate and rebuild.
+        cloned.sharp_edges[seam_edge] = true;
+        let split_patch = cloned.surface_patch(0);
+        assert_eq!(split_patch, cold_patch, "circle of 12 seams stays connected via the other 11 seams");
+        assert_eq!(pick_builds() - before, 3);
+        cloned.sharp_edges[seam_edge + 6] = true;
+        let half_patch = cloned.surface_patch(0);
+        assert_ne!(half_patch, cold_patch);
+        assert_eq!(pick_builds() - before, 4);
+        assert_eq!(cloned.circular_rim(0), vec![0]);
+
+        // Vector reallocation / push must rebuild and keep outputs valid.
+        cloned.edges.push(vec![Vec3::new(200.0, 0.0, 0.0), Vec3::new(205.0, 0.0, 0.0)]);
+        cloned.edge_faces.push(vec![99]);
+        cloned.seams.push(false);
+        cloned.sharp_edges.push(true);
+        cloned.smooth_edges.push(false);
+        assert_eq!(cloned.tangent_chain(cloned.edges.len() - 1, TANGENT_CHAIN), vec![cloned.edges.len() - 1]);
+        assert_eq!(pick_builds() - before, 5);
+
+        // In-place edge endpoint edit must also invalidate.
+        let last = cloned.edges[0].len() - 1;
+        cloned.edges[0][0] += Vec3::new(50.0, 0.0, 0.0);
+        cloned.edges[0][last] += Vec3::new(50.0, 0.0, 0.0);
+        let broken = cloned.tangent_chain(0, TANGENT_CHAIN);
+        assert_eq!(broken, vec![0]);
+        assert_eq!(pick_builds() - before, 6);
+    }
+
+    #[test]
+    fn pick_index_cache_is_thread_safe_and_bounded() {
+        let mesh = Arc::new(build_picking_fixture());
+        let expected_patch = mesh.surface_patch(0);
+        let expected_rim = mesh.circular_rim(0);
+        let expected_chain = mesh.tangent_chain(0, TANGENT_CHAIN);
+        let expected_join = mesh.tangent_join(24, TANGENT_CHAIN);
+
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let m = Arc::clone(&mesh);
+                let ep = expected_patch.clone();
+                let er = expected_rim.clone();
+                let ec = expected_chain.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        assert_eq!(m.surface_patch((t + i) % 12), ep);
+                        assert_eq!(m.circular_rim((t + i) % 12), er);
+                        let mut c = m.tangent_chain(0, TANGENT_CHAIN);
+                        c.sort_unstable();
+                        let mut ec_sorted = ec.clone();
+                        ec_sorted.sort_unstable();
+                        assert_eq!(c, ec_sorted);
+                        assert_eq!(m.tangent_join(24, TANGENT_CHAIN), expected_join);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().is_ok());
+        }
+
+        // Bounded capacity: inserting MESH_PICK_CACHE_CAP + 16 distinct meshes keeps cache <= cap
+        // and evicts the least-recently-used entries cleanly. (Tested on an isolated cache so
+        // parallel unit tests never evict each other's global cache entries.)
+        let mut local_cache = MeshPickCache::default();
+        let mut meshes = Vec::with_capacity(MESH_PICK_CACHE_CAP + 16);
+        for i in 0..(MESH_PICK_CACHE_CAP + 16) {
+            let mut m = build_picking_fixture();
+            m.positions[0].x += i as f64 * 1e-3;
+            let (entry, built) = local_cache.get_or_insert(MeshCacheKey::from_mesh(&m));
+            assert!(built);
+            assert_eq!(entry.seam_adj(&m).len(), 12);
+            meshes.push(m);
+        }
+        assert_eq!(local_cache.entries.len(), MESH_PICK_CACHE_CAP);
+        assert!(local_cache.get(&MeshCacheKey::from_mesh(&meshes[0])).is_none(), "oldest entry evicted");
+        assert!(local_cache.get(&MeshCacheKey::from_mesh(&meshes[meshes.len() - 1])).is_some(), "newest entry retained");
+        let (_, rebuilt) = local_cache.get_or_insert(MeshCacheKey::from_mesh(&meshes[0]));
+        assert!(rebuilt);
+        assert_eq!(local_cache.entries.len(), MESH_PICK_CACHE_CAP);
+    }
+
+    #[test]
+    fn pick_index_cache_avoids_aba_across_dropped_stack_meshes() {
+        let make_line_or_bend = |bend_deg: f64| {
+            let mut m = Mesh { positions: vec![Vec3::ZERO, Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
+            let mut p = Vec3::ZERO;
+            let mut a = 0.0f64;
+            for _ in 0..4 {
+                let q = p + Vec3::new(a.cos(), a.sin(), 0.0) * 5.0;
+                m.edges.push(vec![p, q]);
+                m.edge_faces.push(vec![0]);
+                (p, a) = (q, a + bend_deg.to_radians());
+            }
+            m
+        };
+        for _ in 0..8 {
+            let smooth = make_line_or_bend(1.0);
+            assert_eq!(smooth.tangent_chain(0, TANGENT_CHAIN).len(), 4);
+            drop(smooth);
+            let sharp = make_line_or_bend(15.0);
+            assert_eq!(sharp.tangent_chain(0, TANGENT_CHAIN), vec![0]);
+        }
+    }
 }
