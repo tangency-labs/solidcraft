@@ -10,8 +10,8 @@
 
 pub(super) mod ink;
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Axis, CurveKind, OriginPlane, PointExprs3, WireConstraintKind, WireEnd, WireFrame, WirePick, WirePoint, WireSpace, WireTrimOutcome,
@@ -1589,7 +1589,7 @@ pub(super) fn move_drawn(
     let id = sketch_store::target(s, p, cmd)?;
     let world = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
     let inverse = inverse_owner_frame(s, p, cmd)?;
-    let component = solidcore_record::Plane {
+    let component = cad_values::Plane {
         origin: solidcraft_doc::apply_point(&inverse, world.origin),
         x: solidcraft_doc::apply_vector(&inverse, world.x),
         y: solidcraft_doc::apply_vector(&inverse, world.y),

@@ -2,7 +2,7 @@
 use super::{Cage, Result, bad, key};
 #[cfg(test)]
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Cage {
@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn hierarchical_face_extrusion_replays_after_serialization_and_refinement() {
         use super::super::hierarchy::Hierarchy;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let plane = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [4, 4, 1], ..Default::default() }.build().unwrap();
         let roots = plane.faces.len();
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn hierarchical_free_edge_extrusion_owns_each_wall_and_rejects_hidden_stencil_edges() {
         use super::super::{fitting::RootBasis, hierarchy::Hierarchy, key};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let plane = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [4, 4, 1], ..Default::default() }.build().unwrap();
         let hierarchy = Hierarchy::new(plane).unwrap().subdivide(&[5], [2, 2]).unwrap();
@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn hierarchical_face_extrusion_reflects_separate_regions_and_keeps_joined_caps_on_the_plane() {
         use super::super::{hierarchy::Hierarchy, symmetry::Symmetry};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let plane = Parameters { kind: "face".into(), dimensions: [16.0, 12.0, 1.0], segments: [4, 3, 1], ..Default::default() }.build().unwrap();
         let base_symmetry = Symmetry::new(&plane, 0).unwrap();
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn trimmed_ribbon_uses_the_exact_active_boundary_and_leaves_the_stencil_intact() {
         use super::super::{hierarchy::Hierarchy, key};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let plane = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [4, 4, 1], ..Default::default() }.build().unwrap();
         let deleted = plane.faces.len();
@@ -743,7 +743,7 @@ mod tests {
     fn trimmed_ribbon_retains_rational_weights_through_subranges_and_reversal() {
         use super::super::hierarchy::TrimAttachment;
         use crate::bspline::NurbsSurface;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let row = [Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
         let points: Vec<_> = row.into_iter().chain(row.map(|p| p + Vec3::Z)).collect();
         let weights = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0].repeat(2);
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn persisted_trim_wall_has_editable_preview_rim_without_evaluator_changes() {
         use super::super::hierarchy::Hierarchy;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let cage = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [4, 4, 1], ..Default::default() }.build().unwrap();
         let deleted = cage.faces.len();
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn stable_extrusion_of_refined_cells_preserves_face_slots_and_remote_surface() {
         use super::super::{fitting::RootBasis, hierarchy::Hierarchy, stable_extrusion};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let plane = Parameters { kind: "face".into(), dimensions: [40.0, 40.0, 1.0], segments: [8, 8, 1], ..Default::default() }.build().unwrap();
         let root_count = plane.faces.len();
@@ -933,7 +933,7 @@ mod tests {
     #[test]
     fn stable_extrusion_of_free_edges_preserves_source_points_and_creases() {
         use super::super::{fitting::RootBasis, stable_extrusion};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let source = Parameters { kind: "face".into(), segments: [2, 2, 1], ..Default::default() }.build().unwrap();
         let ring = source.boundary_loops().unwrap().remove(0);
@@ -991,9 +991,9 @@ mod tests {
             let source = cage.clone();
             let z = 2.0;
             let plane = EvalSurface::Plane {
-                origin: to_kernel(solidcore_record::Vec3::Z * z),
-                du: to_kernel(solidcore_record::Vec3::X),
-                dv: to_kernel(solidcore_record::Vec3::Y),
+                origin: to_kernel(cad_values::Vec3::Z * z),
+                du: to_kernel(cad_values::Vec3::X),
+                dv: to_kernel(cad_values::Vec3::Y),
             };
             let target = |fraction: f64| {
                 let at = fraction * ring.len() as f64;
@@ -1005,7 +1005,7 @@ mod tests {
                     corner: false,
                     point,
                     tangent: b - a,
-                    normal: solidcore_record::Vec3::Z,
+                    normal: cad_values::Vec3::Z,
                     support: SurfaceJet::from_kernel(plane.jet(point.x, point.y).unwrap()),
                 })
             };
@@ -1039,7 +1039,7 @@ mod tests {
     fn smooth_g2_match_uses_a_noneditable_quadratic_ring_and_checks_the_fitted_surface_jets() {
         use super::super::matching::{Config, Target, Tolerances, match_opening, quadratic_extension};
         use crate::tess::{EvalSurface, SurfaceJet, to_kernel};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let source = Parameters { kind: "cylinder".into(), dimensions: [2.0; 3], segments: [4, 3, 1], ..Default::default() }.build().unwrap();
         let top: Vec<_> =
             source.faces.iter().enumerate().filter(|(_, f)| f.iter().all(|&i| (source.points[i].z - 1.0).abs() < 1e-10)).map(|(i, _)| i).collect();
@@ -1123,7 +1123,7 @@ mod tests {
     }
     #[test]
     fn separating_unweld_and_boundary_weld_are_topological_inverses() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let cage = Parameters { segments: [1; 3], dimensions: [2.0; 3], ..Default::default() }.build().unwrap();
         let face = &cage.faces[0];
         let seam: Vec<_> = face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(4).map(|(a, b)| [a, b]).collect();
@@ -1208,7 +1208,7 @@ mod tests {
         let bottom = cube.faces.iter().position(|f| f.iter().all(|&v| cube.points[v].z < -4.9)).unwrap();
         let cage = cube.delete_faces(&[bottom]).unwrap();
         let count = cage.faces.len();
-        let extruded = cage.extrude_faces(&[0], solidcore_record::Vec3::Z * 3.0).unwrap();
+        let extruded = cage.extrude_faces(&[0], cad_values::Vec3::Z * 3.0).unwrap();
         let mut region = vec![0];
         region.extend(count..extruded.faces.len());
         let restored = extruded.erase_and_fill(&region).unwrap();
@@ -1247,7 +1247,7 @@ mod tests {
         for f in &mut cage.faces {
             f.reverse();
         }
-        cage.points.extend(b.points.iter().map(|p| *p + solidcore_record::Vec3::Z * 4.0));
+        cage.points.extend(b.points.iter().map(|p| *p + cad_values::Vec3::Z * 4.0));
         cage.faces.extend(b.faces.iter().map(|f| f.iter().map(|v| v + offset).collect()));
         assert_eq!(cage.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 8]);
         assert!(cage.bridge([0, offset]).is_err());

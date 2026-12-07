@@ -95,15 +95,15 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
-Extrude also offers **New Component**, which it never chooses by itself. It makes a New Body in a
+Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
-Extrude makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
-default name (`Component1`, `Component2` and so on). When you edit the Extrude you can change
+feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
+default name (`Component1`, `Component2` and so on). When you edit the feature you can change
 between New Body and New Component. SolidCraft refuses the change when it would move a body or give
 a later feature another result, and names that feature: a later cut that names no bodies, for
 example, reaches the bodies of the active component, or every body when that component has none, so
-moving a body into a new component can change what it cuts. It also refuses to take an Extrude out of a component
-that has been moved or turned, by a step in the history or now, or has a joint. An Extrude made with New Component shows
+moving a body into a new component can change what it cuts. It also refuses to take the feature out of a component
+that has been moved or turned, by a step in the history or now, or has a joint. A feature made with New Component shows
 it when you edit it. Choosing another operation takes it back to the parent component, and removes
 the component if nothing else uses it.
 
@@ -391,7 +391,8 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Curvature continuous** (G2) in the Fillet dialog's **Type** blends straight edges between two
+**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
+the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
 planar faces with an exact quintic section. The tangent plane and curvature match each side
 face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
 must meet one planar face; perpendicular and sloped planar ends are supported. Curved

@@ -783,7 +783,7 @@ fn a_long_body_name_stays_inside_the_card_and_ends_in_an_ellipsis() {
 /// #6907: a mesh body's row has its own icon and tooltip, so it can be told from a solid one.
 #[test]
 fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let solid = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
     let mesh = solid.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -2570,6 +2570,39 @@ fn link_answer(h: &mut Harness) {
     }
     h.frames(1);
     assert!(!h.app.tree.links.busy(), "the answer never came");
+}
+
+#[test]
+fn browser_link_update_from_changed_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.dir.join("part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+    link_answer(&mut h);
+    let target = crate::context_menu::Target::Component { id: component };
+    fn update(items: &[crate::ui_kit::Item]) -> Option<&crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.id == "component.update_links" { Some(item) } else { update(&item.children) })
+    }
+    assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
+    source.execute("component.create", &json!({"name": "New part"})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    h.app.synthetic.push(egui::Event::WindowFocused(true));
+    link_answer(&mut h);
+    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Changed);
+    h.settle();
+    let name = h.app.session.doc.occurrence_of(component).unwrap().name.clone();
+    h.step(&json!({"click":{"handle":format!("row:{name}")},"button":"right"})).unwrap();
+    let items = crate::context_menu::items(&h.app, &h.app.menu.target);
+    let item = update(&items).expect("changed link offers Update link");
+    assert!(item.enabled);
+    let reply = h.call("ui.menuPick", json!({"item":"Update Links"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    link_answer(&mut h);
+    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
+    assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
 }
 
 /// #14024: a linked component's row says which file it comes from and how that file is, asked

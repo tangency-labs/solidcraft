@@ -643,6 +643,31 @@ fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
     assert_volume(&mut k, &mut { result.body }, 30. * 6. / 3., 1e-7);
 }
 
+/// A cube with one edge chamfered 5e-6 mm across: the chamfer is a face of its own, thinner than
+/// the kernel's tolerance, and its plane's box must still keep its opposite sides apart.
+#[test]
+fn a_face_thinner_than_the_kernel_tolerance_keeps_a_valid_plane() {
+    let w = 5e-6;
+    let p = |x, y, z| Vec3::new(x, y, z);
+    let side = |x| vec![p(x, 0., 0.), p(x, 10., 0.), p(x, 10., 10. - w), p(x, 10. - w, 10.), p(x, 0., 10.)];
+    let faces = vec![
+        vec![p(0., 0., 0.), p(10., 0., 0.), p(10., 10., 0.), p(0., 10., 0.)],
+        vec![p(0., 0., 10.), p(10., 0., 10.), p(10., 10. - w, 10.), p(0., 10. - w, 10.)],
+        vec![p(0., 0., 0.), p(10., 0., 0.), p(10., 0., 10.), p(0., 0., 10.)],
+        vec![p(0., 10., 0.), p(10., 10., 0.), p(10., 10., 10. - w), p(0., 10., 10. - w)],
+        vec![p(0., 10. - w, 10.), p(10., 10. - w, 10.), p(10., 10., 10. - w), p(0., 10., 10. - w)],
+        side(0.),
+        side(10.),
+    ];
+    let mesh = polyhedron(&faces, p(5., 5., 5.));
+    let mut k = Kernel::default();
+    let welded = weld(&mesh.positions, &mesh.triangles, 0.05).unwrap();
+    let mut body = faceted::build(&mut k, &welded).unwrap();
+    assert_eq!(body.face_list().len(), 7);
+    // The cube less a prism 10 mm long on a right triangle with legs w.
+    assert_volume(&mut k, &mut body, 1000. - 5. * w * w, 1e-9);
+}
+
 #[test]
 fn faceted_cavities_and_disjoint_shells_retain_their_material() {
     let mut source = octahedron(10.);

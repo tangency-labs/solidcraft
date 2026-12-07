@@ -408,6 +408,16 @@ fn fine_read_holds(fine: &Brep, shortest: f64) -> bool {
     fine.edges.iter().all(|e| e.tolerance < shortest)
 }
 
+/// Whether a solid read as its file states takes in every edge's gap: no edge there is held
+/// wider than the stated tolerance. Only then does going back to the stated read make its
+/// tolerances one again; an edge whose gap is wider than the stated tolerance keeps that gap in
+/// both reads, and the stated read only loses the edges shorter than it (issue #6591: gaps up to
+/// 1.473e-2 mm in a file stating 0.01 mm, beside an edge of 2.671e-3 mm that the stated read
+/// leaves with a loop SMLib's check calls wrongly oriented).
+fn stated_read_takes_in_every_gap(stated_read: &Brep, stated: f64) -> bool {
+    stated_read.edges.iter().all(|e| e.tolerance <= stated)
+}
+
 /// The shortest distance between the two vertices of an edge, infinite when there is none.
 fn shortest_edge(brep: &Brep) -> f64 {
     let mut shortest = f64::INFINITY;
@@ -425,6 +435,38 @@ fn shortest_edge(brep: &Brep) -> f64 {
     shortest
 }
 
+/// Whether `brep` already has an edge whose true 3D curve lies off one of its adjacent faces'
+/// surfaces by at least `shortest` (independent of pcurve fitting tolerance), returning
+/// `(widest_edge_tolerance, intrinsic_gap)` when proven.
+fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
+    const SAMPLES: usize = 8;
+    let (widest_idx, widest) =
+        brep.edges.iter().enumerate().map(|(i, e)| (i, e.tolerance)).fold((0usize, 0.0f64), |best, cur| if cur.1 > best.1 { cur } else { best });
+    if !(widest >= shortest) {
+        return None;
+    }
+    let edge = brep.edges.get(widest_idx)?;
+    let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+    let ce = CurveEval::new(curve).ok()?;
+    let [t0, t1] = edge.interval;
+    let mut max_gap = 0.0f64;
+    for u in &edge.uses {
+        let Some(face) = brep.faces.get(u.face as usize) else { continue };
+        let Ok(se) = SurfaceEval::new(face.parameters()) else { continue };
+        for k in 0..=SAMPLES {
+            let t = if k == SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / SAMPLES as f64) };
+            let Some(p) = ce.point(t) else { continue };
+            let Some(q) = se.project(p, None, f64::INFINITY) else { continue };
+            let Some(s) = se.point(q) else { continue };
+            max_gap = max_gap.max(s.dist(p));
+            if max_gap >= shortest {
+                return Some((widest, max_gap));
+            }
+        }
+    }
+    None
+}
+
 fn read_with<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -440,13 +482,26 @@ fn read_with<'a>(
     let before = *budget;
     let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
+    let shortest = shortest_edge(&first.brep);
+    // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
+    // `shortest` (measured directly via 3D surface projection, independent of pcurve fitting
+    // error), no finer pcurve tolerance can reduce its gap below `shortest`, so `fine_read_holds`
+    // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
+    if stated_read_takes_in_every_gap(&first.brep, stated)
+        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, shortest)
+    {
+        let mut solid = first;
+        solid.notes.push(format!(
+            "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its shortest edge), so it is read as stated"
+        ));
+        return Ok(solid);
+    }
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
-    let shortest = shortest_edge(&first.brep);
     match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, shortest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;
@@ -1758,6 +1813,43 @@ const TURNS_BACK_DEGREES: f64 = 170.0;
 /// kernel's check bounds it: `2u + gamma_3`, `u` half the machine epsilon, `gamma_3 = 3u / (1 - 3u)`.
 const ROUNDING: f64 = f64::EPSILON + 3.0 * (0.5 * f64::EPSILON) / (1.0 - 3.0 * (0.5 * f64::EPSILON));
 
+/// Whether `step` (with cached length `step_len`) turns back more than `cos_back` against the
+/// preceding non-rounding step `prev`.
+fn turns_back(prev: Vec3, step: Vec3, step_len: f64, cos_back: f64) -> bool {
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    (prev.x * step.x + prev.y * step.y + prev.z * step.z) < cos_back * prev.dist(origin) * step_len
+}
+
+/// Index pair `(from, k)` of the first step `k..=k + 1` with `k >= min_k` that turns back
+/// against the preceding non-rounding step ending at `from`, plus `(prev_len, step_len,
+/// has_prior_step)` describing whether a non-rounding step preceded that segment.
+fn step_turns_back_from(line: &[[f64; 4]], min_k: usize) -> Option<(usize, usize, f64, f64, bool)> {
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let cos_back = det::cos(TURNS_BACK_DEGREES.to_radians());
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    let last = line.len().saturating_sub(1);
+    let mut before: Option<(Vec3, usize)> = None;
+    let mut prior_steps = 0usize;
+    for k in 0..last {
+        let (Some(a), Some(b)) = (line.get(k).map(point), line.get(k + 1).map(point)) else {
+            break;
+        };
+        let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+        let length = step.dist(origin);
+        if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
+            continue;
+        }
+        if k >= min_k
+            && let Some((d, from)) = before.filter(|(d, _)| turns_back(*d, step, length, cos_back))
+        {
+            return Some((from, k, d.dist(origin), length, prior_steps > 1));
+        }
+        before = Some((step, k + 1));
+        prior_steps += 1;
+    }
+    None
+}
+
 /// A line of homogeneous control points with its steps that turn back on themselves by no more
 /// than `tol` (mm) taken out, `original` being the line as the file wrote it. A step turns back
 /// when it points more than [`TURNS_BACK_DEGREES`] away from the last step before it that has a
@@ -1807,7 +1899,7 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
         if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
             continue;
         }
-        let back = before.filter(|(d, _)| (d.x * step.x + d.y * step.y + d.z * step.z) < cos_back * d.dist(origin) * length);
+        let back = before.filter(|(d, _)| turns_back(*d, step, length, cos_back));
         // Back on the step before it, and shorter than that step: a wiggle on the way, not the
         // polygon running back (a curve that turns round, or one written back and forth).
         let turn = back.filter(|(d, _)| length <= tol && length < d.dist(origin));
@@ -1845,6 +1937,127 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
         }
         running_out &= back.is_none();
         before = Some((step, k + 1));
+    }
+
+    // Any remaining local spike or zigzag within `tol` (such as an equal-length out-and-back or
+    // multi-point oscillation whose returning step exceeds the prior step) is straightened along
+    // the shortest bracket `[lo, hi]` whose chord keeps every moved point within `tol` of
+    // `original` while keeping both endpoints of the bracket fixed.
+    const MAX_BRACKET_WIDTH: usize = 32;
+    const MAX_BRACKET_CHECKS: usize = 512;
+    let mut patch: Vec<[f64; 4]> = Vec::new();
+    let mut checks = 0usize;
+    let mut min_k = 0;
+    while checks < MAX_BRACKET_CHECKS
+        && let Some((from, k, prev_len, step_len, has_prior)) = step_turns_back_from(line, min_k)
+    {
+        // Preserve the first-step run-out policy when the very first non-zero step runs out of
+        // the start point and the next step turns back past it by no more than that run.
+        if !has_prior && step_len > prev_len {
+            min_k = k + 1;
+            continue;
+        }
+        let mut solved = false;
+        let lo_init = from.saturating_sub(1);
+        let hi_init = k + 1;
+        let min_w = hi_init - lo_init;
+        let max_w = last.min(MAX_BRACKET_WIDTH);
+        for w in min_w..=max_w {
+            let lo_min = (k + 1).saturating_sub(w);
+            let lo_max = lo_init.min(last.saturating_sub(w));
+            for lo in (lo_min..=lo_max).rev() {
+                if checks >= MAX_BRACKET_CHECKS {
+                    break;
+                }
+                checks += 1;
+                let hi = lo + w;
+                let (Some(p_lo), Some(p_hi)) = (line.get(lo).map(point), line.get(hi).map(point)) else {
+                    continue;
+                };
+                let span_round = w as f64 * 4.0 * ROUNDING * (p_lo.dist(origin) + p_hi.dist(origin));
+                let collapsed = p_lo.dist(p_hi) <= span_round;
+                patch.clear();
+                let mut ok = true;
+                for i in (lo + 1)..hi {
+                    let q = if collapsed {
+                        p_lo
+                    } else {
+                        let t = (i - lo) as f64 / w as f64;
+                        Vec3::new(p_lo.x + t * (p_hi.x - p_lo.x), p_lo.y + t * (p_hi.y - p_lo.y), p_lo.z + t * (p_hi.z - p_lo.z))
+                    };
+                    if !within(i, q) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(w_h) = line.get(i).map(|h| h[3]) else {
+                        ok = false;
+                        break;
+                    };
+                    let hx = q.x * w_h;
+                    let hy = q.y * w_h;
+                    let hz = q.z * w_h;
+                    if !(hx.is_finite() && hy.is_finite() && hz.is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    patch.push([hx, hy, hz, w_h]);
+                }
+                if !ok {
+                    continue;
+                }
+                let pt_at =
+                    |idx: usize| -> Option<Vec3> { if idx > lo && idx < hi { patch.get(idx - lo - 1).map(point) } else { line.get(idx).map(point) } };
+                // Find the last non-rounding step ending at or before `lo` without rescanning the full line.
+                let mut prev_dir: Option<Vec3> = None;
+                for idx in (0..lo).rev() {
+                    let (Some(a), Some(b)) = (line.get(idx).map(point), line.get(idx + 1).map(point)) else {
+                        break;
+                    };
+                    let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+                    let length = step.dist(origin);
+                    if length > ROUNDING * (a.dist(origin) + b.dist(origin)) {
+                        prev_dir = Some(step);
+                        break;
+                    }
+                }
+                let mut clears_bracket = true;
+                let end_k = hi.min(last.saturating_sub(1));
+                for idx in lo..=end_k {
+                    let (Some(a), Some(b)) = (pt_at(idx), pt_at(idx + 1)) else {
+                        clears_bracket = false;
+                        break;
+                    };
+                    let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+                    let length = step.dist(origin);
+                    if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
+                        continue;
+                    }
+                    if idx >= min_k
+                        && let Some(d) = prev_dir
+                        && turns_back(d, step, length, cos_back)
+                    {
+                        clears_bracket = false;
+                        break;
+                    }
+                    prev_dir = Some(step);
+                }
+                if clears_bracket {
+                    if let Some(dst) = line.get_mut((lo + 1)..hi) {
+                        for (d, s) in dst.iter_mut().zip(&patch) {
+                            *d = *s;
+                        }
+                    }
+                    solved = true;
+                    break;
+                }
+            }
+            if solved || checks >= MAX_BRACKET_CHECKS {
+                break;
+            }
+        }
+        if !solved {
+            min_k = k + 1;
+        }
     }
 }
 

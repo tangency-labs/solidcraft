@@ -1797,11 +1797,11 @@ impl Worker {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
         let started = std::time::Instant::now();
-        // No thread for the request: the sender is dropped, and the loop below reports the
-        // closed channel as a request that ended without an answer.
-        let _ = std::thread::Builder::new().name("agent request".into()).spawn(move || {
+        // No thread for the request: it fails with the operating system's reason.
+        crate::worker::spawn("agent request", move || {
             let _ = tx.send(http(&req));
-        });
+        })
+        .map_err(|e| e.to_string())?;
         // The host ends the request at the limit; a few seconds more is the backstop for one
         // that does not.
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
@@ -1830,8 +1830,8 @@ impl Worker {
         let req_cancel = Arc::new(AtomicBool::new(false));
         let stop = req_cancel.clone();
         let started = std::time::Instant::now();
-        // No thread for the stream: as in `send`, the closed channel ends the request with an error.
-        let _ = std::thread::Builder::new().name("agent stream".into()).spawn(move || {
+        // No thread for the stream: as in `send`, it fails with the operating system's reason.
+        crate::worker::spawn("agent stream", move || {
             let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
             let mut framer = SseFramer::default();
             let mut parser = SseParser::new(kind);
@@ -1867,7 +1867,8 @@ impl Worker {
                 }
             });
             let _ = tx.send(outcome);
-        });
+        })
+        .map_err(|e| e.to_string())?;
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -1983,7 +1984,8 @@ fn starts_a_turn(message: &Value) -> bool {
 }
 
 /// Whether a request's error (from [`http_error`]) says the conversation is too long for the
-/// model: a request too large (413), or a 400 that names the context window or a prompt too long.
+/// model: a request too large (413), or a 400 that names the context window, a prompt too long,
+/// or `max_tokens` needing to be at least 1.
 fn context_full(error: &str) -> bool {
     if error.starts_with("HTTP 413") {
         return true;
@@ -1999,6 +2001,8 @@ fn context_full(error: &str) -> bool {
             "prompt is too long",
             "too many tokens",
             "input is too long",
+            "max_tokens must be at least 1",
+            "max_completion_tokens must be at least 1",
         ]
         .iter()
         .any(|p| e.contains(p))
@@ -3650,6 +3654,11 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "error"), "{events:?}");
         assert!(context_full("HTTP 413: too large") && !context_full("HTTP 400 (unknown model)") && !context_full("HTTP 500 (context window)"));
         assert!(context_full("HTTP 400: input length and `max_tokens` exceed context limit: 198000 + 8192 > 200000"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1)"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
+        assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
         let thinking = json!({"type": "thinking", "thinking": "plan", "signature": "s"});
         let mut history = vec![
@@ -4629,6 +4638,20 @@ mod tests {
             service_tier: ServiceTier::Default,
         };
         (w, seen)
+    }
+
+    /// #26214: a model request the operating system has no thread for fails with that reason, plain
+    /// and streamed, and reaches no endpoint. Started with `std::thread::spawn`, it ended the app.
+    #[test]
+    fn a_request_without_a_thread_fails_with_why() {
+        let (worker, seen) = scripted_worker(vec![(200, json!({}))]);
+        let request = || HttpRequest { method: "POST", url: "http://localhost:1/v1".into(), headers: Vec::new(), body: None, timeout_s: 30 };
+        let plain = crate::worker::refused(|| worker.send(request()));
+        assert!(plain.is_err_and(|e| e.contains("failed to spawn thread")));
+        let stream = super::super::backend::http_stream_fallback(worker.cfg.http.clone());
+        let streamed = crate::worker::refused(|| worker.send_stream(&stream, StreamKind::OpenAiChat, request()));
+        assert!(streamed.is_err_and(|e| e.contains("failed to spawn thread")));
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[test]

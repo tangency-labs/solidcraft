@@ -215,7 +215,7 @@ fn spawn_wait(
 ) -> std::sync::mpsc::Receiver<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
     // No thread to wait on: the sender is dropped, and the closed channel reads as no answer.
-    let _ = std::thread::Builder::new().name("slicer start wait".into()).spawn(move || {
+    let _ = crate::worker::spawn("slicer start wait", move || {
         let _ = tx.send(slicers::wait_until(ready, limit, poll));
     });
     rx
@@ -1552,7 +1552,7 @@ mod tests {
         h.settle();
         // A click on the face of `body` at `point` in the Print face input; that face's index.
         let pick = |h: &mut crate::scenario::Harness, body: &str, point: [f64; 3]| {
-            let p = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+            let p = cad_values::Vec3::new(point[0], point[1], point[2]);
             let index = solidcraft_engine::doc::appearance::face_index_at(h.app.session.world_state().unwrap().body(body).unwrap(), p).unwrap();
             let d = h.app.dialog.as_mut().unwrap();
             d.active = 1;

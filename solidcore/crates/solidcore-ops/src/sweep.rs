@@ -1693,6 +1693,17 @@ pub fn loft_section_closed(chain: &[solidcore_record::Seg2], tol: f64) -> bool {
         })
 }
 
+/// Whether an ordered sketch chain spans a plane of its own: it has a segment that is not a line,
+/// or lines that do not all lie on one line (to `1e-9` of its size). A loft's square end
+/// ([`LoftEnd::Square`]) takes its section's plane from the section itself, so a straight
+/// section has none to be square to.
+#[must_use]
+pub fn loft_section_spans_plane(chain: &[solidcore_record::Seg2]) -> bool {
+    use solidcore::sweep::loft_sections::section_spans_plane;
+    let segs: Vec<_> = chain.iter().map(convert::seg2).collect();
+    section_spans_plane(&segs)
+}
+
 /// A closed loft section for [`match_loft_sections`]: its sketch plane and its loop in the
 /// plane's coordinates, end to end.
 #[derive(Clone, Debug)]
@@ -2533,7 +2544,7 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, [LoftLeave::default(); 2], false)
+    skinned_sheet(sections, degree, [SkinEnd::Free; 2], false)
 }
 
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and
@@ -2548,18 +2559,71 @@ pub fn loft_sheet_leaving(
     degree: u32,
     leaves: [LoftLeave; 2],
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, leaves, true)
+    skinned_sheet(sections, degree, leave_ends(leaves), true)
 }
 
-/// The skin of [`loft_sheet`] and [`loft_sheet_leaving`]: `matched` keeps the sections'
-/// starts.
+/// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
+/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`]): the sheet of
+/// [`loft_with_ends`]'s skin, uncapped, cubic across the sections (quartic for an end of
+/// order 3), with the sources [`loft_sheet`] gives. Every section must lie in a plane for a
+/// square end, as there.
+///
+/// # Errors
+/// As [`loft_sheet`]; [`Error::Argument`] for no square end, a weight that is not a number above
+/// 0 or an order outside 1 to [`LOFT_END_MOST_ORDER`].
+pub fn loft_sheet_with_ends(
+    sections: &[Vec<Curve>],
+    ends: [LoftEnd; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    skinned_sheet(sections, 3, square_ends(ends)?, true)
+}
+
+/// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
+/// weight a number above 0, its order 1 to [`LOFT_END_MOST_ORDER`] and its draft a number within
+/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square).
+fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
+    if ends == [LoftEnd::Free; 2] {
+        return Err(Error::Argument);
+    }
+    let mut kernel_ends = [SkinEnd::Free; 2];
+    for (to, end) in kernel_ends.iter_mut().zip(ends) {
+        let (weight, order, angle) = match end {
+            LoftEnd::Free => continue,
+            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+        };
+        if !(weight > 0.0 && weight.is_finite())
+            || !(1..=LOFT_END_MOST_ORDER).contains(&order)
+            || angle.is_nan()
+            || angle.abs() > LOFT_END_MOST_DRAFT
+        {
+            return Err(Error::Argument);
+        }
+        *to = if angle == 0.0 {
+            SkinEnd::Square { weight, order }
+        } else {
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            }
+        };
+    }
+    Ok(kernel_ends)
+}
+
+/// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`]: `matched`
+/// keeps the sections' starts.
 fn skinned_sheet(
     sections: &[Vec<Curve>],
     degree: u32,
-    leaves: [LoftLeave; 2],
+    ends: [SkinEnd; 2],
     matched: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    let ends = leave_ends(leaves);
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
         || !(1..=3).contains(&degree)
@@ -2822,12 +2886,41 @@ pub enum LoftEnd {
     /// Square to the section's plane, towards the side the next section is on. Each point
     /// of the section leaves with `weight` times the speed of its straight way to the point it
     /// is joined to in the next section: 1 is that speed, less turns towards the next section
-    /// sooner, more runs on square to the plane for longer.
+    /// sooner, more runs on square to the plane for longer. `order` is how many derivatives
+    /// across the section it fixes: 1 the direction alone, tangent (G1) to the section's
+    /// prism square to its plane (an extrusion of it); 2 also no bend across the section,
+    /// curvature continuous (G2) with that prism; 3 also no change of that bend (G3). Orders
+    /// past 1 make the skin of degree 3 (order 2) or 4 (order 3) across the sections.
     Square {
         /// The weight, above 0.
         weight: f64,
+        /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
+        order: usize,
+    },
+    /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
+    /// leaving along the plane through it that leans `angle` (radians) from square, outward
+    /// from the section's inside (positive) or in over it (negative) on the way into the loft,
+    /// each circle arc along the cone about its centre that leans so; with one length for the
+    /// whole section, `weight` times the mean speed of its points' straight ways to the next
+    /// section. It meets that drafted extrusion (a body's drafted walls, where the section is
+    /// its face) with G1, G2 or G3 exactly. Only for sections of one closed loop of lines and
+    /// circle arcs whose corners join two lines or are smooth, within
+    /// [`LOFT_END_MOST_DRAFT`]; at angle 0 it is [`LoftEnd::Square`].
+    Drafted {
+        /// The draft, radians.
+        angle: f64,
+        /// The weight, above 0.
+        weight: f64,
+        /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
+        order: usize,
     },
 }
+
+/// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
+pub const LOFT_END_MOST_DRAFT: f64 = solidcore::sweep::skin_ends::DRAFT_MOST_ANGLE;
+
+/// The most derivatives across its section a [`LoftEnd::Square`] fixes: G3.
+pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_ORDER;
 
 /// A capped skin through `sections` as [`loft`] makes it, cubic across them, with how it
 /// leaves its first section and arrives at its last (`ends`; at least one of them
@@ -2835,9 +2928,10 @@ pub enum LoftEnd {
 /// conditions.
 ///
 /// # Errors
-/// [`Error::Argument`] for a section or number refused, both ends free, and a weight that is
-/// not a number above 0; the kernel's status (sections that are not closed planar loops, an
-/// end whose next section's centre lies in its plane); [`Error::Empty`], [`Error::NotSolid`].
+/// [`Error::Argument`] for a section or number refused, both ends free, a weight that is not a
+/// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
+/// (sections that are not closed planar loops, an end whose next section's centre lies in its
+/// plane); [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
@@ -2866,8 +2960,9 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free and a
-/// weight that is not a number above 0.
+/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
+/// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
     k: &mut Kernel,
     counts: &[usize],
@@ -2875,18 +2970,10 @@ pub fn skin_with_ends(
     cap: bool,
     ends: [LoftEnd; 2],
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
-    if ends == [LoftEnd::Free; 2] {
-        return Ok(Err(Error::Argument));
-    }
-    let mut kernel_ends = [SkinEnd::Free; 2];
-    for (to, end) in kernel_ends.iter_mut().zip(ends) {
-        if let LoftEnd::Square { weight } = end {
-            if !(weight > 0.0 && weight.is_finite()) {
-                return Ok(Err(Error::Argument));
-            }
-            *to = SkinEnd::Square { weight };
-        }
-    }
+    let kernel_ends = match square_ends(ends) {
+        Ok(e) => e,
+        Err(e) => return Ok(Err(e)),
+    };
     create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)
         .map(|r| Ok(r.brep))
 }
@@ -4111,6 +4198,39 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// A whole circle touching the revolve axis must not depend on the position of its seam.
+    #[test]
+    fn full_tangent_circle_revolve_is_independent_of_profile_seam() {
+        let radius = 10.0;
+        for (centre, reference) in [
+            (-10.0, [1.0, 0.0, 0.0]),
+            (10.01, [1.0, 0.0, 0.0]),
+            (10.0, [-1.0, 0.0, 0.0]),
+            (10.0, [1.0, 0.0, 0.0]),
+            (10.0, [0.0, 0.0, 1.0]),
+            (10.0000000001, [1.0, 0.0, 0.0]),
+        ] {
+            let circle = [Curve::Arc {
+                center: [centre, 0.0, 15.91],
+                axis: [0.0, -1.0, 0.0],
+                reference,
+                radius,
+                start: 0.0,
+                end: 2.0 * PI,
+            }];
+            let body = revolve(&circle, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap_or_else(
+                |error| panic!("centre {centre}, reference {reference:?}: {error}"),
+            );
+            body.check_solid().unwrap_or_else(|error| {
+                panic!("centre {centre}, reference {reference:?}: {error}")
+            });
+            assert_eq!(body.solid_count().expect("solid count"), 1);
+            let volume = body.volume(1.0e-3).expect("volume");
+            let expected = 2.0 * PI * PI * centre.abs() * radius * radius;
+            assert!((volume - expected).abs() < 1.0e-3, "{volume} vs {expected}");
+        }
     }
 
     /// #22655: a sweep's plain call tests its solid for closure only ([`finish_closed`],

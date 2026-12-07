@@ -1,8 +1,8 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Shape, Sketch, TextAlign, TextExprs, TextStyle, TextVerticalAlign};
 
@@ -1081,7 +1081,7 @@ fn spline_cv3(s: &mut Session, p: &Value) -> Result<Value> {
         Some(d) => d
             .as_u64()
             .and_then(|d| u8::try_from(d).ok())
-            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?,
     };
     spline(s, p, cmd, true, degree, None)
@@ -1109,7 +1109,7 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
         .get("degree")
         .and_then(Value::as_u64)
         .and_then(|d| u8::try_from(d).ok())
-        .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+        .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
         .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
     let knots = number_list(p, "knots", cmd)?;
     let weights = match p.get("weights") {
@@ -1687,8 +1687,8 @@ pub(super) fn solve_new_only(sk: &mut Sketch, first_new: usize) {
 
 #[cfg(test)]
 mod blend_tests {
+    use cad_values::{Seg2, Vec2};
     use serde_json::{Value, json};
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::prelude::*;
     use solidcraft_sketch::CurveKind;
 

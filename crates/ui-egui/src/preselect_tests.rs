@@ -2,8 +2,8 @@
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
 use crate::test_support::app_with_script as app_with;
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
@@ -315,7 +315,7 @@ fn offset_plane_world_bases_reopen_after_the_component_moves_again() {
         app.session.execute(&command, &params).unwrap();
         let world_plane =
             |app: &crate::SolveApp| solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == "Plane1").unwrap().2;
-        let picked = solidcore_record::Plane::named(name).unwrap();
+        let picked = cad_values::Plane::named(name).unwrap();
         let made = world_plane(&app);
         assert!(made.origin.dist(picked.normal() * -12.) < 1e-8, "{name}: {made:?}");
         assert!(made.normal().dist(picked.normal()) < 1e-8, "{name}: {made:?}");
@@ -2792,7 +2792,7 @@ fn align_takes_sketch_frames_and_joint_origins() {
     assert!(p.get("from_face").is_none() && p["angle"] == json!("45"), "{p}");
     // A sketch point is a frame too, and the command runs.
     d.inputs[2].items.clear();
-    let at = solidcore_record::Vec2::new(70.0, 5.0);
+    let at = cad_values::Vec2::new(70.0, 5.0);
     let point = d.candidate(&app.session, &crate::viewport::Hit::SketchPoint { sketch, id: "p".into(), at }).unwrap();
     d.pick(&app.session, point);
     assert_eq!(apply_commands(&app, &d).unwrap().remove(0).1["to_frame"], json!({"sketch": sketch, "point": "p"}));
@@ -3717,6 +3717,70 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
     assert!(matches!(picked, Some(Sel::Body { name }) if name == "Block"), "editing shows the body");
 }
 
+/// Extend's Continuity row is the shared continuity picker with Natural first. Natural, the
+/// default, sends no `mode`; Tangent (G1) and Curvature (G2) send theirs; an edit shows the stored
+/// level; a law extension keeps its mode with no row.
+#[test]
+fn extend_dialog_chooses_the_continuity() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"F"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch":"F","body_name":"Sheet"})).unwrap();
+    h.frames(4);
+    // The extension's `mode` as OK sends it; an edit sends the extension inside its redefine.
+    let sent = |h: &crate::scenario::Harness| {
+        let (cmd, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        let p = if cmd == "timeline.redefine" { p["params"].clone() } else { p };
+        assert!(p.get("edges").is_some(), "{cmd}: {p}");
+        p.get("mode").cloned()
+    };
+    let choose = |h: &mut crate::scenario::Harness, option: &str| {
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Continuity:{option}")}})).unwrap();
+        h.frames(2);
+    };
+    let stored = |h: &crate::scenario::Harness| match h.app.session.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::SurfaceExtend { mode, .. }) => *mode,
+        _ => panic!("the last feature is an extend"),
+    };
+    h.app.session.selection = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 5.0, 0.0)).expect("the sheet's edge")];
+    h.app.start("surface.extend");
+    h.frames(2);
+    assert_eq!(sent(&h), None, "Natural, the default, is not sent");
+    choose(&mut h, "Tangent (G1)");
+    assert_eq!(sent(&h), Some(json!("tangent")));
+    choose(&mut h, "Curvature (G2)");
+    assert_eq!(sent(&h), Some(json!("curvature")));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::ExtendMode::Curvature);
+    // Editing shows Curvature (G2); Natural sends no mode, and the extension is natural again.
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": &name}})).unwrap();
+    h.frames(4);
+    assert!(matches!(&h.app.dialog, Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { mode: 2, .. }), .. })));
+    assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("mode"), "the row holds the mode, not the kept values");
+    choose(&mut h, "ui.extend_natural");
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::ExtendMode::Natural);
+    // A law extension has no row; its mode is kept as stored.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": &name}})).unwrap();
+    h.frames(4);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Kind::Surface(crate::dialogs_surface::Surf::Extend { mode, .. }) = &mut d.kind {
+            *mode = 3;
+        }
+        d.extra.insert("mode".into(), json!("law"));
+    }
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Continuity").is_none(), "no Continuity row for a law extension");
+    assert_eq!(sent(&h), Some(json!("law")));
+}
+
 /// A trim whose curves are projected along the surface's normal is made by a script (the
 /// dialog has no control for it). Edit Feature keeps the choice: the dialog sends
 /// `direction: "face_normal"` again, so OK does not turn the trim into a sweep along the
@@ -4277,7 +4341,7 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     let mut d = start(&mut app, vec![], "surface.patch");
     d.inputs[0].items = rim;
     d.inputs[1].items = vec![Sel::Vertex { body: "Tube".into(), point: Vec3::new(0.0, 0.0, 36.0) }];
-    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity }) = &mut d.kind {
+    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, .. }) = &mut d.kind {
         *continuity = solidcraft_engine::kernel::Continuity::G1;
     }
     let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
@@ -4293,16 +4357,94 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     // Edit Feature: G1 again, and the point (on no face) kept as it was.
     let fid = app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
-    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity: solidcraft_engine::kernel::Continuity::G1 })));
+    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity: solidcraft_engine::kernel::Continuity::G1, .. })));
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
     assert_eq!((&p["params"]["continuity"], &p["params"]["points"]), (&json!("g1"), &json!([[0.0, 0.0, 36.0]])), "{p}");
 }
 
+/// A box with its top face taken off, and the four edges of its rim.
+fn cup() -> (Vec<serde_json::Value>, impl Fn(&SolveApp) -> Vec<Sel>) {
+    let steps = vec![
+        json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "body_name": "Cup"}}),
+        json!({"command": "surface.unstitch", "params": {"body": "Cup", "faces": [[10, 10, 10]]}}),
+    ];
+    let rim = |app: &SolveApp| -> Vec<Sel> {
+        let st = app.session.model.state();
+        let m = st.body("Cup").unwrap().mesh();
+        m.edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.iter().all(|p| (p.z - 10.0).abs() < 1e-6))
+            .map(|(i, e)| {
+                // The middle of a straight edge: its polyline is only its two ends.
+                let (a, b) = (e[0], e[e.len() - 1]);
+                Sel::Edge { body: "Cup".into(), index: i, point: Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0) }
+            })
+            .collect()
+    };
+    (steps, rim)
+}
+
+/// A patch on a loop of edges has a Continuity row per edge, folded under "Continuity by edge"
+/// and named as the list of picks names the edge. An edge set to another level than the
+/// Continuity row goes as `{all, edges}`, and Edit Feature brings it back on its pick.
+#[test]
+fn patch_dialog_sets_a_continuity_per_edge() {
+    let (steps, rim) = cup();
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for step in &steps {
+        h.app.run(step["command"].as_str().unwrap(), step["params"].clone()).unwrap();
+    }
+    let edges = rim(&h.app);
+    assert_eq!(edges.len(), 4, "{edges:?}");
+    let Sel::Edge { index, point, .. } = edges[0].clone() else { panic!("{:?}", edges[0]) };
+    h.call("ui.start", json!({"command": "surface.patch"}));
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = edges.clone();
+    h.frames(3);
+    assert!(h.widget("Continuity by edge").is_some(), "the per-edge rows sit in their own section");
+    h.step(&json!({"widget": "Continuity by edge"})).unwrap();
+    h.frames(3);
+    let label = format!("Cup · edge {index}");
+    assert!(h.widget(&label).is_some(), "a row per edge, named as the picks are: {label}");
+    h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": format!("dialog:{label}:Tangent (G1)")}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own }) = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*continuity, solidcraft_engine::kernel::Continuity::G0, "the Continuity row is left as it was");
+    assert_eq!(own, &[crate::dialogs_surface::PatchEdge { body: "Cup".into(), point, g: solidcraft_engine::kernel::Continuity::G1 }]);
+    let (id, p) = apply_commands(&h.app, d).unwrap().remove(0);
+    assert_eq!(p["continuity"], json!({"all": "g0", "edges": [{"edge": [point.x, point.y, point.z], "g": "g1"}]}), "{p}");
+    // A flat cap cannot be tangent to the box's upright walls, so the patch is built with that
+    // edge's entry at Position (G0): what matters here is that its entry comes back on its pick.
+    let mut built = p.clone();
+    built["continuity"]["edges"][0]["g"] = json!("g0");
+    h.app.session.execute(&id, &built).unwrap();
+    let fid = h.app.session.doc.features.last().unwrap().id;
+    let back = crate::dialogs::for_feature(&h.app, fid, None).unwrap();
+    assert!(back.extra.get("continuity").is_none(), "the edge's own continuity is on its row, not kept aside: {:?}", back.extra);
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &back.kind else { panic!("{:?}", back.kind) };
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!((own[0].point, own[0].g), (point, solidcraft_engine::kernel::Continuity::G0));
+    // Set back to the Continuity row's level, the edge follows the row again.
+    let mut d = back.clone();
+    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &mut d.kind {
+        own.clear();
+    }
+    let (_, p) = apply_commands(&h.app, &d).unwrap().remove(0);
+    assert!(p["params"].get("continuity").is_none() && p.get("continuity").is_none(), "{p}");
+}
+
 #[test]
 fn patch_dialog_rows_are_translated() {
-    for (lang, continuity, through, tangent) in
-        [("en", "Continuity", "Pass through", "Tangent"), ("de", "Stetigkeit", "Durch Punkte", "Tangential"), ("ja", "連続性", "通過点", "接線")]
-    {
+    for (lang, continuity, through, tangent) in [
+        ("en", "Continuity", "Pass through", "Tangent (G1)"),
+        ("de", "Stetigkeit", "Durch Punkte", "Tangente (G1)"),
+        ("ja", "連続性", "通過点", "接線 (G1)"),
+    ] {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = lang.into();
         h.app.home.open = false;
@@ -4310,8 +4452,10 @@ fn patch_dialog_rows_are_translated() {
         h.frames(3);
         assert!(h.widget(continuity).is_some(), "{lang}: the Continuity row must show {continuity:?}");
         assert!(h.widget(through).is_some(), "{lang}: the points input must show {through:?}");
-        // The continuity in the language too, in words (the code is in the hover text).
-        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity }), .. }) = h.app.dialog.as_mut() {
+        // The continuity in the language too: the word, then its code (the shared picker).
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, .. }), .. }) =
+            h.app.dialog.as_mut()
+        {
             *continuity = solidcraft_engine::kernel::Continuity::G1;
         }
         h.frames(2);
@@ -4498,6 +4642,36 @@ fn plane_at_angle_from_one_sketch_line_applies_and_reopens_with_the_line() {
     assert_eq!(reopened.inputs[1].items, vec![line]);
     let again = apply_commands(&h.app, &reopened).unwrap();
     assert!(again.iter().any(|(_, p)| p.to_string().contains(r#""curve":"hinge""#)), "OK keeps the line: {again:?}");
+}
+
+/// Plane at Angle started on a line selected in the open sketch (#17274) finishes the sketch and
+/// keeps the line, also when another sketch has a line with its id: curve ids repeat from one
+/// sketch to the next.
+#[test]
+fn plane_at_angle_takes_the_line_selected_in_the_open_sketch_when_another_has_its_id() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let open = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,20],[30,20]],"ids":["hinge"]})).unwrap();
+    // As a click in the open sketch selects it: without its sketch.
+    h.app.session.selection = vec![Sel::SketchCurve { id: "hinge".into(), sketch: None }];
+    h.app.start("construct.plane.at_angle");
+    h.frames(3);
+    assert_eq!(h.app.session.active_sketch, None, "the command finishes the sketch");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[1].items.len(), 1, "the selected line is the axis: {:?}", d.inputs);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.first().map(|c| c.1["axis"].clone()), Some(json!({"sketch": open, "curve": "hinge"})));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    h.frames(3);
+    let (_, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    for x in [0., 30.] {
+        assert!((Vec3::new(x, 20., 0.) - pl.origin).dot(pl.normal()).abs() < 1e-6, "through the open sketch's line: {pl:?}");
+    }
 }
 
 /// Plane at Angle from one sketch line (#17274) has the handle and the angle box a picked plane
@@ -5527,7 +5701,7 @@ fn editing_a_plane_along_an_edge_of_a_moved_part_picks_that_edge() {
     assert!(d.extra.contains_key("path"), "the saved edge is still what is sent");
 }
 
-fn mesh_conversion_harness() -> crate::scenario::Harness {
+pub(crate) fn mesh_conversion_harness() -> crate::scenario::Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let body = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
     let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();

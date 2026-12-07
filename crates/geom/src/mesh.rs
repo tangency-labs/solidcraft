@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 #[cfg(test)]
 thread_local! {
@@ -109,7 +109,7 @@ impl Extend<Vec3> for Aabb3 {
 
 /// The display mesh is solidcore-tess's: one type from the kernel's tessellation to the viewport,
 /// with nothing converted on the way. Its geometry here is [`MeshGeom`].
-pub use solidcore_tess::{Mesh, MeshBufferLimits};
+pub use cad_mesh::{Mesh, MeshBufferLimits};
 
 /// A triangle with its bounding box, as [`find_close_pair`] takes them.
 pub type BoxedTriangle = ([Vec3; 3], Aabb3);
@@ -320,7 +320,7 @@ pub trait MeshGeom {
     /// `groups == None` is an explicitly requested crease policy for unannotated meshes.
     fn crease_corner_normals(&self, angle: f64, groups: Option<&[u32]>) -> Result<Vec<[Vec3; 3]>, String>;
     /// [`MassProperties`] of a closed mesh, by the divergence theorem over the tetrahedra its
-    /// triangles make with the origin. `None` unless every edge (by vertex index: weld first) is
+    /// triangles make with one mesh vertex. `None` unless every edge (by vertex index: weld first) is
     /// shared by exactly two triangles that cross it in opposite directions (closed, consistently
     /// oriented), or for a mesh without volume or with non-finite values.
     fn mass_properties(&self) -> Option<MassProperties>;
@@ -497,54 +497,8 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        // Closed and consistently oriented: each edge is crossed once in each direction.
-        let mut edges: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
-        for t in &self.triangles {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                *edges.entry((a, b)).or_insert(0) += 1;
-            }
-        }
-        if edges.is_empty() || edges.iter().any(|(&(a, b), n)| *n != 1 || edges.get(&(b, a)) != Some(&1)) {
-            return None;
-        }
-        let xyz = |v: Vec3| [v.x, v.y, v.z];
-        let (mut v6, mut first, mut second) = (0.0, Vec3::ZERO, [[0.0f64; 3]; 3]);
-        for t in &self.triangles {
-            let [a, b, c] = self.tri(t)?;
-            let det = a.dot(b.cross(c));
-            v6 += det;
-            first += (a + b + c) * det;
-            // ∫ x xᵀ over the tetrahedron (0, a, b, c) = det/120 · (Σ p pᵀ + s sᵀ), s = a + b + c.
-            let (p, s) = ([xyz(a), xyz(b), xyz(c)], xyz(a + b + c));
-            for (i, row) in second.iter_mut().enumerate() {
-                for (j, cell) in row.iter_mut().enumerate() {
-                    *cell += det / 120.0 * (p.iter().map(|q| q[i] * q[j]).sum::<f64>() + s[i] * s[j]);
-                }
-            }
-        }
-        if !(v6.abs() / 6.0 > 1e-12) {
-            return None;
-        }
-        // Inward-facing: every sum changes sign together.
-        let sign = v6.signum();
-        let volume = v6.abs() / 6.0;
-        let centroid = first / (4.0 * v6);
-        let c = xyz(centroid);
-        let mut about = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                about[i][j] = sign * second[i][j] - volume * c[i] * c[j];
-            }
-        }
-        let trace = about[0][0] + about[1][1] + about[2][2];
-        let mut inertia = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                inertia[i][j] = if i == j { trace } else { 0.0 } - about[i][j];
-            }
-        }
-        let finite = volume.is_finite() && c.iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
-        finite.then_some(MassProperties { volume, centroid, inertia })
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 
     fn surface_patch(&self, face: usize) -> Vec<usize> {
@@ -1085,7 +1039,7 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
 }
 
-pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+pub(crate) use cad_geom::ray_frame::RayFrame;
 
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
@@ -1166,5 +1120,5 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
 /// the half-open edge ownership above still decides shared-edge and shared-vertex crossings.
 fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
-    solidcraft_kernel_services::ray_tensor::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
+    cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }

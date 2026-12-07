@@ -1,4 +1,4 @@
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
@@ -26,6 +26,7 @@ mod weld_tests {
                 field: true,
                 tail: None,
             }),
+            symbol_place: None,
         }
     }
     #[test]
@@ -38,6 +39,18 @@ mod weld_tests {
         assert!(back.next_item_id().unwrap() > 42);
         let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.welds.is_empty());
+    }
+    /// A symbol moved in the 3D view (T309) is saved with its weld and read back; one never moved
+    /// saves nothing; a place out of range is refused when read.
+    #[test]
+    fn a_weld_symbol_s_place_round_trips_and_is_checked() {
+        let mut doc = Document::new("Placed");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("symbol_place"));
+        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3) });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
+        assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -87,8 +100,15 @@ mod weld_tests {
             assert!(bad.validate().is_err(), "{field}={value}");
         }
         // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
-        let face =
-            crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3), name: None };
+        let face = crate::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0., -8., 60.]),
+            body: Some("strip".into()),
+            index: Some(3),
+            name: None,
+            from_edges: None,
+        };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
             (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
@@ -3089,6 +3109,70 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
     assert!(built.x.dist(Vec3::X) < 1e-9 && built.y.dist(Vec3::Y) < 1e-9, "the midplane takes the world XY frame: {built:?}");
 }
 
+/// #27437: two parallel planes tilted slightly from a world axis (e.g. 1e-6 to 1e-3 rad) must
+/// keep their tilted midplane rather than snapping onto the axis-aligned world plane through the
+/// world origin.
+#[test]
+fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin() {
+    use solidcraft_geom::PlaneGeom;
+
+    let st = ModelState::default();
+    for tilt in [1e-6, 1e-4, 1e-3, 1.04e-3, 1e-2] {
+        let n = Vec3::new(1.0, tilt, 0.0).normalized().unwrap();
+        let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+        let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+        let mut doc = Document::new("tilted-midplane");
+        let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+        let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+        let mid = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Midplane {
+                        a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                        b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                        old_frame: false,
+                    },
+                },
+                Some("M"),
+            )
+            .unwrap();
+        let vals = doc.param_values().0;
+        let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+        let expected = solidcraft_kernel::datum::midplane(&pa, &pb).unwrap();
+        assert!(built.normal().dist(n) < 1e-12, "tilt={tilt}: expected normal {n:?}, got {:?} (origin {:?})", built.normal(), built.origin);
+        assert!(built.origin.dist(expected.origin) < 1e-9, "tilt={tilt}: expected origin {:?}, got {:?}", expected.origin, built.origin);
+        // Must sit halfway between A and B along the tilted normal.
+        let da = (pa.origin - built.origin).dot(n);
+        let db = (pb.origin - built.origin).dot(n);
+        assert!((da + db).abs() < 1e-9, "tilt={tilt}: midplane not halfway between A ({da}) and B ({db})");
+    }
+
+    // Parallel planes with only floating-point rounding noise off a world axis still take that
+    // world plane's frame (#18260).
+    let n = Vec3::new(1.0, 1e-15, 0.0).normalized().unwrap();
+    let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+    let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+    let mut doc = Document::new("world-aligned-midplane");
+    let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+    let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+    let mid = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Midplane {
+                    a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                    b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                    old_frame: false,
+                },
+            },
+            Some("M"),
+        )
+        .unwrap();
+    let vals = doc.param_values().0;
+    let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+    assert!(built.origin.dist(Vec3::new(21.5, 0.0, 0.0)) < 1e-9, "world-aligned midplane origin on X axis: {built:?}");
+    assert!(built.x.dist(Plane::YZ.x) < 1e-9 && built.y.dist(Plane::YZ.y) < 1e-9, "world-aligned midplane takes YZ frame: {built:?}");
+}
+
 /// #18260: a design saved before the midplane took a world plane's frame keeps it. The pending
 /// format change marks every midplane of an older design, so the sketch drawn on it opens
 /// where it was drawn; a design saved now takes the world plane's frame.
@@ -3430,6 +3514,39 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
     }
 }
 
+/// #27041: each step of a timeline keeps its own list of bodies for as long as the timeline is
+/// kept. A step that adds a body to the list it starts from (cloned at its exact length) grows
+/// it, and a growing list doubles, so 800 separate boxes kept room for up to twice their bodies
+/// at every step: about 280 MB. Every kept step's lists are exactly as long as they need to be.
+#[test]
+fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
+    let mut doc = Document::new("Boxes");
+    for i in 0..40 {
+        cube(&mut doc, Vec3::new(f64::from(i) * 30.0, 0.0, 0.0), [20.0; 3], Operation::NewBody);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(m.state().bodies.len(), 40);
+    for (i, r) in m.results.iter().enumerate() {
+        assert!(r.error.is_none(), "step {i}: {:?}", r.error);
+        assert_eq!(r.state.bodies.len(), i + 1);
+        assert_eq!(r.state.bodies.capacity(), r.state.bodies.len(), "step {i}");
+    }
+}
+
+/// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 bytes of each body).
+/// It reads back as the matrix it was given, the identity as the identity.
+#[test]
+fn a_body_keeps_its_frame_behind_one_pointer() {
+    let turn = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+    assert_eq!(*crate::SharedMat::new(turn), turn);
+    assert_eq!(*crate::SharedMat::from(crate::IDENTITY), crate::IDENTITY);
+    assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
+    assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
+    assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
+}
+
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
@@ -3618,6 +3735,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
             None,
         )
@@ -4350,8 +4468,8 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         Vec2::new(-4., 3.),
     ];
     let source = solidcraft_kernel::extrude_planar_regions(
-        &solidcore_record::Plane::XY,
-        &[solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] }],
+        &cad_values::Plane::XY,
+        &[cad_values::Region2 { outer: cad_values::Loop2::polygon(&outline), holes: vec![] }],
         0.,
         5.,
     )
@@ -4401,7 +4519,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         })
         .unwrap();
     let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface.unwrap() else { panic!("planar wall") };
-    let plane = solidcore_record::Plane::from_normal(spot.point, normal.vec()).unwrap();
+    let plane = cad_values::Plane::from_normal(spot.point, normal.vec()).unwrap();
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
@@ -7562,6 +7680,62 @@ fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
     assert!(box_turn(&turned).is_some());
 }
 
+/// A wedge (#23228) moved through a turn, a mirror off the origin, or a turn and then a mirror
+/// keeps its world geometry: its vertices are the original vertices mapped by the move, the
+/// mirrored one stored with a proper rotation, and so after a save and reopen.
+#[test]
+fn a_wedge_moved_through_a_turn_or_a_mirror_keeps_its_vertices_mapped() {
+    let e = |x: f64| Expr::new(x.to_string());
+    let mut doc = Document::new("moved wedge");
+    let kind = FeatureKind::Wedge {
+        corner: point_expr(Vec3::new(5.0, 1.0, 0.0)),
+        length: e(4.0),
+        width: e(3.0),
+        height: e(2.0),
+        top_x_min: e(1.0),
+        top_x_max: e(3.0),
+        top_z_min: e(0.0),
+        top_z_max: e(2.0),
+        operation: Operation::NewBody,
+        turn: None,
+    };
+    doc.add_feature(kind, None).unwrap();
+    let original = box_vertices(&doc);
+    assert_eq!(original.len(), 8);
+    let quarter = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let thirty = rigid(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.5, -1.0, 2.0), Vec3::new(1.0, 1.0, 1.0), 30.0_f64.to_radians());
+    let turn_then_mirror = crate::mat_mul(&mirror_x(3.0), &thirty);
+    for (m, what) in
+        [(quarter, "a quarter turn"), (thirty, "a turn off the origin"), (mirror_x(3.0), "a mirror"), (turn_then_mirror, "a turn then a mirror")]
+    {
+        let moved = mapped_by(&doc, &m);
+        let expected: Vec<[f64; 3]> = original
+            .iter()
+            .map(|p| {
+                let q = apply_point(&m, Vec3::new(p[0], p[1], p[2]));
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        assert_points_match(&box_vertices(&moved), &expected, what);
+        if let FeatureKind::Wedge { turn: Some(t), .. } = &moved.features[0].kind {
+            assert!((crate::assembly::linear_determinant(t) - 1.0).abs() < 1e-9, "{what}: the stored turn is a proper rotation");
+        }
+        let reopened = Document::from_json(&moved.to_json()).unwrap();
+        assert_points_match(&box_vertices(&reopened), &expected, &format!("{what}, reopened"));
+    }
+}
+
+/// Each of `expected` within 1e-9 of a point of `actual`, as many of each: a match that does not
+/// depend on how rounding orders points that are equal to it.
+fn assert_points_match(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    let mut left = actual.to_vec();
+    for e in expected {
+        let i = left.iter().position(|a| (0..3).all(|k| (a[k] - e[k]).abs() < 1e-9)).unwrap_or_else(|| panic!("{what}: {e:?} not in {actual:?}"));
+        left.swap_remove(i);
+    }
+}
+
 #[test]
 fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
     use std::collections::HashSet;
@@ -7594,4 +7768,33 @@ fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
     assert_eq!(groove.base_name(), "Groove");
     assert_eq!(groove.base_name_id(), "feature_name.Groove");
     assert_eq!(groove.default_name_kind().fallback_ui_id(), None);
+}
+
+/// A model parameter that only the words of a sketch's text use (`'Size ' + number(size)`) is
+/// still in use: pruning the unreferenced model parameters keeps it (#27961), as it keeps one a
+/// text's height or a pattern's count uses.
+#[test]
+fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
+    let mut doc = Document::new("t");
+    let model = |name: &str| Param { name: name.into(), expr: "3".into(), unit: String::new(), comment: String::new(), model: true };
+    for name in ["in_words", "in_height", "in_label", "unused"] {
+        doc.params.push(model(name));
+    }
+    // A text parameter built from a parameter, which a sketch word then uses by its name.
+    doc.text_params.push(crate::text_params::TextParam {
+        name: "label".into(),
+        text: "'Size ' + number(in_label)".into(),
+        comment: String::new(),
+        built: true,
+    });
+    let source = serde_json::json!({"type": "text", "text": "", "at": [0.0, 0.0], "height": 5.0, "exprs": {"text": "'Size ' + number(in_words)", "height": "in_height"}});
+    let link: solidcraft_sketch::Link = serde_json::from_value(serde_json::json!({"id": "j0", "kind": "text", "source": source})).unwrap();
+    let mut sketch = Sketch::new();
+    sketch.links.push(link);
+    doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.prune_model_params();
+    assert!(doc.param("in_height").is_some(), "the text's height expression");
+    assert!(doc.param("in_words").is_some(), "the text's words");
+    assert!(doc.param("in_label").is_some(), "a built text parameter's own words");
+    assert!(doc.param("unused").is_none(), "a parameter nothing uses goes");
 }

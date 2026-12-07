@@ -1892,6 +1892,65 @@ fn remove_seam_curve(
     Ok(())
 }
 
+/// How many steps [`brute_force`] samples its edge in: it drops `SAMPLES + 1` points.
+const SAMPLES: u32 = 100;
+
+/// Makes room for the edge's last sample `end` in [`brute_force`]'s kept points, when it
+/// lies within `uv_tol` of the last of them (not upstream, tangency-labs/solidcore#3370).
+///
+/// The kept points within `uv_tol` of `end` go (never the first), so the points stay
+/// `uv_tol` apart. The samples skipped between the last point left and `end` dropped onto
+/// one place, a border the edge runs past within its tolerance: on their own they leave
+/// a parameter gap there, after which the interpolating cubic overshoots, out of the face
+/// and to a near stop. So each skipped sample gets the point on the straight UV line from
+/// the last point to `end`, at its own parameter, when those points stay `uv_tol` apart;
+/// `max_dist` takes their distances from the edge. `on_surface` moves a lifted point by
+/// whole periods into the surface's natural domain, where it is evaluated: a NURBS
+/// evaluates past its domain on its end span, not at the periodic place.
+#[allow(clippy::too_many_arguments)]
+fn end_on_last_sample(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    edge_domain: &Extent1d,
+    uv_tol: f64,
+    end: Point3,
+    on_surface: impl Fn(Point3) -> Point2,
+    points: &mut Vec<Point3>,
+    params: &mut Vec<f64>,
+    samples: &mut Vec<u32>,
+    max_dist: &mut f64,
+) -> Result<()> {
+    while points.len() > 1 && points.last().is_some_and(|l| end.distance(*l) <= uv_tol) {
+        points.pop();
+        params.pop();
+        samples.pop();
+    }
+    let (Some(&last), Some(&last_ii)) = (points.last(), samples.last()) else {
+        return Ok(());
+    };
+    let gap = SAMPLES.saturating_sub(last_ii);
+    if gap < 2 || end.distance(last) / f64::from(gap) <= uv_tol {
+        return Ok(());
+    }
+    for j in 1..gap {
+        let s = f64::from(j) / f64::from(gap);
+        let pnt = last + (end - last) * s;
+        let ii = last_ii + j;
+        let param = edge_domain.evaluate(f64::from(ii) / f64::from(SAMPLES));
+        let on_edge = *curve
+            .evaluate(k, param, 1, true, true)?
+            .first()
+            .ok_or_else(|| null("brute force: no point"))?;
+        let on_face = surface.evaluate_point(k, on_surface(pnt))?;
+        *max_dist = max_dist.max(on_face.distance(on_edge));
+        points.push(pnt);
+        params.push(param);
+        samples.push(ii);
+    }
+    Ok(())
+}
+
 /// The last attempt of `CreateUVTrimCurve`: drops 101 points of the edge curve to the
 /// surface and interpolates the sample points that are far enough apart.
 #[allow(clippy::too_many_arguments)]
@@ -1952,11 +2011,21 @@ fn brute_force(
     }
     let solve_domain =
         crate::geom::extent2d::Extent2d::from_bounds(solve_u.0, solve_v.0, solve_u.1, solve_v.1);
+    // a lifted point moved by whole periods into the natural domain, to evaluate it
+    let on_surface = |p: Point3| {
+        Point2::new(
+            crate::eval::uv::unwrap(p.x, 0.5 * (natural.u_min() + natural.u_max()), u_period),
+            crate::eval::uv::unwrap(p.y, 0.5 * (natural.v_min() + natural.v_max()), v_period),
+        )
+    };
+
+    // which of the samples each kept point is
+    let mut samples: Vec<u32> = Vec::new();
 
     // for 101 points
-    for ii in 0..=100_u32 {
+    for ii in 0..=SAMPLES {
         // evaluate the curve at evenly spaced parameter points
-        let param = edge_domain.evaluate(f64::from(ii) / 100.0);
+        let param = edge_domain.evaluate(f64::from(ii) / f64::from(SAMPLES));
         let pv = curve.evaluate(k, param, 1, true, true)?;
         let p0 = *pv.first().ok_or_else(|| null("brute force: no point"))?;
 
@@ -1984,9 +2053,34 @@ fn brute_force(
             }
 
             // save the first sample Point and subsequent ones that are far enough apart
-            if points.last().is_none_or(|l| pnt.distance(*l) > uv_tol) {
+            let far = points.last().is_none_or(|l| pnt.distance(*l) > uv_tol);
+            // Not upstream (tangency-labs/solidcore#3370): the edge's last sample is kept even
+            // within `uv_tol` of the sample before it, so the trim ends where its edge ends (a
+            // pcurve shares its edge's interval, Edgeuse test 25). Dropped, the trim stopped
+            // at that earlier sample: a mitre edge whose last two samples both drop onto a
+            // round's rail, a ten-millionth apart; an edge whose last samples, past the face's
+            // border, all drop onto the same border point.
+            let ends_edge =
+                ii == SAMPLES && !far && points.len() > 1 && pnt.x.is_finite() && pnt.y.is_finite();
+            if ends_edge {
+                end_on_last_sample(
+                    k,
+                    surface,
+                    curve,
+                    edge_domain,
+                    uv_tol,
+                    pnt,
+                    on_surface,
+                    &mut points,
+                    &mut params,
+                    &mut samples,
+                    &mut max_dist,
+                )?;
+            }
+            if far || ends_edge {
                 points.push(pnt);
                 params.push(param);
+                samples.push(ii);
 
                 // (the solution's own first object, as `sm_CalcDistAndDev` reads it:
                 // upstream every solution of `pTmpSurface->GlobalPointSolve` names that
@@ -2400,14 +2494,32 @@ pub fn trim_raise_distance(
     if !raises || !k.caches.prove_lazy_trim_raise {
         return Ok(upstream);
     }
+    // "Certify geometry" off: the trim's distance is sampled, not proved
+    // ([`sampled_trim_raise_distance`]); proved as with the setting on where it is not sampled.
+    if k.uncertified() {
+        if let Some(distance) = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)? {
+            return Ok(distance);
+        }
+    }
     // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
     // A bound above both twice the drop distance and the check's edge tolerance limit
     // falls back to the drop distance, so stop the enclosure there.
     let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
+    // (T349: where the kernel asks for it, a budget of the bisection's own piece limit closes
+    // every piece whose bound is at most the largest gap already evaluated, which no cut could
+    // lower the bound below: without one, each piece along the whole trim is cut until its
+    // second-order term is a thousandth of the fit tolerance, about a second a trim for a
+    // fillet bead's foot. A gap the pieces run out on while still possibly within `enough` is
+    // then not enclosed, so `upstream`. Elsewhere the bound is as before, to the last digit.)
+    let budget = k
+        .caches
+        .close_trim_proofs_at_largest_gap
+        .get()
+        .then_some(crate::query::curve_surface_gap::MAX_PIECES);
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
-        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], None),
+        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
     };
     // Reduce a raise only when the zone it leaves covers the new trim, its rounding,
     // and other trims or untrimmed faces that may rely on the larger zone.
@@ -2434,6 +2546,287 @@ pub fn trim_raise_distance(
         return Ok(distance);
     };
     Ok(if covers(bound, tol)? { 0.0 } else { distance })
+}
+
+/// Not upstream: [`trim_raise_distance`] with "Certify geometry" off ([`Kernel::uncertified`]),
+/// where the trim's distance from the edge curve is sampled ([`sampled_trim_gap`]) instead of
+/// proved, as the setting decides a blend's net by sampling its definition. The tolerance left
+/// covers twice the largest distance seen (`2 s`, the factor the setting takes for a blend's
+/// sampled error, #25181, and `keep_trim_covered`'s skip in `topology::face::p2`): MEASURED,
+/// not a bound.
+///
+/// - `s` above `upstream`: upstream's raise (`2 * upstream`) is below `2 s`, so the raise is to
+///   `2 s` (the distance returned is `s`, which `SetUVTrimCurve` doubles), where the B-rep
+///   check accepts it ([`within_edge_tolerance_limit`]); past that, the proof decides as with
+///   the setting on (`None`).
+/// - `s` below `upstream`: the raise is lowered to `2 s` where that still covers the edge
+///   curve's evaluation rounding past `2 s` ([`lowered_covers_rounding`]) and twice the sampled
+///   distance of every other UV trim of the edge and of the curve to every other face that
+///   holds no trim ([`sampled_other_trims_gap`]), as the proof lowers it only where the proved
+///   distances are covered; otherwise upstream's raise, which covers `2 s`.
+/// - A raise past the record limit keeps a recordable edge's zone where `2 s` and the other
+///   uses' sampled distances are within it, as the proof keeps it.
+///
+/// `None` where the trim is not sampled (an evaluation fails): the caller proves it.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+fn sampled_trim_raise_distance(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    e: EdgeId,
+    trim: &Curve,
+    upstream: f64,
+) -> Result<Option<f64>> {
+    let Some(seen) = sampled_trim_gap(k, b, eu, trim)? else {
+        return Ok(None);
+    };
+    let tol = b.edge(e)?.tolerance;
+    let need = 2.0 * seen;
+    let covers = |zone: f64| -> Result<bool> {
+        Ok(lowered_covers_rounding(b, e, need, zone)?
+            && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
+    };
+    let distance = if seen > upstream {
+        if !within_edge_tolerance_limit(b, need) {
+            return Ok(None);
+        }
+        seen
+    } else if seen < upstream && covers(tol.max(need))? {
+        seen
+    } else {
+        upstream
+    };
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
+    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
+        return Ok(Some(distance));
+    }
+    Ok(Some(if need <= tol && covers(tol)? {
+        0.0
+    } else {
+        distance
+    }))
+}
+
+/// Not upstream: [`other_trims_bound`] sampled, for [`sampled_trim_raise_distance`]: the
+/// largest [`sampled_trim_gap`] of the UV trims of `eu`'s edge other than the one `eu` and its
+/// mate share, and [`sampled_face_gap`] of the edge curve to each other face of the edge whose
+/// uses hold no trim; `0` without any; `None` where one is not sampled.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+fn sampled_other_trims_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<Option<f64>> {
+    let Some(e) = edge(b, eu)? else {
+        return Ok(Some(0.0));
+    };
+    let pair = [Some(eu), mate(b, eu)?];
+    let mut worst = 0.0_f64;
+    for &x in &b.edge(e)?.edgeuses {
+        if pair.contains(&Some(x)) {
+            continue;
+        }
+        let Some(other) = b.edgeuse(x)?.uv_trim_curve.as_ref() else {
+            continue;
+        };
+        match sampled_trim_gap(k, b, x, other)? {
+            Some(gap) => worst = worst.max(gap),
+            None => return Ok(None),
+        }
+    }
+    let own = match faceuse(b, eu)? {
+        Some(fu) => faceuse_face(b, fu)?,
+        None => None,
+    };
+    let mut faces: Vec<(FaceId, bool)> = Vec::new();
+    for &x in &b.edge(e)?.edgeuses {
+        let Some(fu) = faceuse(b, x)? else {
+            continue;
+        };
+        let Some(f) = faceuse_face(b, fu)? else {
+            continue;
+        };
+        if Some(f) == own {
+            continue;
+        }
+        let trimmed = b.edgeuse(x)?.uv_trim_curve.is_some();
+        match faces.iter_mut().find(|(g, _)| *g == f) {
+            Some(slot) => slot.1 |= trimmed,
+            None => faces.push((f, trimmed)),
+        }
+    }
+    for (f, _) in faces.into_iter().filter(|(_, trimmed)| !trimmed) {
+        match sampled_face_gap(k, b, e, f)? {
+            Some(gap) if gap.is_finite() => worst = worst.max(gap),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(worst))
+}
+
+/// How many equal pieces of its edge's interval [`sampled_trim_gap`] samples a trim at, at
+/// least.
+const TRIM_GAP_SAMPLES: u32 = 32;
+
+/// How many equal pieces of each knot span of the trim, and of a B-spline edge curve,
+/// [`sampled_trim_gap`] samples besides: a fitted trim's distance from its curve swings once or
+/// twice a span, so a few samples in each see its peaks, which even pieces of the whole
+/// interval step past on a trim of many spans.
+const TRIM_GAP_SPAN_SAMPLES: u32 = 4;
+
+/// The most parameters [`sampled_trim_gap`] samples at (spans past it are sampled by the even
+/// pieces only).
+const TRIM_GAP_MAX_SAMPLES: usize = 4096;
+
+/// The most Newton steps [`sampled_trim_gap`] takes toward the edge curve's point nearest each
+/// sample.
+const TRIM_GAP_STEPS: usize = 6;
+
+/// Not upstream: the largest distance seen from the image of `trim` (a UV trim of `eu`, on its
+/// edge's parameter) on the surface of `eu`'s face to `eu`'s edge curve, at the ends of
+/// [`TRIM_GAP_SAMPLES`] equal pieces of the edge's interval and of [`TRIM_GAP_SPAN_SAMPLES`]
+/// equal pieces of each knot span of the trim and of a B-spline edge curve within it: at each,
+/// the least distance from the trim's point to the curve's points that Newton steps from the
+/// same parameter reach within the interval (MEASURED, not a bound: at least the true distance
+/// at that sample, which each point of the curve bounds from above, and nothing between the
+/// samples), and the distance between the trim's image and the curve at the interval's two ends
+/// (an image that stops short of an end). For "Certify geometry" off: [`sampled_trim_raise_distance`] and
+/// `keep_trim_covered` (`topology::face::p2`). `None` without an edge, face, surface or curve,
+/// where the trim's interval does not hold the edge's, or where an evaluation fails.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+pub(crate) fn sampled_trim_gap(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+) -> Result<Option<f64>> {
+    let (Some(e), Some(fu)) = (edge(b, eu)?, faceuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let rec = b.edge(e)?;
+    let (Some(curve), Some(surface)) = (rec.curve.as_ref(), b.face(f)?.surface.as_ref()) else {
+        return Ok(None);
+    };
+    // (evaluated without its owner, as the proof evaluates it: not trimmed to the face)
+    let mut surface = surface.clone_for_evaluation()?;
+    let _ = surface.set_owner(None::<ObjectRef>);
+    let ivl = rec.interval;
+    let trim_ivl = trim.natural_interval();
+    // (a trim whose interval does not hold the edge's is not sampled, as the proof does not
+    // enclose it: clamped to its ends, its samples would not see the curve past them)
+    if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
+        return Ok(None);
+    }
+    let mut most = 0.0_f64;
+    for t in trim_gap_parameters(k, curve, trim, &ivl)? {
+        k.check_cancelled(OP)?;
+        let seen = (|| -> Result<f64> {
+            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
+            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            let mut s = t;
+            let mut least = f64::INFINITY;
+            for _ in 0..TRIM_GAP_STEPS {
+                let d = curve.evaluate(k, s, 2, false, false)?;
+                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
+                    break;
+                };
+                let r = c - p;
+                least = least.min(r.length());
+                let slope = c1.dot(c1) + r.dot(c2);
+                if !(slope.is_finite() && slope > 0.0) {
+                    break;
+                }
+                let next = ivl.clamp_value(s - r.dot(c1) / slope);
+                if !next.is_finite() || next == s {
+                    break;
+                }
+                s = next;
+            }
+            Ok(least)
+        })();
+        match seen {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // (a distance not finite, or an evaluation that failed: not sampled)
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    // (and the trim's ends from the curve's, at the same parameters: the samples above see how
+    // far the trim's image lies from the curve, not whether it reaches the curve's ends; an image
+    // that starts and ends at the curve's ends and stays near it all along passes near every
+    // point of it. An image that stops short of an end, as one whose surface does not reach
+    // it, is seen there)
+    for t in [ivl.min(), ivl.max()] {
+        let end = (|| -> Result<f64> {
+            let w = trim.evaluate_point(k, t)?;
+            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            Ok((curve.evaluate_point(k, t)? - p).length())
+        })();
+        match end {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(most))
+}
+
+/// The parameters of `ivl` [`sampled_trim_gap`] samples at, in order: the ends of
+/// [`TRIM_GAP_SAMPLES`] equal pieces, and of [`TRIM_GAP_SPAN_SAMPLES`] equal pieces of each
+/// knot span of `trim` and, for a B-spline, of `curve` (up to [`TRIM_GAP_MAX_SAMPLES`]).
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (a curve whose knots are not read otherwise
+/// adds none).
+fn trim_gap_parameters(
+    k: &Kernel,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+) -> Result<Vec<f64>> {
+    let (lo, hi) = (ivl.min(), ivl.max());
+    let mut ts: Vec<f64> = (0..=TRIM_GAP_SAMPLES)
+        .map(|i| ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES)))
+        .collect();
+    for c in [trim, curve] {
+        if !matches!(c.kind(), CurveKind::BSpline(_)) {
+            continue;
+        }
+        let knots = match c.knots(k, None) {
+            Ok((knots, _)) => knots,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => continue,
+        };
+        let mut breaks = vec![lo];
+        breaks.extend(knots.into_iter().filter(|t| *t > lo && *t < hi));
+        breaks.push(hi);
+        if ts.len() + breaks.len() * TRIM_GAP_SPAN_SAMPLES as usize > TRIM_GAP_MAX_SAMPLES {
+            continue;
+        }
+        for w in breaks.windows(2) {
+            let &[a, b] = w else {
+                continue;
+            };
+            for j in 1..TRIM_GAP_SPAN_SAMPLES {
+                ts.push(a + (b - a) * f64::from(j) / f64::from(TRIM_GAP_SPAN_SAMPLES));
+            }
+            ts.push(b);
+        }
+    }
+    ts.retain(|t| t.is_finite());
+    ts.sort_by(f64::total_cmp);
+    ts.dedup();
+    Ok(ts)
 }
 
 /// Not upstream (#18166): whether the tolerance `lowered` covers the proved distance `bound`
@@ -5253,6 +5646,76 @@ mod tests {
         }
     }
 
+    /// "Certify geometry" off: the same edges are lowered as with the proof, to twice their
+    /// sampled distance from the trim (the distance returned is the sampled one, which
+    /// `SetUVTrimCurve` doubles), and the tolerance that leaves covers the trim's proved bound.
+    #[test]
+    fn with_certify_off_a_sphere_s_edges_are_lowered_to_their_sampled_gap() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        assert!(!edges.is_empty());
+        for (e, eu, trim) in &edges {
+            let fit = fit_tolerance(&k, &mut b, *e).unwrap();
+            let proved =
+                trim_deviation_bound_exact(&k, &b, *eu, trim, fit, [0.0, f64::INFINITY], None)
+                    .unwrap()
+                    .unwrap();
+            k.certify_geometry = false;
+            let seen = super::sampled_trim_gap(&k, &b, *eu, trim).unwrap().unwrap();
+            let raise = trim_raise_distance(&k, &mut b, *eu, trim, 1.0).unwrap();
+            k.certify_geometry = true;
+            assert_eq!(raise, seen);
+            let tol = b.edge(*e).unwrap().tolerance;
+            assert!(
+                tol.max(2.0 * raise) >= proved,
+                "left {:e} under the proved {proved:e}",
+                tol.max(2.0 * raise)
+            );
+        }
+    }
+
+    /// "Certify geometry" off: a trim moved `3 T` off its edge (`T = 1e-5`), given upstream's
+    /// distance `0.6 T` (a raise to `1.2 T`), raises the edge to twice its sampled distance,
+    /// which covers the trim's proved bound: the shifted trim's gap is smooth, its samples see
+    /// it within a small part of itself, and twice them is past it.
+    #[test]
+    fn with_certify_off_a_trim_off_its_edge_raises_it_past_its_proved_bound() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        let (e, eu, trim) = edges.first().cloned().expect("a sphere edge");
+        let tol = b.edge(e).unwrap().tolerance;
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        // (the smallest shift `2^i 1e-10` along u that leaves the trim `3 T` away)
+        let shifted = std::iter::successors(Some(1e-10_f64), |du| Some(2.0 * du))
+            .take(60)
+            .map(|du| {
+                let mut moved = trim.clone_for_evaluation().unwrap();
+                let mut p = Axis2Placement::IDENTITY;
+                p.translate(Vec3::new(du, 0.0, 0.0));
+                moved.transform(&k, &p, None).unwrap();
+                moved
+            })
+            .find(|moved| {
+                super::sampled_trim_gap(&k, &b, eu, moved)
+                    .unwrap()
+                    .is_some_and(|seen| seen > 3.0 * tol)
+            })
+            .expect("a shift of 3 T");
+        let proved =
+            trim_deviation_bound_exact(&k, &b, eu, &shifted, fit, [0.0, f64::INFINITY], None)
+                .unwrap()
+                .unwrap();
+        k.certify_geometry = false;
+        let seen = super::sampled_trim_gap(&k, &b, eu, &shifted)
+            .unwrap()
+            .unwrap();
+        let raise = trim_raise_distance(&k, &mut b, eu, &shifted, 0.6 * tol).unwrap();
+        assert_eq!(raise, seen);
+        assert!(
+            2.0 * raise >= proved,
+            "raised to {:e} under {proved:e}",
+            2.0 * raise
+        );
+    }
+
     /// A file import's sampled trim raise makes the same edges keep upstream's distance, not be
     /// lowered to a proved bound: no trim is proved, and the proved raise is back afterwards.
     #[test]
@@ -5810,24 +6273,12 @@ mod tests {
         }
     }
 
-    /// A closed NURBS wall whose face box leaves out the stretch of the period an edge crosses
-    /// (an import's face before its seams are completed): the point-drop trim still covers the
-    /// whole edge, continuing across the seam, instead of the part inside the box.
-    #[test]
-    fn point_drop_over_a_face_box_narrower_than_the_edge_covers_the_whole_edge() {
-        use crate::nurbs::b_spline_curve::p1::{KnotType, NurbCircleParam};
+    /// A closed NURBS wall of radius 5 round the z axis, its seam at angle 0: the rational
+    /// circle in u (a quarter turn per knot span, u in [0, 4]), straight in v (v = z in [0, 3]).
+    fn closed_nurbs_wall() -> Surface {
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         use crate::nurbs::b_spline_surface::BSplineSurface;
-        use crate::primitive::api_primitives::create_cylinder;
 
-        let mut k = Kernel::default();
-        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
-        let (eu, e) = b
-            .edgeuses()
-            .iter()
-            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
-            .unwrap();
-        // The rational circle of radius 5 in u (a quarter turn per knot span), straight in v.
         let (r, w) = (5.0, std::f64::consts::FRAC_1_SQRT_2);
         let ring = [
             (r, 0.0, 1.0),
@@ -5848,7 +6299,7 @@ mod tests {
                 weights.push(weight);
             }
         }
-        let surface = Surface::from(
+        Surface::from(
             BSplineSurface::create_canonical(&CanonicalSurfaceData {
                 u_degree: 2,
                 v_degree: 1,
@@ -5863,7 +6314,25 @@ mod tests {
                 uv_domain: None,
             })
             .unwrap(),
-        );
+        )
+    }
+
+    /// A closed NURBS wall whose face box leaves out the stretch of the period an edge crosses
+    /// (an import's face before its seams are completed): the point-drop trim still covers the
+    /// whole edge, continuing across the seam, instead of the part inside the box.
+    #[test]
+    fn point_drop_over_a_face_box_narrower_than_the_edge_covers_the_whole_edge() {
+        use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = closed_nurbs_wall();
         // The rim at v = 0 from 10 degrees before the seam to 10 degrees past it.
         let curve = Curve::from(
             BSplineCurve::create_circle_segment(
@@ -5908,6 +6377,168 @@ mod tests {
             "the lift runs from u = {} to {}",
             first.x,
             last.x
+        );
+    }
+
+    /// An edge whose last samples all drop onto the same point of the face's border: a line
+    /// down the side of a cylinder (radius 5) that ends 0.025 below the face's lower border
+    /// `v = 0`, so its last three of the 101 samples solve to that border's point under it.
+    /// The point-drop trim still ends where its edge ends (a trim shares its edge's
+    /// interval, Edgeuse test 25), at that point, instead of at the first of those samples
+    /// (0.98), and on its way there stays on the face without slowing to a stop.
+    #[test]
+    fn point_drop_whose_last_samples_meet_on_the_border_ends_where_its_edge_ends() {
+        use crate::curve::line::Line;
+        use crate::primitive::api_primitives::{create_cylinder, create_cylinder_surface};
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = Surface::from(create_cylinder_surface(&k, Vec3::ZERO, 5.0, 3.0).unwrap());
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let face = crate::geom::extent2d::Extent2d::from_bounds(
+            natural.u_min(),
+            0.0,
+            natural.u_max(),
+            3.0,
+        );
+        let curve = Curve::from(
+            Line::create_line_segment(
+                3,
+                Vec3::new(5.0, 0.0, 1.0),
+                Vec3::new(5.0, 0.0, -0.025),
+                None,
+            )
+            .unwrap(),
+        );
+        let interval = curve.natural_interval();
+        let mut fail = DropCurveFail::default();
+        let made = brute_force(
+            &k, &mut b, eu, e, &surface, &face, &curve, &interval, false, true, &mut fail,
+        )
+        .unwrap();
+        let span = made.curve.natural_interval();
+        assert!(
+            (span.min() - interval.min()).abs() < 1e-12
+                && (span.max() - interval.max()).abs() < 1e-12,
+            "the trim runs over [{}, {}], the edge over [{}, {}]",
+            span.min(),
+            span.max(),
+            interval.min(),
+            interval.max()
+        );
+        // and its end is the border's point under the edge's end
+        let uv = made.curve.evaluate_point(&k, interval.max()).unwrap();
+        let end = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+        assert!(
+            end.distance(Vec3::new(5.0, 0.0, 0.0)) < 1e-9,
+            "the trim ends at {end:?}"
+        );
+        // Between its samples it stays on the face (v >= 0) and keeps moving: the samples
+        // at 0.98 and 0.99 alone would leave a gap after the bend at the border, past which
+        // the cubic dips to v = -0.005 and nearly stops (SmBSplineCurve test 11).
+        let n = 4000;
+        let at = |i: u32| {
+            let t = interval.min() + interval.length() * f64::from(i) / f64::from(n);
+            (t, made.curve.evaluate_point(&k, t).unwrap())
+        };
+        let (_, mut previous) = at(0);
+        let mut slowest = f64::INFINITY;
+        for i in 1..=n {
+            let (t, uv) = at(i);
+            assert!(
+                uv.y >= -1e-12,
+                "the trim leaves the face at {t}: v = {}",
+                uv.y
+            );
+            slowest = slowest.min(uv.distance(previous));
+            previous = uv;
+        }
+        // as fast on average as the edge falls in v, 1.025 per unit of parameter
+        let step = 1.025 * interval.length() / f64::from(n);
+        assert!(
+            slowest > step / 100.0,
+            "the trim's slowest step is {slowest}, against {step} on average"
+        );
+        // and its distance from the surface is the edge's end, 0.025 under the border
+        assert!(
+            (made.max_dist_to_surf - 0.025).abs() < 1e-9,
+            "the trim's distance from the surface is {}",
+            made.max_dist_to_surf
+        );
+    }
+
+    /// The samples a point-drop trim fills in before its edge's end are measured at the
+    /// surface's own point, also where the edge has crossed the seam of a closed NURBS
+    /// wall and its lift runs below `u = 0`: an edge that winds round the wall from 10
+    /// degrees before the seam to 20 degrees past it, falling to `v = 0.1`, then drops
+    /// straight down to 0.025 below the face's lower border, so its last samples meet on
+    /// that border under it. Its distance from the surface is that 0.025, not the
+    /// distance from the point the NURBS's first span gives past its domain (at the end,
+    /// 17.5 degrees round instead of 20, 0.22 away).
+    #[test]
+    fn point_drop_filled_past_a_closed_walls_seam_measures_on_the_wall() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = closed_nurbs_wall();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        // round the wall a degree per unit of parameter, from 10 to -20 degrees and from
+        // z = 1 to 0.1; then down to z = -0.025 over the last 6 units
+        let mut points = Vec::new();
+        let mut knots = Vec::new();
+        for i in 0..=30_u32 {
+            let degrees = 10.0 - f64::from(i);
+            let (s, c) = det::sin_cos(degrees.to_radians());
+            points.push(Point3::new(5.0 * c, 5.0 * s, 1.0 - 0.03 * f64::from(i)));
+            knots.push(f64::from(i));
+        }
+        let (s, c) = det::sin_cos((-20.0_f64).to_radians());
+        points.push(Point3::new(5.0 * c, 5.0 * s, -0.025));
+        knots.push(36.0);
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[knots.len() - 1] = 2;
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let interval = curve.natural_interval();
+        let mut fail = DropCurveFail::default();
+        let made = brute_force(
+            &k, &mut b, eu, e, &surface, &natural, &curve, &interval, false, true, &mut fail,
+        )
+        .unwrap();
+        // the trim ends where its edge ends, past the seam, on the face's lower border
+        let uv = made.curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(
+            uv.x < natural.u_min() && uv.y.abs() < 1e-9,
+            "the trim ends at {uv:?}"
+        );
+        assert!(
+            (made.max_dist_to_surf - 0.025).abs() < 1e-9,
+            "the trim's distance from the surface is {}",
+            made.max_dist_to_surf
         );
     }
 

@@ -107,6 +107,7 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{
     ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
+use crate::geom::assert_array::ObjectKey as AssertKey;
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
@@ -1390,8 +1391,10 @@ impl OffsetExecutive {
     /// B-spline surface. All nets are built before any face is
     /// changed; each face is then notified (`PRE_EDIT`), given the new surface's
     /// natural domain and the surface (`SmBrep::ReplaceSurface`, old surface to the
-    /// deleted list, UV trim curves rebuilt) and notified again (`POST_EDIT`), in
-    /// face order. Not upstream: then each of those faces' seam edges gets the net's iso
+    /// deleted list; not upstream: the face's UV trims are kept, being trims on the net
+    /// too, and only uses without one get a new drop, the kept trims' edges and vertices
+    /// raised by the net's bound, [`raise_kept_trims_by_net_bounds`]) and notified again
+    /// (`POST_EDIT`), in face order. Not upstream: then each of those faces' seam edges gets the net's iso
     /// curve along the seam as its curve ([`seams_onto_iso_curves`]). `notifications` must
     /// be keyed by `brep`'s identities.
     ///
@@ -1422,17 +1425,21 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, _) =
+            let (approximation, bound) =
                 offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
-            // remember face/surface pair
-            fix.push((f, approximation));
+            // remember face/surface pair, with the net's bound off the exact offset
+            fix.push((f, approximation, bound));
         }
 
         // for every face that had an approximate surface built for an exact offset
         // surface
         let mut replaced = Vec::new();
+        // the edges and vertices of kept trims, with their tolerances before any raise and the
+        // largest net bound of a face whose trim they hold (`raise_kept_trims_by_net_bounds`)
+        let mut kept_edges: BTreeMap<EdgeId, (f64, f64)> = BTreeMap::new();
+        let mut kept_vertices: BTreeMap<VertexId, (f64, f64)> = BTreeMap::new();
         let mut state = NotifyState::from_kernel_stores(notifications);
-        for (f, new_surface) in fix {
+        for (f, new_surface, bound) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
                 let face_ref = (env.key_of)(EntityRef::Face(f));
                 // SM_NO_GET_BREP is NULL in the pinned reference
@@ -1446,6 +1453,14 @@ impl OffsetExecutive {
                 ))?;
                 let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
                 crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
+                // Not upstream: the net is the offset surface's own parametrisation (the base's,
+                // `certified_offset`), so the UV trims the face's uses hold on the offset surface
+                // are its trims on the net too; they are kept across the swap, as a record's
+                // blend keeps its trims when its definition is adopted. Dropping the edges' curves
+                // onto the net again (upstream) turned exact trims (an iso line of two points) into
+                // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
+                // (solidcore#3551, T-5010 and T-5017's thinner walls).
+                let kept = held_uv_trims(brep, f)?;
                 // swap the approx surface for the exact offset surface
                 crate::topology::brep::p2::replace_surface(
                     kernel,
@@ -1455,7 +1470,37 @@ impl OffsetExecutive {
                     new_surface,
                     face_ref,
                     crate::topology::brep::p2::OldSurface::AddToDeletedList,
+                    false,
+                )?;
+                let kept = {
+                    let net = brep.face(f)?.surface.as_ref();
+                    kept.into_iter()
+                        .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
+                        .collect::<Vec<_>>()
+                };
+                for (eu, trim) in kept {
+                    brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
+                    if let Some(e) = eu::edge(brep, eu)? {
+                        let tolerance = brep.edge(e)?.tolerance;
+                        let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                        entry.1 = entry.1.max(bound);
+                        let (v0, v1) = edge::start_end_vertices(brep, e)?;
+                        for v in [v0, v1].into_iter().flatten() {
+                            let tolerance = brep.vertex(v)?.tolerance;
+                            let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
+                            entry.1 = entry.1.max(bound);
+                        }
+                    }
+                }
+                // the uses without a trim get one, and the vertices their gaps (upstream's
+                // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
+                crate::topology::face::p3::create_uv_trim_curves_notified(
+                    kernel,
+                    brep,
+                    f,
                     true,
+                    None,
+                    Some(env),
                 )?;
                 ignore_status(face3::notify(
                     brep,
@@ -1468,6 +1513,8 @@ impl OffsetExecutive {
             })?;
             replaced.push(f);
         }
+
+        raise_kept_trims_by_net_bounds(brep, &kept_edges, &kept_vertices)?;
 
         // not upstream: each replaced face's seams onto its net's seam
         for f in replaced {
@@ -3958,25 +4005,36 @@ fn offset_sheet_surface(
         return Ok((sheet, made.bound));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
-    // not proved again on the sheet
+    // not proved again on the sheet. On: the bound the sheet's record states and its reader
+    // proves again from the stored numbers (`sheet_bound`), which the construction's last round
+    // already took on every patch (`CertifiedOffset::record_bound`, the same value bit for bit),
+    // proved here only where that round could not give it.
     let bound = if kernel.uncertified() {
         made.bound
+    } else if let Some(bound) = made.record_bound {
+        bound
     } else {
         crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?
     };
+    // the proof is the one the sheet's record states: the kernel's certificates keep it by the
+    // numbers' content, so the body's writer and its reader read it, not prove it again (a bound
+    // the construction reached another way, the same value bit for bit, is kept under the same
+    // key; one `sheet_bound` just proved is kept already)
+    if !kernel.uncertified() {
+        crate::surface::offset_definition::keep_sheet_bound(
+            kernel,
+            &base_surface,
+            &net,
+            distance,
+            bound,
+        );
+    }
     let sheet = crate::surface::offset_definition::certified_sheet_surface(
         made.surface,
         base_surface,
         distance,
         bound,
     )?;
-    // the proof just made is the one the sheet's record states (its writer and reader prove the
-    // same numbers): kept, so it is not made again when the body is written or read back
-    if let Some(definition) = sheet.offset_definition() {
-        crate::surface::procedural_blend::convert::remember_offset_sheet_proof(
-            kernel, definition, &net, bound,
-        );
-    }
     Ok((sheet, bound))
 }
 
@@ -4992,6 +5050,85 @@ fn iso_between_vertices(
         }
     }
     Ok(Some(iso))
+}
+
+/// Not upstream (#27699): the tolerances that cover a kept trim on its face's net. A trim kept
+/// across the swap is the same curve `c` in the same `(u, v)`, and the net `N` is within its
+/// bound `b` of the implicit offset `S` at every parameter (`offset_sheet_surface`'s bound: the
+/// certified one, or with "Certify geometry" off the one the construction states). So for every
+/// `t`, `|N(c(t)) - C(t')| <= |N(c(t)) - S(c(t))| + |S(c(t)) - C(t')| <= b + g`, `C` the edge's
+/// curve and `g` the trim's gap on `S`, which the edge's tolerance `e` covered: the gap on the
+/// net is covered by `e + b`. A vertex at a kept trim's end moves the same way, and the check
+/// passes a vertex gap up to half its tolerance: `v + 2 b`. An edge (vertex) on several replaced
+/// faces takes the largest of their bounds, over its tolerance from before any raise here
+/// (`kept_edges`, `kept_vertices`: entity -> (tolerance before, largest bound)). Tolerances
+/// only grow.
+fn raise_kept_trims_by_net_bounds(
+    brep: &mut Brep,
+    kept_edges: &BTreeMap<EdgeId, (f64, f64)>,
+    kept_vertices: &BTreeMap<VertexId, (f64, f64)>,
+) -> Result<()> {
+    for (&e, &(before, bound)) in kept_edges {
+        if bound.is_finite() && bound > 0.0 {
+            edge::set_tolerance(brep, e, before + bound, true, false)?;
+        }
+    }
+    for (&v, &(before, bound)) in kept_vertices {
+        if bound.is_finite() && bound > 0.0 {
+            vertex::set_tolerance(brep, v, before + 2.0 * bound, true, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the UV trim `trim` a use held on the implicit offset is kept on the face's net `net`
+/// across the swap (#27699), else dropped onto the net again as upstream does. Kept: a trim that
+/// is an exact iso line (every control point on one `u`, or one `v`, bit for bit: the image of a
+/// base edge on an iso line, which the re-drop turned into a dense fit with spans of 1e-7 the
+/// check refuses), a line, and a curved trim that passes the check's own curve tests on `net`
+/// (`SmBSplineCurve::AssertValid` on the face's surface, run once here: cusps 13, repeated
+/// control points 15, kinks 7, ...). A curved trim fitted on the implicit offset can itself carry
+/// spans those tests refuse (`shell_loft_slot_to_circle_builds_across_thicknesses`); it is
+/// dropped again. The tests run without the edge's ends, which only ever pass more (WR-668), so a
+/// kept trim passes them in the check too; any error re-drops.
+fn keeps_trim_on_net(kernel: &Kernel, trim: &Curve, net: Option<&Surface>) -> bool {
+    match trim.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(b) => {
+            is_exact_iso_trim(b)
+                || b.assert_valid_on(kernel, None, false, AssertKey(0), net)
+                    .is_ok_and(|passes| passes)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the B-spline UV trim `b` is an exact iso line: every control point has the same `u`,
+/// or the same `v`, bit for bit (a rational one also the same weight), so the trim is that iso
+/// line exactly.
+fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
+    let Ok(n) = b.nurb_ref() else {
+        return false;
+    };
+    let cpts = n.cpts();
+    let Some(first) = cpts.first() else {
+        return false;
+    };
+    let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    let one_weight = !n.is_rational() || cpts.iter().all(|p| same(p.w, first.w));
+    one_weight
+        && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
+}
+
+/// The UV trims the uses of face `f`'s loops hold, each with its use.
+fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
+    let mut held = Vec::new();
+    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            held.push((eu, c.clone()));
+        }
+    }
+    Ok(held)
 }
 
 #[cfg(test)]

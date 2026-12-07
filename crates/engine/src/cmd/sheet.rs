@@ -1,11 +1,11 @@
 //! Sheet metal: rules, Flange (base, edge, contour), Path Flange, Tab, Hem, Unfold/Refold, Convert to Sheet Metal,
 //! the flat pattern (outline, bend lines, bend table) and its DXF export.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::hardware_catalog::{HOLE_TOLERANCE, HardwareKind, hardware_size, hardware_sizes_of};
-use solidcraft_doc::sheet::{self, SheetRule};
+use solidcraft_doc::sheet::{self, SheetRule, compact_number as compact};
 use solidcraft_doc::sheet_library as library;
 use solidcraft_doc::{BodyName, CornerJoinKind, SheetEdgeName, SketchId};
 use solidcraft_doc::{FacePick, Position};
@@ -1084,7 +1084,7 @@ fn bend_line(s: &Session, p: &Value, cmd: &str) -> Result<(Option<SketchId>, Opt
             let ss = st.sketch(sk).ok_or_else(|| bad(cmd, "no such sketch"))?;
             let ci = ss.sketch.curve_index(&c).ok_or_else(|| bad(cmd, format!("no curve `{c}` in the sketch")))?;
             let (a, b) = match ss.sketch.segs(ci).as_slice() {
-                [solidcore_record::Seg2::Line { a, b }] => (ss.plane.to_world(*a), ss.plane.to_world(*b)),
+                [cad_values::Seg2::Line { a, b }] => (ss.plane.to_world(*a), ss.plane.to_world(*b)),
                 _ => return Err(bad(cmd, "the fold line must be a sketch line")),
             };
             (Some(sk), Some(c), a, b)
@@ -1918,8 +1918,8 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
 
 /// The flat-pattern caller's historical whole-circle compatibility bound.
 /// Keep this local: generic Loop2 recognition and DXF path admission stay strict.
-fn loop_circle(lp: &solidcore_record::Loop2) -> Option<(Vec2, f64)> {
-    use solidcore_record::Seg2;
+fn loop_circle(lp: &cad_values::Loop2) -> Option<(Vec2, f64)> {
+    use cad_values::Seg2;
     let Some(Seg2::Arc { center, radius, sweep, .. }) = lp.segs.first() else { return None };
     let total: f64 = lp.segs.iter().filter_map(|s| if let Seg2::Arc { sweep, .. } = s { Some(*sweep) } else { None }).sum();
     let circular = lp.segs.iter().all(
@@ -1930,11 +1930,11 @@ fn loop_circle(lp: &solidcore_record::Loop2) -> Option<(Vec2, f64)> {
 
 /// Admit every original piece, style and input budget before this caller's legacy merge.
 /// The selected CIRCLE still passes the shared converter's final representation checks.
-fn flat_loop_shapes(lp: &solidcore_record::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
+fn flat_loop_shapes(lp: &cad_values::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
     use solidcraft_io::{DxfPath, IoError, admit_path, path_shapes};
     admit_path(DxfPath::Closed(lp), style)?;
     if let Some((c, r)) = loop_circle(lp) {
-        let circle = solidcore_record::Loop2::circle(c, r);
+        let circle = cad_values::Loop2::circle(c, r);
         return path_shapes(DxfPath::Closed(&circle), style).map_err(|error| match error {
             IoError::Invalid(reason) => IoError::Invalid(format!("caller-compatible CIRCLE from {} source pieces: {reason}", lp.segs.len())),
             other => other,
@@ -1945,8 +1945,8 @@ fn flat_loop_shapes(lp: &solidcore_record::Loop2, style: solidcraft_io::DxfPathS
 
 /// A loop's exact shape for the flat pattern JSON: a circle, or its lines and arcs (other
 /// curves as point lists at the flat pattern's 0.001 mm tolerance).
-fn loop_shape(lp: &solidcore_record::Loop2) -> FlatShape {
-    use solidcore_record::Seg2;
+fn loop_shape(lp: &cad_values::Loop2) -> FlatShape {
+    use cad_values::Seg2;
     let pt = |v: Vec2| [v.x, v.y];
     if let Some((center, radius)) = loop_circle(lp) {
         return FlatShape::Circle { circle: FlatCircle { center: pt(center), radius } };
@@ -1967,12 +1967,14 @@ fn loop_shape(lp: &solidcore_record::Loop2) -> FlatShape {
 
 /// Summary outlines use the same bounded line/arc fitter as DXF export, but
 /// retain the original traversal direction of the fitted segments.
-fn summary_outline_shape(lp: &solidcore_record::Loop2) -> Result<FlatShape> {
+fn summary_outline_shape(lp: &cad_values::Loop2) -> Result<FlatShape> {
     if lp.is_line_arc() {
         return Ok(loop_shape(lp));
     }
+    // proved when the work runs certified (Certify Geometry), sampled when it runs fast
+    let certify = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
     let fitted = lp
-        .fit_arcs(solidcraft_kernel::PLANAR_FIT_TOL)
+        .fit_arcs_within(solidcraft_kernel::PLANAR_FIT_TOL, certify)
         .filter(|p| !p.segs.is_empty() && p.is_line_arc())
         .ok_or_else(|| bad("sheet.flat_pattern", "outline could not be fitted to lines and arcs within tolerance"))?;
     Ok(loop_shape(&fitted))
@@ -1987,7 +1989,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json_with_summary(&sk, summary)
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -1995,7 +1997,13 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<Value> {
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json(&sk)
+    at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
+/// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
+fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+    solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
 /// How the flat DXF writes the curves that are neither lines nor circular arcs.
@@ -2094,13 +2102,6 @@ fn dxf_layer(
     file.declare_layer(name, color, linetype, None)
 }
 
-/// A number in a bend note: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
-fn compact(v: f64, digits: usize) -> String {
-    let t = format!("{v:.digits$}");
-    let t = t.trim_end_matches('0').trim_end_matches('.');
-    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
-}
-
 /// The note beside a bend line, `B1 UP 90° R2.5` (number, direction, angle as `display` reads
 /// it, inner radius): as high as `height`, centred half a height beside the middle of the line,
 /// parallel to it and readable from below or from the right. The radius is in the drawing's units.
@@ -2121,13 +2122,7 @@ fn bend_note(b: &solidcraft_doc::sheet::BendInfo, height: f64, display: sheet::A
         at: (b.start + b.end) * 0.5 + beside * (height * 0.5),
         height,
         angle_deg: angle,
-        text: format!(
-            "B{} {} {}° R{}",
-            b.index,
-            if b.up { "UP" } else { "DOWN" },
-            compact(display.of(b.angle_deg), 3),
-            compact(b.radius * units.scale(), digits)
-        ),
+        text: b.note(display, units.scale(), digits),
     }
 }
 
@@ -2149,6 +2144,16 @@ fn hardware_note(h: &solidcraft_doc::sheet::SheetHardware) -> String {
 /// `o.curves` says. A DXF profile writes it its own way: its layer, colour and linetype for each
 /// role, and the roles it turns off left out.
 fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, profile: Option<&solidcraft_io::DxfExportProfile>) -> Result<String> {
+    at_design_rigor(s, || surface_dxf_at(s, sk, o, profile))
+}
+
+/// [`surface_dxf`] at the thread's rigor.
+fn surface_dxf_at(
+    s: &Session,
+    sk: &solidcraft_doc::SurfaceSheet,
+    o: &DxfOptions,
+    profile: Option<&solidcraft_io::DxfExportProfile>,
+) -> Result<String> {
     let sk = &sk.shown();
     let rule = s.doc.sheet_rule(Some(&sk.rule));
     let display = sheet::AngleDisplay::parse(&rule.angle_display).unwrap_or_default();
@@ -2183,7 +2188,7 @@ fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, p
 /// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
 struct FlatDrawing {
     body: String,
-    regions: Vec<solidcore_record::Region2>,
+    regions: Vec<cad_values::Region2>,
     pockets: Vec<solidcraft_doc::sheet::SheetPocket>,
     letters: sheet::Letters,
     perforation: Vec<(Vec2, f64)>,
@@ -2234,7 +2239,7 @@ impl FlatDrawing {
             .iter()
             .enumerate()
             .map(|(j, r)| {
-                let probe = r.outer.segs.first().map(solidcore_record::Seg2::mid);
+                let probe = r.outer.segs.first().map(cad_values::Seg2::mid);
                 probe.is_some_and(|p| regions.iter().enumerate().any(|(i, other)| i != j && other.outer.contains(p)))
             })
             .collect();

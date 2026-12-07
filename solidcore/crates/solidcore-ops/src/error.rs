@@ -54,18 +54,41 @@ pub enum Error {
     /// an operation under [`crate::Contract::Proved`] return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
+    /// (solidcraft#27213): the wall; how far in from the faces it is offset from a point of the
+    /// body had to be shown to be (more than this: the wall and half the thinnest cavity kept,
+    /// five times the body's tolerance, so a cavity ten tolerances across); the deepest point the
+    /// test's search reached (by its closest-point solves, not a proof; `None` where it reached
+    /// none); and whether it reached one that deep but could not prove its distance. Its
+    /// [`Error::name`] is [`Error::NoRoom`]'s: the same refusal, with sizes.
+    WallLeavesNoRoom {
+        /// The wall asked for (positive).
+        wall: f64,
+        /// How far in a point had to be shown to be (more than this).
+        needs: f64,
+        /// The deepest point the search found.
+        deepest: Option<f64>,
+        /// A point at least `needs` in was found, but its distance was not proved.
+        unproved: bool,
+    },
     /// An offset whose walls would meet along a line (a shell's): the offsets of two faces
     /// touch without crossing.
     WallsTouch,
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (the kernel's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
+    /// A blend larger than its faces allow, refused with a smaller size: the size, what it
+    /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
+    /// and why there is no room, when the refusal names them. `builds` says whether the blend
+    /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
+    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// size is the kernel's estimate of the largest that fits, not shown to build (building is
+    /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
-        /// The largest size that builds it.
+        /// The size: one the blend built at (`builds`), else the kernel's estimate of the
+        /// largest that fits; 0 where a blend of one size was built at that estimate and
+        /// refused, so no size is named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -75,6 +98,8 @@ pub enum Error {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// Whether the blend was built at `size`.
+        builds: bool,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -625,8 +650,27 @@ impl Error {
         matches!(self, Error::Status(_))
     }
 
+    /// True where the error stands for status 1025 (`SM_ERR_AXIS_INSIDE_FACE`): the kernel's
+    /// `PrimitiveFailure::AxisInsideFace` (a revolution's axis runs inside the face it would
+    /// turn, or a capped partial revolution's axis crosses the face's plane inside the face), or
+    /// an upstream status 1025; [`status`] passes on both as that status. A caller that acts on a
+    /// profile across its axis (for example by saying so in its own words) asks this rather than
+    /// matching the number, so it stays correct when the status leaves the error (RFC 0024 §7.2,
+    /// §7.3 item 2, §7.4). [`is_axis_inside_face`] answers the same with the kernel error in hand.
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_axis_inside_face(&self) -> bool {
+        matches!(
+            self,
+            Error::Status(solidcore::error::SM_ERR_AXIS_INSIDE_FACE)
+        )
+    }
+
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
-    /// of the failure's values in it. A variant keeps its name once released.
+    /// of the failure's values in it. A variant keeps its name once released. Two variants
+    /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
+    /// refusal had before it carried its sizes, so a reader of a failure code cannot tell a
+    /// shell's from a face move's by the name alone (the call in the code does).
     #[must_use]
     #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
@@ -639,7 +683,8 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
-            Error::NoRoom => "NoRoom",
+            // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
+            Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
             Error::WallsTouch => "WallsTouch",
             Error::TooLarge { .. } => "TooLarge",
             Error::BlendNotCertified { .. } => "BlendNotCertified",
@@ -871,7 +916,8 @@ pub enum OffsetRefusal {
     },
     /// The offset of a face loses its surface's periodic seam, and the seam meets the face's
     /// boundary at `ends` ends on `rims` rims: the boundary is rebuilt only where the seam
-    /// meets one closed rim at two ends (solidcraft#22792). `face` is the face's index in the
+    /// meets one closed rim (an edge or a closed chain of edges) at two ends (solidcraft#22792).
+    /// `face` is the face's index in the
     /// body's record, where known.
     SeamIncidence {
         /// The face whose offset loses its seam.
@@ -1045,8 +1091,8 @@ impl std::fmt::Display for OffsetRefusal {
                 write!(
                     f,
                     " loses its surface's seam, which meets the face's boundary at {ends} {} on \
-                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim \
-                     at two ends",
+                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim, \
+                     an edge or a closed chain of edges, at two ends",
                     plural(*ends, "end", "ends"),
                     plural(*rims, "rim", "rims")
                 )
@@ -1237,6 +1283,9 @@ pub enum RoomReason {
     /// A round passes over the face it ends on: that face falls away under it, so nothing
     /// ends the round there.
     EndPassesOverEndFace,
+    /// No geometry was found for a corner where the rounds meet at this size (the fillet
+    /// executive's "Unable to Compute Geometry"); a smaller size may build.
+    CornerNotBuilt,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1283,6 +1332,9 @@ impl RoomReason {
             }
             RoomReason::EndPassesOverEndFace => {
                 "the round passes over the face it ends on, which falls away under it, so nothing ends the round there"
+            }
+            RoomReason::CornerNotBuilt => {
+                "no corner where its rounds meet could be built at this size"
             }
         }
     }
@@ -1346,6 +1398,28 @@ impl std::fmt::Display for Error {
                 write!(f, "the body is not a closed solid facing out: {test}")
             }
             Error::NoRoom => write!(f, "no room"),
+            &Error::WallLeavesNoRoom {
+                wall,
+                needs,
+                deepest,
+                unproved,
+            } => {
+                write!(
+                    f,
+                    "the room test could not certify a cavity: a wall of {} needs a point more than {} in from the faces it is offset from",
+                    Length(wall),
+                    Length(needs)
+                )?;
+                match deepest {
+                    Some(d) if unproved => write!(
+                        f,
+                        "; a point {} in was found, but its distance was not proved",
+                        Length(d)
+                    ),
+                    Some(d) => write!(f, "; the deepest point the search found is {} in", Length(d)),
+                    None => write!(f, "; the search reached no point inside"),
+                }
+            }
             Error::RailPastTolerance {
                 asked,
                 reached,
@@ -1362,9 +1436,18 @@ impl std::fmt::Display for Error {
             Error::DefinitionNotCertified { face, eps } => {
                 write!(f, "the definition of face {face} does not certify its net within {eps}")
             }
-            Error::TooLarge { size, kind, .. } => {
+            Error::TooLarge {
+                size,
+                kind,
+                builds: true,
+                ..
+            } => {
+                write!(f, "too large: it builds at a {kind:?} of {size}")
+            }
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")
             }
+            Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
@@ -1597,6 +1680,22 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A length in an error's words: six decimals (a tenth of the kernel's tolerance), trailing
+/// zeros dropped, so `12.5 - 4e-5` reads `12.49996`, not `12.499960000000001`.
+struct Length(f64);
+
+impl std::fmt::Display for Length {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = format!("{:.6}", self.0);
+        let s = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &s
+        };
+        f.write_str(s)
+    }
+}
+
 /// An operation's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -1791,6 +1890,27 @@ pub fn passed_status(e: &SolidError) -> Option<i32> {
     None
 }
 
+/// True where the kernel error `e` is a profile across its axis: the kernel's
+/// `PrimitiveFailure::AxisInsideFace`, or an upstream status 1025 (`SM_ERR_AXIS_INSIDE_FACE`).
+/// It answers as [`Error::is_axis_inside_face`] does on [`status`]`(e)`, for a caller that maps
+/// the kernel error itself (SolidCraft's `smlib::core::blend::status`), so it can tell the case
+/// without naming `SolidError::Upstream` or the status (RFC 0024 §7.2 item 2, §7.3 items 2
+/// and 4).
+#[must_use]
+pub fn is_axis_inside_face(e: &SolidError) -> bool {
+    use solidcore::error::{primitive::PrimitiveFailure, SM_ERR_AXIS_INSIDE_FACE};
+    matches!(
+        e.primitive_failure(),
+        Some(PrimitiveFailure::AxisInsideFace)
+    ) || matches!(
+        e,
+        SolidError::Upstream {
+            code: SM_ERR_AXIS_INSIDE_FACE,
+            ..
+        }
+    )
+}
+
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
 /// refusal carries its count and keeps its status; the `union_all` retry in SolidCraft fires on
 /// it and on nothing else.
@@ -1811,6 +1931,47 @@ mod not_one_foot_tests {
         assert_eq!(
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
+        );
+    }
+}
+
+/// solidcraft#27213: a shell's no-room refusal reads its lengths to six decimals, once, and
+/// says which of its three answers the search gave; its name stays `NoRoom`.
+#[cfg(test)]
+mod wall_room_tests {
+    use super::Error;
+
+    #[test]
+    fn a_wall_with_no_room_reads_its_sizes() {
+        let e = |deepest, unproved| Error::WallLeavesNoRoom {
+            wall: 12.5 - 4e-5,
+            needs: 12.5 + 1e-5,
+            deepest,
+            unproved,
+        };
+        let head = "the room test could not certify a cavity: a wall of 12.49996 needs a point more than 12.50001 in from the faces it is offset from";
+        assert_eq!(
+            e(Some(12.5), false).to_string(),
+            format!("{head}; the deepest point the search found is 12.5 in")
+        );
+        assert_eq!(
+            e(Some(12.50002), true).to_string(),
+            format!("{head}; a point 12.50002 in was found, but its distance was not proved")
+        );
+        assert_eq!(
+            e(None, false).to_string(),
+            format!("{head}; the search reached no point inside")
+        );
+        assert_eq!(e(None, false).name(), Error::NoRoom.name());
+        assert_eq!(
+            Error::WallLeavesNoRoom {
+                wall: 2500.0,
+                needs: 2500.00005,
+                deepest: Some(0.0),
+                unproved: false
+            }
+            .to_string(),
+            "the room test could not certify a cavity: a wall of 2500 needs a point more than 2500.00005 in from the faces it is offset from; the deepest point the search found is 0 in"
         );
     }
 }
@@ -1851,7 +2012,8 @@ mod datum_tests {
 }
 
 /// [`is_no_answer`] and [`Error::is_generic_kernel_failure`] name variants, never a status
-/// number (RFC 0024 §7.2, §7.3 step A).
+/// number (RFC 0024 §7.2, §7.3 step A). [`Error::is_axis_inside_face`] stands in for one
+/// status number, 1025, until the status leaves the error (§7.4).
 #[cfg(test)]
 mod no_answer_tests {
     use super::{is_no_answer, status, Error};
@@ -2123,6 +2285,71 @@ mod no_answer_tests {
         };
         assert!(status(upstream).is_generic_kernel_failure());
         assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
+    }
+
+    /// The kernel's cause for a profile across its axis, and an upstream status 1025, are the
+    /// axis cause, on the ops error and on the kernel error alike; no other status or variant is,
+    /// a neighbouring status or a blend failure that carries 1025 included. The error stays what
+    /// it was: a generic kernel failure whose message names the status.
+    #[test]
+    #[allow(deprecated)] // the predicate is tested on the variant it stands in for
+    fn a_profile_across_its_axis_is_the_axis_cause_and_nothing_else() {
+        use super::is_axis_inside_face;
+        use solidcore::error::{
+            ErrorKind, SM_ERR_AXIS_INSIDE_FACE, SM_ERR_LICENSE_EXPIRED, SM_ERR_NOT_CONVERGING,
+        };
+        let primitive = |f| Failure::new(OP, Reason::Primitive(f)).into_error();
+        let upstream = |code| SolidError::Upstream {
+            operation: OP,
+            code,
+            entity: None,
+        };
+        let axis = status(primitive(PrimitiveFailure::AxisInsideFace));
+        assert!(axis.is_axis_inside_face(), "{axis:?}");
+        assert!(axis.is_generic_kernel_failure(), "{axis:?}");
+        assert_eq!(axis, Error::Status(SM_ERR_AXIS_INSIDE_FACE));
+        assert_eq!(axis.to_string(), "solidcore failed (status 1025)");
+        for e in [
+            primitive(PrimitiveFailure::AxisInsideFace),
+            upstream(SM_ERR_AXIS_INSIDE_FACE),
+        ] {
+            assert!(is_axis_inside_face(&e), "{e:?}");
+            assert!(status(e).is_axis_inside_face());
+        }
+        let helix = PrimitiveFailure::HelixDeviates {
+            deviation: 0.5,
+            tolerance: 0.25,
+        };
+        for e in [
+            primitive(helix),
+            primitive(PrimitiveFailure::AxisNormalToProfile),
+            SolidError::sm_err(OP),
+            upstream(SM_ERR_LICENSE_EXPIRED),
+            upstream(-1),
+            SolidError::invalid_input(OP, "x"),
+        ] {
+            assert!(!is_axis_inside_face(&e), "{e:?}");
+            assert!(!status(e).is_axis_inside_face());
+        }
+        let others = [
+            Error::Status(SM_ERR_NOT_CONVERGING),
+            Error::Status(SM_ERR_INVALID_INPUT),
+            Error::Status(SM_ERR_LICENSE_EXPIRED),
+            Error::Status(-1),
+            Error::BlendFailed {
+                class: ErrorKind::Failed,
+                status: SM_ERR_AXIS_INSIDE_FACE,
+                phrase: "x".into(),
+            },
+            Error::Argument,
+            Error::Refused {
+                operation: OP,
+                reason: "x",
+            },
+        ];
+        for e in others {
+            assert!(!e.is_axis_inside_face(), "{e:?}");
+        }
     }
 
     /// [`passed_status`] gives the statuses SolidCraft's `smlib::core::blend::status` passes on

@@ -144,7 +144,9 @@ such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
 corner cannot stay as a virtual sharp corner, so a corner that a dimension measures to is refused
 there, and so is a constraint that holds something on the cut curve. Fit-point splines are not
-supported yet. Chamfer stays on lines. Fillet and chamfer take
+supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the same way: each
+side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
+and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
 cut alike in one undo step.
 
@@ -423,6 +425,10 @@ moves to the boundary when that point can move with it. When the point has to st
 line takes a new end and the old point stays. When a dimension or another constraint on
 that line stops it from lengthening, Extend names that constraint and leaves the sketch
 unchanged.
+A conic grows along the conic itself, out to the first curve in its way: its end and apex
+move onto the longer piece of the same conic, and it keeps its id. When something else holds
+that end or the apex, or the longer piece would curve past half an ellipse, a new conic of the
+same curve is added from the end instead.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
