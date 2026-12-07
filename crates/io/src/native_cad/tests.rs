@@ -396,7 +396,17 @@ fn hidden_items_follow_the_detected_format_not_the_file_name() {
             solidcraft_doc::FeatureKind::Import { skip, .. } => skip.len(),
             _ => panic!("not an Import feature"),
         };
-        let bodies = |bytes: &[u8], file: &str| read(bytes, file, reader).import.bodies.len();
+        // Its one body is the finished bracket, 7840 − 50π mm³, not the pad-and-pocket shape
+        // before the fillet (8000 − 90π).
+        let bodies = |bytes: &[u8], file: &str| {
+            let sf = read(bytes, file, reader);
+            let finished = 7840.0 - 50.0 * std::f64::consts::PI;
+            for b in &sf.import.bodies {
+                let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+                assert!((v - finished).abs() < 0.05, "{reader:?} {file}: a body of {v} mm³");
+            }
+            sf.import.bodies.len()
+        };
         assert_eq!((skipped(BRACKET_FCSTD, "bracket.FCStd"), bodies(BRACKET_FCSTD, "bracket.FCStd")), (0, 1), "{reader:?}: the body's shape alone");
         assert_eq!(
             (skipped(BRACKET_FCSTD, "renamed.3dm"), bodies(BRACKET_FCSTD, "renamed.3dm")),
