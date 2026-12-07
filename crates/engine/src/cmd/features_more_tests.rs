@@ -6801,6 +6801,12 @@ fn align_refuses_a_face_of_a_mesh_body() {
     let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
     let e = s.execute("solid.align", &json!({"bodies": [mesh], "from_face": [10, 10, 20], "to_plane": "XY"}));
     assert!(e.as_ref().is_err_and(|e| e.to_string().contains("`from_face` must be on a planar face of a solid body")), "{e:?}");
+    // A facet of the mesh that moves is no target; a pick off a B-rep face is not taken for a facet.
+    let e = s.execute("solid.align", &json!({"bodies": [mesh], "from": [0, 0, 0], "to_face": [10, 10, 20]}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("`to_face` is on a body that moves")), "{e:?}");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [100, 0, 0], "body_name": "Plate"}));
+    let e = s.execute("solid.align", &json!({"bodies": [mesh], "from": [0, 0, 0], "to_face": [110, 10, 5.15]}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("`to_face` must be on a planar face of a solid body")), "{e:?}");
 }
 
 /// Boxes `A` (10 x 10 x 10 at the origin) and `B` (the same at (50, 0, 0)), and `Pin`, a

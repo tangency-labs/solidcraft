@@ -795,6 +795,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
             Err(bad(cmd, on_moving(key)))
         }
     };
+    let mesh_target = std::cell::Cell::new(false);
     let world_pick = |s: &Session, pk: &str, fk: &str, held: bool| -> Result<(Vec3, Option<Vec3>)> {
         if held {
             if p.get(pk).is_some() || p.get(fk).is_some() {
@@ -805,8 +806,17 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let world = s.world_state()?;
         let st = &*world;
         if let Some(fp) = p.get(fk).and_then(vec3) {
+            let mut n = side_face(st, fk, &[fp])?;
             // The target may be a mesh body's facet, which only its triangles give a normal for.
-            let n = side_face(st, fk, &[fp])?.or_else(|| if fk == "to_face" { super::face::face_normal_world(s, fp) } else { None });
+            if n.is_none() && fk == "to_face" && face_pick(st, fp).is_none() {
+                if let Some((body, normal)) = super::face::mesh_facet(st, fp) {
+                    if moved.contains(&body) {
+                        return Err(bad(cmd, on_moving(fk)));
+                    }
+                    mesh_target.set(true);
+                    n = Some(normal);
+                }
+            }
             let n = n.ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
             return Ok((fp, Some(n)));
         }
@@ -864,8 +874,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A held side stores no way, so a start that faces none takes none from the face (#21331).
     // A mesh body's facet has no exact plane: it is mated as a point facing its normal, as before.
-    let on_mesh = p.get("to_face").and_then(vec3).is_some_and(|fp| s.world_state().is_ok_and(|w| face_pick(&w, fp).is_none()));
-    let face = to_plane.is_none() && p.get("to_face").is_some() && !on_mesh;
+    let face = to_plane.is_none() && p.get("to_face").is_some() && !mesh_target.get();
     let to_plane = face_plane(to_plane, face.then_some(to).zip(to_normal));
     let to_normal = to_normal.filter(|_| !face);
     let st = s.model.state();
@@ -969,7 +978,8 @@ pub(crate) fn repick_align(
             AlignPick::Point(v) => side_pick(&st, Some(v), key, &format!("{key}_face")).map_err(|why| bad(cmd, why))?,
             AlignPick::Face(v) => {
                 let fp = vec3(v).ok_or_else(|| bad(cmd, format!("`{key}_face` must be [x, y, z]")))?;
-                (fp, Some(planar_face_normal(&st, fp).ok_or_else(|| bad(cmd, format!("`{key}_face` must be on a planar face of a solid body")))?))
+                let facet = || (key == "to").then(|| super::face::mesh_facet(&st, fp)).flatten().filter(|_| face_pick(&st, fp).is_none()).map(|(_, n)| n);
+                (fp, Some(planar_face_normal(&st, fp).or_else(facet).ok_or_else(|| bad(cmd, format!("`{key}_face` must be on a planar face of a solid body")))?))
             }
         };
         let opposite = matches!((was, other), (Some(a), Some(b)) if a * -1.0 == b);
@@ -989,7 +999,8 @@ pub(crate) fn repick_align(
     if let Some(v) = &to_pick {
         let custom = matches!(to_plane, Some(solidcraft_doc::PlaneRef::Custom { .. }));
         repick(v, "to", (to_plane.is_some() && !custom) || to_frame.is_some(), to, &mut to_way, way(was_to), way(was_from), from_pick.is_some())?;
-        let face = matches!(v, AlignPick::Face(_)).then_some(to.0).zip(to_way);
+        let on_mesh = matches!(v, AlignPick::Face(f) if vec3(f).is_some_and(|fp| face_pick(&st, fp).is_none()));
+        let face = (matches!(v, AlignPick::Face(_)) && !on_mesh).then_some(to.0).zip(to_way);
         *to_plane = face_plane(None, face);
     }
     let (from_held, to_held) = (held(&*from_plane, &*from_frame)?, held(&*to_plane, &*to_frame)?);

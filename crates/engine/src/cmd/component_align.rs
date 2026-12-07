@@ -115,7 +115,9 @@ fn world_pick(
             return Err(bad(cmd, format!("give `{pk}` or `{fk}`, not both")));
         }
         let fp = vec3(fv).ok_or_else(|| bad(cmd, format!("`{fk}` must be [x, y, z]")))?;
-        let n = super::super::features_more::planar_face_normal(&*s.world_state()?, fp)
+        let world = s.world_state()?;
+        let n = super::super::features_more::planar_face_normal(&world, fp)
+            .or_else(|| super::super::face::mesh_facet(&world, fp).map(|(_, n)| n))
             .ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
         return Ok((fp, Some(n)));
     }
