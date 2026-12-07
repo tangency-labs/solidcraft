@@ -2425,6 +2425,8 @@ mod tests {
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
+        let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
         let mut built = Session::default();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
