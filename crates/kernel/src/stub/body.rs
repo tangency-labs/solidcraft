@@ -158,6 +158,20 @@ impl Body {
         refused("closest to an edge")
     }
 
+    /// The plane flat face `index` lies on: none, since the stub numbers no faces.
+    #[must_use]
+    pub fn planar_face(&self, _index: usize) -> Option<Plane> {
+        None
+    }
+
+    /// The point of face `face_index` within `tolerance` of `point`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn point_lies_on_face(&self, _face_index: usize, _point: Vec3, _tolerance: f64) -> Result<Option<Vec3>> {
+        refused("point on face")
+    }
+
     /// How square face `face_index` stands to `direction` through `origin`.
     ///
     /// # Errors
