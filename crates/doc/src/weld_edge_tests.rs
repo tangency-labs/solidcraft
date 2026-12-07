@@ -316,7 +316,7 @@ fn the_weld_on_a_found_joint_follows_the_plates_turned_and_read_back() {
 }
 
 #[test]
-fn an_inside_corner_a_bend_or_a_joint_naming_a_third_part_is_refused() {
+fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
     // a plate standing on another: an inside corner, a fillet's joint
     let base = box_solid(Vec3::new(-20.0, 0.0, -5.0), Vec3::new(20.0, 30.0, 0.0)).unwrap();
     let stem = plate(-1.5, 1.5, 15.0);
@@ -329,7 +329,13 @@ fn an_inside_corner_a_bend_or_a_joint_naming_a_third_part_is_refused() {
     joint.faces[1].part = 2;
     let got = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C);
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
-    // a flush joint round a bend: its straight chord would cut inside the seam
+}
+
+#[test]
+fn a_flush_joint_round_a_bend_is_refused() {
+    // T347: the weld's path is the run's straight chord, which round a bend would cut inside the
+    // seam: a flush joint carrying an arc is refused.
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
     let mut bend = found_at([&a, &b], [3.0, 15.0, 0.0]);
     bend.arc = Some(solidcraft_kernel::RunArc { centre: [3.0, 15.0, -13.0], axis: [1.0, 0.0, 0.0], radius: 13.0, sweep: FRAC_PI_2 });
     let got = edge_weld_found([&a, &b], &bend, None, &WeldSettings::default(), Level::C);
