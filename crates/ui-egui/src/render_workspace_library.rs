@@ -8,8 +8,8 @@ mod surface_import;
 use super::{ImageMethod, materials, setups};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::{
@@ -441,7 +441,7 @@ pub(super) fn tile_sphere(entry: &Value) -> ui_kit::Sphere {
     ui_kit::Sphere { color, kind, opacity: Some(opacity as f32) }
 }
 fn user_count(entry: &Value) -> usize {
-    ["bodies", "faces", "components"].iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+    crate::dialogs_appearance::IN_DESIGN_USERS.iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
 }
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
@@ -1129,7 +1129,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             let p = preview_parameters(entry);
             let usage = usage_for(entry, &used).unwrap_or(entry);
             let users = user_count(usage);
-            let names: Vec<_> = ["bodies", "faces", "components"]
+            let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
                 .iter()
                 .filter_map(|key| usage[*key].as_array())
                 .flatten()
@@ -2009,7 +2009,7 @@ mod studio_browser_tests {
         h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Sample".into()}]})).unwrap();
         let camera = solidcraft_viewport::Camera {
             distance: 73.0,
-            target: solidcore_record::Vec3::new(10.0, 7.5, 5.0),
+            target: cad_values::Vec3::new(10.0, 7.5, 5.0),
             yaw: 0.3,
             pitch: -0.2,
             ..Default::default()
@@ -2267,8 +2267,7 @@ mod studio_browser_tests {
             let available = host.descriptor_for(Integrator::Raytrace).is_ok();
             h.app.session.set_render_job_host(Some(host.clone())).unwrap();
             h.app.run("solid.box", json!({"length":20,"width":15,"height":10,"body_name":"Sample"})).unwrap();
-            let saved_camera =
-                solidcraft_viewport::Camera { distance: 60.0, target: solidcore_record::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
+            let saved_camera = solidcraft_viewport::Camera { distance: 60.0, target: cad_values::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
             h.app.run("render.settings.set",json!({"name":"Studio","set":{"width":8,"height":8,"camera":saved_camera,"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":2,"seed":47},"area_samples":4,"seed":731,"output":{"linear_exr":true}}}}})).unwrap();
             super::super::enter(&mut h.app, true).unwrap();
             h.app.render_workspace.view.live_paused = true;

@@ -55,11 +55,15 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         let picture = BackgroundPicture { path: path.clone(), decoded: Default::default(), texture: None };
         let (path, slot, repaint) = (path.clone(), picture.decoded.clone(), ctx.clone());
         let limit = ctx.input(|i| i.max_texture_side) as u32;
-        std::thread::spawn(move || {
+        let spawned = crate::worker::spawn("background picture", move || {
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| decode_background(&bytes, limit));
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             repaint.request_repaint();
         });
+        // No thread to read it on: reported like a picture that can't be read, not a crash.
+        if let Err(e) = spawned {
+            *picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(e.to_string()));
+        }
         picture
     });
     let done = picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -547,18 +551,25 @@ fn offscreen_starting() -> std::sync::MutexGuard<'static, ()> {
 /// unset) wgpu's default adapter, as before; under `hardware` or `software` the one
 /// `solidcraft_viewport_gpu::select` picks for headless pictures of that tier, so `software` keeps the
 /// tests off the hardware GPU; under `cpu`, as for pictures, none. `None` when none qualifies.
+///
+/// The test process lists its adapters once (`select::native_adapters`), and asks wgpu for its
+/// default one once: a test that listed them again while other tests drew crashed the process
+/// inside the Vulkan loader (#18368).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn offscreen_adapter(policy: solidcraft_viewport_gpu::select::Policy) -> Option<wgpu::Adapter> {
-    use solidcraft_viewport_gpu::select::Policy;
-    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
-    desc.backends = offscreen_backends();
-    let instance = solidcraft_viewport_gpu::select::start_instance(desc);
+    use solidcraft_viewport_gpu::select::{self, Policy};
     match policy {
-        Policy::Auto => pollster::block_on(instance.request_adapter(&Default::default())).ok(),
-        Policy::Hardware | Policy::Software => {
-            let found = pollster::block_on(instance.enumerate_adapters(offscreen_backends()));
-            solidcraft_viewport_gpu::select::pick_among(found, policy).map(|(adapter, _)| adapter)
+        Policy::Auto => {
+            static DEFAULT: std::sync::Mutex<Option<wgpu::Adapter>> = std::sync::Mutex::new(None);
+            let mut default = DEFAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if default.is_none() {
+                let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
+                desc.backends = offscreen_backends();
+                *default = pollster::block_on(select::start_instance(desc).request_adapter(&Default::default())).ok();
+            }
+            default.clone()
         }
+        Policy::Hardware | Policy::Software => select::pick_among(select::native_adapters(), policy).map(|(adapter, _)| adapter),
         Policy::Cpu => None,
     }
 }
@@ -1152,6 +1163,25 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
+    /// #26214: a background picture the operating system has no thread to read is reported like
+    /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
+    /// ended the app.
+    #[test]
+    fn a_background_picture_without_a_thread_reads_as_unreadable() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.background_image = "background.png".into();
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        let Some((text, _, error)) = &app.status else { panic!("no status: the failure went unreported") };
+        assert!(*error && text.contains("failed to spawn thread"), "{text}");
+        // The next frame keeps that picture: no other thread is asked for, and nothing is reported
+        // again (a second refusal would say so a second time).
+        app.status = None;
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        assert_eq!(app.status, None, "a later frame asked for another thread");
+    }
+
     /// The web app drew its scene at 1x whatever Graphics said (#11622). It now takes its sample
     /// count by the desktop's rule: the saved choice where the browser's device draws it, else
     /// the default it supports, and 1x on WebGL, where Graphics offers 1x alone.
@@ -1346,7 +1376,7 @@ mod tests {
             // These fixtures check blur caching against stable display geometry.
             app.viewport.suspend_refinement = true;
             app.cam.distance = 110.0;
-            app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.5);
+            app.cam.target = cad_values::Vec3::new(20.0, 15.0, 12.5);
             let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false };
             let scene = GpuTarget { depth: Some(solidcraft_viewport_gpu::depth_format(&device, true)), ..window };
             let view = Renderer::with_window_target(&device, scene, window, None);
@@ -1543,8 +1573,14 @@ mod tests {
                 s.animation_time = 0.0;
             });
             let choices = [
-                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
-                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading), ..Default::default() },
+                SearchChoice {
+                    value: "two",
+                    label: "Two",
+                    tip: "Second choice detail",
+                    group: (target != "heading").then_some("Other"),
+                    ..Default::default()
+                },
             ];
             let mut widget = egui::Id::NULL;
             let mut time = 0.0;
@@ -1580,6 +1616,7 @@ mod tests {
                                     note: Some(&note),
                                     open_group: None,
                                     enabled: true,
+                                    ..Default::default()
                                 },
                             );
                             widget = result.response.id;

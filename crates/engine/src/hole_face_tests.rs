@@ -2,8 +2,8 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
@@ -1348,8 +1348,8 @@ fn a_hole_moved_off_the_part_says_it_removes_no_material() {
     assert!(said(&s, "H2").contains("1 of 2 holes remove no material"), "{}", said(&s, "H2"));
 }
 
-/// A hole wider than the part takes all of it away and says so (#10702): at creation, and when
-/// a parameter widens it later. A hole across the part's width keeps the rest, silently.
+/// Widening a hole until it takes all of the part away says so (#10702). A hole across the
+/// part's width keeps the remaining material silently, even if it is in two pieces.
 #[test]
 fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     let mut s = Session::default();
@@ -1357,7 +1357,21 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": "hd", "name": "H1"}));
     assert_eq!(said(&s, "H1"), "");
-    assert_eq!(s.model.state().bodies.len(), 1);
+    // At y = 30 the circle touches the plate edge at x = 10. To either side of that
+    // contact the right piece spans the full plate, while the left piece exists only
+    // where the circle's left branch is inside the plate, y > 10 + sqrt(300).
+    assert_eq!(s.model.state().bodies.len(), 2);
+    assert!(solid_at(&s, 35.0, 15.0, 5.0));
+    assert!(solid_at(&s, 1.0, 29.0, 5.0));
+    // Integrate the right width 30 - sqrt(400 - t²) and the left width
+    // 10 - sqrt(400 - t²), with t = y - 10, then multiply by the plate thickness.
+    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).asin());
+    let left_start = 300.0_f64.sqrt();
+    let right_area = 30.0 * 30.0 - (circle_integral(20.0) - circle_integral(-10.0));
+    let left_area = 10.0 * (20.0 - left_start) - (circle_integral(20.0) - circle_integral(left_start));
+    let expected = 10.0 * (right_area + left_area);
+    let actual = volume(&mut s);
+    assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
     change(&mut s, "hd", "100 mm");
     assert!(s.model.state().bodies.is_empty());
     assert!(said(&s, "H1").contains("the hole removes all of Body1"), "{}", said(&s, "H1"));
@@ -2352,14 +2366,10 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     );
     {
         let state = s.model.state();
-        let has_outer_radius = state
-            .body("SectorBody")
-            .unwrap()
-            .body
-            .record()
-            .faces
-            .iter()
-            .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { radius, .. } if (radius - r_out).abs() < 1e-10));
+        let has_outer_radius =
+            state.body("SectorBody").unwrap().body.record().faces.iter().any(
+                |f| matches!(f.surface, solidcraft_kernel::api::record::brep::Surface::Cylinder { radius, .. } if (radius - r_out).abs() < 1e-10),
+            );
         assert!(has_outer_radius, "eps = {eps:e}: outer cylindrical face did not keep radius {r_out}");
     }
     let base_vol = body_volume(&mut s, "SectorBody");
@@ -3282,6 +3292,39 @@ fn editing_a_saved_hole_with_another_direction_uses_it_and_with_its_own_keeps_it
     let cut = BOX_VOLUME - volume(&mut s);
     assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
     assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// A hole whose stored direction can no longer be evaluated cannot be compared with a new one, so
+/// the direction given now is a change: `mirror_outward` is dropped and the hole drills where it
+/// is told. The part is the 20 x 20 x 10 box and the hole Ø4 x 5 at (10, 10, 10.01) of a design
+/// saved before an explicit direction was kept, whose +Z direction leaves the face. That design
+/// stores a direction naming a parameter it does not have, so the stored direction no longer
+/// evaluates and the hole cannot be drilled at all. Given the tilted [0.3, 0, 1] the hole takes
+/// that direction as given: only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³,
+/// not the mirrored bore (pi * 2^2 * 5 = 62.83 mm³), and no flag is saved.
+#[test]
+fn a_direction_given_now_is_a_change_when_the_stored_direction_cannot_be_evaluated() {
+    let unevaluable = || {
+        let mut made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+        let hole = made_now["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Hole").unwrap();
+        hole["direction"] = json!(["gone", 0.0, 1.0]);
+        let old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+        assert!(old.doc.to_json().contains("mirror_outward"), "the saved design keeps mirroring");
+        assert!(!said(&old, "Hole").is_empty(), "the hole is drilled without a direction it can evaluate");
+        old
+    };
+    // `timeline.edit` takes the direction as given.
+    let mut edited = unevaluable();
+    run(&mut edited, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0.3, 0, 1]}}));
+    let cut = BOX_VOLUME - volume(&mut edited);
+    assert!((cut - 1.6).abs() < 0.02, "edit: removed {cut}, expected 1.6");
+    assert!(!edited.doc.to_json().contains("mirror_outward"), "edit: the flag stays");
+    // `timeline.redefine` too.
+    let mut redefined = unevaluable();
+    redefined_with(&mut redefined, [0.3, 0.0, 1.0], 4.0);
+    let cut = BOX_VOLUME - volume(&mut redefined);
+    assert!((cut - 1.6).abs() < 0.02, "redefine: removed {cut}, expected 1.6");
+    assert!(!redefined.doc.to_json().contains("mirror_outward"), "redefine: the flag stays");
 }
 
 /// An away hole with no scope cuts a body found along its direction, as at the base: a second

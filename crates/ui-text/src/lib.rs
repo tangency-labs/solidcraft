@@ -191,8 +191,7 @@ impl Catalog {
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            let labels =
-                self.messages().iter().filter(|(id, text)| !text.contains('{') && !READ_BY_ID_ONLY.iter().any(|prefix| id.starts_with(prefix)));
+            let labels = self.messages().iter().filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
             for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
@@ -240,12 +239,31 @@ impl Catalog {
     }
 }
 
-/// Id prefixes of messages the interface reads only by id, never by their English text.
+/// Id prefixes (ending in `.`) or exact ids of messages the interface reads only by id,
+/// never by their English text.
 ///
 /// Their words have a narrower meaning than the same English label elsewhere: the weld
-/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
-/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
-const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc (#24054), `ui.fit_close` is
+/// a hole clearance fit rather than a Close button, `ui.cell_grid.web` is cell wall width
+/// rather than the Web command, `ui.properties.frame` / `render.stage_frame` are coordinate
+/// or stage frames rather than camera framing, `ui.tab_slot.layout` / `ui.drawing_panel.layout`
+/// are sub-section layouts rather than the Layout tab, and `update.button` is the app updater
+/// rather than a document update action.
+const READ_BY_ID_ONLY: &[&str] = &[
+    "ui.weld.",
+    "ui.fit_close",
+    "ui.fit_normal",
+    "ui.cell_grid.web",
+    "ui.properties.frame",
+    "render.stage_frame",
+    "ui.tab_slot.layout",
+    "ui.drawing_panel.layout",
+    "update.button",
+];
+
+fn is_read_by_id_only(id: &str) -> bool {
+    READ_BY_ID_ONLY.iter().any(|entry| if entry.ends_with('.') { id.starts_with(entry) } else { id == *entry })
+}
 
 /// The installed catalogs, and the English one among them.
 struct Installed {
