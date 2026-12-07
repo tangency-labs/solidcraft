@@ -67,9 +67,8 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
             Some(f) if !f.is_empty() => Some(adopt::face_ids(target, f)?),
             _ => None,
         };
-        let ([t, b, c], [bf], [cf]) = (held, &adopt::face_ids(base, &[base_face])?[..], &adopt::face_ids(control, &[control_face])?[..]) else {
-            return None;
-        };
+        let (base_id, control_id) = (adopt::face_ids(base, &[base_face])?, adopt::face_ids(control, &[control_face])?);
+        let ([t, b, c], [bf], [cf]) = (held, base_id.as_slice(), control_id.as_slice()) else { return None };
         k.morph(*t, *b, *bf, *c, *cf, &adopt::held_morph(options, faces))
     };
     if let Some(made) = held_as(&bodies, "morph", || Ok(()), ask, |made| adopt::made_of(made, &bodies)) {
@@ -98,7 +97,8 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
     let bodies = [body, support];
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
-        let ([hb, hs], [id]) = (held, &adopt::face_ids(support, &[face])?[..]) else { return None };
+        let ids = adopt::face_ids(support, &[face])?;
+        let ([hb, hs], [id]) = (held, ids.as_slice()) else { return None };
         k.patch_edges_on_face(*hb, at, *hs, *id, tolerance)
     };
     let check = || checks::patch_edges_on_face(at, tolerance);
@@ -207,7 +207,7 @@ pub fn blend_between(
         let [ha, hb] = held else { return None };
         k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples)
     };
-    let adopt = |(made, gap)| adopt::made_of(made, &bodies).map(|blend| (blend, gap));
+    let adopt = |(made, gap): (Arc<dyn HeldBody>, f64)| adopt::made_of(made, &bodies).map(|blend| (blend, gap));
     let check = || checks::blend_between(samples, align, seam);
     if let Some(made) = held_as(&bodies, "blend", check, ask, adopt) {
         let (blend, gap) = made?;
