@@ -562,6 +562,13 @@ fn a_plain_value_is_refused_for_a_parameter_the_link_works_out() {
     assert_eq!(row("w")["given"], "25 mm", "{listed}");
     assert!(row("h").get("given").is_none(), "worked out, not given: {listed}");
     assert!((volume(&mut s) - 10.0 * 25.0 * 12.0).abs() < 1e-6, "built with both: {}", volume(&mut s));
+    // No parameter of this design changes a plain value: an edit that leaves `lift` as it is
+    // does not build the link again, so it does not go looking for the file.
+    let away = dir.join("away.sc");
+    std::fs::rename(&part, &away).unwrap();
+    let edited = run(&mut s, "parameters.change", json!({"name": "w", "expression": "31 mm"}));
+    assert!(edited["link_warnings"].as_array().is_none_or(Vec::is_empty), "{edited}");
+    std::fs::rename(&away, &part).unwrap();
     run(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": null}));
     assert!((volume(&mut s) - 10.0 * 20.0 * 12.0).abs() < 1e-6, "the plain value goes, the one worked out stays");
 

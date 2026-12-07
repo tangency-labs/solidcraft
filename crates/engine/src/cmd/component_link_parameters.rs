@@ -624,8 +624,10 @@ fn values_changed(host: &Host, link: &DesignLink) -> std::result::Result<bool, S
         let explicit = link.parameter_expressions.get(name);
         let e = match explicit {
             Some(e) => e.as_str(),
-            None if link.parameters_by_name => name.as_str(),
-            None => return Ok(true),
+            None if link.parameters_by_name && !link.parameters_kept.contains(name) => name.as_str(),
+            // A plain value given to the link (`component.set_link_parameters`): no parameter of
+            // this design changes it.
+            None => continue,
         };
         match host.value(e, kind, unit) {
             Ok(text) if text == *before => {}
