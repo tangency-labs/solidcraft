@@ -695,6 +695,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Generator(crate::dialogs_generator::Gen),
             /// Add Note: a note at a point of the model, its text typed at the callout (`model_notes`).
             Note(crate::model_notes::Draft),
+            /// Datum Feature and Feature Control Frame on the model (`model_gdt`).
+            ModelGdt(Box<crate::model_gdt::Tool>),
             /// Edit Text: a sketch text's content and placement (`sketch_text`).
             Text(Box<crate::sketch_text::Tx>),
             TextMove(crate::sketch_text_move::TextMove),
@@ -1808,6 +1810,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
+                    .or_else(|| crate::model_gdt::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
                     .or_else(|| crate::sketch_text_move::start(app, id))
                     .or_else(|| crate::sketch_modify_ui::start(app, id))?;
@@ -4310,6 +4313,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::PartSize(_) => "Change Part Size",
         Kind::Pulley(_) => "ui.pulley.title",
         Kind::Note(_) => "ui.note_title",
+        Kind::ModelGdt(k) => k.title(),
         Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
@@ -8293,6 +8297,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::InsertDesign(f) = &d.kind {
         return crate::dialogs_insert_design::run(app, f);
     }
+    if let Kind::ModelGdt(k) = &d.kind {
+        return crate::model_gdt::run(app, k, &d.inputs);
+    }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
     }
@@ -10672,6 +10679,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Text(k) => return crate::sketch_text::commands(app, k),
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
         Kind::Note(k) => return crate::model_notes::commands(app, k, &d.inputs),
+        Kind::ModelGdt(k) => return crate::model_gdt::commands(app, k, &d.inputs),
     };
     let mut params = params;
     d.kind.fill_simple_params(&mut params);
