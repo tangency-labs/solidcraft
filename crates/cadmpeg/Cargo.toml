@@ -34,3 +34,9 @@ cadmpeg-registry = { version = "=0.6.12", default-features = false, features = [
 [dev-dependencies]
 png = { workspace = true }
 cadmpeg-ir = { version = "=0.6.12", features = ["examples"] }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
