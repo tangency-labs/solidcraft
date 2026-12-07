@@ -68,15 +68,12 @@ pub fn conic_ellipse(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc>
     if !(a.is_finite() && apex.is_finite() && b.is_finite() && w > 1e-9 && w < 1.0 - 1e-6) {
         return None;
     }
-    let m = (a + b) * 0.5;
     let factor = w * w / (1.0 - w * w);
-    let center = m - (apex - m) * factor;
     let alpha = det::acos(w);
-    let left = m - center;
-    let right = b - m;
-    if !conic_local_displacements_certified(a, apex, b, factor, left, right)? {
-        return None;
-    }
+    // The displacements are built from the apex, where their rounding is the local size's,
+    // and only the centre is placed in world coordinates.
+    let (local_center, left, right) = conic_local_construction(a, apex, b, factor)?;
+    let center = apex + local_center;
     let sin_alpha = det::sin(alpha);
     let (u, v) = (
         Vec2::new(left.x / w, left.y / w),
@@ -103,29 +100,32 @@ pub fn conic_ellipse(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc>
     })
 }
 
-// Bound the same construction in an apex-relative frame. Its local operation
-// roundoff is the budget; a large world-coordinate ULP cannot enlarge it. Compare
-// the original displacements against compensated expressions in the stored inputs.
-// Failure retains the original rational conic instead of emitting a changed arc.
-fn conic_local_displacements_certified(
+// The construction in the apex-relative frame: the centre's offset from the apex, and the
+// displacements `left = m - centre` and `right = b - m` (`m` the chord's midpoint). Each
+// operation's rounding is bounded by its own result's cell, and the computed displacements are
+// checked against compensated expressions in the stored inputs within that budget. Building
+// them from world sums instead would round at the world coordinates' cells, which the budget
+// does not cover (a quarter of an ellipse away from the origin was then declined).
+fn conic_local_construction(
     a: Vec2,
     apex: Vec2,
     b: Vec2,
     factor: f64,
-    left: Vec2,
-    right: Vec2,
-) -> Option<bool> {
-    for (a, apex, b, left, right) in [
-        (a.x, apex.x, b.x, left.x, right.x),
-        (a.y, apex.y, b.y, left.y, right.y),
-    ] {
+) -> Option<(Vec2, Vec2, Vec2)> {
+    let mut local = [[0.0; 2]; 3];
+    for (axis, (a, apex, b)) in [(a.x, apex.x, b.x), (a.y, apex.y, b.y)]
+        .into_iter()
+        .enumerate()
+    {
         let da = a - apex;
         let db = b - apex;
         let sum = da + db;
         let local_midpoint = sum * 0.5;
         let product = -local_midpoint * factor;
         let local_center = local_midpoint - product;
-        if ![da, db, sum, local_midpoint, product, local_center]
+        let left = local_midpoint - local_center;
+        let right = db - local_midpoint;
+        if ![da, db, sum, local_midpoint, product, local_center, left, right]
             .into_iter()
             .all(f64::is_finite)
         {
@@ -151,11 +151,11 @@ fn conic_local_displacements_certified(
         );
         let left_budget = ellipse_bound_add(
             ellipse_bound_add(midpoint_error, center_error),
-            rounding_radius(local_midpoint - local_center),
+            rounding_radius(left),
         );
         let right_budget = ellipse_bound_add(
             ellipse_bound_add(rounding_radius(db), midpoint_error),
-            rounding_radius(db - local_midpoint),
+            rounding_radius(right),
         );
         let a = EllipseScalar::exact(a)?;
         let b = EllipseScalar::exact(b)?;
@@ -168,11 +168,15 @@ fn conic_local_displacements_certified(
             (half_chord, right, right_budget),
         ] {
             if !expected.minus(EllipseScalar::exact(actual)?)?.fits(budget) {
-                return Some(false);
+                return None;
             }
         }
+        local[0][axis] = local_center;
+        local[1][axis] = left;
+        local[2][axis] = right;
     }
-    Some(true)
+    let [center, left, right] = local.map(|[x, y]| Vec2::new(x, y));
+    Some((center, left, right))
 }
 
 fn ellipse_axes(u: Vec2, v: Vec2) -> Option<(Vec2, Vec2, f64, f64)> {

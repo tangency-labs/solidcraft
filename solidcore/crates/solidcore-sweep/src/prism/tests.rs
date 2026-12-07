@@ -2641,29 +2641,88 @@ mod recognition {
     }
 
     #[test]
-    fn profile_conic_ellipse_refuses_lost_local_displacements() {
-        // The exact stored-input midpoint is (C+2.5,1), but the world sum rounds
-        // it to (C+2,1). The old extraction then moves A from C+4 to C+3.
+    fn profile_conic_ellipse_keeps_local_displacements_far_from_the_origin() {
+        // A quarter of the ellipse centred at (C+1, 0) with semi-axes 3 (along X) and 2, at
+        // C = 2^52 where the coordinates' cells are 1 wide. The world sum a+b would round the
+        // chord's midpoint (C+2.5, 1) to (C+2, 1) and move A from C+4 to C+3; built from the
+        // apex, every displacement is a small integer or half-integer times the stored weight's
+        // factor, so the axes come out as they are.
         let c = det::powi(2.0_f64, 52);
         for x_sign in [1.0, -1.0] {
             for reflect in [1.0, -1.0] {
                 let a = Vec2::new(x_sign * (c + 4.0), 0.0);
                 let apex = Vec2::new(x_sign * (c + 4.0), 2.0 * reflect);
                 let b = Vec2::new(x_sign * (c + 1.0), 2.0 * reflect);
-                for (a, apex, b) in [
-                    (a, apex, b),
-                    (
-                        Vec2::new(a.y, a.x),
-                        Vec2::new(apex.y, apex.x),
-                        Vec2::new(b.y, b.x),
-                    ),
-                ] {
+                let center = Vec2::new(x_sign * (c + 1.0), 0.0);
+                for swap in [false, true] {
+                    let flip = |p: Vec2| if swap { Vec2::new(p.y, p.x) } else { p };
+                    let (a, apex, b, center) = (flip(a), flip(apex), flip(b), flip(center));
                     for (start, end) in [(a, b), (b, a)] {
-                        assert!(conic_ellipse(start, apex, end, 0.5_f64.sqrt()).is_none());
+                        let arc = conic_ellipse(start, apex, end, 0.5_f64.sqrt())
+                            .expect("a quarter far from the origin");
+                        // The centre's far coordinate is C+1 to within 3e-16 before it is
+                        // rounded to its cell of 1, so it lands on C+1; the other is near 0.
+                        assert!(
+                            (arc.center - center).length_hypot() < 1e-12,
+                            "{arc:?}, centre {center:?}"
+                        );
+                        assert!((arc.major.length_hypot() - 3.0).abs() < 1e-12, "{arc:?}");
+                        assert!((arc.ratio - 2.0 / 3.0).abs() < 1e-12, "{arc:?}");
+                        assert!(
+                            ((arc.end - arc.start).abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+                            "{arc:?}"
+                        );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn profile_conic_ellipse_recognizes_every_quarter_of_a_turned_ellipse() {
+        // A 20 x 10 ellipse (semi-axes 20 and 10) turned by whole degrees about centres away
+        // from the origin. Each quarter, either way round, is the arc from its start to its end
+        // on that ellipse: its centre, semi-axes and end points within 1e-12 of the drawn ones.
+        let mut declined = Vec::new();
+        for center in [
+            Vec2::ZERO,
+            Vec2::new(50.0, 30.0),
+            Vec2::new(-123.4, 87.6),
+        ] {
+            for degrees in (0..360).step_by(5) {
+                let turn = f64::from(degrees).to_radians();
+                let (cos, sin) = (det::cos(turn), det::sin(turn));
+                let u = Vec2::new(20.0 * cos, 20.0 * sin);
+                let v = Vec2::new(-10.0 * sin, 10.0 * cos);
+                for seg in ellipse_quarters(center, u, v).segs {
+                    for piece in [seg, seg.reversed()] {
+                        let Seg2::Conic { a, apex, b, w } = piece else {
+                            panic!("fixture must be a conic")
+                        };
+                        let Some(arc) = conic_ellipse(a, apex, b, w) else {
+                            declined.push((center, degrees, a, b));
+                            continue;
+                        };
+                        assert!(arc.center.dist(center) < 1e-12, "{arc:?}");
+                        assert!((arc.major.length_hypot() - 20.0).abs() < 1e-12, "{arc:?}");
+                        assert!((arc.ratio - 0.5).abs() < 1e-12, "{arc:?}");
+                        for (t, expected) in [(arc.start, a), (arc.end, b)] {
+                            let actual = arc.center
+                                + arc.major * det::cos(t)
+                                + arc.major.perp() * (arc.ratio * det::sin(t));
+                            assert!(actual.dist(expected) < 1e-12, "{actual:?} != {expected:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            declined.is_empty(),
+            "{} of {} quarters declined, first {:?}",
+            declined.len(),
+            3 * 72 * 8,
+            declined.first()
+        );
     }
 
     #[test]
