@@ -731,6 +731,55 @@ fn chamfer_window_cuts_the_corner_between_two_picked_lines() {
     assert!(sk.curve_index("left").is_some(), "the third line stays");
 }
 
+/// #27497: with the lines of several corners picked, Fillet and Chamfer take each corner two picked
+/// lines make. All four sides of a rectangle give its four corners in one step; three sides give
+/// the two corners between them; one line alone, or lines that share no end, are still refused.
+#[test]
+fn fillet_and_chamfer_take_every_corner_between_several_picked_lines() {
+    // The window's Corners row holding these curves, as clicks on them leave it.
+    let pick = |h: &mut crate::scenario::Harness, lines: &[&str]| {
+        let d = h.app.dialog.as_mut().expect("the corner window");
+        d.inputs[0].items = lines.iter().map(|id| solidcraft_engine::Sel::SketchCurve { id: (*id).to_string(), sketch: None }).collect();
+        h.frames(2);
+    };
+    for (command, lines, corners) in [
+        ("sketch.fillet", &["l1", "l2", "l3", "l4"][..], 4),
+        ("sketch.fillet", &["l1", "l2", "l3"][..], 2),
+        ("sketch.chamfer.equal_distance", &["l1", "l2", "l3", "l4"][..], 4),
+        ("sketch.chamfer.equal_distance", &["l1", "l2", "l3"][..], 2),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let curves = |h: &crate::scenario::Harness| h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        let (before, undo) = (curves(&h), h.app.session.undo.len());
+        h.step(&json!({"start":command})).unwrap();
+        h.frames(2);
+        pick(&mut h, lines);
+        set_size(&mut h.app, "5");
+        apply(&mut h);
+        assert!(h.app.dialog.is_none(), "{command} {lines:?}: {:?}", h.app.status);
+        assert_eq!(curves(&h), before + corners, "{command} {lines:?}: one new curve for each corner");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{command} {lines:?}: one undo entry");
+    }
+    // Two opposite sides and a line apart share no end: no corner, so nothing is built.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[60,0],[60,30]],"ids":["apart"]})).unwrap();
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    pick(&mut h, &["l1", "l3", "apart"]);
+    set_size(&mut h.app, "5");
+    apply(&mut h);
+    assert!(h.app.dialog.is_some(), "the window stays open");
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
 /// Corner previews draw the new corner curve and the two shortened sides when a corner is picked.
 /// This tests that `previews()` for Corner produces sketch preview curves visible in the viewport.
 #[test]

@@ -1382,6 +1382,29 @@ fn corner_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
     items(inputs, i).iter().filter_map(|sel| point_id(&app.session, sel).map(str::to_string)).collect()
 }
 
+/// The picked corner points, then each point where two of the picked `lines` end (#27497): with
+/// all four sides of a rectangle picked, its four corners. Lines that make no corner are refused,
+/// as nothing says which corner they mean.
+fn with_line_corners(app: &SolveApp, mut corners: Vec<String>, lines: &[String]) -> Result<Vec<String>, String> {
+    let refused = || "select corner points, or the two lines of one corner".to_string();
+    let sketch = app.session.active_sketch.ok_or("open a sketch first")?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sketch).ok_or_else(refused)?.sketch;
+    let ends: Vec<(usize, usize)> = lines.iter().filter_map(|id| sk.curves.get(sk.curve_index(id)?)?.kind.ends()).collect();
+    let mut made = 0;
+    for (i, (a, b)) in ends.iter().enumerate() {
+        for p in [a, b] {
+            let shared = ends.iter().skip(i + 1).any(|(c, d)| c == p || d == p);
+            let Some(id) = sk.points.get(*p).filter(|_| shared).map(|point| point.id.clone()) else { continue };
+            made += 1;
+            if !corners.contains(&id) {
+                corners.push(id);
+            }
+        }
+    }
+    if made == 0 { Err(refused()) } else { Ok(corners) }
+}
+
 /// A corner size evaluated against the document's parameters, which every corner command needs
 /// to be strictly positive. A bare number means the design's units for a length and degrees for
 /// an angle, as every other typed sketch value does. `value` above is the Move window's reading
@@ -1757,7 +1780,8 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 // `end` only matters for two parallel lines, which a half circle joins at the
                 // start of the first line, or at its end with "Other end" (#16238).
                 (true, [a, b]) => ("sketch.fillet", json!({"a": a, "b": b, "radius": radius, "end": if *flip { "end" } else { "start" }})),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines, or lines with points: every corner two picked lines make (#27497).
+                _ => ("sketch.fillet", json!({"points": with_line_corners(app, corners, &lines)?, "radius": radius})),
             }
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
@@ -1772,7 +1796,11 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 ([], [a, b]) if flipped => json!({"a": b, "b": a}),
                 ([], [a, b]) => json!({"a": a, "b": b}),
                 ([], []) => return Err("select the corner to cut first".into()),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines, or lines with points: every corner two picked lines make (#27497).
+                (points, lines) => {
+                    let points = with_line_corners(app, points.to_vec(), lines)?;
+                    json!({"points": points.iter().map(|point| corner_ref(app, point, flipped)).collect::<Result<Vec<_>, _>>()?})
+                }
             };
             p["distance"] = json!(corner_size(app, size_label(true, *ctype), size, ValueKind::Length)?);
             match ctype {
