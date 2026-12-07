@@ -2,18 +2,17 @@
 //! ([`solidcraft_kernel_api::sweep`]): copies field for field, so a path or option set comes back
 //! exactly as it went.
 
-use solidcraft_geom::bspline::HPoint;
-use solidcraft_kernel_api::{PathSpan, PointPiece, SpaceSpan, SweepOptions};
+use solidcraft_kernel_api::{PathSpan, PointPiece, SweepOptions};
 
-use crate::point_path::{PathPiece, PointPath, SpaceBezier};
-use crate::{KernelError, PathSeg, Result, SweepControl};
+use crate::point_path::{PathPiece, PointPath};
+use crate::{PathSeg, Result, SweepControl};
 
 pub(crate) fn span(s: &PathSeg) -> PathSpan {
     match *s {
         PathSeg::Line { a, b } => PathSpan::Line { a, b },
         PathSeg::Arc { a, center, axis, angle } => PathSpan::Arc { a, center, axis, angle },
         PathSeg::Curve { plane, seg } => PathSpan::Curve { plane, seg },
-        PathSeg::Bezier(b) => PathSpan::Bezier(SpaceSpan { ctrl: b.ctrl().iter().map(|q| [q.x, q.y, q.z, q.w]).collect() }),
+        PathSeg::Bezier(b) => PathSpan::Bezier(b),
     }
 }
 
@@ -26,13 +25,7 @@ pub(crate) fn seg(s: &PathSpan) -> Result<PathSeg> {
         PathSpan::Line { a, b } => PathSeg::Line { a: *a, b: *b },
         PathSpan::Arc { a, center, axis, angle } => PathSeg::Arc { a: *a, center: *center, axis: *axis, angle: *angle },
         PathSpan::Curve { plane, seg } => PathSeg::Curve { plane: *plane, seg: *seg },
-        PathSpan::Bezier(b) => {
-            let ctrl: Vec<HPoint> = b.ctrl.iter().map(|q| HPoint { x: q[0], y: q[1], z: q[2], w: q[3] }).collect();
-            PathSeg::Bezier(
-                SpaceBezier::new(&ctrl)
-                    .ok_or_else(|| KernelError::Invalid("a path span needs 2 to 10 finite control points with positive weights".into()))?,
-            )
-        }
+        PathSpan::Bezier(b) => PathSeg::Bezier(*b),
     })
 }
 

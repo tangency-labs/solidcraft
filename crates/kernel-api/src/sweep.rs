@@ -29,15 +29,12 @@ pub enum RailFit {
 }
 
 /// A rational Bézier span in space: 2 to 10 homogeneous control points `[x·w, y·w, z·w, w]`
-/// with positive weights, on 0…1.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpaceSpan {
-    /// The homogeneous control points.
-    pub ctrl: Vec<[f64; 4]>,
-}
+/// with positive weights, on 0…1, with its maths (point, derivative, length, polyline). One type
+/// for every kernel and application.
+pub use cad_geom::bezier::SpaceBezier;
 
 /// A 3D path segment of a sweep.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathSpan {
     /// A line from `a` to `b`.
     Line {
@@ -65,7 +62,7 @@ pub enum PathSpan {
         seg: Seg2,
     },
     /// A rational Bézier span in space.
-    Bezier(SpaceSpan),
+    Bezier(SpaceBezier),
 }
 
 /// One curve of a [`PointPath`], in the path's direction of travel.
