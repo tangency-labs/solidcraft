@@ -359,7 +359,7 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
 fn edge_length(part: &Body, edge: usize) -> Result<f64> {
     let record = part.record();
     let e = record.edges.get(edge).ok_or(FilletRefusal::Invalid("the joint's edge is not in the part"))?;
-    solidcraft_kernel::route::curves::arc_length(e.parameters(), Some(e.interval))
+    solidcraft_kernel::curves::arc_length(e.parameters(), Some(e.interval))
         .ok()
         .filter(|l| positive(*l))
         .ok_or(FilletRefusal::Invalid("the joint's edge has no length to lay intermittent lengths along"))
