@@ -4921,6 +4921,34 @@ fn editing_a_pattern_of_components_sends_components_not_occurrences() {
     h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
 }
 
+/// A new pattern of a component's first placement sends `components`, so it is a timeline
+/// feature that can be reopened; a pattern of a later placement is placed once
+/// (`occurrences`), as the engine keeps no feature for that (#22942).
+#[test]
+fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let params_for = |h: &Harness, path: Vec<u64>| {
+        let mut p = json!({});
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        p
+    };
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!(["Peg"]), "{p}");
+    assert!(p.get("occurrences").is_none(), "{p}");
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    assert!(h.app.session.doc.features.iter().any(|f| f.name == "Row"), "the pattern is in the timeline");
+    // A second placement of the same component is placed once, as before.
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let p = params_for(&h, vec![second]);
+    assert_eq!(p["occurrences"], json!([[second]]), "{p}");
+    assert!(p.get("components").is_none(), "{p}");
+}
+
 #[test]
 fn pattern_labels_show_one_placement_number_for_each_opening_in_a_copy() {
     let mut h = Harness::new();

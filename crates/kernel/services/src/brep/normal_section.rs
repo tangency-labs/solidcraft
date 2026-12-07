@@ -17,9 +17,9 @@
 //! (the lower orders' terms on the right), and the height's coefficient is the normal part of the
 //! same expansion. Nothing is sampled: the answer is exact up to rounding.
 
-use crate::prelude::*;
-use crate::tess::partials::{MAX_PARTIAL_ORDER, Partials, orders};
+use crate::plan_glue::partials::{MAX_PARTIAL_ORDER, Partials, orders};
 use cad_values::Vec3;
+use solidcraft_math::prelude::*;
 
 /// Taylor coefficients in `x` up to the fourth power (index = power).
 type Series<T> = [T; MAX_PARTIAL_ORDER + 1];
@@ -165,7 +165,7 @@ mod tests {
         let z = |x: f64| x.powi(3) / 6.0 + x.powi(4) / 12.0;
         // Monomial coefficients a0..a4 = [0, 0, 0, 1/6, 1/12]; Bézier b_i = Σ_k C(i,k)/C(4,k) a_k.
         let a = [0.0, 0.0, 0.0, 1.0 / 6.0, 1.0 / 12.0];
-        let c = |n: usize, k: usize| crate::bspline::binomial(n, k);
+        let c = |n: usize, k: usize| solidcore_tess::eval::basis::binomial(n, k);
         let b: Vec<f64> = (0..=4).map(|i| (0..=i).map(|k| c(i, k) / c(4, k) * a[k]).sum()).collect();
         let mut points = Vec::new();
         for (i, bi) in b.iter().enumerate() {
