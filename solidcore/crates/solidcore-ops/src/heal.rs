@@ -177,6 +177,15 @@ fn refusal_text(r: &Refusal) -> String {
     }
 }
 
+/// Whether the heal took nothing: no edge tightened, squeezed or cut, no face collapsed. Nothing
+/// is then given back.
+fn nothing_healed(healed: &Healed) -> bool {
+    healed.tightened_edges == 0
+        && healed.squeezed.is_empty()
+        && healed.collapsed.is_empty()
+        && healed.cut_pieces.is_empty()
+}
+
 fn summarise(healed: &Healed, report: &mut HealReport) {
     report.tightened_edges = healed.tightened_edges;
     report.tightened_vertices = healed.tightened_vertices;
@@ -270,7 +279,7 @@ pub fn heal_tolerance_defects(
         why_not: None,
     };
     let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, mut expect_copy, copies, tolerances) = {
+        let (mut a, mut expect_copy, copies, tolerances, proof) = {
             let g = body.lock();
             if order.faces.iter().any(|&f| g.face(f).is_err()) {
                 return Ok(Err(Error::Argument));
@@ -295,9 +304,8 @@ pub fn heal_tolerance_defects(
                     tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
                 }
             }
-            (a, expect_copy, copies, tolerances)
+            (a, expect_copy, copies, tolerances, g.proof())
         };
-        let expect = Expect::of(k, &mut expect_copy)?;
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             heal_short_edges_and_slivers(k, b, scope.env)
         }) {
@@ -306,6 +314,13 @@ pub fn heal_tolerance_defects(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
         };
+        // check-once: a heal that took nothing gives back no body (below), so neither the body
+        // nor the copy is proved out; the body's own proof, where it holds one, stands for its
+        // copy's (the same content). The proof runs on its own copy, so `a` is the same either way.
+        if nothing_healed(&healed) {
+            return Ok(Ok(Ok((a, healed, copies, tolerances))));
+        }
+        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok((a, healed, copies, tolerances)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
@@ -334,11 +349,7 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
-    if healed.tightened_edges == 0
-        && healed.squeezed.is_empty()
-        && healed.collapsed.is_empty()
-        && healed.cut_pieces.is_empty()
-    {
+    if nothing_healed(&healed) {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
     }
