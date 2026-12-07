@@ -1791,7 +1791,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|hit| match hit {
-                crate::points::ClassifiedPoint::On { face, .. } => face,
+                solidcraft_kernel_api::points::ClassifiedPoint::On { face, .. } => face,
                 other => panic!("expected a point on the face, got {other:?}"),
             })
             .collect()

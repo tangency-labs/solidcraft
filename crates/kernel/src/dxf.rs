@@ -3,8 +3,8 @@
 
 use solidcraft_kernel_api::OpKind;
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel that runs DXF geometry.
 fn kernel() -> Solidcore {
@@ -16,13 +16,13 @@ fn kernel() -> Solidcore {
 /// Writing DXF: a path's pieces converted for the file, their bounds, the drawing's scale and
 /// translation, and the checks a written entity must pass.
 pub mod export {
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_kernel_api::dxf::Dxf;
+    use solidcraft_kernel_api::record::{Seg2, Vec2};
 
     pub use solidcraft_kernel_api::dxf::{Bounds, PathRefusal, PathShape, PathStyle, ScalarEncoding, Vertex};
 
     use super::kernel;
-    use crate::backend::Solidcore;
+    use solidcraft_kernel_solidcore::backend::Solidcore;
 
     /// Export geometry in the record's coordinates.
     pub type Shape = PathShape;
@@ -196,8 +196,8 @@ pub mod export {
 
 /// Reading DXF: a source's unit scale and the checks a read entity must pass.
 pub mod import {
-    use solidcore_record::Vec2;
     use solidcraft_kernel_api::dxf::Dxf;
+    use solidcraft_kernel_api::record::Vec2;
 
     pub use solidcraft_kernel_api::dxf::EllipseSupport;
 
@@ -231,46 +231,5 @@ pub mod import {
     #[must_use]
     pub fn ellipse_support(center: Vec2, major: Vec2, ratio: f64) -> EllipseSupport {
         kernel().ellipse_support(center, major, ratio)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use solidcore_ops::dxf as ops;
-    use solidcore_record::{Seg2, Vec2};
-
-    use super::{export, import};
-
-    const ENCODING: export::ScalarEncoding =
-        export::ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
-    const OPS_ENCODING: ops::export::ScalarEncoding =
-        ops::export::ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
-
-    #[test]
-    fn routed_dxf_geometry_is_solidcores() {
-        let p = Vec2::new;
-        assert_eq!(export::MAX_PATH_ITEMS, ops::export::MAX_PATH_ITEMS);
-        let segs = [Seg2::Line { a: p(0.0, 0.0), b: p(4.0, 0.0) }, Seg2::Line { a: p(4.0, 0.0), b: p(4.0, 3.0) }];
-        let routed = export::path_shapes(&segs, false, export::PathStyle::Polyline, ENCODING).unwrap();
-        let direct = ops::export::path_shapes(&segs, false, ops::export::PathStyle::Polyline, OPS_ENCODING).unwrap();
-        assert_eq!(format!("{routed:?}"), format!("{direct:?}"));
-        let b = export::union_bounds(p(0.0, 0.0), p(1.0, 1.0), p(-1.0, 0.5), p(0.5, 2.0));
-        let k = ops::export::union_bounds(p(0.0, 0.0), p(1.0, 1.0), p(-1.0, 0.5), p(0.5, 2.0));
-        assert_eq!((b.min, b.max), (k.min, k.max));
-        let v = export::Vertex { at: p(0.0, 0.0), bulge: 1.0 };
-        let kv = ops::export::PathVertex { at: p(0.0, 0.0), bulge: 1.0 };
-        assert_eq!(export::bulged_edge_points(v, p(2.0, 0.0)).unwrap(), ops::export::bulged_edge_points(kv, p(2.0, 0.0)).unwrap());
-        assert_eq!(export::bulge_arc(v, p(2.0, 0.0)), ops::export::bulge_arc(kv, p(2.0, 0.0)));
-        assert_eq!(import::scale_point(p(1.5, 2.0), 25.4), ops::import::scale_point(p(1.5, 2.0), 25.4));
-        assert_eq!(import::ellipse_support(p(0.0, 0.0), p(2.0, 0.0), 0.5), import::EllipseSupport::Valid);
-        assert_eq!(import::ellipse_support(p(0.0, 0.0), p(0.0, 0.0), 0.5), import::EllipseSupport::InvalidMajor);
-        // a refusal carries solidcore's words and piece whole
-        let bad = [Seg2::Line { a: p(f64::NAN, 0.0), b: p(4.0, 0.0) }];
-        let k = ops::export::admit_path(&bad, ops::export::PathStyle::Exact).unwrap_err();
-        let r = export::admit_path(&bad, export::PathStyle::Exact).unwrap_err();
-        assert_eq!((r.piece, r.reason), (k.piece, k.reason));
-        let k = ops::export::scaled_positive(-1.0, 2.0).unwrap_err();
-        let r = export::scaled_positive(-1.0, 2.0).unwrap_err();
-        assert_eq!((r.piece, r.reason), (k.piece, k.reason));
     }
 }

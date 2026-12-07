@@ -6293,12 +6293,22 @@ mod tests {
 
         let mut doc = Document::new("Static cable");
         let id = doc.allocate_id().unwrap();
-        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            sources: vec![],
+        };
         doc.cable_routes.push(CableRoute {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
+            lengths: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();

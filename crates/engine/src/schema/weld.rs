@@ -178,6 +178,31 @@ mod tests {
         let typo = json!({"weld":{"weld_type":"fillet","typo":true},"size":"z","target":{"point":[0,0,0]}});
         assert!(!conforms(&schema, &schema, &typo));
     }
+    /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
+    /// step each; hostile places and unknown welds are refused.
+    #[test]
+    fn weld_symbol_place() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let id = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(s.doc.welds[0].symbol_place, None, "a new weld's symbol sits at the default place");
+        let schema = serde_json::to_value(output_schema_for::<WeldSymbolPlaced>()).unwrap();
+        let reply = s.execute("weld.symbol.place", &json!({"id":id,"offset":[2,30,-4],"along":0.25})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let place = s.doc.welds[0].symbol_place.unwrap();
+        assert_eq!((place.offset, place.along), (Some([2.0, 30.0, -4.0]), Some(0.25)));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds[0].symbol_place, None, "one undo step");
+        s.execute("edit.redo", &json!({})).unwrap();
+        // Only what is given changes.
+        s.execute("weld.symbol.place", &json!({"id":id,"along":0.75})).unwrap();
+        assert_eq!(s.doc.welds[0].symbol_place.unwrap().offset, Some([2.0, 30.0, -4.0]));
+        s.execute("weld.symbol.place", &json!({"id":id,"reset":true})).unwrap();
+        assert_eq!(s.doc.welds[0].symbol_place, None, "the default place saves nothing");
+        for bad in [json!({"id":id,"along":1.5}), json!({"id":id,"offset":[1e7,0,0]}), json!({"id":id + 1000,"along":0.5}), json!({"id":id,"spin":1})]
+        {
+            assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
+        }
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -461,6 +486,33 @@ impl<'de> Deserialize<'de> for WeldToMeasure {
 pub struct WeldSizeMeasured {
     /// The size in mm.
     pub value_mm: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Move a weld's symbol in the 3D view: where its arrow lands along the weld's run and where the
+/// symbol sits from it. What is left out stays as it is.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSymbolPlaceParams {
+    /// Weld identity returned by weld.create.
+    pub id: u64,
+    /// The symbol's elbow from the arrow, mm, in the weld's own frame: along its run, toward the
+    /// side the leader comes from, across both; it moves and turns with the parts.
+    pub offset: Option<[f64; 3]>,
+    /// Where the arrow lands, as a part of the run's length from its start, 0 to 1.
+    pub along: Option<f64>,
+    /// True: back to the default place (the arrow mid-run, the symbol beside it) before applying
+    /// `offset` and `along`.
+    pub reset: Option<bool>,
+}
+/// Where the symbol now sits; a field left out is at its default.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSymbolPlaced {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub along: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

@@ -4584,7 +4584,7 @@ pub(crate) fn sketch_dims(
     proj: &crate::viewport::Proj,
     id: u64,
     sk: &solidcraft_engine::sketch::Sketch,
-    plane: &solidcraft_kernel::api::record::Plane,
+    plane: &cad_values::Plane,
     failing: &[String],
     annotation: bool,
     drawn: &mut Vec<crate::dim_view::ModelDim>,

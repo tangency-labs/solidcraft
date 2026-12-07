@@ -1331,17 +1331,29 @@ pub fn offset_record_bound(
 }
 
 /// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
-/// set to 0, since the proof reads every field but that one.
+/// set to 0, since the proof reads every field but that one, and a net whose weights are all
+/// exactly one keyed without them, since the proof reads such a net as the polynomial net its
+/// points are (`offset_net_bound`'s polynomial form: no number changes). A body read back
+/// from its record holds its sheets' nets with unit weights where the writer held them without
+/// any (solidcore#3551: every reader's proof of a shell's sheets missed the writer's).
 fn offset_proof_record(
     d: &OffsetDefinitionRecord,
     net: &NurbsSurfaceRecord,
 ) -> (OffsetDefinitionRecord, NurbsSurfaceRecord) {
+    let mut net = net.clone();
+    if net
+        .weights
+        .as_ref()
+        .is_some_and(|w| w.iter().all(|&w| w == 1.0))
+    {
+        net.weights = None;
+    }
     (
         OffsetDefinitionRecord {
             bound: 0.0,
             ..d.clone()
         },
-        net.clone(),
+        net,
     )
 }
 
@@ -2615,6 +2627,60 @@ mod tests {
         );
         k.memoize_curve_caches = false;
         assert_eq!(proof_key(&k, PROOF_OFFSET, &[1.0_f64, 2.0]), None);
+    }
+
+    /// solidcore#3551: a sheet's net read back with a weight of exactly one on every point is
+    /// keyed as the polynomial net it is, so a reader finds the writer's proof; a weight other
+    /// than one is another net, keyed apart.
+    #[test]
+    fn a_net_with_unit_weights_is_keyed_as_its_polynomial_net() {
+        let k = Kernel::default();
+        let d = OffsetDefinitionRecord {
+            base: NurbsSurfaceRecord {
+                u_degree: 1,
+                v_degree: 1,
+                u_count: 2,
+                v_count: 2,
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                ],
+                weights: None,
+            },
+            distance: 0.5,
+            bound: 1e-7,
+            map: ParameterMapRecord {
+                a: [0.0, 0.0],
+                b: [1.0, 1.0],
+                swapped: false,
+            },
+        };
+        let plain = NurbsSurfaceRecord {
+            points: vec![
+                [0.0, 0.0, 0.5],
+                [0.0, 1.0, 0.5],
+                [1.0, 0.0, 0.5],
+                [1.0, 1.0, 0.5],
+            ],
+            ..d.base.clone()
+        };
+        let unit = NurbsSurfaceRecord {
+            weights: Some(vec![1.0; 4]),
+            ..plain.clone()
+        };
+        let weighted = NurbsSurfaceRecord {
+            weights: Some(vec![1.0, 1.0, 1.0, 0.5]),
+            ..plain.clone()
+        };
+        let key = |net: &NurbsSurfaceRecord| {
+            proof_key(&k, PROOF_OFFSET, &offset_proof_record(&d, net)).unwrap()
+        };
+        assert_eq!(key(&unit), key(&plain));
+        assert_ne!(key(&weighted), key(&plain));
     }
 
     /// solidcore#3551: a record whose text is megabytes long (a dense offset sheet's) is proved

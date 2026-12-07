@@ -3844,7 +3844,7 @@ mod tests {
     /// moves by at most 2πr·t·(R1/R)²·τ(1 + sin α_r)/cos α_r. The result's own edge
     /// tolerances stay within τ·R1/R, the offset of the input's.
     fn thicken_a_sphere_patch_across_its_seam(outer: f64) {
-        use crate::profiles::{ProfileCurve, revolve_curves};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
         use std::f64::consts::{PI, TAU};
         let (a, t, top, inner) = (2.655, 0.03, 0.5f64, outer - 1.0);
         let arc = |r: f64| ProfileCurve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: r, start: 0.0, end: top };
@@ -3858,7 +3858,7 @@ mod tests {
             ProfileCurve::Line { start: at(outer), end: at(inner) },
             arc(inner),
         ];
-        let cap = revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
+        let cap = crate::backend::Solidcore.revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
         let face = (0..cap.face_count())
             .find(|f| measure(&crate::offset_surface(&cap, &[*f], 0.0, 0.01).unwrap()).unwrap().bbox.max.z > outer - 0.1)
             .unwrap();
