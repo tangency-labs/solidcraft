@@ -102,7 +102,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             _ => k.simple_metadata().map(|(command, _)| command),
         },
         Kind::Frame(_) => Some("frame.member"),
-        Kind::Gear(_) => Some("gear.create"),
+        Kind::Gears(_) => Some("gear.create"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
@@ -556,7 +556,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, ui);
-    } else if matches!(d.kind, Kind::Gear(_)) {
+    } else if matches!(d.kind, Kind::Gears(_)) {
         // The Gears dialog shows its picks as gear cards, and its Targets with its output.
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Corner Overrides shows among Frame Member's own rows, under the corner settings.
@@ -1883,7 +1883,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
         }
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, ui, k, &d.inputs),
-        Kind::Gear(k) => enter |= crate::dialogs_gear_view::rows(app, ui, k, &mut d.inputs, &mut d.active, &mut d.list_hover),
+        Kind::Gears(k) => enter |= crate::dialogs_gears_view::rows(app, ui, k, &mut d.inputs, &mut d.active, &mut d.list_hover),
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, ui, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, ui, k, &d.inputs),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, ui, k, &mut d.extra),

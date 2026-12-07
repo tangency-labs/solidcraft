@@ -12,7 +12,7 @@ fn app() -> SolveApp {
 
 fn gear(app: &SolveApp) -> Gear {
     match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(Kind::Gear(g)) => (**g).clone(),
+        Some(Kind::Gears(g)) => (**g).clone(),
         other => panic!("not the Gears dialog: {other:?}"),
     }
 }
@@ -26,7 +26,7 @@ fn type_of(kind: ItemKind) -> usize {
 fn opened(app: &mut SolveApp) -> (Gear, Vec<SelInput>) {
     app.start("gear.create");
     let d = app.dialog.clone().expect("Gears opens a dialog");
-    let Kind::Gear(g) = d.kind else { panic!("the Gears dialog") };
+    let Kind::Gears(g) = d.kind else { panic!("the Gears dialog") };
     (g, d.inputs)
 }
 
@@ -230,7 +230,7 @@ fn an_old_set_opens_as_it_is_and_converts() {
     assert_eq!((c[0].1["sketch"].as_u64(), c[0].1["type"].as_str()), (Some(sk), Some("spur")), "kept as it was: {}", c[0].1);
     // Convert: its two circles become two spur gears.
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     assert_eq!(convert_legacy(&app, g), Ok(2));
     assert!(g.legacy.is_none() && g.items.iter().all(|it| it.kind == ItemKind::Spur && it.picks.len() == 1));
     let c = apply_commands(&app, &d).unwrap();
@@ -263,7 +263,7 @@ fn several_circles_at_once_make_one_gear_each() {
     assert!(s.iter().any(|s| s.kind == "mesh" && [s.a, s.b] == [0, 1]), "c1 and c2 touch: {s:?}");
     g.links.accept_all();
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(Box::new(g));
+    d.kind = Kind::Gears(Box::new(g));
     d.inputs = inputs;
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].0, "gear.create");
@@ -294,7 +294,7 @@ fn a_deleted_pick_is_named_missing_until_re_picked() {
     let (text, bad) = next_step(&app, &g);
     assert!(bad && text.contains("is missing") && text.contains("curve gone"), "{text}");
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(Box::new(g.clone()));
+    d.kind = Kind::Gears(Box::new(g.clone()));
     let e = apply_commands(&app, &d).unwrap_err();
     assert!(e.contains("Gear A") && e.contains("curve gone") && e.contains("is missing"), "{e}");
     // Re-picked: the new circle takes its place.
@@ -329,7 +329,7 @@ fn items_drawing(app: &mut SolveApp) -> (u64, u64, u64) {
 /// is wrong and what to do; the checklist and next slot are the crate's too.
 #[test]
 fn picks_are_checked_by_the_gear_crates_slots() {
-    use crate::dialogs_gear_links::GearItem;
+    use crate::dialogs_gears_links::GearItem;
     use solidcraft_gear::items::ItemKind;
     let mut app = app();
     let (s1, s2, s3) = items_drawing(&mut app);
@@ -380,7 +380,7 @@ fn picks_are_checked_by_the_gear_crates_slots() {
 /// taken once a line is picked, and the components are named axis, axis2, pitch.
 #[test]
 fn a_bevel_pair_from_two_axis_lines_and_a_circle() {
-    use crate::dialogs_gear_links::GearItem;
+    use crate::dialogs_gears_links::GearItem;
     use solidcraft_gear::items::ItemKind;
     let mut app = app();
     let s1 = app.session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -404,7 +404,7 @@ fn a_bevel_pair_from_two_axis_lines_and_a_circle() {
     assert_eq!(bevel.checklist(&app).iter().map(|c| c.0).collect::<Vec<_>>(), ["axis line 1", "axis line 2", "pitch circle"]);
     app.start("gear.create");
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![bevel];
     let p = &apply_commands(&app, &d).unwrap()[0].1;
     let slots: Vec<&str> = p["items"][0]["components"].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap()).collect();
@@ -418,7 +418,7 @@ fn a_bevel_pair_from_two_axis_lines_and_a_circle() {
 /// back as typed.
 #[test]
 fn per_gear_settings_are_the_gear_crates_and_round_trip() {
-    use crate::dialogs_gear_items::{GearSettings, gear_json};
+    use crate::dialogs_gears_items::{GearSettings, gear_json};
     use solidcraft_gear::items::{Bore, FacePreset, Hand, SizeBy};
     let app = app();
     let typed = GearSettings {
@@ -478,14 +478,14 @@ fn per_gear_settings_are_the_gear_crates_and_round_trip() {
 /// set's request.
 #[test]
 fn items_and_the_links_make_the_request_and_edit_restores_them() {
-    use crate::dialogs_gear_links::{GearItem, GearSettings, Suggested};
+    use crate::dialogs_gears_links::{GearItem, GearSettings, Suggested};
     use solidcraft_gear::items::ItemKind;
     let mut app = app();
     let (s1, s2, s3) = items_drawing(&mut app);
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
     app.start("gear.create");
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![
         GearItem { picks: vec![at(s1, "c1")], ..GearItem::new(ItemKind::Spur) },
         GearItem { picks: vec![at(s1, "c2"), at(s3, "s"), at(s2, "c3")], ..GearItem::new(ItemKind::Compound) },
@@ -540,7 +540,7 @@ fn items_and_the_links_make_the_request_and_edit_restores_them() {
     assert_eq!((e.drive_item, e.rpm.as_str()), (Some((1, 0)), "1000"));
     // OK on the reopened dialog sends the same items.
     let mut d2 = d.clone();
-    d2.kind = Kind::Gear(Box::new(e));
+    d2.kind = Kind::Gears(Box::new(e));
     let again = &apply_commands(&app, &d2).unwrap()[0].1;
     assert_eq!(again["items"], p["items"]);
     assert_eq!(again["links"], p["links"]);
@@ -571,7 +571,7 @@ fn items_and_the_links_make_the_request_and_edit_restores_them() {
 /// the suggestions; `error` as the status line; `notes` under the links.
 #[test]
 fn the_engine_reply_is_shown_per_gear_and_per_link() {
-    use crate::dialogs_gear_links::{Links, Suggested, reply_text, reply_tip};
+    use crate::dialogs_gears_links::{Links, Suggested, reply_text, reply_tip};
     let reply = json!({
         "gears": [
             {"item": "A", "gear": 0, "teeth": 20, "module": 2.0, "pitch_d": 40.0, "ratio": 1.0, "rpm": 1000.0, "torque": 2.0, "contact_ratio": 1.6, "warnings": []},
@@ -598,7 +598,7 @@ fn the_engine_reply_is_shown_per_gear_and_per_link() {
     assert!(reply_tip(b).contains("Contact ratio 1.5") && reply_tip(b).contains("⚠ undercut"), "{}", reply_tip(b));
     assert_eq!(graph.notes()[1].label(), Some(("centre distance 31.2, needs 30.0 ±0.05: move the circles".into(), true)));
     assert_eq!(graph.suggested(), &[Suggested { a: 0, a_gear: 0, b: 2, b_gear: 0, kind: "mesh".into() }]);
-    let (lines, _) = crate::dialogs_gear_links::link_notes(&reply);
+    let (lines, _) = crate::dialogs_gears_links::link_notes(&reply);
     assert_eq!(lines[0], ("A – B: 2.00 : 1".to_string(), false));
     // `error`: the status line says it (nothing is built); `notes` are kept.
     assert_eq!(status_of(Ok::<_, String>(reply.clone())), Err("Item C: the pinion doesn't touch the ring".to_string()));
@@ -645,14 +645,14 @@ fn the_ratio_readout_from_two_gears() {
 /// ends and its reply is the readout.
 #[test]
 fn the_dialogs_request_is_the_engines_schema() {
-    use crate::dialogs_gear_links::{GearItem, GearSettings, Suggested, gear_replies};
+    use crate::dialogs_gears_links::{GearItem, GearSettings, Suggested, gear_replies};
     use solidcraft_gear::items::ItemKind;
     let mut app = app();
     let (s1, s2, s3) = items_drawing(&mut app);
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
     app.start("gear.create");
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![
         GearItem { picks: vec![at(s1, "c1")], ..GearItem::new(ItemKind::Spur) },
         GearItem { picks: vec![at(s1, "c2"), at(s3, "s"), at(s2, "c3")], ..GearItem::new(ItemKind::Compound) },
@@ -676,7 +676,7 @@ fn the_dialogs_request_is_the_engines_schema() {
     let a = replies.iter().find(|x| (x.item, x.gear) == (0, 0)).unwrap();
     assert_eq!((a.teeth, a.module), (40, 1.0), "Ø40 at module 1 from the block: {r}");
     assert!(a.rpm.is_some_and(|x| (x - 1000.0).abs() < 1e-6), "{a:?}");
-    let (lines, _) = crate::dialogs_gear_links::link_notes(&r);
+    let (lines, _) = crate::dialogs_gears_links::link_notes(&r);
     assert!(lines.iter().any(|(t, bad)| t.starts_with("A – B:") && !bad), "{lines:?} {r}");
     // gear.ratio on the dialog's request: A·1 (z40) → B·2, one body with B·1 (z20): 2 : 1, the sign said in words.
     let q = json!({"request": p, "a": gear_ref((0, 0)), "b": gear_ref((1, 1))});
@@ -690,14 +690,14 @@ fn the_dialogs_request_is_the_engines_schema() {
 /// dialog on THAT set with its items (not a new dialog), and OK updates it in place.
 #[test]
 fn every_edit_entry_point_opens_an_items_set() {
-    use crate::dialogs_gear_links::{GearItem, Suggested};
+    use crate::dialogs_gears_links::{GearItem, Suggested};
     use solidcraft_gear::items::ItemKind;
     let mut app = app();
     let (s1, s2, s3) = items_drawing(&mut app);
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
     app.start("gear.create");
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![
         GearItem { picks: vec![at(s1, "c1")], ..GearItem::new(ItemKind::Spur) },
         GearItem { picks: vec![at(s1, "c2"), at(s3, "s"), at(s2, "c3")], ..GearItem::new(ItemKind::Compound) },
@@ -714,7 +714,7 @@ fn every_edit_entry_point_opens_an_items_set() {
     let feature = set.feature.expect("a Gears feature");
     let check = |app: &SolveApp, how: &str| {
         let g = match app.dialog.as_ref().map(|d| &d.kind) {
-            Some(Kind::Gear(g)) => g.clone(),
+            Some(Kind::Gears(g)) => g.clone(),
             other => panic!("{how}: not the Gears dialog: {other:?}"),
         };
         assert_eq!(g.group, Some(set.group), "{how}: the dialog is on the set");
@@ -774,7 +774,7 @@ fn every_edit_entry_point_opens_an_items_set() {
 /// feature's timeline row or on its folder, and the dialog stays on the set over later frames.
 #[test]
 fn double_clicks_in_the_timeline_open_an_items_set_and_it_stays_open() {
-    use crate::dialogs_gear_links::{GearItem, Suggested};
+    use crate::dialogs_gears_links::{GearItem, Suggested};
     use solidcraft_gear::items::ItemKind;
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
@@ -782,7 +782,7 @@ fn double_clicks_in_the_timeline_open_an_items_set_and_it_stays_open() {
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
     h.app.start("gear.create");
     let mut d = h.app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![
         GearItem { picks: vec![at(s1, "c1")], ..GearItem::new(ItemKind::Spur) },
         GearItem { picks: vec![at(s1, "c2"), at(s3, "s"), at(s2, "c3")], ..GearItem::new(ItemKind::Compound) },
@@ -796,7 +796,7 @@ fn double_clicks_in_the_timeline_open_an_items_set_and_it_stays_open() {
     let set = solidcraft_engine::gear_sets(&h.app.session).into_iter().next().expect("a set");
     let feature = set.feature.expect("a Gears feature");
     let state = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
-        Some(Kind::Gear(g)) => Some((g.group, g.items.len())),
+        Some(Kind::Gears(g)) => Some((g.group, g.items.len())),
         _ => None,
     };
     let fname = h.app.session.doc.feature(feature).map(|f| f.name.clone()).unwrap();
@@ -825,13 +825,13 @@ fn double_clicks_in_the_timeline_open_an_items_set_and_it_stays_open() {
 /// active. Each opens THIS set with its gears.
 #[test]
 fn a_gear_double_clicked_or_its_component_active_opens_its_set() {
-    use crate::dialogs_gear_links::{GearItem, Suggested};
+    use crate::dialogs_gears_links::{GearItem, Suggested};
     let mut app = app();
     let (s1, s2, s3) = items_drawing(&mut app);
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
     app.start("gear.create");
     let mut d = app.dialog.clone().unwrap();
-    let Kind::Gear(g) = &mut d.kind else { panic!() };
+    let Kind::Gears(g) = &mut d.kind else { panic!() };
     g.items = vec![
         GearItem { picks: vec![at(s1, "c1")], ..GearItem::new(ItemKind::Spur) },
         GearItem { picks: vec![at(s1, "c2"), at(s3, "s"), at(s2, "c3")], ..GearItem::new(ItemKind::Compound) },
@@ -894,7 +894,7 @@ fn bore_and_hub_circles_from_picks_and_suggestions() {
     click(&app, &mut g, &mut inputs, at("b"));
     assert_eq!(g.items.len(), 2);
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(Box::new(g.clone()));
+    d.kind = Kind::Gears(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     let slots: Vec<&str> = p["items"][0]["components"].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap()).collect();
@@ -912,7 +912,7 @@ fn bore_and_hub_circles_from_picks_and_suggestions() {
     use_detail(&app, &mut g, offer, &mut inputs);
     assert_eq!(g.items[1].details, vec![(at("bbore"), false)]);
     // Edit restores them.
-    d.kind = Kind::Gear(Box::new(g.clone()));
+    d.kind = Kind::Gears(Box::new(g.clone()));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     let set = solidcraft_engine::schema::gear::GearSet {
         group: 7,
@@ -964,7 +964,7 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     click(&app, &mut g, &mut inputs, Sel::SketchCurve { id: "b".into(), sketch: Some(s1) });
     g.cutout.on = true;
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(Box::new(g.clone()));
+    d.kind = Kind::Gears(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["clearance_body"]["bearing"], json!("608"), "{p}");
@@ -973,7 +973,7 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     let mut bare = g.clone();
     bare.items[0].picks.truncate(2);
     let mut db = d.clone();
-    db.kind = Kind::Gear(Box::new(bare));
+    db.kind = Kind::Gears(Box::new(bare));
     let pb = apply_commands(&app, &db).unwrap()[0].1.clone();
     assert!(pb["clearance_body"].is_object() && pb["clearance_body"].get("bearing").is_none(), "{pb}");
     let slots: Vec<&str> = p["items"][0]["components"].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap()).collect();
@@ -1004,14 +1004,14 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     let mut c = g.clone();
     c.chamfer = "0.5 mm".into();
     c.chamfer_faces = 1;
-    d.kind = Kind::Gear(Box::new(c));
+    d.kind = Kind::Gears(Box::new(c));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["tooth_chamfer"], json!({"size": 0.5, "faces": "a"}), "{p}");
     let e = for_set(&solidcraft_engine::schema::gear::GearSet { request: p.clone(), ..set.clone() });
     assert_eq!((e.chamfer.as_str(), e.chamfer_faces), ("0.5 mm", 1));
     let mut off = e.clone();
     off.chamfer.clear();
-    d.kind = Kind::Gear(Box::new(off));
+    d.kind = Kind::Gears(Box::new(off));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert!(p.get("tooth_chamfer").is_none(), "{p}");
 }
@@ -1076,7 +1076,7 @@ fn qa_details_by_themselves_side_view_by_lines_and_quiet_edits() {
     let p = request(&app, &spur, &inputs).unwrap();
     spur.original = Some(comparable(&p));
     assert!(commands(&app, &spur, &inputs, &Map::new()).unwrap().is_empty());
-    spur.items[0].gears = vec![crate::dialogs_gear_items::GearSettings { module: "3 mm".into(), ..Default::default() }];
+    spur.items[0].gears = vec![crate::dialogs_gears_items::GearSettings { module: "3 mm".into(), ..Default::default() }];
     assert_eq!(commands(&app, &spur, &inputs, &Map::new()).unwrap()[0].0, "gear.update");
 }
 
@@ -1118,7 +1118,7 @@ fn round_two_fixes_wording_and_new_circles_on_edit() {
     g.items[0].gears[0] = Default::default();
     g.items[1].gears[0] = Default::default();
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(Box::new(g.clone()));
+    d.kind = Kind::Gears(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["ui"]["gear_dropped"][0], json!([abore]), "{p}");
@@ -1230,7 +1230,7 @@ fn drawn(h: &crate::scenario::Harness) -> Gear {
 /// Changes the open Gears dialog's state (as the form would) and draws it again.
 fn with_dialog(h: &mut crate::scenario::Harness, f: impl FnOnce(&mut Gear, &mut Vec<SelInput>)) {
     if let Some(d) = h.app.dialog.as_mut()
-        && let Kind::Gear(g) = &mut d.kind
+        && let Kind::Gears(g) = &mut d.kind
     {
         f(g, &mut d.inputs);
     }
@@ -1256,7 +1256,7 @@ fn scroll_down(h: &mut crate::scenario::Harness) {
 }
 
 /// A bevel pair from two axis lines and a circle, in the harness's design.
-fn bevel_pair(app: &mut SolveApp) -> crate::dialogs_gear_links::GearItem {
+fn bevel_pair(app: &mut SolveApp) -> crate::dialogs_gears_links::GearItem {
     let s1 = app.session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     app.session.execute("sketch.line", &json!({"points": [[10, 0], [50, 0]], "ids": ["l1"]})).unwrap();
     app.session.execute("sketch.line", &json!({"points": [[10, 0], [10, 40]], "ids": ["l2"]})).unwrap();
@@ -1268,9 +1268,9 @@ fn bevel_pair(app: &mut SolveApp) -> crate::dialogs_gear_links::GearItem {
     app.session.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 10, "id": "c"})).unwrap();
     app.session.execute("sketch.finish", &json!({})).unwrap();
     let at = |sk: u64, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sk) };
-    crate::dialogs_gear_links::GearItem {
+    crate::dialogs_gears_links::GearItem {
         picks: vec![at(s1, "l1"), at(s1, "l2"), at(s2, "c")],
-        ..crate::dialogs_gear_links::GearItem::new(ItemKind::Bevel)
+        ..crate::dialogs_gears_links::GearItem::new(ItemKind::Bevel)
     }
 }
 
@@ -1281,13 +1281,13 @@ fn bevel_pair(app: &mut SolveApp) -> crate::dialogs_gear_links::GearItem {
 fn tabs_switch_and_show_their_own_groups() {
     use crate::scenario::handle_at;
     use crate::test_support::click as tap;
-    crate::dialogs_gear::DIFF_SUPPORTED.with(|d| d.set(Some(false)));
+    crate::dialogs_gears::DIFF_SUPPORTED.with(|d| d.set(Some(false)));
     let mut h = crate::scenario::Harness::new();
     h.app.start("gear.create");
     h.frames(3);
     assert_eq!(drawn(&h).tab, Tab::Gears);
     for t in [Tab::Gears, Tab::Teeth, Tab::Shafts, Tab::Motion, Tab::Housing, Tab::Results] {
-        assert!(handle_at(crate::dialogs_gear_view::tab_handle(t)).is_some(), "{t:?} is in the tab row");
+        assert!(handle_at(crate::dialogs_gears_view::tab_handle(t)).is_some(), "{t:?} is in the tab row");
     }
     assert!(handle_at("gear:tab:differential").is_none(), "no differential, no tab");
     assert!(handle_at("gear:new").is_some() && crate::scenario::rect_of("gear:status").is_some());
@@ -1316,7 +1316,7 @@ fn tabs_switch_and_show_their_own_groups() {
     // A tab that isn't offered (Differential with no differential) shows Gears.
     with_dialog(&mut h, |g, _| g.tab = Tab::Differential);
     assert_eq!(drawn(&h).tab, Tab::Gears);
-    crate::dialogs_gear::DIFF_SUPPORTED.with(|d| d.set(None));
+    crate::dialogs_gears::DIFF_SUPPORTED.with(|d| d.set(None));
 }
 
 /// Groups a checkbox switches on show their rows only while on: the tooth chamfer (switched off,
@@ -1379,7 +1379,7 @@ fn checkbox_groups_switch_their_rows_and_the_request() {
 /// goes. With an engine that doesn't take one, neither the switch nor the tab shows.
 #[test]
 fn a_differential_switch_on_a_ring_gear_and_its_tab() {
-    use crate::dialogs_gear_items::DiffForm;
+    use crate::dialogs_gears_items::DiffForm;
     use crate::scenario::handle_at;
     use crate::test_support::click as tap;
     let mut h = crate::scenario::Harness::new();
@@ -1392,14 +1392,14 @@ fn a_differential_switch_on_a_ring_gear_and_its_tab() {
         make_active(g, 0, inputs);
     });
     // An engine without differentials: no switch, no tab, nothing sent.
-    crate::dialogs_gear::DIFF_SUPPORTED.with(|d| d.set(Some(false)));
+    crate::dialogs_gears::DIFF_SUPPORTED.with(|d| d.set(Some(false)));
     h.frames(3);
     assert!(handle_at("gear:group:differential").is_none() && handle_at("gear:tab:differential").is_none());
     let inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
     let p = request(&h.app, &drawn(&h), &inputs).unwrap();
     assert!(p["items"][0].get("differential").is_none(), "{p}");
     // One that takes them: the switch on the bevel's group adds the tab.
-    crate::dialogs_gear::DIFF_SUPPORTED.with(|d| d.set(Some(true)));
+    crate::dialogs_gears::DIFF_SUPPORTED.with(|d| d.set(Some(true)));
     h.frames(3);
     assert!(handle_at("gear:tab:differential").is_none());
     scroll_down(&mut h);
@@ -1417,8 +1417,8 @@ fn a_differential_switch_on_a_ring_gear_and_its_tab() {
     let p = request(&h.app, &drawn(&h), &inputs).unwrap();
     assert_eq!(p["items"][0]["differential"], json!({"style": "torsen_b", "pinions": 4, "module": 1.5, "axle": {"length": 60.0}}), "{p}");
     // Edit reads it back as typed.
-    let mut graph = crate::dialogs_gear_links::Links::default();
-    let back = crate::dialogs_gear_items::items_of(p.as_object().unwrap(), p.get("ui"), &mut graph);
+    let mut graph = crate::dialogs_gears_links::Links::default();
+    let back = crate::dialogs_gears_items::items_of(p.as_object().unwrap(), p.get("ui"), &mut graph);
     assert_eq!(back[0].diff, drawn(&h).items[0].diff);
     // Switched off on its own tab: nothing sent, the tab goes and Gears shows.
     scroll_down(&mut h);
@@ -1427,7 +1427,7 @@ fn a_differential_switch_on_a_ring_gear_and_its_tab() {
     assert_eq!((g.items[0].diff.clone(), g.tab), (None, Tab::Gears));
     assert!(handle_at("gear:tab:differential").is_none());
     assert!(request(&h.app, &g, &inputs).unwrap()["items"][0].get("differential").is_none());
-    crate::dialogs_gear::DIFF_SUPPORTED.with(|d| d.set(None));
+    crate::dialogs_gears::DIFF_SUPPORTED.with(|d| d.set(None));
 }
 
 /// Two spur gears on the items drawing's touching circles c1 and c2, meshing.
@@ -1439,7 +1439,7 @@ fn meshing_pair(app: &mut SolveApp) -> (Gear, Vec<SelInput>) {
         new_gear(&mut g, &mut inputs);
         click(app, &mut g, &mut inputs, Sel::SketchCurve { id: id.into(), sketch: Some(s1) });
     }
-    g.links.accept(&crate::dialogs_gear_links::Suggested { a: 0, a_gear: 0, b: 1, b_gear: 0, kind: "mesh".into() });
+    g.links.accept(&crate::dialogs_gears_links::Suggested { a: 0, a_gear: 0, b: 1, b_gear: 0, kind: "mesh".into() });
     (g, inputs)
 }
 
@@ -1609,7 +1609,7 @@ fn refresh_works_out_only_what_changed_and_calculates_off_the_thread() {
 /// no helix), and a new one made of those kinds is a Spur the same way.
 #[test]
 fn helical_and_herringbone_are_a_spurs_teeth_not_types() {
-    use crate::dialogs_gear_items::{GearItem, items_of};
+    use crate::dialogs_gears_items::{GearItem, items_of};
     use solidcraft_gear::items::ItemKind;
     assert!(!TYPES.iter().any(|t| matches!(t.0, ItemKind::Helical | ItemKind::Herringbone)));
     let new = GearItem::new(ItemKind::Herringbone);
@@ -1619,7 +1619,7 @@ fn helical_and_herringbone_are_a_spurs_teeth_not_types() {
         {"id": "B", "type": "herringbone", "components": [], "gears": [{"gear": 0, "size_by": "module"}]},
         {"id": "C", "type": "spur", "components": [], "gears": [{"gear": 0, "size_by": "module"}]}
     ]});
-    let mut graph = crate::dialogs_gear_links::Links::default();
+    let mut graph = crate::dialogs_gears_links::Links::default();
     let back = items_of(r.as_object().unwrap(), None, &mut graph);
     assert!(back.iter().all(|it| it.kind == ItemKind::Spur), "{:?}", back.iter().map(|it| it.kind).collect::<Vec<_>>());
     assert_eq!((back[0].gears[0].helix.as_str(), back[0].gears[0].v), ("15 deg", false));
@@ -1632,7 +1632,7 @@ fn helical_and_herringbone_are_a_spurs_teeth_not_types() {
 /// the angle (each gear's own teeth). Edit reads it back.
 #[test]
 fn a_blocks_teeth_toggle_sends_helical_or_herringbone() {
-    use crate::dialogs_gear_view::{set_teeth_style, teeth_style};
+    use crate::dialogs_gears_view::{set_teeth_style, teeth_style};
     let mut app = app();
     let (mut g, inputs) = meshing_pair(&mut app);
     g.links.add_block(&[0, 1]);
@@ -1642,7 +1642,7 @@ fn a_blocks_teeth_toggle_sends_helical_or_herringbone() {
     assert_eq!((b.helix.as_str(), b.herringbone, b.has_more()), ("20 deg", true, true));
     let p = request(&app, &g, &inputs).unwrap();
     assert_eq!((p["module_blocks"][0]["helix_angle"].as_f64(), p["module_blocks"][0]["herringbone"].as_bool()), (Some(20.0), Some(true)), "{p}");
-    let back = crate::dialogs_gear_links::Block::of(&p["module_blocks"][0]);
+    let back = crate::dialogs_gears_links::Block::of(&p["module_blocks"][0]);
     assert_eq!((teeth_style(&back.helix, back.herringbone), back.helix.as_str()), (2, "20 deg"));
     let b = g.links.block_mut(0).unwrap();
     b.helix = "15 deg".into();
@@ -1663,8 +1663,8 @@ fn a_blocks_teeth_toggle_sends_helical_or_herringbone() {
 /// own spiral angle; a block helix of 0 or none says nothing.
 #[test]
 fn a_bevel_pair_says_when_its_block_makes_it_spiral() {
-    use crate::dialogs_gear_links::Block;
-    use crate::dialogs_gear_view::block_bevel;
+    use crate::dialogs_gears_links::Block;
+    use crate::dialogs_gears_view::block_bevel;
     let b = Block { helix: "14.999999999999998".into(), ..Block::default() };
     let n = block_bevel(&b, 1, 0, "").expect("a straight pair in a helix block is spiral");
     assert_eq!(n.helix, "15 deg");

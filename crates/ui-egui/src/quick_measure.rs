@@ -100,7 +100,7 @@ fn measurable(sel: &Sel) -> bool {
 /// Each frame: start measuring a selection that changed, take a measurement that is in.
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     // Two gear bodies of one Gears feature: the ratio between them (`gear.ratio`).
-    let gears = crate::dialogs_gear::ratio_bodies(&app.session, &app.session.selection).is_some();
+    let gears = crate::dialogs_gears::ratio_bodies(&app.session, &app.session.selection).is_some();
     let selection: Vec<Sel> = app.session.selection.iter().filter(|s| gears || measurable(s)).cloned().collect();
     if !wanted(app) || selection.is_empty() || selection.len() != app.session.selection.len() {
         app.quick_measure = QuickMeasure::default();
@@ -142,7 +142,7 @@ fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<
 /// One or two items as the Measure tool measures them; more, their count and total length (edges
 /// and sketch curves) or area (faces and sketch regions). `None`: nothing to show.
 fn measure(session: &mut solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    if let Some(p) = crate::dialogs_gear::ratio_bodies(session, selection) {
+    if let Some(p) = crate::dialogs_gears::ratio_bodies(session, selection) {
         let r = session.execute("gear.ratio", &p).ok()?;
         return r.get("ratio").is_some().then(|| json!({"gear_ratio": r}));
     }
@@ -245,7 +245,7 @@ pub(crate) fn centre_distance_label(r: &Value) -> &'static str {
 /// The readout's rows for a measurement.
 fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
     if let Some(g) = r.get("gear_ratio") {
-        return crate::dialogs_gear::ratio_lines(g, &crate::dialogs_gear::len_of(app));
+        return crate::dialogs_gears::ratio_lines(g, &crate::dialogs_gears::len_of(app));
     }
     let split = |line: String| match line.split_once("  ") {
         Some((label, value)) => (label.to_string(), value.to_string()),

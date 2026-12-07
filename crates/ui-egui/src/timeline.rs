@@ -1274,7 +1274,7 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
 /// A gear set's folder also has Edit Gears: the Gear Generator, filled from what the set was made with.
 pub(crate) fn edit_holes_item(app: &SolveApp, folder: u64) -> Vec<Item> {
     let mut items = Vec::new();
-    if crate::dialogs_gear::is_set(app, folder) {
+    if crate::dialogs_gears::is_set(app, folder) {
         items.push(Item::action("ui.history.editGears", "Edit Gears", "gear_generator").with(json!({"folder":folder})));
     }
     if crate::hole_folder::holes(app, folder).is_some() {
@@ -1287,7 +1287,7 @@ pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
     let folder = item.params.as_ref().and_then(|p| p.get("folder")).and_then(Value::as_u64);
     if item.id == "ui.history.editGears" {
         if let Some(folder) = folder
-            && let Err(why) = crate::dialogs_gear::open_set(app, folder)
+            && let Err(why) = crate::dialogs_gears::open_set(app, folder)
         {
             app.set_status(why, true);
         }

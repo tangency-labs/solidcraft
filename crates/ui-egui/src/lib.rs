@@ -79,11 +79,11 @@ pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
-pub mod dialogs_gear;
-pub mod dialogs_gear_items;
-pub mod dialogs_gear_links;
-mod dialogs_gear_quick;
-pub mod dialogs_gear_view;
+pub mod dialogs_gears;
+pub mod dialogs_gears_items;
+pub mod dialogs_gears_links;
+mod dialogs_gears_quick;
+pub mod dialogs_gears_view;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
 mod dialogs_hole;
@@ -963,7 +963,7 @@ pub struct SolveApp {
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// A sketch opened from the Gears dialog: the dialog comes back on it once it is finished.
-    pub gear_after_sketch: Option<dialogs_gear::AfterSketch>,
+    pub gear_after_sketch: Option<dialogs_gears::AfterSketch>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -4031,8 +4031,8 @@ impl SolveApp {
         }
         // A gear set's own feature (the Gears feature: its id is the set's): the Gears dialog on
         // the set.
-        if let Some(set) = dialogs_gear::set_of_feature(self, id) {
-            if let Err(why) = dialogs_gear::open_set(self, set) {
+        if let Some(set) = dialogs_gears::set_of_feature(self, id) {
+            if let Err(why) = dialogs_gears::open_set(self, set) {
                 self.set_status(why, true);
             }
             return;
@@ -5819,7 +5819,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
-        dialogs_gear::tick(self);
+        dialogs_gears::tick(self);
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

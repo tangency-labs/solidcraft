@@ -1,5 +1,5 @@
 //! The Gears dialog's links and blocks (GEAR_UI_SPEC.md §4); the items they join are in
-//! `dialogs_gear_items`.
+//! `dialogs_gears_items`.
 //!
 //! A link joins two gears: Mesh (their teeth engage) or Shaft (they share a shaft and turn
 //! together). The Links & Motion tab lists them as rows (hovering a row lights the link in the
@@ -11,11 +11,11 @@
 //! made and filled on the Gears tab. What `gear.calculate` says of each link (its ratio, or its
 //! error) and of each gear is kept here ([`Links::note`]). The items, links, blocks and the
 //! driver are sent as `gear.create`'s `items`, `links`, `module_blocks` and `drive` (§6, by
-//! `dialogs_gear_items::items_request`).
+//! `dialogs_gears_items::items_request`).
 
 use serde_json::{Value, json};
 
-pub use crate::dialogs_gear_items::{GearItem, GearSettings, item_id, item_index, items_request};
+pub use crate::dialogs_gears_items::{GearItem, GearSettings, item_id, item_index, items_request};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_gear::items::{self as gi, GearReply};
 
@@ -91,7 +91,7 @@ impl Block {
     /// The gear crate's block (`id`: its id in the request) as typed; `Err` names the setting a
     /// value can't be read for.
     pub fn read(&self, app: &SolveApp, id: &str, who: &str) -> Result<gi::ModuleBlock, String> {
-        let num = |t: &str, kind: ValueKind, f: &str| crate::dialogs_gear_items::eval(app, t, kind, &format!("{who}: {f}"));
+        let num = |t: &str, kind: ValueKind, f: &str| crate::dialogs_gears_items::eval(app, t, kind, &format!("{who}: {f}"));
         let mut members = self.members.clone();
         members.sort_unstable();
         members.dedup();
@@ -148,7 +148,7 @@ impl Block {
     }
     /// Read back from a `module_blocks` entry (Edit); its members come from the items.
     pub fn of(v: &Value) -> Block {
-        let s = |key: &str, kind: ValueKind| crate::dialogs_gear_items::shown(v.get(key).and_then(Value::as_f64), kind);
+        let s = |key: &str, kind: ValueKind| crate::dialogs_gears_items::shown(v.get(key).and_then(Value::as_f64), kind);
         Block {
             name: v.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
             module: s("module", ValueKind::Length),
@@ -239,7 +239,7 @@ pub fn reply_text(r: &GearReply, len: &dyn Fn(f64) -> String) -> String {
         t.push(format!("{} : 1", ratio_text(x)));
     }
     if let Some(n) = r.rpm {
-        t.push(format!("{} rpm", crate::dialogs_gear::fmt((n * 10.0).round() / 10.0)));
+        t.push(format!("{} rpm", crate::dialogs_gears::fmt((n * 10.0).round() / 10.0)));
     }
     t.join(" · ")
 }
@@ -248,13 +248,13 @@ pub fn reply_text(r: &GearReply, len: &dyn Fn(f64) -> String) -> String {
 pub fn reply_tip(r: &GearReply) -> String {
     let mut t = Vec::new();
     if let Some(v) = r.torque {
-        t.push(format!("Torque {} N·m", crate::dialogs_gear::fmt(v)));
+        t.push(format!("Torque {} N·m", crate::dialogs_gears::fmt(v)));
     }
     if let Some(v) = r.contact_ratio {
-        t.push(format!("Contact ratio {}", crate::dialogs_gear::fmt(v)));
+        t.push(format!("Contact ratio {}", crate::dialogs_gears::fmt(v)));
     }
     if let Some(v) = r.profile_shift {
-        t.push(format!("Profile shift {}", crate::dialogs_gear::fmt(v)));
+        t.push(format!("Profile shift {}", crate::dialogs_gears::fmt(v)));
     }
     t.extend(r.warnings.iter().map(|w| format!("⚠ {w}")));
     t.join("\n")
@@ -546,7 +546,7 @@ mod tests {
         assert!(g.suggested().is_empty());
         assert_eq!(g.all(), vec![(0, 0, 1, 0, "mesh"), (1, 0, 2, 0, "mesh")]);
         assert_eq!((g.replies()[0].item, g.replies()[0].gear, g.replies()[0].teeth, g.replies()[0].module), (0, 0, 20, 2.0));
-        assert_eq!(reply_text(&g.replies()[0], &|v: f64| crate::dialogs_gear::fmt(v)), "z20 m2");
+        assert_eq!(reply_text(&g.replies()[0], &|v: f64| crate::dialogs_gears::fmt(v)), "z20 m2");
         assert_eq!(module_text(1.25), "1.25");
         assert_eq!(module_text(2.0), "2");
         // A link made twice is one link; taken away either way round.

@@ -624,8 +624,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertDesign(crate::dialogs_insert_design::InsertDesign),
             /// Plastic features (`dialogs_plastic`).
             Plastic(crate::dialogs_plastic::Pl),
-            /// Gears drawn in a sketch (`dialogs_gear`).
-            Gear(Box<crate::dialogs_gear::Gear>),
+            /// Gears drawn in a sketch (`dialogs_gears`).
+            Gears(Box<crate::dialogs_gears::Gear>),
             /// Frame members (`dialogs_frame`).
             Frame(crate::dialogs_frame::Member),
             /// End caps on frame members (`dialogs_end_cap`).
@@ -1074,7 +1074,7 @@ fn computes_on_ok(d: &Dialog) -> bool {
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
     // A gear set has no live preview, and is still computed here: its teeth take seconds.
-    let gears = matches!(&d.kind, Kind::Gear(k) if k.computes_off_thread());
+    let gears = matches!(&d.kind, Kind::Gears(k) if k.computes_off_thread());
     if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() && !gears {
         return None;
     }
@@ -1629,7 +1629,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_view_dxf::start(app, id))
                     .or_else(|| crate::view_gizmo::start(app, id))
                     .or_else(|| crate::dialogs_plastic::start(app, id))
-                    .or_else(|| crate::dialogs_gear::start(app, id))
+                    .or_else(|| crate::dialogs_gears::start(app, id))
                     .or_else(|| crate::dialogs_frame::start(app, id))
                     .or_else(|| crate::dialogs_shaft_spline::start(app, id))
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
@@ -1978,7 +1978,7 @@ impl Dialog {
     /// Extrude and Revolve take the sketch they start from (#14128).
     pub(crate) fn take_sketch_profile(&mut self, s: &Session, sketch: u64) {
         // Gears: the sketch being finished is the one the set is drawn in.
-        if let Kind::Gear(g) = &mut self.kind {
+        if let Kind::Gears(g) = &mut self.kind {
             g.sketch = Some(sketch);
             g.quick = None;
             return;
@@ -2025,7 +2025,7 @@ impl Dialog {
             Kind::Surface(_) => return true,
             Kind::SketchModify(k) => return k.previews(),
             Kind::Plastic(k) => return k.previews(),
-            Kind::Gear(k) => return k.previews(),
+            Kind::Gears(k) => return k.previews(),
             Kind::Frame(_)
             | Kind::EndCap(_)
             | Kind::Dogbone(_)
@@ -2342,9 +2342,9 @@ impl Dialog {
         let inp = self.active_input()?;
         // Gears: a point under the pointer is a pick only on a line (a bearing point, an apex);
         // otherwise the click goes on to the curve under it.
-        if matches!(self.kind, Kind::Gear(_))
+        if matches!(self.kind, Kind::Gears(_))
             && let Hit::SketchPoint { sketch, id, .. } = h
-            && !crate::dialogs_gear::takes_point_hit(s, *sketch, id)
+            && !crate::dialogs_gears::takes_point_hit(s, *sketch, id)
         {
             return None;
         }
@@ -4037,7 +4037,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
-        Kind::Gear(k) => k.title(),
+        Kind::Gears(k) => k.title(),
         Kind::Frame(_) => "FRAME MEMBER",
         Kind::EndCap(_) => "ui.end_cap_title",
         Kind::Weld(_) => "cmd.weld.create",
@@ -5850,7 +5850,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
         t.form_card_width + t.form_label_width + t.space_6
     } else if matches!(&d.kind, Kind::Motion(k) if k.wide()) {
         t.form_card_width * 3.0
-    } else if matches!(&d.kind, Kind::Gear(g) if g.quick.is_none()) {
+    } else if matches!(&d.kind, Kind::Gears(g) if g.quick.is_none()) {
         // The Gears dialog: room for its cards, its blocks' fields two to a row and its lists.
         t.form_card_width * 2.0
     } else if matches!(d.kind, Kind::Frame(_)) {
@@ -9745,7 +9745,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
-        Kind::Gear(k) => return crate::dialogs_gear::commands(app, k, &d.inputs, &d.extra),
+        Kind::Gears(k) => return crate::dialogs_gears::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
         Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),

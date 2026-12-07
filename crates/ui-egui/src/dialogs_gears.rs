@@ -39,8 +39,8 @@ use solidcraft_gear::items::{self as gi, ItemKind};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS};
-use crate::dialogs_gear_links::{GearItem, Link, Links};
-use crate::dialogs_gear_quick::QuickGear;
+use crate::dialogs_gears_links::{GearItem, Link, Links};
+use crate::dialogs_gears_quick::QuickGear;
 use crate::selection::{AXES, BODIES, CURVES, EDGES, EXTERNAL_POINTS, FACES, POINTS, SKETCH_POINTS, SelInput};
 
 /// Each gear item's colour: its dot on the card, its picked geometry and its outline in the view
@@ -619,7 +619,7 @@ pub(crate) fn built_of(r: &Value) -> Vec<Built> {
         .flatten()
         .filter_map(|g| {
             Some(Built {
-                item: g.get("item").and_then(crate::dialogs_gear_links::item_index)?,
+                item: g.get("item").and_then(crate::dialogs_gears_links::item_index)?,
                 gear: g.get("gear").and_then(Value::as_u64).unwrap_or(0) as usize,
                 side_a: p3(g.get("side_a")),
                 bore: g.get("bore").and_then(Value::as_f64),
@@ -637,7 +637,7 @@ pub(crate) fn details_suggested_of(r: &Value) -> Vec<DetailSuggested> {
         .flatten()
         .filter_map(|d| {
             Some(DetailSuggested {
-                item: d.get("item").and_then(crate::dialogs_gear_links::item_index)?,
+                item: d.get("item").and_then(crate::dialogs_gears_links::item_index)?,
                 gear: d.get("gear").and_then(Value::as_u64).unwrap_or(0) as usize,
                 hub: d.get("slot").and_then(Value::as_str) == Some("hub"),
                 sel: Sel::SketchCurve { id: d.get("curve")?.as_str()?.to_string(), sketch: Some(d.get("sketch")?.as_u64()?) },
@@ -726,9 +726,9 @@ impl Gear {
     /// A gear's short name: "A" for an item of one gear, "B2" for a compound's second, "C sun"
     /// for a planetary set's sun.
     pub fn gear_name(&self, (item, gear): (usize, usize)) -> String {
-        let id = crate::dialogs_gear_links::item_id(item);
+        let id = crate::dialogs_gears_links::item_id(item);
         let n = self.gear_counts.get(item).copied().unwrap_or(1);
-        match self.items.get(item).map(|it| it.kind).and_then(|k| crate::dialogs_gear_items::gear_part(k, gear)) {
+        match self.items.get(item).map(|it| it.kind).and_then(|k| crate::dialogs_gears_items::gear_part(k, gear)) {
             Some(part) => format!("{id} {part}"),
             None if n <= 1 => id,
             None => format!("{id}{}", gear + 1),
@@ -845,7 +845,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if let Some(set) = selected_set(app) {
         let mut inputs = inputs();
         inputs[1].items = targets_of(&set);
-        return Some((Kind::Gear(Box::new(for_set(&set))), inputs));
+        return Some((Kind::Gears(Box::new(for_set(&set))), inputs));
     }
     let g = match &app.gear_after_sketch {
         Some(after) => Gear { calc: None, action: None, ..after.dialog.clone() },
@@ -859,7 +859,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             g
         }
     };
-    Some((Kind::Gear(Box::new(g)), inputs()))
+    Some((Kind::Gears(Box::new(g)), inputs()))
 }
 
 /// The gear set the selection or the timeline's picked folder stands for, if any.
@@ -935,8 +935,8 @@ pub fn open_set(app: &mut SolveApp, group: u64) -> Result<(), String> {
     app.dialog = None;
     app.start("gear.create");
     match app.dialog.as_mut() {
-        Some(d) if matches!(d.kind, Kind::Gear(_)) => {
-            d.kind = Kind::Gear(Box::new(g));
+        Some(d) if matches!(d.kind, Kind::Gears(_)) => {
+            d.kind = Kind::Gears(Box::new(g));
             if let Some(input) = d.inputs.get_mut(1) {
                 input.items = targets;
             }
@@ -970,7 +970,7 @@ fn shown(v: f64, kind: ValueKind) -> String {
 pub fn for_set(set: &solidcraft_engine::schema::gear::GearSet) -> Gear {
     let mut r = set.request.as_object().cloned().unwrap_or_default();
     let ui = r.remove("ui");
-    crate::dialogs_gear_items::positional_ids(&mut r);
+    crate::dialogs_gears_items::positional_ids(&mut r);
     let mut g = new(set.sketch);
     g.group = Some(set.group);
     if let Some(q) = QuickGear::restored(&set.request) {
@@ -996,9 +996,9 @@ pub fn for_set(set: &solidcraft_engine::schema::gear::GearSet) -> Gear {
     g.chamfer_open = !g.chamfer.is_empty();
     g.keep_out_gap = r.get("keep_out_gap").and_then(Value::as_f64).map(|v| shown(v, ValueKind::Length)).unwrap_or_default();
     if r.get("items").is_some_and(Value::is_array) {
-        g.items = crate::dialogs_gear_items::items_of(&r, ui.as_ref(), &mut g.links);
+        g.items = crate::dialogs_gears_items::items_of(&r, ui.as_ref(), &mut g.links);
         if let Some(d) = r.get("drive") {
-            let item = d.get("item").and_then(crate::dialogs_gear_links::item_index);
+            let item = d.get("item").and_then(crate::dialogs_gears_links::item_index);
             g.drive_item = item.map(|i| (i, d.get("gear").and_then(Value::as_u64).unwrap_or(0) as usize));
             g.rpm = d.get("rpm").and_then(Value::as_f64).map(fmt).unwrap_or_default();
             g.torque = d.get("torque").and_then(Value::as_f64).map(fmt).unwrap_or_default();
@@ -1350,7 +1350,7 @@ pub(crate) fn next_step(app: &SolveApp, k: &Gear) -> (String, bool) {
         };
     };
     let it = &k.items[a];
-    let name = format!("Gear {} · {}", crate::dialogs_gear_links::item_id(a), it.label());
+    let name = format!("Gear {} · {}", crate::dialogs_gears_links::item_id(a), it.label());
     if let Some(gone) = it.missing(app).first() {
         return (format!("{name} — its {gone} is missing: click its replacement in the view"), true);
     }
@@ -1363,7 +1363,7 @@ pub(crate) fn next_step(app: &SolveApp, k: &Gear) -> (String, bool) {
                     "{name} is complete — sized by its gears' teeth and module ({} teeth each at module {} until you set them under Gear {} on the Gears tab); or click its contact line to size it from the drawing",
                     gi::SIDE_VIEW_TEETH,
                     gi::SIDE_VIEW_MODULE,
-                    crate::dialogs_gear_links::item_id(a)
+                    crate::dialogs_gears_links::item_id(a)
                 ),
                 false,
             ),
@@ -1518,7 +1518,7 @@ pub(crate) fn request(app: &SolveApp, k: &Gear, inputs: &[SelInput]) -> Result<V
     if k.items.is_empty() {
         return Err("Add a gear: pick a type, press New gear and click the sketch pieces it lists".into());
     }
-    p.extend(crate::dialogs_gear_links::items_request(app, &k.items, &k.links)?);
+    p.extend(crate::dialogs_gears_links::items_request(app, &k.items, &k.links)?);
     // The circles each gear keeps out: taken out by hand, and (a gear that doesn't take them by
     // itself) those offered and left. Edit takes any other circle the drawing gets later.
     let dropped: Vec<Value> = k
@@ -1541,7 +1541,7 @@ pub(crate) fn request(app: &SolveApp, k: &Gear, inputs: &[SelInput]) -> Result<V
         ui.insert("gear_dropped".into(), Value::Array(dropped));
     }
     if let Some((item, gear)) = k.drive_item.filter(|(i, _)| *i < k.items.len()) {
-        let mut drive = json!({"item": crate::dialogs_gear_links::item_id(item), "gear": gear});
+        let mut drive = json!({"item": crate::dialogs_gears_links::item_id(item), "gear": gear});
         if let Some(rpm) = number(app, &k.rpm, ValueKind::Unitless, "Input rpm")? {
             drive["rpm"] = json!(rpm);
         }
@@ -1613,7 +1613,7 @@ pub(crate) fn pick_for_ratio(k: &mut Gear, gear: (usize, usize)) {
 
 /// A gear as `gear.ratio` names it: {item, gear}.
 pub(crate) fn gear_ref(g: (usize, usize)) -> Value {
-    json!({"item": crate::dialogs_gear_links::item_id(g.0), "gear": g.1})
+    json!({"item": crate::dialogs_gears_links::item_id(g.0), "gear": g.1})
 }
 
 /// `gear.ratio`'s reply as the readout's lines: the ratio (b's speed over a's) and the
@@ -1640,9 +1640,9 @@ pub(crate) fn ratio_lines(r: &Value, len: &dyn Fn(f64) -> String) -> Vec<(String
     // A gear {item, gear} as the dialog names it ("A", "B2"), else the body's name.
     let gear_or = |g: Option<&Value>, body: Option<&Value>| -> Option<String> {
         match g
-            .and_then(|g| Some((g.get("item").and_then(crate::dialogs_gear_links::item_index)?, g.get("gear").and_then(Value::as_u64).unwrap_or(0))))
+            .and_then(|g| Some((g.get("item").and_then(crate::dialogs_gears_links::item_index)?, g.get("gear").and_then(Value::as_u64).unwrap_or(0))))
         {
-            Some((item, gear)) => Some(crate::dialogs_gear_links::short_name(item, gear as usize)),
+            Some((item, gear)) => Some(crate::dialogs_gears_links::short_name(item, gear as usize)),
             None => body.and_then(Value::as_str).map(str::to_string),
         }
     };
@@ -1673,7 +1673,7 @@ pub(crate) fn ratio_bodies(session: &solidcraft_engine::Session, selection: &[Se
 /// from the driver, rpm, torque, contact ratio, warnings.
 pub(crate) fn results_of(r: &Value, len: &dyn Fn(f64) -> String) -> Vec<[String; 9]> {
     let f = |v: Option<f64>| v.map(fmt).unwrap_or_default();
-    crate::dialogs_gear_links::gear_replies(r)
+    crate::dialogs_gears_links::gear_replies(r)
         .into_iter()
         .map(|g| {
             [
@@ -2018,7 +2018,7 @@ pub(crate) fn refresh_in(app: &mut SolveApp, k: &mut Gear, inputs: &[SelInput], 
         for i in &gears {
             per[*i].retain(|m| m.text != text);
         }
-        let names: Vec<String> = gears.iter().map(|i| crate::dialogs_gear_links::item_id(*i)).collect();
+        let names: Vec<String> = gears.iter().map(|i| crate::dialogs_gears_links::item_id(*i)).collect();
         set_msgs.push(Msg { text: format!("Gears {}: {text}", names.join(", ")), error });
     }
     k.item_msgs = per;
@@ -2060,8 +2060,8 @@ pub(crate) fn refresh_in(app: &mut SolveApp, k: &mut Gear, inputs: &[SelInput], 
     for (i, j, gap) in near_misses(app, k) {
         let text = format!(
             "Gears {} and {} are {} mm apart, so they won't mesh. Make the circles Tangent in the sketch, or leave them unlinked.",
-            crate::dialogs_gear_links::item_id(i),
-            crate::dialogs_gear_links::item_id(j),
+            crate::dialogs_gears_links::item_id(i),
+            crate::dialogs_gears_links::item_id(j),
             fmt((gap * 10.0).round() / 10.0)
         );
         if let Some(m) = k.item_msgs.get_mut(j) {
@@ -2104,7 +2104,7 @@ fn gears_named(text: &str) -> Vec<usize> {
 /// of touching, or a fifth of their radii) and aren't linked: (first, second, the gap in mm).
 fn near_misses(app: &SolveApp, k: &Gear) -> Vec<(usize, usize, f64)> {
     let geoms: Vec<Vec<gi::GearGeom>> =
-        k.items.iter().enumerate().map(|(i, it)| gi::gear_geoms(&it.crate_item(app, &crate::dialogs_gear_links::item_id(i)))).collect();
+        k.items.iter().enumerate().map(|(i, it)| gi::gear_geoms(&it.crate_item(app, &crate::dialogs_gears_links::item_id(i)))).collect();
     let links = k.links.all();
     let linked = |a: usize, b: usize| {
         links.iter().any(|l| (l.0 == a && l.2 == b) || (l.0 == b && l.2 == a))
@@ -2132,11 +2132,11 @@ fn near_misses(app: &SolveApp, k: &Gear) -> Vec<(usize, usize, f64)> {
 
 /// The links the drawing suggests between the items (the gear crate's `suggest_links`, decision
 /// 3), for a reply that names none.
-fn local_suggestions(app: &SolveApp, k: &Gear) -> Vec<crate::dialogs_gear_links::Suggested> {
-    let items: Vec<gi::GearItem> = k.items.iter().enumerate().map(|(i, it)| it.crate_item(app, &crate::dialogs_gear_links::item_id(i))).collect();
+fn local_suggestions(app: &SolveApp, k: &Gear) -> Vec<crate::dialogs_gears_links::Suggested> {
+    let items: Vec<gi::GearItem> = k.items.iter().enumerate().map(|(i, it)| it.crate_item(app, &crate::dialogs_gears_links::item_id(i))).collect();
     gi::suggest_links(&items)
         .into_iter()
-        .map(|s| crate::dialogs_gear_links::Suggested {
+        .map(|s| crate::dialogs_gears_links::Suggested {
             a: s.a.item,
             a_gear: s.a.gear,
             b: s.b.item,
@@ -2206,7 +2206,7 @@ fn picked_geometry(app: &SolveApp, k: &Gear) -> Vec<(usize, Vec<[f64; 3]>, Strin
         let layouts = gi::slots(it.kind);
         for (n, t) in things.into_iter().enumerate() {
             let what = slots.get(n).and_then(|s| layouts.get(s.layout)?.get(s.slot)).map_or("", |s| s.what);
-            let label = format!("{} · {what}", crate::dialogs_gear_links::item_id(i));
+            let label = format!("{} · {what}", crate::dialogs_gears_links::item_id(i));
             match t {
                 gi::Thing::Circle { centre, normal, radius, .. } => out.push((i, ring_points(centre, normal, radius, 0.0), label)),
                 gi::Thing::Line { a, b, .. } => out.push((i, vec![a, b], label)),
@@ -2219,7 +2219,7 @@ fn picked_geometry(app: &SolveApp, k: &Gear) -> Vec<(usize, Vec<[f64; 3]>, Strin
                 out.push((
                     i,
                     ring_points(centre, normal, radius, 0.0),
-                    format!("{} · {}", crate::dialogs_gear_links::item_id(i), if hub { "hub" } else { "bore" }),
+                    format!("{} · {}", crate::dialogs_gears_links::item_id(i), if hub { "hub" } else { "bore" }),
                 ));
             }
         }
@@ -2237,7 +2237,7 @@ fn cutout_preview(app: &SolveApp, k: &Gear) -> Vec<(Option<usize>, Vec<[f64; 3]>
     let replies = k.links.replies();
     let mut out = Vec::new();
     for (i, it) in k.items.iter().enumerate() {
-        let ci = it.crate_item(app, &crate::dialogs_gear_links::item_id(i));
+        let ci = it.crate_item(app, &crate::dialogs_gears_links::item_id(i));
         for (g, geo) in gi::gear_geoms(&ci).iter().enumerate() {
             let (Some(r), Some(ax)) = (geo.radius, unit(geo.axis)) else { continue };
             let m = replies.iter().find(|x| (x.item, x.gear) == (i, g)).map(|x| x.module).filter(|m| *m > 0.0).unwrap_or(1.0);
@@ -2326,7 +2326,7 @@ fn items_preview(app: &SolveApp, k: &Gear) -> Preview {
     let replies = k.links.replies();
     let blocks = k.links.crate_blocks(app);
     let crate_items: Vec<gi::GearItem> =
-        k.items.iter().enumerate().map(|(i, it)| it.crate_item(app, &crate::dialogs_gear_links::item_id(i))).collect();
+        k.items.iter().enumerate().map(|(i, it)| it.crate_item(app, &crate::dialogs_gears_links::item_id(i))).collect();
     // Each gear where it will be built: sized with its block's settings, as the engine sizes it
     // (a side view's bevel pair at its block's module).
     let sized = solidcraft_gear::blocks::with_blocks(&crate_items, &blocks);
@@ -2528,7 +2528,7 @@ fn outlines_of(r: &Value) -> Vec<(usize, Vec<[f64; 3]>)> {
         let num = |k: &str| o.get(k).and_then(Value::as_f64);
         let member = o
             .get("item")
-            .and_then(crate::dialogs_gear_links::item_index)
+            .and_then(crate::dialogs_gears_links::item_index)
             .or_else(|| o.get("index").and_then(Value::as_u64).map(|i| i as usize))
             .unwrap_or(0);
         let Some(z) = unit(ax) else { continue };
@@ -2685,7 +2685,7 @@ pub fn overlay(painter: &egui::Painter, proj: &crate::viewport::Proj, k: &Gear) 
         painter.line_segment([pa, pb], egui::Stroke::new(1.5, color));
         let name = match id {
             Some(id) => format!("Shaft {id}"),
-            None => sh.existing.map(|i| format!("Shaft line of {}", crate::dialogs_gear_links::item_id(i))).unwrap_or_default(),
+            None => sh.existing.map(|i| format!("Shaft line of {}", crate::dialogs_gears_links::item_id(i))).unwrap_or_default(),
         };
         tag(pb, format!("{name} Ø{}", fmt(sh.diameter)), color);
     }
@@ -2765,7 +2765,7 @@ pub fn overlay(painter: &egui::Painter, proj: &crate::viewport::Proj, k: &Gear) 
 pub fn tick(app: &mut SolveApp) {
     let asked = match app.dialog.as_mut() {
         Some(d) => match &mut d.kind {
-            Kind::Gear(g) => g.action.take().map(|a| (a, g.clone())),
+            Kind::Gears(g) => g.action.take().map(|a| (a, g.clone())),
             _ => None,
         },
         None => None,
@@ -2779,7 +2779,7 @@ pub fn tick(app: &mut SolveApp) {
     }
     // The dialog back once the sketch opened from it is finished.
     let Some(after) = app.gear_after_sketch.as_mut() else { return };
-    if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Gear(_))) {
+    if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Gears(_))) {
         app.gear_after_sketch = None;
         return;
     }
@@ -2794,5 +2794,5 @@ pub fn tick(app: &mut SolveApp) {
 }
 
 #[cfg(test)]
-#[path = "dialogs_gear_tests.rs"]
+#[path = "dialogs_gears_tests.rs"]
 mod tests;

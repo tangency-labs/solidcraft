@@ -27,7 +27,7 @@
 //!
 //! The selected gear (its card on the Gears tab, or the Gear row at the top of Teeth and Shafts)
 //! is the one the per-gear tabs show; choosing it there selects it as clicking its card does.
-//! The data and the request are `dialogs_gear`'s; this file only draws and edits them, with the
+//! The data and the request are `dialogs_gears`'s; this file only draws and edits them, with the
 //! app's ui_kit rows, fields, buttons, sections and hover texts.
 
 use solidcraft_engine::Sel;
@@ -36,9 +36,9 @@ use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::dialogs::OP_LABELS;
-use crate::dialogs_gear::{self as dg, Gear, Msg, Tab};
-use crate::dialogs_gear_items::{DiffForm, FACE_PRESETS};
-use crate::dialogs_gear_links::{Block, GearSettings, item_id};
+use crate::dialogs_gears::{self as dg, Gear, Msg, Tab};
+use crate::dialogs_gears_items::{DiffForm, FACE_PRESETS};
+use crate::dialogs_gears_links::{Block, GearSettings, item_id};
 use crate::selection::SelInput;
 use crate::ui_kit::{self, BackingTooltipExt as _, choice_row, hint_row};
 
@@ -400,7 +400,7 @@ fn cards(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear, inputs: &mut [SelInput
                                         if x.clicked() {
                                             drop_detail = Some((i, sel.clone()));
                                         }
-                                        ui.add(egui::Label::new(egui::RichText::new(crate::dialogs_gear_items::thing_label(app, th, &len)).size(t.font_small).color(t.form_dim)).truncate());
+                                        ui.add(egui::Label::new(egui::RichText::new(crate::dialogs_gears_items::thing_label(app, th, &len)).size(t.font_small).color(t.form_dim)).truncate());
                                     });
                                 } else if let Some(d) = offer {
                                     ui.label(egui::RichText::new(format!("Ø{}", len(d.diameter))).size(t.font_small).color(t.form_dim));
@@ -836,7 +836,7 @@ fn gear_switch(ui: &mut egui::Ui, k: &mut Gear, a: usize) -> usize {
     let n = k.gear_counts.get(a).copied().unwrap_or(1);
     if n > 1 {
         let names: Vec<String> =
-            (0..n).map(|g| crate::dialogs_gear_items::gear_part(k.items[a].kind, g).map_or_else(|| k.gear_name((a, g)), str::to_string)).collect();
+            (0..n).map(|g| crate::dialogs_gears_items::gear_part(k.items[a].kind, g).map_or_else(|| k.gear_name((a, g)), str::to_string)).collect();
         let labels: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut tab = k.gear_tab.min(n - 1);
         segments(ui, "Gear", &mut tab, &labels, "Each gear of this item has its own size, face, helix, bore and hub.");
@@ -890,7 +890,7 @@ fn size_group(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear, a: usize) -> bool
         }
         // No circle sizes the gears (a bevel pair drawn as a side view): the pair's one module here
         // (they must share it to mesh), each gear's teeth below.
-        let free = crate::dialogs_gear_items::unsized_gears(kind, &k.items[a].things(app));
+        let free = crate::dialogs_gears_items::unsized_gears(kind, &k.items[a].things(app));
         let pair_module = !free.is_empty() && free.iter().all(|f| *f) && in_block.is_none();
         for (s, f) in k.items[a].settings_mut(n).iter_mut().zip(&free) {
             s.both = *f;
@@ -1448,7 +1448,7 @@ fn motion_tab(_app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear) -> bool {
             solidcraft_ui_registry::publish_target("gear:add_link", add.rect);
             if add.clicked() && x != y {
                 let ((a, ag), (b, bg)) = (gears[x], gears[y]);
-                k.links.accept(&crate::dialogs_gear_links::Suggested {
+                k.links.accept(&crate::dialogs_gears_links::Suggested {
                     a,
                     a_gear: ag,
                     b,
@@ -1690,7 +1690,7 @@ fn results_tab(app: &SolveApp, ui: &mut egui::Ui, k: &Gear) {
                     parts.push(format!("contact {}", dg::fmt((c * 100.0).round() / 100.0)));
                 }
                 ui_kit::value_row(ui, &k.gear_name((r.item, r.gear)), &parts.join(" · "))
-                    .backing_on_hover_text(crate::dialogs_gear_links::reply_tip(r));
+                    .backing_on_hover_text(crate::dialogs_gears_links::reply_tip(r));
             }
         });
     }

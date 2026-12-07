@@ -783,8 +783,8 @@ fn vertical_group_row(
     }
     if !renaming && response.double_clicked() {
         // A gear set's folder opens the Gears dialog on the set; any other is renamed.
-        if crate::dialogs_gear::is_set(app, group.id) {
-            if let Err(why) = crate::dialogs_gear::open_set(app, group.id) {
+        if crate::dialogs_gears::is_set(app, group.id) {
+            if let Err(why) = crate::dialogs_gears::open_set(app, group.id) {
                 app.set_status(why, true);
             }
         } else {

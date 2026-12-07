@@ -11,9 +11,9 @@
 //!
 //! The slots, the checks on a pick and the gear count are the gear crate's
 //! ([`solidcraft_gear::items`]: `slots`, `assign`, `validate_slot`, `next_slot`, `gear_count`):
-//! the dialog reads each pick as a world [`Thing`] (`dialogs_gear::thing_of`) and asks. Every
+//! the dialog reads each pick as a world [`Thing`] (`dialogs_gears::thing_of`) and asks. Every
 //! gear of an item has its own settings (§3), typed here as text (expressions with units, empty
-//! for Auto) and read into the crate's [`items::GearSettings`]; `dialogs_gear_view` shows them.
+//! for Auto) and read into the crate's [`items::GearSettings`]; `dialogs_gears_view` shows them.
 //! The items are sent as `gear.create`'s `items`, with the `links` and `module_blocks` (§6).
 
 use serde_json::{Map, Value, json};
@@ -22,7 +22,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_gear::items::{self, BevelStyle, Bore, FacePreset, FaceSides, Hand, Hub, ItemKind, SizeBy, Thing};
 
 use crate::SolveApp;
-use crate::dialogs_gear_links::Links;
+use crate::dialogs_gears_links::Links;
 
 /// An item's id as the engine names it (A, B, … Z, then A2 …).
 pub use solidcraft_gear::items::item_id;
@@ -205,7 +205,7 @@ pub(crate) fn eval(app: &SolveApp, text: &str, kind: ValueKind, what: &str) -> R
 /// A value as a field shows it again (Edit): "2 mm", "20 deg", "0.3".
 pub(crate) fn shown(v: Option<f64>, kind: ValueKind) -> String {
     let Some(v) = v else { return String::new() };
-    let n = crate::dialogs_gear::fmt(v);
+    let n = crate::dialogs_gears::fmt(v);
     match kind {
         ValueKind::Length => format!("{n} mm"),
         ValueKind::Angle => format!("{n} deg"),
@@ -487,7 +487,7 @@ impl GearItem {
 
     /// The picks as the gear crate takes them (one that can't be read is left out).
     pub fn things(&self, app: &SolveApp) -> Vec<Thing> {
-        self.picks.iter().filter_map(|s| crate::dialogs_gear::thing_of(app, s)).collect()
+        self.picks.iter().filter_map(|s| crate::dialogs_gears::thing_of(app, s)).collect()
     }
 
     /// The picks that no longer read as geometry (a curve deleted from its sketch, a sketch
@@ -495,7 +495,7 @@ impl GearItem {
     /// something else) until a new pick replaces one or the gear is removed.
     pub fn missing(&self, app: &SolveApp) -> Vec<String> {
         let details = self.details.iter().map(|(s, _)| s);
-        self.picks.iter().chain(details).filter(|s| crate::dialogs_gear::thing_of(app, s).is_none()).map(|s| pick_name(app, s)).collect()
+        self.picks.iter().chain(details).filter(|s| crate::dialogs_gears::thing_of(app, s).is_none()).map(|s| pick_name(app, s)).collect()
     }
 
     /// Everything picked into it: its slots' picks, then its bore and hub circles.
@@ -511,7 +511,7 @@ impl GearItem {
         self.details
             .iter()
             .filter_map(|(sel, hub)| {
-                let t = crate::dialogs_gear::thing_of(app, sel)?;
+                let t = crate::dialogs_gears::thing_of(app, sel)?;
                 Some((items::detail_gear(&it, &t)?, *hub, t, sel.clone()))
             })
             .collect()
@@ -525,7 +525,7 @@ impl GearItem {
         if !items::takes_details(self.kind) || self.details.iter().any(|(s, _)| s == sel) {
             return None;
         }
-        let t = crate::dialogs_gear::thing_of(app, sel)?;
+        let t = crate::dialogs_gears::thing_of(app, sel)?;
         let g = items::detail_gear(&self.crate_item(app, ""), &t)?;
         let mut mine: Vec<(Sel, f64)> = self.detail_things(app).into_iter().filter(|d| d.0 == g).map(|(_, _, t, s)| (s, radius(&t))).collect();
         if mine.len() >= 2 {
@@ -542,7 +542,7 @@ impl GearItem {
 
     /// A new pick taken in: it replaces the first missing pick, if any (a re-pick).
     pub fn take(&mut self, app: &SolveApp, sel: Sel) {
-        if let Some(i) = self.picks.iter().position(|s| crate::dialogs_gear::thing_of(app, s).is_none()) {
+        if let Some(i) = self.picks.iter().position(|s| crate::dialogs_gears::thing_of(app, s).is_none()) {
             self.picks.remove(i);
         }
         self.picks.push(sel);
@@ -621,7 +621,7 @@ impl GearItem {
     /// takes, or the gear crate's check on the slot it would fill ([`items::validate_slot`]:
     /// what is wrong and what to do).
     pub fn refusal(&self, app: &SolveApp, sel: &Sel, others: &[(usize, &GearItem)]) -> Option<String> {
-        let Some(thing) = crate::dialogs_gear::thing_of(app, sel) else {
+        let Some(thing) = crate::dialogs_gears::thing_of(app, sel) else {
             return Some("pick a sketch circle, line or point, a model edge, a round face or an axis".into());
         };
         let shared = matches!(thing, items::Thing::Line { .. });
@@ -672,7 +672,7 @@ pub fn items_request(app: &SolveApp, items: &[GearItem], links: &Links) -> Resul
             .picks
             .iter()
             .map(|s| {
-                crate::dialogs_gear::thing_of(app, s).ok_or_else(|| {
+                crate::dialogs_gears::thing_of(app, s).ok_or_else(|| {
                     format!("{who}: its {} is missing (deleted or renamed in its sketch): click its replacement in the view", pick_name(app, s))
                 })
             })
@@ -683,20 +683,20 @@ pub fn items_request(app: &SolveApp, items: &[GearItem], links: &Links) -> Resul
         let slots = items::assign(it.kind, &things).map_err(|e| format!("{who}: {e}"))?;
         let mut components = Vec::new();
         for (pick, slot) in it.picks.iter().zip(&slots) {
-            let mut c = crate::dialogs_gear::locate(app, pick)
+            let mut c = crate::dialogs_gears::locate(app, pick)
                 .ok_or_else(|| format!("{who}: a pick that can't be part of a gear: remove the gear and make it again"))?;
             c["slot"] = json!(slot.name);
             components.push(c);
         }
         // Its gears' bore and hub circles (the engine finds the gear each sits in).
         for (sel, hub) in &it.details {
-            if crate::dialogs_gear::thing_of(app, sel).is_none() {
+            if crate::dialogs_gears::thing_of(app, sel).is_none() {
                 return Err(format!(
                     "{who}: its {} is missing (deleted or renamed in its sketch): click its replacement in the view",
                     pick_name(app, sel)
                 ));
             }
-            let mut c = crate::dialogs_gear::locate(app, sel)
+            let mut c = crate::dialogs_gears::locate(app, sel)
                 .ok_or_else(|| format!("{who}: a bore or hub pick that can't be read: click the gear's card and pick it again"))?;
             c["slot"] = json!(if *hub { "hub" } else { "bore" });
             components.push(c);
@@ -831,7 +831,7 @@ pub fn items_of(r: &Map<String, Value>, ui: Option<&Value>, graph: &mut Links) -
         };
         if let (Some((a, a_gear)), Some((b, b_gear))) = (end("a"), end("b")) {
             let kind = l.get("kind").and_then(Value::as_str).unwrap_or("mesh").to_string();
-            graph.accept(&crate::dialogs_gear_links::Suggested { a, a_gear, b, b_gear, kind });
+            graph.accept(&crate::dialogs_gears_links::Suggested { a, a_gear, b, b_gear, kind });
         }
     }
     let ids: Vec<Option<&str>> =
@@ -840,7 +840,7 @@ pub fn items_of(r: &Map<String, Value>, ui: Option<&Value>, graph: &mut Links) -
     for b in r.get("module_blocks").and_then(Value::as_array).into_iter().flatten() {
         let k = graph.add_block(&[]);
         if let Some(block) = graph.block_mut(k) {
-            *block = crate::dialogs_gear_links::Block::of(b);
+            *block = crate::dialogs_gears_links::Block::of(b);
         }
         let id = b.get("id").and_then(Value::as_str);
         let mut members: Vec<usize> = ids.iter().enumerate().filter(|(_, m)| id.is_some() && **m == id).map(|(i, _)| i).collect();
