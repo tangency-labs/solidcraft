@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<MadeResult>)
-        .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each centre line runs past its hole on paper → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
+        .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
