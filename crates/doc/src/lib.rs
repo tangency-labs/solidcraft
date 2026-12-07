@@ -9,6 +9,7 @@ pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
+pub mod bend_notes;
 pub mod blob;
 mod body_transfer;
 mod body_transfer_sheet;
@@ -78,6 +79,7 @@ pub mod json_budget;
 pub mod json_layout;
 pub mod kernel_stamp;
 mod lineage;
+pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
@@ -769,6 +771,8 @@ mod named_projection_tests;
 mod old_cap_anchor_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
+#[cfg(test)]
+mod prune_params_tests;
 #[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]

@@ -3035,8 +3035,9 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
     }
 }
 
-/// The cache-budget estimate counts faces and edge uses on the record: 2048 bytes a face and
-/// 512 + 96 an edge use.
+/// The cache-budget estimate counts faces and edge uses on the record, 2048 bytes a face and
+/// 512 + 96 an edge use, and adds what the record holds on the heap and the record itself
+/// (#19629).
 #[test]
 fn retained_bytes_matches_the_iterator_counts() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
@@ -3046,8 +3047,25 @@ fn retained_bytes_matches_the_iterator_counts() {
         let r = body.record();
         let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
         let walked = r.faces.len() * 2048 + uses * (512 + 96);
-        assert_eq!(body.retained_bytes(), walked);
+        assert_eq!(body.retained_bytes(), walked + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
     }
+}
+
+/// A body with a spline wall is charged its spline (#19629): the loft over the arch has a
+/// B-spline wall, and its charge is the topology's plus exactly what its record holds.
+#[test]
+fn retained_bytes_charges_a_spline_wall_by_its_record() {
+    let secs = [(Plane::XY, arch_section(1.0, &[])), (Plane::XY.offset(30.0), arch_section(0.6, &[]))];
+    let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+    let loft = crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale).unwrap();
+    let r = loft.record();
+    assert!(r.faces.iter().any(|f| matches!(
+        f.nurbs.as_ref().unwrap_or(&f.surface),
+        solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+    )));
+    let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
+    let topology = r.faces.len() * 2048 + uses * (512 + 96);
+    assert_eq!(loft.retained_bytes(), topology + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
@@ -4281,11 +4299,21 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
+    // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
+    // refusal says where and why and names no size, rather than one that does not build.
     for r in [8.0, 5.0] {
-        let Err(KernelError::TooLarge(why)) = fillet(&body, &chain, r) else { panic!("{r}: refused as too large") };
+        let start = std::time::Instant::now();
+        let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
+        let alone = start.elapsed();
+        let start = std::time::Instant::now();
+        let refused = fillet(&body, &chain, r);
+        eprintln!("foot round r {r}: estimate alone {alone:?}, with its one build {:?}", start.elapsed());
+        assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
+        let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert_eq!(named_fit(&why), None, "{r}: {why}");
     }
+    assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.

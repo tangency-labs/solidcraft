@@ -611,6 +611,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
+    // Project to Surface's direction (#6994): along this sketch's normal or along that of the
+    // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
+    let mut chosen_surface_along = None;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -729,6 +733,29 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
+        if let Some(along_curves) = surface_along {
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
+                let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                let mut selected = usize::from(along_curves);
+                crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
+                    crate::ui_kit::row(ui, "ui.direction", |ui| {
+                        let segments = crate::ui_kit::Segments {
+                            targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                            small: true,
+                            // Each label as wide as its text, so neither is cut short.
+                            proportional: true,
+                            ..Default::default()
+                        };
+                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                            chosen_surface_along = Some(selected == 1);
+                        }
+                    });
+                });
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
+        }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
             // selection a click converts it; without, it picks the mode new curves use.
@@ -783,17 +810,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             // A tool option, not a Preferences row. Face preserves the existing
             // reopen behaviour; remembered cameras are only kept while the design is open.
-            crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
-                let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
-                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
-                let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
-                    .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
-                crate::scenario::publish_target("sketch_palette:open_view", response.rect);
-                if let Some(&choice) = SketchOpenView::ALL.get(selected)
-                    && choice != open_view
-                {
-                    chosen_open_view = Some(choice);
-                }
+            // Its long label gets a label column of its own (#27973): in the palette's shared
+            // column it would narrow the Line Type buttons whenever More is open.
+            crate::ui_kit::scope(ui, |ui| {
+                crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
+                    let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
+                    let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
+                    let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
+                        .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
+                    crate::scenario::publish_target("sketch_palette:open_view", response.rect);
+                    if let Some(&choice) = SketchOpenView::ALL.get(selected)
+                        && choice != open_view
+                    {
+                        chosen_open_view = Some(choice);
+                    }
+                });
             });
         });
         section_alias("sketch_palette:options_fold", more);
@@ -923,6 +954,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);
         crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if let Some(along_curves) = chosen_surface_along {
+        crate::sketch_tools::set_surface_along_curves(along_curves);
     }
     if let Some(id) = start {
         app.start(id);
