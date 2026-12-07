@@ -469,6 +469,39 @@ fn a_top_edge_built_alone_ends_on_a_corner_of_three_chamfers() {
     }
 }
 
+/// The same two calls asked for the Facet corner (#14244). At (20, 20, 20) in `back_corner`
+/// (at (0, 0, 20) in `front_corner`) all three edges are in the second call, so that corner is
+/// the Facet: the pick that goes alone is the other meeting top edge, whose far corner has an
+/// unpicked upright edge, so the corner of three stays in one pass. The corner at (20, 0, 20)
+/// meets the first call's chamfer and stays the mitre. So the solid is the Mitre one's less the
+/// Facet's tetrahedron `d^3 / 12` ([`a_box_corner_s_three_chamfers_mitre_or_take_the_facet`]):
+/// `23332 / 3 - 2 / 3 = 23330 / 3`, and the facet's face: thirteen faces. (Splitting that
+/// corner across passes gave the mitred solid, `23332 / 3` with twelve faces.)
+#[test]
+fn a_facet_corner_of_three_chamfers_is_not_split_across_passes() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let want = 8000.0 - chamfers_take(2.0, 120.0, 8.0, 2.0) - 8.0 / 12.0;
+    assert!((want - 23330.0 / 3.0).abs() <= 1e-12 * want);
+    let back_corner = [top[0], top[1], top[2], top[3], [20.0, 20.0, 10.0]];
+    let front_corner = [top[1], top[2], top[3], [0.0, 0.0, 10.0], top[0]];
+    let facet = BlendOptions {
+        chamfer_corner: ChamferCorner::Facet,
+        ..BlendOptions::default()
+    };
+    for second in [back_corner, front_corner] {
+        let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let first = [edge_at(&b, [20.0, 0.0, 10.0])];
+        blend(&b, Blend::Chamfer, &first, &[2.0], &[], Corners::Filled).unwrap();
+        let e: Vec<_> = second.iter().map(|&p| edge_at(&b, p)).collect();
+        blend_with(&b, Blend::Chamfer, &e, &[2.0], &[], Corners::Filled, facet).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{second:?}");
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "{second:?}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], 13, "{second:?}");
+    }
+}
+
 /// The repro's top edges at distances other than the upright chamfer's 2, so the two meeting
 /// top chamfers' rails land inside the upright chamfer's short top edge (`L = 2 sqrt 2`) or
 /// past it, not on its far end: each reaches `b sqrt 2` along it. At 1.5 they overlap by

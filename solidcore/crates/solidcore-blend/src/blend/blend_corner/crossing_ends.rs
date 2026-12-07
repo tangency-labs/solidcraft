@@ -40,7 +40,10 @@
 //! with the run are built in turns: the later pass's End is the single-edge End on the
 //! chamfer the earlier one made, the same solid as the joint corner, by the same commuting
 //! half-spaces (measured also where that corner is a part's inner corner, its third edge
-//! concave: the L prism of the tests above). The runs are then coloured over the
+//! concave: the L prism of the tests above). Asked for facets, a pick ending at a corner
+//! whose every edge is picked never goes alone (in turns that corner would be the mitre):
+//! the other pick of the meeting does, or, where it cannot either, the plan is
+//! [`CrossingEndPlan::NotApplicable`]. The runs are then coloured over the
 //! meetings breadth first, each taking the first pass its coloured neighbours do not:
 //! two passes, or more where the meetings close an odd ring (a box's top edges after three
 //! of its upright edges were chamfered). With no meeting pair the plan is
@@ -287,12 +290,22 @@ fn meets(k: &Kernel, b: &Brep, picks: &[Pick], c: &Candidate, roundoff: f64) -> 
     Ok(overlap.is_finite() && overlap > b.tolerance())
 }
 
-/// Plan the passes of chamfering `picked` at `sizes` (one for all, or one per edge).
+/// Plan the passes of chamfering `picked` at `sizes` (one for all, or one per edge). With
+/// `facet` (the corner type [`crate::blend::blend_corner::BlendChamferCorner::Facet`]) no
+/// pass splits a corner whose every edge is picked, so the joint construction builds its
+/// facet; where that leaves no pick to go alone the plan is
+/// [`CrossingEndPlan::NotApplicable`].
 ///
 /// # Errors
 /// Cancellation, allocation and failures reading the B-rep or classifying an edge's
 /// convexity (on a copy: the target is left as it was).
-pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Result<CrossingEndPlan> {
+pub fn plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+    facet: bool,
+) -> Result<CrossingEndPlan> {
     k.check_cancelled(OP)?;
     let count = picked.len();
     if count < 2 || (sizes.len() != 1 && sizes.len() != count) {
@@ -393,6 +406,23 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Resul
     // short edge), the later pick of the meeting leaves the run and goes on its own; the
     // earlier one where the later runs straight on into another pick (built apart, it would
     // end in the middle of the straight edge and split the chamfer there).
+    // Asked for facets, a pick that ends at a corner whose every edge is picked stays in its
+    // run: built in turns, that corner would be the mitre, not the facet asked for.
+    let mut keeps_corner = filled(count, false)?;
+    if facet {
+        for (i, p) in picks.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            for v in p.ends {
+                let at = vertex::edges(b, v, None)?.len();
+                let picked_at = picks.iter().filter(|q| q.ends.contains(&v)).count();
+                if at >= 3 && picked_at == at {
+                    if let Some(keep) = keeps_corner.get_mut(i) {
+                        *keep = true;
+                    }
+                }
+            }
+        }
+    }
     let mut detached = filled(count, false)?;
     let mut component = components(count, &adjacent, &detached)?;
     while let Some(&[i, j]) = meetings
@@ -400,10 +430,11 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Resul
         .find(|[i, j]| component.get(*i) == component.get(*j))
     {
         k.check_cancelled(OP)?;
-        let Some(alone) = [i.max(j), i.min(j)]
-            .into_iter()
-            .find(|&p| in_line.get(p) == Some(&false) && detached.get(p) == Some(&false))
-        else {
+        let Some(alone) = [i.max(j), i.min(j)].into_iter().find(|&p| {
+            in_line.get(p) == Some(&false)
+                && keeps_corner.get(p) == Some(&false)
+                && detached.get(p) == Some(&false)
+        }) else {
             return Ok(CrossingEndPlan::NotApplicable);
         };
         let Some(slot) = detached.get_mut(alone) else {

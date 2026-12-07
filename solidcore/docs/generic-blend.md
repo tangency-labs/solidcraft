@@ -727,7 +727,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   Where picks sharing vertices link the two picks of a meeting (a box's four top edges after
   one upright edge was chamfered), the later of the two leaves them (the earlier, where the
   later runs straight on into another pick) and its corners with them are built in turns, the
-  same solid; meetings that close an odd ring take a third pass.
+  same solid; meetings that close an odd ring take a third pass. With the Facet asked, a pick
+  ending at a corner whose every edge is picked never leaves (in turns that corner would be the
+  mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two

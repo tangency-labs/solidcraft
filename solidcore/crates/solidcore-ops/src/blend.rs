@@ -1794,7 +1794,8 @@ fn crossing_end_passes(
     chamfer_corner: ChamferCorner,
     contract: Contract,
 ) -> solidcore::Result<Option<Result<()>>> {
-    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes)? else {
+    let facet = chamfer_corner == ChamferCorner::Facet;
+    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes, facet)? else {
         return Ok(None);
     };
     let pass_group = |k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], sizes: &[f64]| {
