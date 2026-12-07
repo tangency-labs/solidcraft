@@ -1,7 +1,7 @@
 use super::*;
 use crate::{FeatureKind, Model, PlaneRef};
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 
 fn shell_document() -> (Document, u64, u64) {
     let mut doc = Document::new("certified shell");
@@ -43,15 +43,15 @@ fn face_index(body: &ModelBody, inner: bool) -> usize {
 
 #[test]
 fn shell_planar_raw_bounds_flat_identity_and_clone_remap() {
-    let plane = solidcore_record::Plane::XY;
-    let same = |planes: &[Option<solidcore_record::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
+    let plane = cad_values::Plane::XY;
+    let same = |planes: &[Option<cad_values::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
     assert!(same(&[Some(plane), Some(plane)]));
     assert!(!same(&[]));
     assert!(!same(&[Some(plane), None]));
     for different in [
-        solidcore_record::Plane { origin: Vec3::X, ..plane },
-        solidcore_record::Plane { x: -plane.x, y: -plane.y, ..plane },
-        solidcore_record::Plane { y: -plane.y, ..plane },
+        cad_values::Plane { origin: Vec3::X, ..plane },
+        cad_values::Plane { x: -plane.x, y: -plane.y, ..plane },
+        cad_values::Plane { y: -plane.y, ..plane },
     ] {
         assert!(!same(&[Some(plane), Some(different)]));
     }
@@ -365,7 +365,7 @@ fn saved_curved_strip_projection_is_named_lost_after_exact_wall_coalescence() {
     sketch.add_link(LinkKind::Project, source, &geometry).unwrap();
     sketch.links[0].face_name = Some(former);
     let sk = doc
-        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: solidcore_record::Plane::YZ }, sketch }, Some("Saved corner strip"))
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: cad_values::Plane::YZ }, sketch }, Some("Saved corner strip"))
         .unwrap();
     let boss = doc
         .add_feature(
@@ -463,7 +463,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
     // the patch y 10..20, z 0..20 by its piece name. The kernel leaves the wall one face now: the
     // patch is only that saved name and its rectangle on YZ.
     let at = Vec3::new(0., 15., 1.);
-    let plane = solidcore_record::Plane::YZ;
+    let plane = cad_values::Plane::YZ;
     let current_state = model.state();
     let current = current_state.body("Case").unwrap();
     let stem = crate::naming::face_name_at_body(current, at).unwrap();
@@ -525,4 +525,38 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             assert!((solidcraft_kernel::measure(&case.body).unwrap().volume - expected).abs() < 1e-6);
         }
     }
+}
+
+/// The shell's outer support is its source's original plane. Only the offset
+/// inner support depends on the shell having already run in the timeline.
+#[test]
+fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
+    let (mut doc, _, _) = shell_document();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shelled = model.state();
+    let body = shelled.body("Case").unwrap();
+    let outer_index = face_index(body, false);
+    let outer = doc.strong_face_target(body, outer_index, Vec3::default()).unwrap();
+    let inner = doc.strong_face_target(body, face_index(body, true), Vec3::default()).unwrap();
+    let plane = body.body.face_plane(outer_index).unwrap();
+    doc.marker = Some(1);
+    model.evaluate(&doc);
+    let earlier = model.state();
+    let original = earlier.body("Case").unwrap();
+    let indices = doc.configuration_face_indices(original, &outer).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(original.body.face_plane(indices[0]), Some(plane));
+    assert!(doc.configuration_face_indices(original, &inner).is_err());
+    let mut wrong = outer.clone();
+    if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
+        **source = FaceCertificate::Box { axis: 0, high: false };
+    }
+    // The saved role must agree with the certificate, rather than selecting another side.
+    assert!(doc.configuration_face_indices(original, &wrong).is_err());
+
+    // The same original face is not a substitute for a deliberately suppressed
+    // Shell support. Moving before an enabled Shell must remain distinct.
+    doc.features.iter_mut().find(|feature| feature.id == outer.origin_feature).unwrap().suppressed = true;
+    assert!(doc.configuration_face_indices(original, &outer).is_err());
 }

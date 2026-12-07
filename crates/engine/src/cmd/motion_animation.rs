@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Map, Value};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 
 use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, view_index};
@@ -161,8 +161,9 @@ pub(super) fn export_with_budget(
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
+    let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
-        section: &s.section,
+        section: &cuts,
         guides,
         palette: &palette,
         transparent,

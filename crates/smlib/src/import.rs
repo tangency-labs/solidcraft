@@ -816,7 +816,11 @@ impl crate::Brep {
     }
 
     pub(crate) fn from_arrays(a: &Arrays) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, false)?;
+        Self::from_arrays_with_shell_order(a, false)
+    }
+
+    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
+        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
         Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
     }
 
@@ -843,6 +847,25 @@ impl crate::Brep {
             .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, false);
         r
+    }
+
+    /// [`crate::Brep::from_record`] of a record whose regions already list their enclosing shell
+    /// first (a STEP solid with voids, its outer shell certified to face out and each void into
+    /// its cavity; or a moved copy of a body whose order was proven): the order is kept as given,
+    /// not proven again by casting rays (`PutEnclosingShellsFirst`), and the body says it is
+    /// proven. The modelling check still tests that every void lies inside its outer shell.
+    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+        let r = arrays(brep, trusted)
+            .map_err(crate::Error::Record)
+            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+        crate::trace::imported(&r, brep, trusted, false);
+        r
+    }
+
+    /// Whether this body's regions list their enclosing shell first by proof (SMLib's ray test,
+    /// or [`crate::Brep::from_record_enclosing_first`]).
+    pub fn enclosing_shell_order_proven(&self) -> bool {
+        self.enclosing_shell_order_proven
     }
 
     /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids

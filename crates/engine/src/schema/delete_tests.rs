@@ -109,7 +109,7 @@ fn the_types_read_like_the_handler() {
 fn the_schema_takes_every_selection_item() {
     let schema = input_schema_for::<SelectionDeleteParams>();
     let schema = schema.as_value();
-    let point = solidcore_record::Vec3::new(1.0, 2.0, 3.0);
+    let point = cad_values::Vec3::new(1.0, 2.0, 3.0);
     let all = [
         Sel::Occurrence { path: vec![1, 2] },
         Sel::Body { name: "B".into() },

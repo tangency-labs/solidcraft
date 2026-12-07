@@ -8,8 +8,12 @@ use serde_json::Value;
 use super::check::whole;
 use super::types::StringList;
 
-/// Insert a printed circuit board from its fabrication files into a new component named after
-/// the board, in the active component: the board outline layer (Gerber, RS-274X) and any drill
+/// Insert a printed circuit board into a new component named after the board, in the active
+/// component: either from its fabrication files, or a KiCad board, which is read as `doc.open`
+/// reads it and linked to the board file (a `.kicad_pcb`, or a `.kicad_pro` standing for its
+/// board).
+///
+/// From a board's fabrication files: the board outline layer (Gerber, RS-274X) and any drill
 /// files (Excellon) become a sketch `Outline` on XY with the outline and every drilled hole and
 /// routed slot, and one extrude of the board by its thickness as the body `Board`. Closed loops
 /// inside the outline are cut-outs. A hole or slot that is not wholly inside the board is skipped
@@ -44,7 +48,8 @@ pub struct InsertGerberParams {
     /// Excellon drill files' text, instead of or as well as `drills`: one or a list of up to 16.
     #[serde(default)]
     pub drills_text: Option<StringList>,
-    /// The board's thickness, in mm: more than 0, at most 20. Default: 1.6.
+    /// The board's thickness, in mm: more than 0. A KiCad board takes what `doc.open` takes, at
+    /// most 1000; a board built from its files takes at most 20. Default: 1.6, or the board's own.
     #[serde(default, deserialize_with = "thickness")]
     #[schemars(schema_with = "thickness_schema")]
     pub thickness: Option<f64>,
@@ -68,6 +73,27 @@ pub struct InsertGerberParams {
     #[serde(default, deserialize_with = "finish")]
     #[schemars(schema_with = "finish_schema")]
     pub finish: Option<String>,
+    /// A KiCad board only (ignored for a set of fabrication files): the components' 3D models.
+    /// Default: true.
+    #[serde(default)]
+    pub components: Option<bool>,
+    /// A KiCad board only: `none`, `overlay` (the default: flat copper just above the board) or
+    /// `mesh` (modelled with thickness); true means mesh, false none.
+    #[serde(default)]
+    pub copper: Option<Value>,
+    /// A KiCad board only: the silkscreen shapes and text. Default: true.
+    #[serde(default)]
+    pub silkscreen: Option<bool>,
+    /// A KiCad board only: which drilled holes come in: `mounting` (the default), `pads`, `all`
+    /// or `none`.
+    #[serde(default)]
+    pub holes: Option<String>,
+    /// A KiCad board only: the substrate's colour, `#rrggbb` or [r, g, b] with values 0-255.
+    #[serde(default)]
+    pub color: Option<Value>,
+    /// A KiCad board only: `brep` (the default: a solid board) or `mesh`.
+    #[serde(default)]
+    pub representation: Option<String>,
 }
 
 /// A board's image layers, each optional: a Gerber file's path (or text, in `layers_text`).
@@ -107,17 +133,28 @@ fn finish_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["hasl", "enig", null]})
 }
 
-/// The board's thickness as the handler reads it, with its message; `null` is the default.
+/// The thickness a KiCad board may take, as `doc.open` reads it.
+pub(crate) const KICAD_THICKNESS_MAX: f64 = 1000.0;
+
+/// What a thickness outside the command's range says, in one wording for the check and for both
+/// routes of the handler: a set of board files takes at most 20 mm and a KiCad board at most 1000,
+/// and the check sees no route, so it names both (#26309).
+pub(crate) const THICKNESS_RANGE: &str = "`thickness` must be a number of mm, more than 0 and at most 1000, or at most 20 for a set of board files";
+
+/// The board's thickness as the handler reads it, `null` as the default. The check keeps the range
+/// a KiCad board takes, so a board is not refused by the narrower bound of a set of files: the
+/// handler refuses more than 20 mm for a set, in the same words, so a value that fails the check
+/// reads the same with the check on and off.
 fn thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        Value::Number(n) if n.as_f64().is_some_and(|t| t > 0.0 && t <= 20.0) => Ok(n.as_f64()),
-        _ => Err(D::Error::custom(whole("`thickness` must be a number of mm, more than 0 and at most 20"))),
+        Value::Number(n) if n.as_f64().is_some_and(|t| t > 0.0 && t <= KICAD_THICKNESS_MAX) => Ok(n.as_f64()),
+        _ => Err(D::Error::custom(whole(THICKNESS_RANGE))),
     }
 }
 
 fn thickness_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 20})
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": KICAD_THICKNESS_MAX})
 }
 
 /// `file` or `corner`, with the handler's message; `null` is `file`.
@@ -214,6 +251,55 @@ pub struct BoardImportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `file.insert_gerber` returns for a KiCad board: the component the board was read into, and
+/// its link to the board file (as `doc.open` makes it when the board is opened as a design of its
+/// own).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct KicadInserted {
+    /// The board file read: the path the import was given.
+    pub path: String,
+    /// The `.kicad_pcb` the board was read from: the file itself, or the board a `.kicad_pro`
+    /// stands for.
+    pub board_path: String,
+    /// The new component's id: the board's feature and its bodies are in it.
+    pub component: u64,
+    /// The new component's name: the board's, or `name`.
+    pub component_name: String,
+    /// The board import feature's id: its copper, silkscreen and models.
+    pub feature: u64,
+    /// The feature's name.
+    pub name: String,
+    /// The bodies the import made, by name.
+    pub bodies: Vec<String>,
+    /// The same names as `bodies`.
+    pub created_bodies: Vec<String>,
+    /// What the board reader and the import noticed, worded for a person (a model that could not
+    /// be read, a folder an agent may not use...).
+    pub warnings: Vec<String>,
+    /// The component's occurrence in the active component; null when it has none.
+    pub occurrence: Option<u64>,
+    /// How many components were made below it. Only when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcomponents: Option<usize>,
+    /// How many occurrences its rigid group holds together. Only when `subcomponents` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_members: Option<usize>,
+    /// Whether the board's substrate is a solid of its own (a second feature), as it is by
+    /// default. Only when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_solid: Option<bool>,
+}
+
+/// What `file.insert_gerber` returns: a board built from its fabrication files, or a KiCad board.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PcbInserted {
+    /// A board built from its fabrication files: its sketch, the extrude and the layers' images.
+    Files(BoardImportResult),
+    /// A KiCad board, read and linked to its file.
+    Kicad(KicadInserted),
 }
 
 #[cfg(test)]

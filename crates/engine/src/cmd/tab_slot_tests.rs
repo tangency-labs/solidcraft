@@ -327,3 +327,124 @@ fn a_tab_slot_refuses_a_plate_with_a_body_offset() {
     let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("Bottom has a body offset"), "{error}");
 }
+
+/// A 3 mm dogbone relief (relief design 8, fixture F): each of the 3 slots' 4 corners gains
+/// r²(π/2 − 1) over Bottom's 6 mm, and each tab's 2 roots lose the same over Wall's 6 mm.
+#[test]
+fn a_dogbone_relief_cuts_the_slot_corners_and_the_tab_roots() {
+    let mut s = fixture_f();
+    let reply = tab_slot(&mut s, json!({"relief": "Dogbone", "bit_diameter": 3})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reply["tabs"], 3, "{reply}");
+    let corner = 2.25 * (std::f64::consts::FRAC_PI_2 - 1.0) * 6.0;
+    assert!((volume(&s, "Bottom") - (93_745.68 - 12.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Bottom"));
+    assert!((volume(&s, "Wall") - (45_360.0 - 6.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Wall"));
+    let f = s.doc.features.last().unwrap();
+    let solidcraft_doc::FeatureKind::TabSlot { relief, bit_diameter, relief_side, relief_tab_roots, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert_eq!(*relief, Some(solidcraft_doc::TabSlotRelief::Dogbone));
+    assert_eq!(bit_diameter.as_ref().map(ToString::to_string).as_deref(), Some("3"));
+    assert_eq!((*relief_side, *relief_tab_roots), (None, None));
+    // Without the roots only Bottom changes; `none` is the plain joint.
+    let mut s = fixture_f();
+    tab_slot(&mut s, json!({"relief": "dogbone", "bit_diameter": 3, "relief_tab_roots": false})).unwrap();
+    assert!((volume(&s, "Wall") - 45_360.0).abs() < 1e-3, "{}", volume(&s, "Wall"));
+    let mut s = fixture_f();
+    tab_slot(&mut s, json!({"relief": "none"})).unwrap();
+    assert!((volume(&s, "Bottom") - 93_745.68).abs() < 1e-3, "{}", volume(&s, "Bottom"));
+}
+
+/// A round on a face that the tab-root reliefs only notch keeps that face when a length changes
+/// (#26957): the divider's round-over survives L going from 360 to 480, so the divider grows by
+/// exactly its added slab, 120 x 12 x 170.
+#[test]
+fn a_round_on_a_relieved_tab_plate_survives_a_length_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "360"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "End A", "body_name": "End A", "corner": [0, 0, 0], "length": 12, "width": 230, "height": 190, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "End B", "body_name": "End B", "corner": ["L-12", 0, 0], "length": 12, "width": 230, "height": 190, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Divider", "body_name": "Divider", "corner": [12, 109, 20], "length": "L-24", "width": 12, "height": 170, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Hand-hole", "corner": ["L/2-43", 100, 132], "length": 86, "width": 30, "height": 34, "operation": "cut", "participants": ["Divider"]}),
+    );
+    run(
+        &mut s,
+        "solid.tab_slot",
+        json!({"name": "Divider into ends", "tab_plates": ["Divider"], "slot_plates": ["End A", "End B"], "count": 1, "relief": "dogbone", "bit_diameter": 6.35}),
+    );
+    run(&mut s, "solid.fillet", json!({"name": "Round-over", "edges": [[180, 109, 132], [180, 121, 132]], "radius": 3}));
+    let before = volume(&s, "Divider");
+    let reply = run(&mut s, "parameters.change", json!({"name": "L", "expression": "480"}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    let grown = volume(&s, "Divider") - before;
+    assert!((grown - 120.0 * 12.0 * 170.0).abs() < 1e-3, "{grown}");
+}
+
+/// A pasted Tab and Slot keeps its original's plate face history (#26957), so a pick on a face of
+/// a copied plate survives a rebuild just as one on the original does.
+#[test]
+fn a_pasted_tab_slot_keeps_its_plate_face_history() {
+    let mut s = fixture_f();
+    tab_slot(&mut s, json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let original = s.doc.features.iter().find(|f| f.name == "Joints").map(|f| f.plate_face_history);
+    assert_eq!(original, Some(true));
+    run(&mut s, "timeline.copy", json!({"features": ["Joints"]}));
+    let reply = run(&mut s, "timeline.paste", json!({}));
+    let pasted = reply["pasted"][0]["name"].as_str().unwrap_or_default().to_string();
+    let copy = s.doc.features.iter().find(|f| f.name == pasted).map(|f| f.plate_face_history);
+    assert_eq!(copy, Some(true), "{reply}");
+}
+
+/// A bit wider than a slot leaves that slot's tab out as `bit_too_wide` (Thin's slots are 3.2 mm
+/// across, the 4 mm bit fits Wall's 6.2 mm ones).
+#[test]
+fn a_bit_wider_than_a_slot_leaves_its_tab_out() {
+    let mut s = fixture_f();
+    run(&mut s, "solid.box", json!({"corner": [20, 60, 6], "length": 120, "width": 3, "height": 60, "body_name": "Thin", "operation": "new"}));
+    let thin = volume(&s, "Thin");
+    let reply = tab_slot(&mut s, json!({"tab_plates": ["Wall", "Thin"], "relief": "dogbone", "bit_diameter": 4})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reply["tabs"], 3, "{reply}");
+    let pairs: Vec<Value> = ["plate_joints", "skipped"].iter().flat_map(|k| reply[*k].as_array().cloned().unwrap_or_default()).collect();
+    let thin_pair = pairs.iter().find(|j| j["tab_plate"] == "Thin").unwrap_or_else(|| panic!("no Thin pair: {reply}"));
+    let reasons: Vec<&str> = thin_pair["left_out"].as_array().into_iter().flatten().filter_map(|l| l["reason"].as_str()).collect();
+    assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == "bit_too_wide"), "{reply}");
+    assert!((volume(&s, "Thin") - thin).abs() < 1e-6, "{reply}");
+}
+
+#[test]
+fn a_tab_slot_refuses_a_relief_that_does_not_add_up() {
+    let mut s = fixture_f();
+    let n = s.doc.features.len();
+    for (extra, words) in [
+        (json!({"bit_diameter": 3}), "`bit_diameter` needs a relief style"),
+        (json!({"relief": "none", "bit_diameter": 3}), "`bit_diameter` needs a relief style"),
+        (json!({"relief": "dogbone"}), "the router bit's diameter"),
+        (json!({"relief": "vbone", "bit_diameter": 3}), "unknown relief `vbone`"),
+        (json!({"relief": "dogbone", "bit_diameter": 0}), "bit_diameter"),
+        (json!({"relief": "dogbone", "bit_diameter": "3 deg"}), "bit_diameter"),
+        (json!({"relief": "dogbone", "bit_diameter": 3, "relief_side": "shorter"}), "`relief_side` is for the tbone relief"),
+        (json!({"relief": "tbone", "bit_diameter": 3, "relief_side": "up"}), "unknown side `up`"),
+        (json!({"relief_tab_roots": true}), "`relief_tab_roots` needs a relief style"),
+        (json!({"relief": "dogbone", "bit_diameter": 3, "relief_tab_roots": "yes"}), "relief_tab_roots"),
+    ] {
+        let e = tab_slot(&mut s, extra.clone()).expect_err(&extra.to_string()).to_string();
+        assert!(e.contains(words), "{extra}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), n, "a refused command added a feature");
+    // An edit is held to the same rules.
+    tab_slot(&mut s, json!({})).unwrap();
+    let e = s.execute("timeline.edit", &json!({"feature": "Joints", "set": {"bit_diameter": "3"}})).expect_err("diameter alone").to_string();
+    assert!(e.contains("`bit_diameter` needs a relief style"), "{e}");
+}

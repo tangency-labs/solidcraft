@@ -2,7 +2,7 @@
 //! solid wall between its hole and the outside of the body it is seated in, and whether a tool
 //! can reach it. Read-only: nothing is added to the design.
 //!
-//! The wall is measured on the exact B-rep by [`solidcraft_kernel::hole_ligament`]: the shortest
+//! The wall is measured on the exact B-rep by [`solidcraft_feature_holes::hole_ligament_body::hole_ligament`]: the shortest
 //! distance from the hole's cylinders and cones (a bore, its countersink or counterbore) to the
 //! host's nearest other face (the outer boundary or another hole), leaving out the planes square to
 //! the axis: the wall around the hole, not the floor under a blind hole. The tool is a socket (about a
@@ -282,14 +282,14 @@ impl Ctx<'_> {
     /// agrees with it (either way) within [`AXIS_TOL`] and its seat is within [`LINE_TOL`] mm of it.
     fn coaxial(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, direction) = self.frame(occ);
-        solidcraft_kernel::line_coaxial(position.into(), axis.into(), there.into(), direction.into(), AXIS_TOL, LINE_TOL)
+        solidcraft_feature_holes::hole_ligament::coaxial(position.into(), axis.into(), there.into(), direction.into(), AXIS_TOL, LINE_TOL)
     }
 
     /// Whether a joined part is seated at or behind `position` along `axis`, on the axis or not: a
     /// washer under a bolt stands aside, a part in front of the tool, such as a jam nut, does not.
     fn joined_behind(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, _) = self.frame(occ);
-        solidcraft_kernel::line_behind(position.into(), axis.into(), there.into(), LINE_TOL)
+        solidcraft_feature_holes::hole_ligament::behind(position.into(), axis.into(), there.into(), LINE_TOL)
     }
 
     /// Whether the occurrence's part is coaxial with the one at `position` and seated at or behind
@@ -297,7 +297,7 @@ impl Ctx<'_> {
     /// top of a nut stands in the tool's way).
     fn behind(&self, occ: u64, position: Vec3, axis: Vec3) -> bool {
         let (there, _) = self.frame(occ);
-        self.coaxial(occ, position, axis) && solidcraft_kernel::line_behind(position.into(), axis.into(), there.into(), LINE_TOL)
+        self.coaxial(occ, position, axis) && solidcraft_feature_holes::hole_ligament::behind(position.into(), axis.into(), there.into(), LINE_TOL)
     }
 
     /// Whether the occurrence is a placed standard part.
@@ -351,11 +351,11 @@ impl Ctx<'_> {
             Some(h) => f.3.last().copied().unwrap_or(0) == h,
             None => !self.s.doc.parts.contains_key(&f.2),
         });
-        let mut best: Option<(&str, solidcraft_kernel::HoleLigament)> = None;
+        let mut best: Option<(&str, solidcraft_feature_holes::hole_ligament::HoleLigament)> = None;
         let mut failure = None;
         for f in bodies {
             let Some(model_body) = self.world.body(&f.0) else { continue };
-            match solidcraft_kernel::hole_ligament(&model_body.body, from, axis, SEAT_REACH, widest) {
+            match solidcraft_feature_holes::hole_ligament_body::hole_ligament(&model_body.body, from, axis, SEAT_REACH, widest) {
                 Ok(Some(hole)) => {
                     if best.as_ref().is_none_or(|(_, b)| hole.gap < b.gap) {
                         best = Some((f.0.as_str(), hole));
@@ -386,12 +386,7 @@ impl Ctx<'_> {
             return;
         };
         check.edge_distance_mm = Some(near.distance);
-        check.nearest_face = Some(NearestFace {
-            body: body.to_string(),
-            face: near.face,
-            point: [near.to.x, near.to.y, near.to.z],
-            hole_point: [near.from.x, near.from.y, near.from.z],
-        });
+        check.nearest_face = Some(NearestFace { body: body.to_string(), face: near.face, point: near.to, hole_point: near.from });
         check.violation = self.opts.min_edge.map(|min| near.distance + 1e-9 < min);
     }
 

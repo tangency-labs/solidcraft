@@ -106,16 +106,56 @@ pub(crate) struct ChatJobs {
 }
 
 impl ChatJobs {
-    /// Whether this tab has any queued or in-flight agent chat tool work.
+    /// Whether this tab has any queued or in-flight control work (agent chat or background MCP).
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+    }
+
+    /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
+    pub(crate) fn has_chat_work(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            || self.answering.iter().any(crate::control_job::ControlJob::is_chat)
+            || self.held.iter().any(|r| r.chat_turn.is_some())
+    }
+
+    /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
+    /// external MCP requests on this tab untouched.
+    pub(crate) fn cancel_chat(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.is_some() {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut i = 0;
+        while i < self.answering.len() {
+            if self.answering[i].is_chat() {
+                self.answering.remove(i).cancel_for_close();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
     pub(crate) fn cancel_all(&mut self) {
         for req in self.held.drain(..) {
             req.ticket.cancel();
-            let _ = req.reply.send(crate::control::cancelled_chat_response());
+            let reply = if req.chat_turn.is_some() {
+                crate::control::cancelled_chat_response()
+            } else {
+                serde_json::json!({"ok": false, "error": "the design tab was closed"})
+            };
+            let _ = req.reply.send(reply);
         }
         if let Some(job) = self.job.take() {
             job.cancel_for_close();
@@ -136,6 +176,22 @@ pub struct DocJobs {
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
     pub(crate) chat_jobs: ChatJobs,
+}
+
+impl DocJobs {
+    /// Whether this tab has no queued or in-flight background work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.deferred.is_none()
+            && self.queue.is_empty()
+            && self.start_after_roll.is_none()
+            && self.delete_check.is_none()
+            && !self.chat_jobs.is_busy()
+            && !self.chat_jobs.has_chat_work()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
 }
 
 /// How a command asked to run off the window thread goes.
@@ -371,6 +427,9 @@ impl SolveApp {
         self.deferred = None;
         self.deferred_queue.clear();
         self.delete_check = None;
+        if let Some(d) = self.params.as_mut() {
+            d.close_after_apply = false;
+        }
     }
 
     /// Run a delete's check `commands` and carry on with `then` once their replies are in: off
@@ -453,8 +512,12 @@ impl SolveApp {
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
                     let playback = self.timeline_playback.take();
+                    let param_changes = (id == "parameters.change").then(|| params.clone());
                     let r = self.run_evaluated(&id, params, job.evaluated.take().flatten().as_ref(), job.kept.take());
                     self.timeline_playback = playback;
+                    if let Some(params) = param_changes {
+                        crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+                    }
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -473,7 +536,13 @@ impl SolveApp {
         }
         if self.deferred.is_none() && !self.deferred_queue.is_empty() {
             let (id, params, serial) = self.deferred_queue.remove(0);
-            let _ = self.run_heavy_as(&id, params, serial);
+            let param_changes = (id == "parameters.change").then(|| params.clone());
+            let r = self.run_heavy_as(&id, params, serial);
+            if let Some(params) = param_changes
+                && self.deferred.is_none()
+            {
+                crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+            }
         }
         if self.deferred.is_none()
             && !self.session.needs_sketch_finish_evaluation()

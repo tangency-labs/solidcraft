@@ -579,6 +579,57 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
     assert!(most < edges::MAX_EDGE_NODES / 10, "an edge has {most} nodes");
 }
 
+/// A face its edges stand off by more than the chord but within their tolerance, as a STEP
+/// import's often do (a thread's flank 0.012 mm off its helix, the edge's tolerance 0.034): a box
+/// 20 x 10 x 5 whose top face's plane is lifted 0.02 mm off its four edges, their tolerance 0.04.
+/// Each boundary node keeps its edge's point, so every triangle along the edge stood off the
+/// plane by about two thirds of the gap however small it got, more than the chord of 0.0015, and
+/// the shaping halved its sides round after round until its edges neared the node bound. Sag is
+/// measured from the corners' points on the surface, which a gap no split narrows leaves out: the
+/// lifted top is a plane like the flat one, so its edges get exactly the flat box's nodes.
+#[test]
+fn edges_off_their_face_within_tolerance_are_not_split_without_end_on_the_mesh_path() {
+    let gap = 0.02;
+    let flat = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let mut lifted = flat.clone();
+    for e in &mut lifted.edges {
+        e.tolerance = e.tolerance.max(2.0 * gap);
+    }
+    for v in &mut lifted.vertices {
+        v.tolerance = v.tolerance.max(2.0 * gap);
+    }
+    let top = lifted
+        .faces
+        .iter()
+        .position(|f| match f.surface {
+            brep::Surface::Plane { origin, u_axis, v_axis } => (origin[2] - 5.0).abs() < 1e-9 && u_axis[2] == 0.0 && v_axis[2] == 0.0,
+            brep::Surface::PlaneThrough { origin, u_point, v_point } => [origin, u_point, v_point].iter().all(|p| (p[2] - 5.0).abs() < 1e-9),
+            _ => false,
+        })
+        .expect("the top face");
+    match &mut lifted.faces[top].surface {
+        brep::Surface::Plane { origin, .. } => origin[2] += gap,
+        brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+            for p in [origin, u_point, v_point] {
+                p[2] += gap;
+            }
+        }
+        _ => unreachable!("the top face is a plane"),
+    }
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    // Under a tenth of the gap, so the edges' tolerance is what lets them stand off the face
+    // (the boundary takes ten chords on top of it).
+    let spec = MeshSpec { chord: 0.0015, size: Some(2.0), min_angle: 25.0 };
+    let (flat_plan, _) = meshed(&flat, &spec, size, None);
+    let (plan, stats) = meshed(&lifted, &spec, size, None);
+    assert!(stats.edges_capped.is_empty(), "{:?}", stats.edges_capped);
+    let nodes = |p: &TessPlan| p.edges.iter().map(Vec::len).collect::<Vec<_>>();
+    assert_eq!(nodes(&plan), nodes(&flat_plan), "nodes per edge, lifted top vs flat");
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "box with a lifted top");
+}
+
 /// A size function that asks for half the side inside a ball on the box's top face: the sides
 /// there are shorter (none longer than 1.5 times the local side, its edge segments no longer
 /// than it) and the face has more triangles there than without it; it stays closed.
@@ -767,6 +818,158 @@ fn an_all_pole_loop_is_refused_when_one_point_and_left_to_its_nodes_when_spread(
     let spread: Vec<Vec3> = (0..45).map(|k| Vec3::new(f64::from(k), 0.0, 1.0)).collect();
     let caps = super::pole_caps(&face, &uvs, &spread, ranges, 1e-3).expect("a sliver is not refused");
     assert!(caps.is_empty());
+}
+
+/// tangency-labs/solidcraft#19628: a three-sided corner patch as another CAD system writes one, a
+/// rational degree 2 x 2 spline, u from 0 to pi/2 and v from 0 to 100 degrees, whose side u = 0
+/// is the one point (5, 0, 0): a pole, collapsed along v. Its sides v = 0 and v = `CUSP_V` are
+/// circles of radius 5 that touch at the pole, so the face is a cusp there: at u = 0.0245,
+/// 0.11 mm from the pole, it is 0.0012 mm wide.
+fn cusp_patch() -> EvalSurface {
+    let (w, c) = (std::f64::consts::FRAC_1_SQRT_2, 0.906307787036650);
+    let rows: [([[f64; 3]; 5], f64); 3] = [
+        ([[5.0, 0.0, 0.0]; 5], 1.0),
+        ([[0.0; 3]; 5], w),
+        ([[0.0, -5.0, 0.0], [0.0, -5.0, 2.331538290775], [0.0, -3.213938048433, 3.830222215595], [0.0, -1.427876096865, 5.328906140415], [0.0, 0.868240888335, 4.924038765061]], 1.0),
+    ];
+    let along: [f64; 5] = [1.0, c, 1.0, c, 1.0];
+    let mut ctrl = Vec::new();
+    for (j, wv) in along.iter().enumerate() {
+        for (points, wu) in &rows {
+            let (p, wt) = (points[j], wu * wv);
+            ctrl.push([p[0] * wt, p[1] * wt, p[2] * wt, wt]);
+        }
+    }
+    let half = std::f64::consts::FRAC_PI_2;
+    let knots_u = vec![0.0, 0.0, 0.0, half, half, half];
+    let knots_v = vec![0.0, 0.0, 0.0, 0.5 * CUSP_V, 0.5 * CUSP_V, CUSP_V, CUSP_V, CUSP_V];
+    EvalSurface::nurbs([2, 2], [knots_u, knots_v], [3, 5], ctrl)
+}
+
+/// Where [`cusp_patch`]'s v ends: 100 degrees.
+const CUSP_V: f64 = 1.74532925199433;
+
+/// The boundary of [`cusp_patch`], the face on its left: along v = 0 away from the pole, up
+/// u = pi/2, back along v = `CUSP_V`, then the pole with the free parameter `pole_v`. Beside the
+/// pole it has a node at u = 0.049 on each side, and one more at u = 0.0245 on the side v =
+/// `CUSP_V` (`before`: the neighbour face put a node there) and on the side v = 0 (`after`).
+/// Each of those two is nearer than 0.0036 mm to the collapsed side. The other nodes are 128 to
+/// a side, so the sides' chords keep that tolerance.
+fn cusp_loop(s: &EvalSurface, pole_v: f64, before: bool, after: bool) -> seam::Loop {
+    let half = std::f64::consts::FRAC_PI_2;
+    let mut uv: Vec<[f64; 2]> = Vec::new();
+    if after {
+        uv.push([0.0245, 0.0]);
+    }
+    let share = |k: u32| f64::from(k) / 128.0;
+    uv.extend((0..128).map(|k| [0.049 + (half - 0.049) * share(k), 0.0]));
+    uv.extend((0..128).map(|k| [half, CUSP_V * share(k)]));
+    uv.extend((0..=128).map(|k| [half - (half - 0.049) * share(k), CUSP_V]));
+    if before {
+        uv.push([0.0245, CUSP_V]);
+    }
+    uv.push([0.0, pole_v]);
+    let pts = uv.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    seam::Loop { uv, pts }
+}
+
+/// Twice the area of the polygon `uv`, and whether it is not simple: two of its sides that share
+/// no end cross, or a node lies inside a side it is no end of.
+fn area_and_crossing(uv: &[[f64; 2]]) -> (f64, bool) {
+    let n = uv.len();
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let area = (0..n).map(|k| uv[k][0] * uv[(k + 1) % n][1] - uv[(k + 1) % n][0] * uv[k][1]).sum();
+    let mut crossing = false;
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (uv[i], uv[(i + 1) % n], uv[j], uv[(j + 1) % n]);
+            crossing |= turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0;
+            let inside = |p: [f64; 2], x: [f64; 2], y: [f64; 2]| {
+                turn(x, y, p).abs() < 1e-12 && (p[0] - x[0]) * (p[0] - y[0]) + (p[1] - x[1]) * (p[1] - y[1]) < -1e-12
+            };
+            crossing |= inside(c, a, b) || inside(d, a, b) || inside(a, c, d) || inside(b, c, d);
+        }
+    }
+    (area, crossing)
+}
+
+/// tangency-labs/solidcraft#19628: a node of [`cusp_loop`] next to the pole and within the reach
+/// of it keeps its own v. It took the pole's free v instead, whatever that was (0 in the
+/// report), as its second copy, across the face: with the pole's two copies the polygon ran
+/// (0.0245, V), (0.0245, 0), (0, V), (0, 0) and crossed itself. Whatever the pole's free v, and
+/// with such a node before the pole, after it or both: each has one copy, on its own side, the
+/// pole has its two, and the polygon is the simple one, of the box's area. With no such node,
+/// and with a reach too small to make one a pole, the polygon is as it was.
+#[test]
+fn a_node_within_reach_beside_a_pole_keeps_its_own_parameter() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, _) = size::face_size(&s, &uv::domain(&s), &rules);
+    let box_area = 2.0 * std::f64::consts::FRAC_PI_2 * CUSP_V;
+    for (before, after) in [(true, false), (false, true), (true, true), (false, false)] {
+        for pole_v in [0.0, 0.8, CUSP_V] {
+            for reach in [3.6e-3, 1e-7] {
+                let what = format!("before {before}, after {after}, the pole's v {pole_v}, reach {reach}");
+                let l = cusp_loop(&s, pole_v, before, after);
+                let Ok(p) = super::polygons(&face, std::slice::from_ref(&l), &rules, h, reach) else { panic!("{what}: polygons") };
+                let near: Vec<[f64; 2]> = p.uvs.iter().copied().filter(|q| q[0] == 0.0245).collect();
+                let mut expected = Vec::new();
+                if after {
+                    expected.push([0.0245, 0.0]);
+                }
+                if before {
+                    expected.push([0.0245, CUSP_V]);
+                }
+                assert_eq!(near, expected, "{what}: the nodes beside the pole");
+                let pole: Vec<[f64; 2]> = p.uvs.iter().copied().filter(|q| q[0] == 0.0).collect();
+                assert_eq!(pole, [[0.0, CUSP_V], [0.0, 0.0]], "{what}: the pole's copies");
+                assert_eq!(p.uvs.len(), l.uv.len() + 1, "{what}: one node more than the loop, the pole's second copy");
+                let (area, crossing) = area_and_crossing(&p.uvs);
+                assert!(!crossing, "{what}: the polygon crosses itself: {:?}", p.uvs);
+                assert!((area - box_area).abs() < 1e-9, "{what}: twice the polygon's area {area}, the box's {box_area}");
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#19628: the face of [`cusp_loop`] is planned on the mesh path, the
+/// run of the node beside the pole and the pole's copies fanned as one cap. It was refused
+/// with "a pole's cap cannot be fanned in (u, v)". Its triangles all turn one way in (u, v) and
+/// cover the polygon once, but for the fan's one triangle with the pole's two copies as corners,
+/// which is one side in 3D and is left out of the plan: its third corner is on the ring, the
+/// line u = 0.049, so twice its area is 0.049 `CUSP_V`, and the triangles' areas sum to the
+/// box's less that.
+#[test]
+fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        let l = cusp_loop(&s, 0.0, before, after);
+        let mut stats = PlanStats::default();
+        let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+        let fp = match plan {
+            Ok(Planned::Face(fp)) => fp,
+            Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
+            Err(why) => panic!("before {before}, after {after}: {why:?}"),
+        };
+        assert!(!fp.triangles.is_empty());
+        let mut sum = 0.0;
+        for t in &fp.triangles {
+            let [a, b, c] = t.map(|i| fp.uv[i as usize]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(area > 0.0, "before {before}, after {after}: triangle {t:?} has the area {area} in (u, v)");
+            sum += area;
+        }
+        let covered = 2.0 * std::f64::consts::FRAC_PI_2 * CUSP_V - 0.049 * CUSP_V;
+        assert!((sum - covered).abs() < 1e-9, "before {before}, after {after}: twice the triangles' area {sum}, the polygon's less the pole's triangle {covered}");
+    }
 }
 
 /// A sliver face narrower than the reach all along (a degree 1 patch 5.6 mm long and 0.0002 mm
@@ -968,4 +1171,40 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert_eq!(ring_hits(&below, &[[-0.1, 0.2], [1.1, 0.2], [0.5, -0.1]], [0.5, 1.0]).len(), 2, "a hole reaching over the ring");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
+}
+
+/// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's
+/// strip in (u, v) is 50 mm wide, under the side asked (150 mm), so it takes no seeds, and its
+/// triangles joined the seam's two copies, one point in 3D, with the far side of the rod under
+/// them, 16 mm off: from a chord of 16 on, no sag split them and the wall was refused ("does
+/// not follow the boundary"), so the export left the rod out. A chord of 15 built, its sag
+/// splitting most of them, but left a triangle folded over. At every chord from 15 to the largest taken (1000 mm), the mesh is closed, every
+/// face drawn, nothing folded, and no larger than the rod.
+#[test]
+fn a_thin_rod_meshes_closed_at_a_chord_of_its_diameter_or_more() {
+    let (r, len) = (8.0, 3000.0);
+    let body = record(&make_cylinder([0.0; 3], r, len).expect("rod"));
+    let size = (4.0 * r * r * 2.0 + len * len).sqrt();
+    for chord in [15.0, 16.0, 50.0, 100.0, 1000.0] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_nothing_folds(&m, &format!("rod at chord {chord}"));
+        let (w, refused) = plan.welded().expect("welded rod");
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_closed(&w, &format!("rod at chord {chord}"));
+        for f in 0..body.faces.len() as u32 {
+            assert!(w.tri_face.contains(&f), "chord {chord}: face {f} has no triangles");
+        }
+        let volume: f64 = w
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        let rod = std::f64::consts::PI * r * r * len;
+        assert!(volume > 0.0 && volume <= rod * (1.0 + 1e-9), "chord {chord}: volume {volume}, the rod's {rod}");
+    }
 }

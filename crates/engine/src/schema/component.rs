@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
@@ -1241,6 +1241,25 @@ pub struct CycleColorParams {
     pub component: Option<ComponentRef>,
 }
 
+/// Give a component a colour of its own, or put it back to the automatic one
+/// (`component.set_color`). The colour is shared by every instance of the component and is
+/// separate from its appearances. Unlike `component.cycle_color` this leaves the Component Colors
+/// switch as the user set it: the Browser marks a component that has a colour of its own whether
+/// or not the 3D view tints its bodies (#16677).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = component_required)]
+pub struct SetColorParams {
+    // Optional in the type and required in the schema (`component_required`).
+    /// The component, by id or name.
+    #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentRef")]
+    pub component: Option<ComponentRef>,
+    /// The colour of its own, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, puts the
+    /// component back to the automatic colour of its place in the palette.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
 /// What both commands return: the component they changed and how its history sits now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HistoryVisibilityResult {
@@ -1260,6 +1279,22 @@ pub struct CycleColorResult {
     pub component: u64,
     /// Its identification colour now, as red, green and blue.
     pub color: [u8; 3],
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `component.set_color` returns: the component it changed, the identification colour it
+/// shows now, and whether that colour is its own.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The component, by id.
+    pub component: u64,
+    /// Its identification colour now, as red, green and blue.
+    pub color: [u8; 3],
+    /// Whether the colour is the component's own. False: the automatic colour of its place in
+    /// the palette.
+    pub own: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2409,6 +2444,34 @@ pub struct BodyEdgeLinesResult {
     /// The bodies set.
     pub bodies: Vec<String>,
     /// Whether they now draw their edge lines.
+    pub show: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Draw mesh bodies with or without their triangles' sides as faint lines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyTriangleEdgesParams {
+    /// The mesh body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several mesh bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `true` (the default) draws each side of the bodies' triangles as a faint line, in every
+    /// visual style and with their edge lines hidden too; `false` draws only their outlines.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// What `body.triangle_edges` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyTriangleEdgesResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now draw their triangle edges.
     pub show: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

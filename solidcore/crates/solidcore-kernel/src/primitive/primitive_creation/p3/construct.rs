@@ -42,7 +42,9 @@
 //! joining. Parallel sections with coherent winding retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
-//! one is skinned by [`crate::sweep::skin_ends`].
+//! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
+//! the free skin) conditions both ends of the free skin as built, its parameters included
+//! (`skinned_surface_leaving`).
 //! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
 //! on themselves (the chord-length parameters follow sections that widen by a jump), or
 //! whose interior control rows along the sections do (sections of crossing shapes, an
@@ -72,12 +74,17 @@ use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
-use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+use crate::surface::surface::assert_valid::{
+    fails_net_fold_test, grid_has_non_monotonic_points_to_rounding,
+};
 use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::skin_ends::{end_tangents_of, skinned_surface_with_end_tangents, SkinEnd};
+use crate::sweep::skin_ends::{
+    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
+    skinned_surface_with_end_tangents, SkinEnd,
+};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -558,6 +565,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
+            false,
             new_faces,
             None,
         )
@@ -572,6 +580,13 @@ impl PrimitiveCreation {
     /// upstream). With both [`SkinEnd::Free`] the skin is `create_skin_from_faces`'s; a
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
+    ///
+    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
+    /// from the one before is then skinned as given, where otherwise it is turned round when it
+    /// faces back from the step between the sections' centroids and its start moves to the
+    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
+    /// match's pairing: the match winds by the planes' normals, not by that step.
     ///
     /// # Errors
     ///
@@ -589,6 +604,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
+        matched: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -665,7 +681,8 @@ impl PrimitiveCreation {
             }
             let mut current_loops = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
-                if align {
+                // Matched sections are wound and started as the match pairs them: kept.
+                if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -712,6 +729,25 @@ impl PrimitiveCreation {
         } else {
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
+        // the other way, so not with holes.
+        if layer_count > 1 && end_tangents.iter().flatten().any(|e| e.angle != 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a drafted loft end needs sections without holes",
+            ));
+        }
+        // Not upstream: an angle or a strength at an end conditions both ends of the free skin
+        // once it is built. An angle turns about one loop's tangent: not with holes.
+        let leaves = leaves_of(ends)?;
+        if let Some([first, last]) = leaves.map(|l| l.map(|l| l.angle != 0.0)) {
+            if (first || last) && layer_count > 1 {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndAngleWithHoles { first, last },
+                ));
+            }
+        }
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
@@ -754,7 +790,7 @@ impl PrimitiveCreation {
         // layer alike, where that skin reaches less far out (`SectionPlanes`).
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<Vec<_>>> {
+        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(None);
             };
@@ -789,12 +825,43 @@ impl PrimitiveCreation {
             for (s, _) in &again {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
-            Ok((plane < chord).then_some(again))
+            Ok((plane < chord).then(|| (again, planes.params().to_vec())))
         })();
+        // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
+        let mut made_at: Option<Vec<f64>> = None;
         match replanned {
-            Ok(Some(again)) => surfaces = again,
+            Ok(Some((again, params))) => {
+                surfaces = again;
+                made_at = Some(params);
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
+        }
+        // Not upstream: both ends conditioned against each layer's free skin as built, at the
+        // same parameters, when an end asks for an angle or a strength.
+        if let Some(leaves) = leaves {
+            // The conditioned skin is cubic: today's must be the cubic one too, or the default
+            // would not be today's loft.
+            let sections = layer_curves.first().map_or(0, Vec::len);
+            let across = sections.saturating_sub(1);
+            if degree.min(across) != across.min(3) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndDegree { degree, sections },
+                ));
+            }
+            for ((surface, maps), curves) in surfaces.iter_mut().zip(&layer_curves) {
+                (*surface, *maps) = skinned_surface_leaving(
+                    curves,
+                    surface,
+                    leaves,
+                    approx_tol,
+                    made_at.as_deref(),
+                    want_maps,
+                )?;
+                // Not upstream: a conditioned wall that folds is refused in every mode.
+                leave_regular(a.kernel(brep)?, surface, leaves)?;
+            }
         }
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
@@ -1093,6 +1160,16 @@ impl PrimitiveCreation {
                         a.brep(brep)?.tolerance(),
                     )?;
                 }
+                // not upstream (tangency-labs/solidcraft#20501): a fitted wall without a
+                // definition whose net alone doubles back (the profile's control points
+                // reaching past a bend the profile stays inside) takes knots along the
+                // profile: the same surface. A wall with a definition keeps the net its
+                // bound was certified on.
+                let net = if definition.is_none() {
+                    refined_along_profile(a.kernel(brep)?, &net)?.unwrap_or(net)
+                } else {
+                    net
+                };
                 let mut surface = Surface::from(net);
                 if let Some(definition) = definition {
                     surface.set_sweep_definition(definition);
@@ -1801,20 +1878,63 @@ fn refined_across_sections(
         if !net_turns_back(k, current)? {
             break;
         }
-        let (knots, _) = current.knots(SurfParamType::U, None)?;
-        let midpoints: Vec<f64> = knots
-            .windows(2)
-            .filter_map(|pair| {
-                let &[a, b] = pair else { return None };
-                let mid = a + (b - a) * 0.5;
-                (a < mid && mid < b).then_some(mid)
-            })
-            .collect();
-        let mut next = current.clone();
-        next.insert_knots(SurfParamType::U, &midpoints)?;
-        refined = Some(next);
+        refined = Some(with_spans_halved(current, SurfParamType::U)?);
     }
     Ok(refined)
+}
+
+/// `surface` with a knot inserted at the middle of every knot span in `direction`: the same
+/// surface, its control net nearer to it.
+fn with_spans_halved(surface: &BSplineSurface, direction: SurfParamType) -> Result<BSplineSurface> {
+    let (knots, _) = surface.knots(direction, None)?;
+    let midpoints: Vec<f64> = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter_map(|(&a, &b)| {
+            let mid = a + (b - a) * 0.5;
+            (a < mid && mid < b).then_some(mid)
+        })
+        .collect();
+    let mut next = surface.clone();
+    next.insert_knots(direction, &midpoints)?;
+    Ok(next)
+}
+
+/// How many times [`refined_along_profile`] halves every span at most.
+const REFINE_ALONG_PROFILE: usize = 3;
+
+/// `net`, a fitted sweep wall (its sections V curves, the sweep running in U), with a knot at
+/// the middle of every span along the profile, up to [`REFINE_ALONG_PROFILE`] times, while it
+/// fails test #5 of the check ([`fails_net_fold_test`]: its control net doubles back on
+/// itself); `None` for a net that passes as it is, and for one that still fails after the
+/// last halving, which stays as it was made.
+///
+/// The test reads the net, and a profile's control points lie off the profile: a circle of
+/// radius `r`, a rational quadratic of four arcs, has its corner points at `r sqrt(2)` from
+/// its centre. Along a path whose bend is tighter than that but wider than `r` the tube does
+/// not fold, yet the row of a corner point, carried round the inside of the bend, steps back,
+/// and the check refused a valid wall (tangency-labs/solidcraft#20501). Knot insertion keeps
+/// the surface and brings the net to it: after `k` halvings the circle's corner points lie at
+/// `r / cos(pi / 2^(k + 2))`, that is 1.082 `r`, 1.020 `r` and 1.005 `r`. Nothing is refitted
+/// and no tolerance changes. A wall that folds through itself (the profile reaching past the
+/// bend) folds in every net, fails after the last halving too, and is refused as before, with
+/// the net it had.
+fn refined_along_profile(
+    k: &crate::kernel::Kernel,
+    net: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
+    let mut refined: Option<BSplineSurface> = None;
+    for _ in 0..REFINE_ALONG_PROFILE {
+        let current = refined.as_ref().unwrap_or(net);
+        if !fails_net_fold_test(k, &Surface::from(current.clone()))? {
+            return Ok(refined);
+        }
+        refined = Some(with_spans_halved(current, SurfParamType::V)?);
+    }
+    match refined {
+        Some(last) if !fails_net_fold_test(k, &Surface::from(last.clone()))? => Ok(Some(last)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether a control line of `surface` across the sections (U, one for each V index), or an

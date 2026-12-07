@@ -7,6 +7,42 @@ frame_end_cap
     Inset Ratio = cap.ratio (Unitless)
     Corner Chamfer = cap.chamfer (Length)
   expressions: cap1.angle, cap1.offset, cap.thickness, cap.ratio, cap.chamfer, 0, 0, 0
+frame_end_plate
+  inputs:
+    Angle = ep1.angle (Angle)
+    Offset = ep1.offset (Length)
+    X0 = ep.x0 (Length)
+    X1 = ep.x1 (Length)
+    Y0 = ep.y0 (Length)
+    Y1 = ep.y1 (Length)
+    Thickness = ep.thickness (Length)
+    Hole Diameter = ep.hole (Length)
+    Hole Edge Limit = ep.edge_limit (Length)
+    Corner Chamfer = ep.corner (Length)
+    Top Chamfer = ep.top (Length)
+    Bottom Chamfer = ep.bottom (Length)
+    Hole Top Chamfer = ep.hole_top (Length)
+    Hole Bottom Chamfer = ep.hole_bottom (Length)
+    Hole X = ep.hole1.x (Length)
+    Hole Y = ep.hole1.y (Length)
+    Hole X = ep.hole2.x (Length)
+    Hole Y = ep.hole2.y (Length)
+    Bolt = ep.bolt (Length)
+    Slot = ep.slot (Length)
+    X0 = fp.x0 (Length)
+    X1 = fp.x1 (Length)
+    Y0 = fp.y0 (Length)
+    Y1 = fp.y1 (Length)
+    Thickness = fp.thickness (Length)
+    Hole Diameter = fp.hole (Length)
+    Hole Edge Limit = fp.edge_limit (Length)
+    Corner Chamfer = fp.corner (Length)
+    Top Chamfer = fp.top (Length)
+    Bottom Chamfer = fp.bottom (Length)
+    Hole Top Chamfer = fp.hole_top (Length)
+    Hole Bottom Chamfer = fp.hole_bottom (Length)
+    Slot = fp.slot (Length)
+  expressions: ep1.angle, ep1.offset, ep.x0, ep.x1, ep.y0, ep.y1, ep.thickness, ep.hole, ep.edge_limit, ep.corner, ep.top, ep.bottom, ep.hole_top, ep.hole_bottom, ep.hole1.x, ep.hole1.y, ep.hole2.x, ep.hole2.y, ep.bolt, ep.slot, fp.x0, fp.x1, fp.y0, fp.y1, fp.thickness, fp.hole, fp.edge_limit, fp.corner, fp.top, fp.bottom, fp.hole_top, fp.hole_bottom, fp.slot, 0, 0, 0
 frame_member_turn
   inputs:
     Angle = turn.angle (Angle)
@@ -139,6 +175,24 @@ cone
     Top radius = cone.top_radius (Length)
     Height = cone.height (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.x, cone.y, cone.z, 0, 0, 1
+cone_references
+  inputs:
+    Radius = cone.radius (Length)
+    Top radius = cone.top_radius (Length)
+    Height = cone.height (Length)
+    Reference distance = cone.reference1 (Length)
+    Reference distance = cone.reference2 (Length)
+  expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
+wedge
+  inputs:
+    Length = wdg.length (Length)
+    Width = wdg.width (Length)
+    Height = wdg.height (Length)
+    Top x min = wdg.x0 (Length)
+    Top x max = wdg.x1 (Length)
+    Top z min = wdg.z0 (Length)
+    Top z max = wdg.z1 (Length)
+  expressions: wdg.length, wdg.width, wdg.height, wdg.x0, wdg.x1, wdg.z0, wdg.z1, wdg.x, wdg.y, wdg.z
 combine
 finger_joint
   inputs:
@@ -191,7 +245,8 @@ hole_countersink
     Depth = hole.depth (Length)
     Countersink diameter = hole.cs_diameter (Length)
     Countersink angle = hole.cs_angle (Angle)
-  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, 0, 0, 1
+    Head clearance = hole.head_clearance (Length)
+  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, hole.head_clearance, 0, 0, 1
 hole_references
   inputs:
     Diameter = hole.diameter (Length)
@@ -413,7 +468,8 @@ tab_slot
     Seed = tab_slot.seed (Unitless)
     Width Jitter = tab_slot.width_jitter (Length)
     Tip Chamfer = tab_slot.tip_chamfer (Length)
-  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
+    Bit Diameter = tab_slot.bit_diameter (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer, tab_slot.bit_diameter
 sheet_base
 sheet_contour
   inputs:
@@ -467,6 +523,12 @@ sheet_path
   inputs:
     Bend radius = path.radius (Length)
   expressions: path.radius
+sheet_jog
+  inputs:
+    Offset = jog.offset (Length)
+    Angle = jog.angle (Angle)
+    Bend radius = jog.radius (Length)
+  expressions: jog.offset, jog.angle, jog.radius
 sheet_tab
 sheet_bead
   inputs:
