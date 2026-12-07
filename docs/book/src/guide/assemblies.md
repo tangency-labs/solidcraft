@@ -89,12 +89,12 @@ which moves the placement by `point - at` in world coordinates and answers the p
 `moved`.
 
 **Snap parts together in Assemble mode.** While you drag a part in Assemble mode, it snaps to
-the other parts: its corners, the middles of its straight edges, its faces' centres and the
-centres of its holes and round edges (a pin's end centres) land exactly on the same kinds of
-points of another part when you bring them within a few pixels. Centre to centre, centre to middle
-and corner to corner all snap, and a hole's or pin's centre also slides onto another part's
+the other parts: its corners, the middles of its straight edges, its faces' centers and the
+centers of its holes and round edges (a pin's end centers) land exactly on the same kinds of
+points of another part when you bring them within a few pixels. Center to center, center to middle
+and corner to corner all snap, and a hole's or pin's center also slides onto another part's
 parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
-in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centres, Middles,
+in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
 Corners and Axes on or off.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose

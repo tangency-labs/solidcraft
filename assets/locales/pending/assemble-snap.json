@@ -2,7 +2,7 @@
   "en": {
     "ui.assemble_snap": "Snap",
     "ui.assemble_snap_axes": "Axes",
-    "ui.assemble_snap_centres": "Centres",
+    "ui.assemble_snap_centres": "Centers",
     "ui.assemble_snap_corners": "Corners",
     "ui.assemble_snap_middles": "Middles"
   },
@@ -40,5 +40,8 @@
     "ui.assemble_snap_centres": "中心",
     "ui.assemble_snap_corners": "角点",
     "ui.assemble_snap_middles": "中点"
+  },
+  "en-GB": {
+    "ui.assemble_snap_centres": "Centres"
   }
 }
