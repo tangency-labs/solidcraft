@@ -121,7 +121,10 @@ fn polyline(c: &Curve) -> Vec<(f64, Point2)> {
 /// bound would then be of another path. Its only test, `bound > tol`, is false for every
 /// bound against `f64::INFINITY`. Its remaining cuts, at the surface's patch lines and the
 /// rail's knots, split a segment at a point of the segment (linear in `(u, v)` and `t`), so
-/// the path bounded is the trim's own segments, each with a linear `t`.
+/// the path bounded is the trim's own segments, each with a linear `t`. A segment more than
+/// half the domain long in a direction where the surface closes would be taken the short way
+/// across the seam instead; a valid trim has none, since it never jumps a period
+/// (`docs/validity-and-tolerances.md`, Edgeuse 7).
 fn trim_bound(k: &Kernel, b: &Brep, eu: EdgeuseId) -> (f64, f64) {
     let f = eu1::face(b, eu).unwrap().unwrap();
     let surf = face::p2::surface(b, f).unwrap().unwrap();
