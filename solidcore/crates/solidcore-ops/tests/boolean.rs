@@ -920,6 +920,52 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#27195: two cylinders of radius 5 and length 20, 7 apart, the second
+/// turned by `t` about its base's y line, far from the origin and at it. At (1e5, 0, 0) with
+/// t = 1e-10 and at (3e4, 0, 3e4) with t = 1.5e-12 the walls' two crossing lines were dropped:
+/// the parallel-wall branch checked each line's point, turned onto the other cylinder's
+/// generator, against `EFF_ZERO * (1 + 10)`, and the coordinates' rounding out there put it
+/// 1.9e-11 and 1.5e-11 off. With no lines the bodies were never cut: the union and the
+/// intersection both came out as one cylinder (π·25·20) and the difference as nothing. The
+/// lines are on both cylinders by construction, so only their parameters are inverted now.
+/// Each answer is the lens's closed form (the tilt moves the volumes by under 1e-7 of them),
+/// and each body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn two_far_nearly_parallel_cylinders_cut_each_other() {
+    all_fixes();
+    let (r, d, len) = (5.0, 7.0, 20.0);
+    let lens =
+        len * (2.0 * r * r * det::acos(d / (2.0 * r)) - 0.5 * d * det::sqrt(4.0 * r * r - d * d));
+    let one = PI * r * r * len;
+    for (base, t) in [
+        ([100_000.0, 0.0, 0.0], 1e-10),
+        ([30_000.0, 0.0, 30_000.0], 1.5e-12),
+        ([30_000.0, 0.0, 30_000.0], 1e-8),
+        ([0.0, 0.0, 0.0], 1e-10),
+    ] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * one - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, one - lens),
+        ] {
+            let a = solidcore_ops::make_cylinder(base, r, len).unwrap();
+            let at = [base[0] + d, base[1], base[2]];
+            let b = solidcore_ops::make_cylinder(at, r, len).unwrap();
+            b.transform(&solidcore_ops::affine::rotation(at, [0.0, 1.0, 0.0], t).unwrap())
+                .unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{base:?} {t:e} {op:?}: {}", report.text);
+            assert!(
+                near(volume(&out), want),
+                "{base:?} {t:e} {op:?}: {}, closed form {want}",
+                volume(&out)
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact

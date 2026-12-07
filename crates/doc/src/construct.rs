@@ -1120,7 +1120,7 @@ pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
     let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
     let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if ss.sketch.wires.iter().any(|w| w.id == *curve) {
-        return Err(bad("a 3D sketch line has no sketch plane: pick a plane as well"));
+        return Err(bad("a 3D sketch line has no sketch plane: pick a line of a 2D sketch"));
     }
     Ok(GeoRef::SketchPlane { sketch: *sketch })
 }

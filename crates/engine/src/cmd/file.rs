@@ -4133,8 +4133,33 @@ pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: 
         triangles: mesh.triangles.iter().flatten().copied().collect(),
         color: doc.body_color(body),
         corner_normals: mesh.triangles.iter().flatten().filter_map(|&i| mesh.normals.get(i as usize)).flat_map(|n| [n.x, n.y, n.z]).collect(),
-        fan_diagonals: Default::default(),
+        fan_diagonals: fan_diagonal_data(body, mesh),
     }
+}
+
+/// The body's fan diagonals as vertex indices into `mesh`, which is not the welded index space
+/// the kernel's marks name: a display mesh repeats every welded vertex at each of its triangle
+/// corners (a flatten's copy is one such). Each mark names two welded vertices; a corner of
+/// `mesh` holding exactly those coordinates is the mark's end there. One corner per end is
+/// enough: reopening welds a mesh by exact coordinates, so the pair converges onto the welded
+/// vertices it named (#26924).
+fn fan_diagonal_data(body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> std::sync::Arc<[u32]> {
+    let Some(marks) = body.body.fan_diagonals().filter(|m| !m.is_empty()) else { return Default::default() };
+    let Some((welded, _)) = body.body.triangle_mesh() else { return Default::default() };
+    let mut corner: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::with_capacity(mesh.positions.len());
+    for (k, p) in mesh.positions.iter().enumerate() {
+        let Ok(k) = u32::try_from(k) else { continue };
+        corner.entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).or_insert(k);
+    }
+    let end = |v: u32| welded.get(v as usize).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).and_then(|key| corner.get(&key).copied());
+    let mut out = Vec::with_capacity(marks.len().saturating_mul(2));
+    for &[a, b] in marks {
+        if let (Some(i), Some(j)) = (end(a), end(b)) {
+            out.push(i.min(j));
+            out.push(i.max(j));
+        }
+    }
+    out.into()
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -8260,6 +8285,34 @@ Shape { geometry Box { size 2 2 2 } }",
             let cold = Session::new(solidcraft_io::read_design(&bytes).unwrap());
             assert_eq!(display(&cold), expected);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A body's mesh repeats every welded vertex at each of its triangle corners, so the marks
+    /// the kernel keeps (welded indices) are not indices into it: `mesh_data` translates each
+    /// mark's ends to the corners holding exactly those coordinates. A triangle face ahead of
+    /// the quad pushes the quad's fan past the first triangle, so the diagonal's ends sit at
+    /// split corners 0 and 5 while the welded mark names 0 and 4: passing the mark's indices
+    /// through would pair A (0, 0, 0) with D (2, 0, 0) instead of E (2, 1, 0) (#26924).
+    #[test]
+    fn mesh_data_pairs_each_fan_diagonal_with_the_vertices_it_names() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-obj-fan-diagonals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("fan.obj");
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 2 0 0\nv 2 1 0\nv 3 0 0\nf 1 2 3\nf 1 4 5 6\n").unwrap();
+        let mut session = Session::default();
+        session.execute("file.insert_mesh", &json!({"path":obj})).unwrap();
+        let state = session.model.state();
+        let body = &state.bodies[0];
+        let mesh = body.mesh();
+        let data = mesh_data(&session.doc, body, &mesh);
+        assert_eq!(data.fan_diagonals.len(), 2, "the quad's one fan diagonal, as a pair");
+        let (i, j) = (data.fan_diagonals[0] as usize, data.fan_diagonals[1] as usize);
+        assert!(i < j, "a pair names its ends in index order");
+        let at = |k: usize| (mesh.positions[k].x, mesh.positions[k].y, mesh.positions[k].z);
+        let ends = [at(i), at(j)];
+        assert!(ends.contains(&(0.0, 0.0, 0.0)), "one end is the quad's first corner A, got {ends:?}");
+        assert!(ends.contains(&(2.0, 1.0, 0.0)), "the other end is its third corner E, got {ends:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

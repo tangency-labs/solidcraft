@@ -1231,6 +1231,24 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
 }
 
+/// A picked line says how far its view is turned on the sheet, as the line is drawn (#27445): a
+/// dimension's direction is read on the view's own axes, so a Dimension tool turns the line back.
+#[test]
+fn a_picked_line_says_its_views_turn() {
+    use crate::drawing_dimension_paper::Turn;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    for turn in [0.0, 30.0, 90.0] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": turn}}));
+        let hit = line_at(&mut s, sheet, centre, 50.0).unwrap().unwrap();
+        assert_eq!((hit.view, hit.turn), (front, Turn::of(turn)));
+        let Some(Seg2::Line { a, b }) = hit.path.first().copied() else { panic!("a straight edge: {:?}", hit.path) };
+        let run = hit.turn.back(b) - hit.turn.back(a);
+        assert!(run.x.abs() < 1e-9 || run.y.abs() < 1e-9, "turned {turn}: the box's edge is along the view's own axes: {run:?}");
+    }
+}
+
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
 /// a script the drawing's font lacks is off the sheet until the search answers, `step` says there
 /// is more to do though no view is waiting, and the settled sheet is the one `build` gives (which

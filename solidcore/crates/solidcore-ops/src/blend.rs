@@ -2772,6 +2772,20 @@ fn blend_impl(
         options,
         InTurn::No,
     );
+    let made = match made {
+        // a round of one radius whose corner could not be built: refused as too large, naming
+        // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
+        // builds (#851: r 1000 at a ball vertex builds at 9)
+        Err(e) if corner_not_computed(&e) && one_radius(kind, sizes) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: Some(RoomReason::CornerNotBuilt),
+            builds: false,
+        }),
+        made => made,
+    };
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -2853,6 +2867,22 @@ fn blend_impl(
             builds: false,
         }),
     }
+}
+
+/// Whether `e` is the fillet executive's corner failure "Fillet Corner Error: Unable to Compute
+/// Geometry" (status 1001): no geometry was found for a corner where the rounds meet.
+#[allow(deprecated)] // the status the corner step reports
+fn corner_not_computed(e: &Error) -> bool {
+    matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
+        if phrase.contains("Fillet Corner Error: Unable to Compute Geometry"))
+}
+
+/// Whether `kind` and `sizes` are rounds of one radius on every edge.
+fn one_radius(kind: Blend, sizes: &[f64]) -> bool {
+    matches!(kind, Blend::Round)
+        && sizes
+            .first()
+            .is_some_and(|s| s.is_finite() && *s > 0.0 && sizes.iter().all(|x| x == s))
 }
 
 thread_local! {

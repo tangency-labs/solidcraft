@@ -631,85 +631,9 @@ pub fn placed_mesh(m: &Mesh, t: &[[f64; 4]; 4]) -> Option<Mesh> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum FaceSource {
-    ExtrudeSide {
-        segment: solidcore_record::Seg2,
-        plane: Option<solidcore_record::Plane>,
-        coalesced: bool,
-    },
-    CertifiedExtrudeSide {
-        producer: u64,
-        sketch: u64,
-        curve: String,
-        plane: Option<solidcore_record::Plane>,
-    },
-    ExtrudeCap {
-        high: bool,
-        region: solidcore_record::Region2,
-        plane: solidcore_record::Plane,
-    },
-    CertifiedExtrudeCap {
-        producer: u64,
-        sketch: u64,
-        high: bool,
-        outer: Vec<String>,
-        holes: Vec<Vec<String>>,
-        plane: solidcore_record::Plane,
-    },
-    Box {
-        producer: Option<u64>,
-        axis: u8,
-        high: bool,
-        plane: solidcore_record::Plane,
-    },
-    /// A cylinder primitive's cap: `high` at the far end (its `top`), else at the base.
-    CylinderCap {
-        producer: u64,
-        high: bool,
-        plane: solidcore_record::Plane,
-    },
-    ShellPlanar {
-        producer: Option<u64>,
-        source: Box<FaceSource>,
-        inner: bool,
-        plane: solidcore_record::Plane,
-    },
-    Imported {
-        item: u64,
-        face: u64,
-        payload_sha256: Option<String>,
-        producer: Option<u64>,
-    },
-}
-
-pub type CapSignature = (Vec<String>, Vec<Vec<String>>);
+/// Where each face of a body came from, for its name: kernel-api's values, the application's words.
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
-
-impl FaceSource {
-    /// Whether the source holds a plane, which a move moves.
-    fn has_plane(&self) -> bool {
-        match self {
-            Self::ExtrudeSide { plane, .. } | Self::CertifiedExtrudeSide { plane, .. } => plane.is_some(),
-            Self::ExtrudeCap { .. } | Self::CertifiedExtrudeCap { .. } | Self::Box { .. } | Self::CylinderCap { .. } | Self::ShellPlanar { .. } => {
-                true
-            }
-            Self::Imported { .. } => false,
-        }
-    }
-
-    fn plane_mut(&mut self) -> Option<&mut solidcore_record::Plane> {
-        match self {
-            Self::ExtrudeSide { plane, .. } | Self::CertifiedExtrudeSide { plane, .. } => plane.as_mut(),
-            Self::ExtrudeCap { plane, .. }
-            | Self::CertifiedExtrudeCap { plane, .. }
-            | Self::Box { plane, .. }
-            | Self::CylinderCap { plane, .. }
-            | Self::ShellPlanar { plane, .. } => Some(plane),
-            Self::Imported { .. } => None,
-        }
-    }
-}
 
 /// How a body looks beyond its colour, for export: its opacity and its faces' own colours.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -3195,11 +3119,17 @@ impl Body {
         self.measured_volume()
     }
 
-    /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
-    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
-    /// record made for it.
+    /// Heap footprint, for the evaluation cache's byte budget. A kept body costs two things.
+    /// What is kept by face and by edge use outside the record (names, history, per-face caches)
+    /// is counted from the topology: 2048 bytes a face and 512 + 96 an edge use. The geometry is
+    /// counted by what the record holds ([`Brep::heap_bytes`]: its lists, knots, points and
+    /// pcurves), so a body with large spline faces (a modelled thread) costs what its splines
+    /// hold, and the cache's budget binds near where its memory does (#19629). A lazily moved
+    /// copy is counted by its source record, which it will match once made, and is not made for
+    /// this. A body another kernel holds is counted by the topology its kernel gives
+    /// ([`Body::topology`]) alone, with no record made for it.
     pub fn retained_bytes(&self) -> usize {
+        use crate::topology::BodyTopology;
         if let Some(m) = &self.mesh {
             return m
                 .positions
@@ -3209,7 +3139,11 @@ impl Body {
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
         let topology = self.topology();
-        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
+        let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
+        match topology {
+            BodyTopology::Record(record) => by_topology.saturating_add(record.heap_bytes()).saturating_add(std::mem::size_of::<Brep>()),
+            BodyTopology::Held(_) => by_topology,
+        }
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
