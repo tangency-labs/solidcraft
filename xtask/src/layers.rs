@@ -158,12 +158,13 @@ pub const TABLE: &[(&str, Class)] = &[
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
-/// geom uses math and the kernel services. The GPU crate is used by the UI and the MCP server. The
+/// geom uses math and the kernel services; the kernel services use math. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
 /// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
+    &["math", "kernel-services"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
     &["smlib", "kernel-solidcore", "kernel"],
@@ -781,8 +782,9 @@ pub fn adapter_check(crates: &[Crate], allow: &str) -> Vec<String> {
             continue;
         }
         for d in &c.deps {
-            // The record-only adapter is below geom. Its only backend is the public ops API.
-            if c.path == "crates/kernel/services" && d.name == "solidcore-ops" && d.kind == DepKind::Normal {
+            // The services adapter is below geom (and below smlib). Its backends are the public ops
+            // API and tess's plan evaluator (the record's evaluation moved here from geom, §12 step 6).
+            if c.path == "crates/kernel/services" && (d.name == "solidcore-ops" || d.name == "solidcore-tess") && d.kind == DepKind::Normal {
                 continue;
             }
             if d.name == "solidcraft-kernel-services" && c.path != "crates/geom" {
