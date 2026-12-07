@@ -38,10 +38,9 @@ pub enum SvgShape<'a> {
         /// Where the arc ends.
         b: Vec2,
     },
-    /// One curve's exact pieces end to end (an ellipse, a conic or a spline), closed with `Z`
-    /// when it ends where it starts. Cubic pieces are written as SVG cubics, parabolas as
-    /// quadratics and elliptic conics as elliptical arcs; only what SVG has no exact form for (a
-    /// hyperbola, a Bézier above cubic) is drawn as lines.
+    /// One curve's exact pieces end to end (a spline, a conic or an ellipse), closed with `Z`
+    /// when it ends where it starts. Cubic pieces are written as SVG cubics and parabolas as
+    /// quadratics; the rest (elliptic and hyperbolic conics, Béziers above cubic) as lines.
     Curve(Vec<Seg2>),
     /// A closed profile: the outline and the holes cut out of it.
     Region {
@@ -178,7 +177,7 @@ impl Page {
     }
 
     /// One piece from its start (where the path already is) to its end, exactly where SVG has a
-    /// form for it: lines, circular arcs, cubics, parabolas (`Q`) and elliptic conics (`A`).
+    /// form for it: lines, circular arcs, cubics (`C`) and parabolas (`Q`).
     fn piece_d(&self, s: &Seg2, d: &mut String) {
         match *s {
             Seg2::Line { b, .. } => {
@@ -201,46 +200,14 @@ impl Page {
             Seg2::Conic { apex, b, w: 1.0, .. } => {
                 let _ = write!(d, "Q{} {}", self.xy(apex), self.xy(b));
             }
-            _ => match self.elliptic_arc(s) {
-                Some(arc) => d.push_str(&arc),
-                None => {
-                    for p in s.polyline(FLATTEN_TOL).into_iter().skip(1) {
-                        let _ = write!(d, "L{}", self.xy(p));
-                    }
+            // SVG has no rational curves: an elliptic or hyperbolic conic and a Bézier above cubic
+            // stay sampled (the kernel has no conic-to-SVG-arc route yet).
+            _ => {
+                for p in s.polyline(FLATTEN_TOL).into_iter().skip(1) {
+                    let _ = write!(d, "L{}", self.xy(p));
                 }
-            },
+            }
         }
-    }
-
-    /// An elliptic conic piece as an `A` command to its end. A rational quadratic with weight
-    /// `w < 1` is the arc `centre + U cos t + V sin t`, `t` from `-acos w` to `acos w`, with
-    /// `centre = m - (apex - m) w²/(1 - w²)` (`m` the chord's midpoint), `U = (m - centre)/w` and
-    /// `V = (b - m)/sin(acos w)`; SVG wants that ellipse's semi-axes and the turn of its first
-    /// axis, which come from the conjugate pair `U`, `V`. None for anything else.
-    fn elliptic_arc(&self, s: &Seg2) -> Option<String> {
-        let Seg2::Conic { a, apex, b, w } = *s else { return None };
-        if !(w > 1e-9 && w < 1.0 - 1e-9) {
-            return None;
-        }
-        let m = (a + b) * 0.5;
-        let centre = m - (apex - m) * (w * w / (1.0 - w * w));
-        let half = w.acos();
-        let (u, v) = ((m - centre) * (1.0 / w), (b - m) * (1.0 / half.sin()));
-        // The semi-axes are the singular values of [U V]: r² = (p ± sqrt(p² - 4q²)) / 2.
-        let (p, q) = (u.len2() + v.len2(), u.cross(v));
-        let root = (p * p - 4.0 * q * q).max(0.0).sqrt();
-        let (rx, ry) = (((p + root) * 0.5).sqrt(), ((p - root) * 0.5).max(0.0).sqrt());
-        // The longest radius `U cos t + V sin t` is at tan 2t = 2 U.V / (|U|² - |V|²).
-        let t = 0.5 * (2.0 * u.dot(v)).atan2(u.len2() - v.len2());
-        let axis = u * t.cos() + v * t.sin();
-        if !(centre.is_finite() && rx.is_finite() && ry > 1e-12 * rx && axis.len2() > 0.0 && q != 0.0) {
-            return None;
-        }
-        // The page's Y points down, so the axis's turn changes sign, and a counter-clockwise arc
-        // here (U x V > 0: t grows counter-clockwise) has SVG's sweep flag 0, as in `arc_to`. The
-        // arc turns 2 acos w < half a turn, so it is never SVG's large arc.
-        let rotation = -axis.angle().to_degrees();
-        Some(format!("A{} {} {} 0 {} {}", self.len(rx), self.len(ry), num(rotation), u8::from(q < 0.0), self.xy(b)))
     }
 }
 
@@ -439,18 +406,6 @@ mod tests {
             .collect()
     }
 
-    /// An ellipse's four quarter conics, `a` by `b` turned `turn` about `c`, counter-clockwise.
-    fn ellipse(c: Vec2, a: f64, b: f64, turn: f64) -> Vec<Seg2> {
-        let (u, v) = (Vec2::from_angle(turn) * a, Vec2::from_angle(turn).perp() * b);
-        let corners = [c + u, c + v, c - u, c - v];
-        (0..4)
-            .map(|i| {
-                let (p, q) = (corners[i], corners[(i + 1) % 4]);
-                Seg2::Conic { a: p, apex: p + q - c, b: q, w: std::f64::consts::FRAC_1_SQRT_2 }
-            })
-            .collect()
-    }
-
     #[test]
     fn a_spline_piece_is_one_cubic_not_lines() {
         let (p0, p1, p2, p3) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 20.0), Vec2::new(30.0, -20.0), Vec2::new(40.0, 0.0));
@@ -466,42 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn an_ellipse_is_four_elliptical_arcs_on_its_own_axes() {
-        let turn = 30f64.to_radians();
-        for reversed in [false, true] {
-            let mut segs = ellipse(Vec2::new(50.0, 40.0), 20.0, 10.0, turn);
-            if reversed {
-                segs.reverse();
-                segs.iter_mut().for_each(|s| *s = s.reversed());
-            }
-            let svg = write_svg(&[SvgShape::Curve(segs.clone())], "mm", 1.0).unwrap();
-            let d = path_d(&svg);
-            assert!(!d.contains('L') && d.ends_with('Z'), "{d}");
-            let arcs = commands(d, 'A');
-            assert_eq!(arcs.len(), 4, "{d}");
-            let [x0, y0] = commands(d, 'M')[0][..] else { panic!("{d}") };
-            let (left, top) = (segs[0].start().x - x0, segs[0].start().y + y0);
-            for (arc, seg) in arcs.iter().zip(&segs) {
-                let [rx, ry, rotation, large, sweep, x, y] = arc[..] else { panic!("{arc:?}") };
-                assert!((rx - 20.0).abs() < 1e-4 && (ry - 10.0).abs() < 1e-4, "{arc:?}");
-                // The axis turns the other way on a page whose Y points down.
-                assert!(((rotation + 30.0).rem_euclid(180.0)).min(180.0 - (rotation + 30.0).rem_euclid(180.0)) < 1e-4, "{arc:?}");
-                assert_eq!((large, sweep), (0.0, f64::from(u8::from(reversed))), "{arc:?}");
-                let end = seg.end();
-                assert!((x - (end.x - left)).abs() < 1e-4 && (y - (top - end.y)).abs() < 1e-4, "{arc:?} {end:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_parabola_is_a_quadratic_and_a_hyperbola_stays_lines() {
+    fn a_parabola_is_a_quadratic_and_an_other_conic_stays_lines() {
         let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 0.0));
         let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w: 1.0 }])], "mm", 1.0).unwrap();
         let d = path_d(&svg);
         assert_eq!(commands(d, 'Q').len(), 1, "{d}");
         assert!(!d.contains('L'), "{d}");
-        // SVG has no exact form for a hyperbola.
-        let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w: 2.0 }])], "mm", 1.0).unwrap();
-        assert!(commands(path_d(&svg), 'L').len() > 2, "{svg}");
+        // SVG has no rational curves.
+        for w in [0.5, 2.0] {
+            let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w }])], "mm", 1.0).unwrap();
+            assert!(commands(path_d(&svg), 'L').len() > 2, "{svg}");
+        }
     }
 }
