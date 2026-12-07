@@ -91,9 +91,9 @@ fn c1_pieces(fit: &[[f64; 2]]) -> Vec<solidcore_record::Seg2> {
 
 /// A solid extruded from a profile whose top is a spline (one wall over its three spans, as
 /// Extrude makes it, #11687) meets a wall swept up from another spline crossing it: the spline
-/// wall's face, given first, yields where they meet. Imprinting that face of several spans by the
-/// crossing wall places no edge; the other way round does, and gives the curve (0.57.0 refused the
-/// intersection curve here: "projects to nothing").
+/// wall's face, given first, yields where they meet. The crossing wall stops inside that face, so
+/// its imprint places the curve without cutting the face, which counts (0.57.0 refused the
+/// intersection curve here, "projects to nothing", as the imprint cut no face: solidcore#3563).
 #[test]
 fn a_spline_wall_of_several_spans_meets_a_crossing_wall() {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
