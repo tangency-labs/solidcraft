@@ -581,7 +581,8 @@ fn parts_of_different_length_are_refused_with_the_stretch_they_share_which_build
 
 /// T208: a right plate 100 long beside a left one 120 long is welded up to the right plate's end
 /// with a note naming 100 of 120 mm, in either order of the picks; plates of one length get no
-/// note, and a gap that steps along the joint (no part ends there) is still refused.
+/// note, and a gap that steps along the joint (no part ends there) is still refused, with both
+/// walls of its stepped plate picked or one of them only.
 #[test]
 fn a_groove_weld_past_a_part_s_end_stops_there_with_a_note() {
     let (parts, faces) = y_groove_of(100.0);
@@ -602,6 +603,14 @@ fn a_groove_weld_past_a_part_s_end_stops_there_with_a_note() {
     let (parts, faces) = stepped_gap();
     let got = groove_weld_to_part_end([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat()).unwrap_err();
     stretches_of(&got, &[(0.0, 60.0), (60.0, 120.0)]);
+    // one of the left plate's two walls picked: its one stretch is where the picks run alongside,
+    // but the plate goes on past it, so it is no part's end (CodeRabbit on #27997)
+    for wall in &faces[0] {
+        let one = [*wall];
+        let got = groove_weld_to_part_end([&pick(&parts[0], &one), &pick(&parts[1], &faces[1])], &flat());
+        let Err(GrooveRefusal::SectionChanges { stretches }) = &got else { panic!("face {wall} alone: {:?}", got.map(|w| w.notes())) };
+        assert!(matches!(stretches.as_slice(), [s] if (s.to - s.from - 60.0).abs() < 1e-6), "{stretches:?}");
+    }
 }
 
 /// An I groove whose left plate's wall steps back 1 at z = 60 (a gap of 1, then 2) on 8 mm
@@ -673,6 +682,10 @@ fn a_plate_with_one_end_square_reads_its_section_from_that_end() {
     let (parts, faces) = ([left, right], [lf, rf]);
     let got = weld(&parts, &faces, &flat()).unwrap_err();
     stretches_of(&got, &[(lean, 120.0)]);
+    // the saved weld does not stop at the leaning end either: the plate reaches past where its
+    // wall is whole (T208 covers square ends only)
+    let saved = groove_weld_to_part_end([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat()).unwrap_err();
+    stretches_of(&saved, &[(lean, 120.0)]);
     let built = weld_over(&parts, &faces, lean, 120.0).unwrap();
     let volume = built.body.volume_at(1e-9).unwrap();
     let want = 8.0 * (120.0 - lean);

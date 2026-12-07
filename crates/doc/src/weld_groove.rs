@@ -37,8 +37,8 @@
 //! changes along it, or whose parts do not run alongside each other all along it, is refused
 //! with the stretches that keep one section ([`GrooveRefusal::SectionChanges`], brett19 on
 //! #18500, Q56); each one builds on its own ([`groove_weld_over`]). Where the one stretch is
-//! just where both parts run alongside (a part ends before the other), the saved weld builds it
-//! with a note ([`groove_weld_to_part_end`], T208). Building them all at once comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
+//! just where both parts run alongside (a part ends square before the other), the saved weld
+//! builds it with a note ([`groove_weld_to_part_end`], T208). Building them all at once comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
 //! along the joint into faces side by side is refused there ([`GrooveRefusal::ArrowFaceNotAtToe`]);
 //! [`groove_weld`] reads the chain piece by piece (brett19's point 7 on #22033). An outer face
 //! split along the joint into faces side by side is not covered: one outer face is picked, so
@@ -59,8 +59,10 @@
 //! A groove face whose end is not square to the joint (a plate end cut at an angle) is read where
 //! its whole section is present ([`groove_weld`]): past that the section shrinks, so the joint is
 //! refused with the stretch where every groove face is whole, which builds on its own, as for
-//! parts of different length (brett19's point 1 on #22033 review 5). A weld whose end follows the
-//! plate's end comes later. A J or U face reads its arc from an end square to the joint: one whose
+//! parts of different length (brett19's point 1 on #22033 review 5). A plate that ends square to
+//! the joint before the other is welded up to its end with a note ([`groove_weld_to_part_end`],
+//! T208); an end cut at an angle is still refused there, and a weld whose end follows such an end
+//! comes later. A J or U face reads its arc from an end square to the joint: one whose
 //! ends are both cut at an angle gives no section.
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -572,10 +574,11 @@ pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result
 }
 
 /// [`groove_weld`], except where one part ends before the other along the joint (T208): where the
-/// joint's one stretch is the stretch both parts' groove faces span, the weld is built over it,
-/// stopping where the shorter part ends (or where its whole section ends, at an end cut at an
-/// angle), with a note naming the length built and the joint's. Any other joint as
-/// [`groove_weld`], refused with its stretches where its section changes.
+/// joint's one stretch is the stretch both parts' groove faces span, and each of its ends inside
+/// the joint is where a part's whole body ends (a square end), the weld is built over it, stopping
+/// where the shorter part ends, with a note naming the length built and the joint's. Any other
+/// joint as [`groove_weld`], refused with its stretches: a partial pick of a part's groove faces,
+/// and a plate end cut at an angle (the part reaches past where its section is whole) among them.
 ///
 /// # Errors
 /// As [`groove_weld`].
@@ -596,7 +599,12 @@ fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: 
         return build(picks, &joint, *s, walls, options, zone);
     }
     let shared = joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone);
-    if !(to_part_end && shared) {
+    // each end of the stretch inside the joint is where a part itself ends, not where its picked
+    // faces do (a partial pick; CodeRabbit on #27997)
+    let reach = joint.reach(picks);
+    let from_end = s.from <= zone || reach.iter().any(|r| (r[0] - s.from).abs() <= zone);
+    let to_end = s.to >= length - zone || reach.iter().any(|r| (r[1] - s.to).abs() <= zone);
+    if !(to_part_end && shared && from_end && to_end) {
         return Err(joint.refusal());
     }
     let mut weld = build(picks, &joint, *s, walls, options, zone)?;
@@ -823,6 +831,23 @@ impl Joint {
         let ([a0, a1], [b0, b1]) = (span(&self.reads[0])?, span(&self.reads[1])?);
         let [lo, hi] = [a0.max(b0) - self.start, a1.min(b1) - self.start];
         (hi > lo).then_some([lo, hi])
+    }
+
+    /// How far each part reaches along the joint, from the joint's start: from its first vertex
+    /// to its last along `d`, over all its faces, picked or not.
+    fn reach(&self, picks: [&GroovePick<'_>; 2]) -> Vec<[f64; 2]> {
+        let o = point(self.frame.origin);
+        picks
+            .iter()
+            .filter_map(|p| {
+                p.part
+                    .record()
+                    .vertices
+                    .iter()
+                    .map(|v| affine::distance_along(o, self.d, v.point) - self.start)
+                    .fold(None, |r: Option<[f64; 2]>, a| Some(r.map_or([a, a], |[lo, hi]| [lo.min(a), hi.max(a)])))
+            })
+            .collect()
     }
 }
 
