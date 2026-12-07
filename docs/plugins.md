@@ -2008,17 +2008,14 @@ A design container reserves `plugins/<plugin-id>/` for a plugin's own files. A s
 letters, digits, `.`, `_` or `-`; it must be nonempty and cannot start with `.`. Unsupported names
 are ignored.
 
-A design may hold at most 1024 valid, unique plugin files in total, across all plugins.
-Current-format data exceeding this limit is refused rather than truncated. An unreadable
-supported container part also causes an error rather than being omitted. Saving checks the
-file count before writing the container. Within these limits, valid, readable plugin files are
-kept and saved back byte for byte when the plugin is missing. A missing plugin itself never
-prevents a design from opening.
-
-
-A design container reserves `plugins/<plugin-id>/` for a plugin's own files. They are kept and
-saved back untouched when the plugin is missing, and opening a design never fails because a plugin
-is missing.
+SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
+excess files and unreadable supported data never prevent a design from opening. Readable files
+within the limit remain available, and warnings name supported files left out and the reasons.
+Saving is refused while supported data is missing, including recovery and as-is container writes,
+so a partial load cannot silently replace the original design. This protection survives undo,
+cloning and edits to the loaded files. When nothing is missing, readable files are saved back
+byte for byte even if the plugin is absent. Every container writer checks the file count once
+before writing, including designs without mesh imports.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it

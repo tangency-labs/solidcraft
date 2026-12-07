@@ -19,7 +19,7 @@ use crate::blob::Blob;
 
 /// The container folder plugin data lives in.
 pub const PREFIX: &str = "plugins/";
-/// At most this many valid files of plugin data in one design; excess files are refused.
+/// At most this many valid plugin files are loaded or saved; omissions warn and block saving.
 pub const MAX_FILES: usize = 1024;
 
 /// A plugin data key, `<plugin-id>/<path>`: a plugin id (1–64 lowercase letters, digits and
@@ -98,18 +98,96 @@ pub fn meta(data: &BTreeMap<String, Blob>, id: &str) -> Meta {
     meta
 }
 
-/// Reads an older design's base64 plugin files, decoding each valid file once.
-/// Invalid keys and base64 remain ignored. Excess valid files are refused rather than dropped.
-pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Blob>, D::Error> {
-    let all = BTreeMap::<String, String>::deserialize(deserializer)?;
-    let files: BTreeMap<_, _> = all
-        .into_iter()
-        .filter(|(key, _)| valid_key(key))
-        .filter_map(|(key, text)| crate::blob::from_legacy_text(&text).map(|blob| (key, blob)))
-        .take(MAX_FILES + 1)
-        .collect();
-    if files.len() > MAX_FILES {
-        return Err(serde::de::Error::custom(format!("plugin data exceeds {MAX_FILES} files")));
+/// Loaded plugin files and the supported files left out while opening. The diagnostics travel
+/// with copies and storage edits, so an otherwise editable design cannot be saved with data missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Files {
+    files: BTreeMap<String, Blob>,
+    unread: BTreeMap<String, String>,
+}
+
+impl std::ops::Deref for Files {
+    type Target = BTreeMap<String, Blob>;
+    fn deref(&self) -> &Self::Target {
+        &self.files
     }
-    Ok(files)
+}
+
+impl std::ops::DerefMut for Files {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.files
+    }
+}
+
+impl<'a> IntoIterator for &'a Files {
+    type Item = (&'a String, &'a Blob);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Blob>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.files.iter()
+    }
+}
+
+impl Files {
+    /// Read a supported file without refusing the design. A container part can replace a legacy
+    /// entry, including one whose legacy text could not be read. No excess part is decompressed.
+    pub fn read_file(&mut self, key: &str, read: impl FnOnce() -> Result<Blob, String>) {
+        if !valid_key(key) {
+            return;
+        }
+        if self.files.len() >= MAX_FILES && !self.files.contains_key(key) {
+            self.unread.insert(key.into(), format!("the design exceeds the {MAX_FILES}-file plugin data limit"));
+            return;
+        }
+        match read() {
+            Ok(bytes) => {
+                self.files.insert(key.into(), bytes);
+                self.unread.remove(key);
+            }
+            Err(why) => {
+                self.unread.insert(key.into(), why);
+            }
+        }
+    }
+
+    /// Supported files that could not be loaded, with their reasons, in name order.
+    pub fn omitted(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.unread.iter().map(|(key, why)| (key.as_str(), why.as_str()))
+    }
+
+    /// `doc.open` reports the same omissions the desktop shows.
+    pub fn warnings(&self) -> Vec<String> {
+        self.omitted().map(|(key, why)| format!("Plugin file {key} was not loaded: {why}. Saving would lose plugin data.")).collect()
+    }
+
+    /// Refuse a write that would discard supported data left out while opening. Ordinary map
+    /// edits cannot clear this evidence; only successfully reading the missing file resolves it.
+    pub fn save_error(&self) -> Option<String> {
+        self.unread
+            .first_key_value()
+            .map(|(key, why)| format!("plugin data was not read completely: {key}: {why}; saving would lose omitted plugin files"))
+    }
+}
+
+/// Read legacy base64 without making plugin data a reason to refuse the design. Unsupported
+/// names remain ignored; damaged supported values and excess files are reported by `Files`.
+pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Files, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let mut out = Files::default();
+    let serde_json::Value::Object(values) = raw else {
+        out.unread.insert("plugin_data".into(), "expected an object of base64 plugin files".into());
+        return Ok(out);
+    };
+    for (key, value) in values {
+        if !valid_key(&key) {
+            continue;
+        }
+        let bytes = value.as_str().and_then(crate::blob::from_legacy_text);
+        match bytes {
+            Some(bytes) => out.read_file(&key, || Ok(bytes)),
+            None => {
+                out.unread.insert(key, "not valid base64 text".into());
+            }
+        }
+    }
+    Ok(out)
 }

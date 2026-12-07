@@ -2696,7 +2696,7 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).collect(),
+            s.doc.load_warnings.iter().cloned().chain(s.doc.plugin_data.warnings()).chain(linked).chain(kept).collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
@@ -6828,6 +6828,33 @@ Shape { geometry Box { size 2 2 2 } }",
     /// A design a newer SolidCraft saved opens through the command agents and the app use: the
     /// reply warns, what it can't read shows as that feature's error, work goes on around it, and
     /// saving keeps the feature and the file's number in both encodings.
+    #[test]
+    fn plugin_data_open_warns_and_save_does_not_replace_the_source() {
+        let dir = std::env::temp_dir().join(format!("sc_plugin_data_loss_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut raw: Value = serde_json::from_str(&Document::new("Readable design").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/good.bin": "a2VwdA==", "tool/broken.bin": "not base64!"});
+        let original = raw.to_string().into_bytes();
+        let path = dir.join("original.json");
+        let target = dir.join("changed.sc");
+        std::fs::write(&path, &original).unwrap();
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(reply["name"], "Readable design");
+        assert!(reply["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().contains("tool/broken.bin")));
+        assert_eq!(opened.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        opened.execute("parameters.add", &json!({"name": "width", "expression": "10 mm"})).unwrap();
+        for command in ["edit.undo", "edit.redo"] {
+            opened.execute(command, &json!({})).unwrap();
+            assert!(opened.doc.plugin_data.save_error().is_some(), "{command} must retain omitted-data evidence");
+        }
+        opened.doc_mut().plugin_data.clear();
+        assert!(opened.execute("file.save_as", &json!({"path": target.to_string_lossy()})).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_newer_design_opens_and_saving_keeps_what_it_cant_read() {
         let dir = std::env::temp_dir().join(format!("sc_newer_design_{}", std::process::id()));

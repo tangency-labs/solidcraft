@@ -6684,7 +6684,7 @@ pub struct Document {
     /// a plain JSON design can't hold it ([`Document::binary_data`]). Shared, so an edit that
     /// copies the design does not copy a plugin's large files.
     #[serde(default, skip_serializing, deserialize_with = "crate::plugin_data::deserialize")]
-    pub plugin_data: std::collections::BTreeMap<String, crate::blob::Blob>,
+    pub plugin_data: crate::plugin_data::Files,
 }
 
 /// The browser's view of a design: items and folders hidden or shown, sketch profiles and
