@@ -7734,6 +7734,25 @@ fn combine_cut_offset_leaves_a_clearance() {
     assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.powi(3)) < 1e-9, "{}", vol(&s, "Block"));
 }
 
+/// The blind thread in the tool ends below the plate. In the plate's 2 mm slab the
+/// sharp 0.1 mm offset grows the tool's 20 mm square section to 20.2 mm on each side.
+#[test]
+fn combine_cut_with_clearance_from_a_threaded_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 8, "body_name": "Tool"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 3.4, "height": 4, "base": [0, 0, -0.01], "operation": "cut", "targets": ["Tool"]}));
+    run(&mut s, "solid.thread", json!({"face": [1.7, 0, 2], "modeled": true}));
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "keep_tools": true, "offset": "0.1"}));
+
+    let st = s.model.state();
+    assert!(st.body("Tool").is_some());
+    let plate = st.body("Plate").unwrap();
+    let volume = solidcraft_kernel::measure(&plate.body).unwrap().volume;
+    let expected = 2.0 * (30.0 * 30.0 - 20.2 * 20.2);
+    assert!(rel(volume, expected) < 1e-9, "{volume} vs {expected}");
+}
+
 /// With `offset_edges: round` the grown cube's edges and corners are rounded with the offset
 /// as their radius: every point within d of the cube (Steiner's formula for a box of side a),
 /// a³ + 6 a² d + 3 π a d² + (4/3) π d³, comes out of the block.
