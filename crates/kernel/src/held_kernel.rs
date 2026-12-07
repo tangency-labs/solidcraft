@@ -195,8 +195,7 @@ fn asked<T>(
             format!("failed ({e})")
         }
     };
-    (may_refuse && fallback() == Fallback::Refuse)
-        .then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
 }
 
 /// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it

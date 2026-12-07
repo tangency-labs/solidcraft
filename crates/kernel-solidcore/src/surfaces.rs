@@ -1231,7 +1231,6 @@ fn numbered(chains: &[Vec<Seg2>]) -> Vec<Vec<Numbered>> {
         .collect()
 }
 
-
 /// The faces of the sheet `r` swept from `pieces` that start on `start`: each face comes from the
 /// pieces its edges lying in `start` run along (the edges' middles on the pieces' curves), none
 /// where no edge does.
@@ -1446,7 +1445,6 @@ fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
     }
     runs
 }
-
 
 /// [`extrude_sheet`] with leaning walls: the side walls of [`crate::extrude_tapered_between`]'s
 /// solids, without their caps. Each region stands as drawn on `plane` moved `start` along its

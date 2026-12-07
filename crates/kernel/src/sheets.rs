@@ -234,8 +234,7 @@ mod tests {
                 ("revolve_sheet", revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
                 (
                     "sweep_sheet",
-                    sweep_sheet(&Plane::XY, std::slice::from_ref(&line), &[PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }])
-                        .unwrap(),
+                    sweep_sheet(&Plane::XY, std::slice::from_ref(&line), &[PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }]).unwrap(),
                 ),
                 (
                     "loft_sheet",
@@ -270,7 +269,10 @@ mod tests {
     fn a_registered_kernel_is_not_asked_for_a_sheet_solidcore_refuses() {
         let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
         let (held, ours) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 0.0), adapter::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 0.0))
+            (
+                extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 0.0),
+                adapter::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 0.0),
+            )
         });
         let (held, ours) = (held.err().map(|e| e.to_string()), ours.err().map(|e| e.to_string()));
         assert!(held.as_deref().is_some_and(|e| e.contains("extrude distance is zero")), "{held:?}");

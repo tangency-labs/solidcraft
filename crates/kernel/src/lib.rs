@@ -93,9 +93,9 @@ pub mod sections;
 mod sheets;
 #[cfg(feature = "solidcore")]
 pub use sheets::{
-    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides, revolve_sheet_whole_curves,
-    sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points, sweep_sheet_points_with, sweep_sheet_whole_curves,
-    sweep_sheet_with,
+    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides,
+    revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
+    sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
 };
 /// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
 #[cfg(not(feature = "solidcore"))]
