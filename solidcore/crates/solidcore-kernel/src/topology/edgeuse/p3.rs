@@ -2173,6 +2173,9 @@ pub fn get_or_create_uv_trim_curve(
     // on a loose edge, a trim that would raise its edge is fitted again, tighter
     // ([`refit_raising_trim`]).
     let created = refit_raising_trim(k, b, eu, want_deviation, created)?;
+    // Not upstream (T-5017, T-5010): a trim the body check would refuse for its micro-spans
+    // is refitted compact ([`compact_refused_trim`]).
+    let created = compact_refused_trim(k, b, eu, created)?;
 
     // Save max edge to projected TrimCurve distances. If one is Null and the other is
     // non-Null, return the whole distance in the non-Null one. (If pdOptDistToSurf is
@@ -2221,6 +2224,98 @@ pub fn get_or_create_uv_trim_curve(
         target_fail.as_mut(),
     )?;
     Ok(out)
+}
+
+/// Not upstream (T-5017, T-5010): the share of a trim's domain under which its refit
+/// ([`compact_refused_trim`]) keeps no span.
+const COMPACT_SPAN_SHARE: f64 = 1e-3;
+
+/// Not upstream (T-5017, T-5010): `created`, the new trim of `eu`, or the same trim refitted
+/// compact when the body check would refuse it and the refit passes. A drop fits one cubic per
+/// pair of the edge curve's sample parameters, and where the edge curve is a trace (an
+/// intersection's marched pieces, written one Hermite piece per trace step) those parameters
+/// run in steps of `1e-7` to `5e-5`: the drop's spans there have control legs of `1e-6` and
+/// less with small turns, which the check reads as a radius of curvature under its floor or
+/// as coincident control points (`SmBSplineCurve` tests 13 and 15), though the trim is smooth.
+/// Every trim made where an edge has none comes through here (a trim lost when its edge's curve
+/// is set again, `brep.edge_set_curve`, is dropped again through here too).
+///
+/// The refit is the kernel's one compact refit of traced curves
+/// ([`crate::intersect::trace_refit::refit_trace`]): the trim as its one member on the face's
+/// surface, no span under [`COMPACT_SPAN_SHARE`] of its domain, within the room the edge's
+/// tolerance leaves above the drop's distance (`tol / 2 - d`: `SetUVTrimCurve` raises a
+/// tolerance below twice the distance, so the refit trim raises nothing the drop did not).
+/// The refit is certified in 3D through the surface's partials, on the edge's own parameter,
+/// so the trim's distance from the edge curve is at most `d` plus its bound.
+///
+/// `created` is kept as it is where the check passes it (every other trim is unchanged to the
+/// bit), where the drop leaves no room under the tolerance, where the refit does not take the
+/// trim (`refit_trace`'s `None`) and where the refit is refused by the check as well: no trim
+/// is refused here that was not before.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the unported and cancelled statuses of the
+/// check and the refit.
+fn compact_refused_trim(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    created: CreatedUvTrimCurve,
+) -> Result<CreatedUvTrimCurve> {
+    use crate::geom::assert_array::ObjectKey;
+    use crate::intersect::trace_refit::{refit_trace, TraceMember};
+    let CurveKind::BSpline(dense) = created.curve.kind() else {
+        return Ok(created);
+    };
+    let Some(e) = edge(b, eu)? else {
+        return Ok(created);
+    };
+    let room = 0.5 * b.edge(e)?.tolerance - created.max_dist_to_surf;
+    if !(room.is_finite() && room > 0.0) {
+        return Ok(created);
+    }
+    let Some(fu) = faceuse(b, eu)? else {
+        return Ok(created);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(created);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(created);
+    };
+    let passes = |c: &BSplineCurve| -> Result<bool> {
+        Ok(ignored(c.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
+            .unwrap_or(false))
+    };
+    if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
+        .unwrap_or(true)
+    {
+        return Ok(created);
+    }
+    let domain = created.curve.natural_interval();
+    let floor = COMPACT_SPAN_SHARE * (domain.max() - domain.min());
+    if !(floor.is_finite() && floor > 0.0) {
+        return Ok(created);
+    }
+    let members = [TraceMember::OnSurface(&created.curve, surface)];
+    let Some(fit) = ignored(refit_trace(k, &members, room, floor))?.flatten() else {
+        return Ok(created);
+    };
+    let (Some(curve), Some(&bound)) = (fit.curves.into_iter().next(), fit.bounds.first()) else {
+        return Ok(created);
+    };
+    let CurveKind::BSpline(compact) = curve.kind() else {
+        return Ok(created);
+    };
+    if !(bound <= room) || !passes(compact)? {
+        return Ok(created);
+    }
+    Ok(CreatedUvTrimCurve {
+        curve,
+        max_dist_to_surf: created.max_dist_to_surf + bound,
+        max_deviation: created.max_deviation,
+    })
 }
 
 /// Not upstream (tangency-labs/solidcore#3399): `created`, the new trim of `eu`, or the same
