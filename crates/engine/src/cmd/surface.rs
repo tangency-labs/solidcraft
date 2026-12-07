@@ -577,14 +577,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
-    let continuity = match p.get("continuity") {
-        None => [Continuity::G0, Continuity::G0],
-        Some(v) => {
-            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
-            [word(list.first())?, word(list.get(1))?]
-        }
-    };
+    let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
         None | Some(Value::Null) => [0.0, 0.0],
         Some(v) => {

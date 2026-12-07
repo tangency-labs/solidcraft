@@ -26,6 +26,7 @@ pub mod crv_offset;
 pub mod crv_proportion;
 pub mod crv_reduce;
 pub mod crv_tool;
+pub mod curve_enclosure;
 pub(crate) mod fit_arrays;
 pub mod funcs_adv;
 pub mod funcs_basic;
