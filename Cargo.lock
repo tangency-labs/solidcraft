@@ -6816,10 +6816,12 @@ dependencies = [
 name = "solidcraft-kernel-services"
 version = "0.57.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcore-ops",
  "solidcore-record",
  "solidcore-tess",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]

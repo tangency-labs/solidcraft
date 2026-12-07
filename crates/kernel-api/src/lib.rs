@@ -13,8 +13,9 @@
 //! [`Backend`], its inputs and its [`OpKind`]s, solidcore's adapter for it in
 //! `crates/kernel/src/backend/<family>.rs`, and the router's entry points in
 //! `crates/kernel/src/route/<family>.rs`.
-//! It computes nothing. Bodies cross it as the record (`solidcore_record::brep::Brep`), the body
-//! format, with the operation's history in the record's indices.
+//! It computes nothing but the record's exact NURBS forms ([`forms`]), which every kernel and a
+//! stub build read the same way. Bodies cross it as the record (`solidcore_record::brep::Brep`),
+//! the body format, with the operation's history in the record's indices.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -44,6 +45,7 @@ pub mod exchange;
 pub mod face_surface;
 pub mod faces;
 pub mod foot_blend;
+pub mod forms;
 pub mod hatch;
 pub mod held;
 pub mod lines;
