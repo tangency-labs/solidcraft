@@ -612,8 +612,11 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             Err(GrooveRefusal::NoGroove(ng)) => return unmarked(ng),
             // round tubes end to end: the groove turned about their axis
             Err(e @ (GrooveRefusal::OuterFaceNotPlane { .. } | GrooveRefusal::GrooveFaceNotStraight { .. })) => {
-                let Ok(r) = revolved_groove_weld([&left, &right], &options) else {
-                    return Err(e.into());
+                let r = match revolved_groove_weld([&left, &right], &options) {
+                    Ok(r) => r,
+                    // the turned groove's fill refused: its words, with the size that builds
+                    Err(fill @ RevolvedRefusal::Groove(GrooveRefusal::Fill { .. })) => return Err(fill.into()),
+                    Err(_) => return Err(e.into()),
                 };
                 let notices = groove_notes(r.notes());
                 return Ok(BuiltWeld { bodies: vec![r.body], notices });
