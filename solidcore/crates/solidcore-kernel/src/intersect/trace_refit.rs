@@ -74,6 +74,17 @@
 //! the domain is a rectangle, so each curve lies in it), so both points lie in the grown box cut
 //! to the domain, which is convex and holds the segment between them.
 //!
+//! **A source past a clamping offset.** An offset that may not extend (extension not allowed,
+//! none held, neither periodic nor singular) evaluates a point past its base's domain `D` at
+//! that point clamped into `D` (`Pi`, per coordinate). A UV member whose control points leave
+//! `D` there (a trace that runs a rounding past the domain's edge) is fitted in place of its
+//! source `c'`: `c`'s control points clamped into `D`, each moved by at most `delta`. Then
+//! `|c(t) - c'(t)| <= delta`, and `S(c(t)) = S(Pi(c(t)))` with `|Pi(c(t)) - c'(t)| =
+//! |Pi(c(t)) - Pi(c'(t))| <= delta` (`Pi` does not lengthen, `c'(t)` is in `D`); both points
+//! lie in `D` within `delta <= g` of `c'(t)`, so in its span's grown box, and the image moves
+//! by at most `L delta`, charged to the member's bound (its UV budget is what is left). The
+//! ends of `c'` are `Pi` of `c`'s, so the member's 3D ends are the same points.
+//!
 //! **Runs under the floor.** A fit can still hold spans under `min_span`: between two corners
 //! it holds (the source's knots there), or in a kept span (the source's own). Each maximal run
 //! of such spans `[a, b]` is collapsed into one C0 joint where the family's bounds allow it
@@ -294,6 +305,8 @@ fn fit_family(
     let mut budgets = Vec::new();
     let mut images: Vec<Option<(f64, Extent2d, Vec<CreaseSide>)>> = Vec::new();
     let mut kept_spans: Vec<(f64, f64, TraceSkip)> = Vec::new();
+    let mut clamped: Vec<(usize, NlCurve)> = Vec::new();
+    let mut charges = vec![0.0_f64; members.len()];
     for (member, (m, (c, _))) in members.iter().zip(&sources).enumerate() {
         match m {
             TraceMember::Space(_) => {
@@ -308,13 +321,25 @@ fn fit_family(
                 budgets.push(b.uv);
                 images.push(Some((b.speed, b.domain, b.sides)));
                 kept_spans.extend(b.kept_spans);
+                if let Some((x, charge)) = b.clamped {
+                    clamped.push((member, x));
+                    if let Some(slot) = charges.get_mut(member) {
+                        *slot = charge;
+                    }
+                }
             }
         }
     }
+    for (member, x) in clamped {
+        if let Some(slot) = sources.get_mut(member) {
+            slot.0 = x;
+        }
+    }
     if !kept_spans.is_empty() {
-        return Ok(refit_round_spans(
-            k, members, &sources, kept_spans, budget, min_span,
-        ));
+        return Ok(
+            refit_round_spans(k, members, &sources, kept_spans, budget, min_span)
+                .and_then(|fit| charged(fit, &charges, budget)),
+        );
     }
     let curves: Vec<NlCurve> = sources.iter().map(|(c, _)| c.clone()).collect();
     let held = corners(&curves)?;
@@ -346,7 +371,8 @@ fn fit_family(
                 if !inside(c, domain) || !keeps_sides(c, sides) {
                     return Ok(Err(TraceSkip::FitOffDomain { member }));
                 }
-                bounds.push(up(speed * b));
+                let charge = charges.get(member).copied().unwrap_or(0.0);
+                bounds.push(up(up(speed * b) + charge));
             }
         }
         out.push(Curve::from(BSplineCurve::from_nurb(c.clone(), *dim, false)));
@@ -511,6 +537,45 @@ fn refit_round_spans(
         before: first.cpts().len(),
         after,
     })
+}
+
+/// Whether `s` is an offset that evaluates a point past its base's domain at that point
+/// clamped into it (`OffsetSurface::select_surface` without extension: extension not allowed,
+/// none held, neither periodic nor singular), and that domain is `domain`.
+fn clamps_past(s: &Surface, base: Option<Extent2d>, domain: &Extent2d) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::OffsetSurface(o) = s.kind() else {
+        return false;
+    };
+    let same = base.is_some_and(|b| {
+        b.u_min() == domain.u_min()
+            && b.u_max() == domain.u_max()
+            && b.v_min() == domain.v_min()
+            && b.v_max() == domain.v_max()
+    });
+    same && !o.allow_extension()
+        && o.is_periodic() == [0, 0]
+        && o.singularities() == 0
+        && o.with_extended_base_surface(|e| e.is_none())
+}
+
+/// `fit` with each member's charge for a clamped source added to its bound, within `budget`.
+fn charged(
+    mut fit: TraceRefit,
+    charges: &[f64],
+    budget: f64,
+) -> core::result::Result<TraceRefit, TraceSkip> {
+    for (member, (b, &c)) in fit.bounds.iter_mut().zip(charges).enumerate() {
+        *b = up(*b + c);
+        if b.is_nan() || *b > budget {
+            return Err(TraceSkip::PastBudget {
+                member,
+                bound: *b,
+                budget,
+            });
+        }
+    }
+    Ok(fit)
 }
 
 /// The bound of a UV member's surface's partials ([`MoveBound::of`]).
@@ -904,9 +969,30 @@ fn uv_budget(
         }
         _ => natural,
     };
-    if !inside(c, &domain) {
+    // a source past the domain of an offset that clamps there: its control points clamped
+    // into the domain, the move charged (module docs, "A source past a clamping offset")
+    let clamped = if inside(c, &domain) {
+        None
+    } else if clamps_past(s, speed.offset_domain(), &domain) {
+        let pts: Vec<CPoint> = c
+            .cpts()
+            .iter()
+            .map(|q| {
+                let at = domain.clamp_point(Point2::new(q.x, q.y));
+                CPoint::new(at.x, at.y, q.z, q.w)
+            })
+            .collect();
+        let delta = c
+            .cpts()
+            .iter()
+            .zip(&pts)
+            .map(|(a, b)| det::hypot(a.x - b.x, a.y - b.y))
+            .fold(0.0_f64, f64::max);
+        Some((NlCurve::new(pts, c.degree(), c.knots().to_vec())?, up(delta)))
+    } else {
         return Ok(Err(TraceSkip::OffDomain { member }));
-    }
+    };
+    let c = clamped.as_ref().map_or(c, |(x, _)| x);
     let pts = c.cpts();
     let extent = |f: fn(&CPoint) -> f64| {
         pts.iter().map(f).fold(f64::INFINITY, f64::min)
@@ -1015,11 +1101,14 @@ fn uv_budget(
     let hyp = up(det::hypot(lu, lv));
     // (budget / hyp rounded down, so that hyp times it, rounded up, stays within the budget)
     // (less the offset's largest jump across a C0 knot line a span's box holds)
-    let uv = ((budget - jump) / hyp * (1.0 - 4.0 * f64::EPSILON)).min(g);
+    // (a clamped source: its move, `hyp` times the control points' largest move, charged)
+    let charge = clamped.as_ref().map_or(0.0, |(_, delta)| up(hyp * delta));
+    let uv = ((budget - jump - charge) / hyp * (1.0 - 4.0 * f64::EPSILON)).min(g);
     if !(hyp.is_finite() && hyp > 0.0 && uv > 0.0) {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     }
     Ok(Ok(UvBudget {
+        clamped: clamped.map(|(x, _)| (x, charge)),
         uv,
         speed: hyp,
         domain,
@@ -1059,6 +1148,9 @@ impl CreaseSide {
 /// A UV member's budget in UV, its surface's speed bound, its domain and the sides of creases
 /// its spans keep to ([`uv_budget`]).
 struct UvBudget {
+    /// A source past the domain of an offset that clamps there: its control points clamped
+    /// into the domain (the curve fitted in its place), and the 3D charge of that move.
+    clamped: Option<(NlCurve, f64)>,
     uv: f64,
     speed: f64,
     domain: Extent2d,

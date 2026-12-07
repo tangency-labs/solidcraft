@@ -787,3 +787,57 @@ fn a_run_of_spans_under_the_floor_is_collapsed_into_one_joint_within_its_bound()
     assert_eq!(nl(&kept.curves[0]).knots(), s3.knots());
     assert_eq!(kept.after, before);
 }
+
+/// The path `(0.6 + (0.4 + 1e-7) t, 0.3 + 0.4 t + 0.05 sin 3t)`: it ends `1e-7` past the
+/// saddle's `u = 1`.
+fn a_rounding_past(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.6 + (0.4 + 1e-7) * t, 0.3 + 0.4 * t + 0.05 * det::sin(3.0 * t)],
+        [0.4 + 1e-7, 0.4 + 0.15 * det::cos(3.0 * t)],
+    )
+}
+
+/// An offset that may not extend evaluates a point past its base at that point clamped: a UV
+/// curve ending a rounding past the base's `u = 1` is fitted with its control points clamped
+/// into the domain, the move charged to its bound, its 3D ends the same points and its image
+/// within the bound. An offset that may extend holds no such clamp: it is left as it is.
+#[test]
+fn a_trace_a_rounding_past_a_clamping_offset_is_clamped_and_charged() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let off = OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap();
+    assert!(!off.allow_extension());
+    let s = Surface::from(off);
+    let (ts, _, c2) = trace_of(a_rounding_past);
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    assert!(f2.cpts().iter().all(|q| q.x <= 1.0));
+    let image = |c: &NlCurve, t: f64| {
+        let a = at(c, t);
+        s.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap()
+    };
+    assert_eq!(image(&f2, 0.0), image(&s2, 0.0));
+    assert_eq!(image(&f2, 1.0), image(&s2, 1.0));
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let gap = (image(&f2, t) - image(&s2, t)).length();
+        assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
+    }
+    // an offset that may extend: left as it is
+    let mut ext = OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap();
+    ext.set_allow_extension(true);
+    let ext = Surface::from(ext);
+    assert!(matches!(
+        refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &ext)], 1e-4, 1e-3).unwrap(),
+        Err(TraceSkip::OffDomain { member: 0 })
+    ));
+}
