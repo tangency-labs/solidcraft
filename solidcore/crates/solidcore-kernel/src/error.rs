@@ -751,6 +751,14 @@ impl core::fmt::Display for Site {
 /// blend of an edge of the caller's body.
 pub type Fit = solidcore_failure::Fit<TargetEdge>;
 
+/// What to do about a failure ([`solidcore_failure::Remedy`], [`Failure::remedy`]), naming
+/// the edges of the caller's body.
+pub type Remedy = solidcore_failure::Remedy<TargetEdge>;
+
+/// The part of the input to change ([`solidcore_failure::InputChange`]), naming the edges of
+/// the caller's body.
+pub type InputChange = solidcore_failure::InputChange<TargetEdge>;
+
 /// Where a [`Failure`] was built in solidcore's source (`#[track_caller]`): a diagnostic, so
 /// a reported defect can be traced without a debugger. It is compile-time data (file, line,
 /// column), so deterministic and wasm-safe; it is not part of what failed, so two failures
@@ -891,6 +899,14 @@ impl Failure {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.reason.kind()
+    }
+
+    /// What to do about this failure ([`ErrorKind::remedy`]): derived from its kind and its
+    /// fit, never stored, so it cannot disagree with them. No cause changes its kind's remedy
+    /// yet.
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        self.kind().remedy(self.fit)
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
