@@ -255,11 +255,17 @@ pub fn drag_to(app: &mut SolveApp, proj: &Proj, p: Pos2, shift: bool) {
 /// back onto the point. A chain that was drawing lines goes back to them.
 pub fn end_drag(app: &mut SolveApp, proj: &Proj, at: Option<Pos2>, shift: bool) {
     let Some(drag) = app.tool.as_mut().and_then(|t| t.chain.drag.take()) else { return };
+    let before = app.status.clone();
     if let Some(p) = at.filter(|p| !on_point(drag.from, *p)) {
         crate::tools::on_hover(app, proj, p, shift);
         crate::tools::on_click(app, proj, p, shift);
     }
+    // A refused arc (its end straight ahead) has said why: that stays in the status line.
+    let refused = app.status.clone().filter(|s| s.2 && app.status != before);
     after_drag(app, drag);
+    if let Some((text, _, _)) = refused {
+        app.set_status(text, true);
+    }
 }
 
 /// Back to the mode the drag started in, with the pointer counted as on the point.
