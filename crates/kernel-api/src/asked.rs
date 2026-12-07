@@ -67,6 +67,12 @@ pub fn active() -> Option<Arc<dyn HeldKernel>> {
     SCOPED.with(|s| s.borrow().clone()).or_else(|| REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone())
 }
 
+/// The kernel registered for the whole program ([`register`]), whatever a thread set with
+/// [`with`]: what a report records.
+pub fn registered() -> Option<Arc<dyn HeldKernel>> {
+    REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// Counts one fallback to the kernel we ship, by what it was: an operation the active kernel did
 /// not take, or the shipped kernel's own operation reading the record of a body another kernel
 /// holds. True for the first of its kind, which the caller logs; [`fallbacks`] reports all.

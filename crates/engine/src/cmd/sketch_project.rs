@@ -1112,7 +1112,8 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`construction` must be a boolean")),
     };
-    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    // `sketch` names the sketch (an annotation plane's too, RFC 0025); else the one being edited.
+    let id = sketch_store::target(s, p, cmd)?;
     let (out, present) = sketch_store::update(s, id, |s, doc, sk| {
         let picks: Vec<(LinkSource, Option<LinkPlacement>)> = refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict)).collect::<Result<_>>()?;
         refresh(s, doc, id, sk);
