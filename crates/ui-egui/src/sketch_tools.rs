@@ -111,6 +111,9 @@ thread_local! {
     static SNAP: RefCell<Option<SnapState>> = const { RefCell::new(None) };
     /// The comb tool's options: comb length (a multiplier on the automatic length) and teeth.
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
+    /// Project to Surface's direction (#6994): along this sketch's normal (false, the default) or
+    /// along the normal of each curve's own sketch (true).
+    static SURFACE_ALONG_CURVES: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
     /// The drawing tool's points so far, whether it is the Line tool, and whether it is the
@@ -564,6 +567,59 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
         });
     crate::scenario::publish_rect("comb_options", shown.response.rect);
     set_comb_options(app, options);
+}
+
+/// Whether Project to Surface projects along the normal of each curve's own sketch.
+pub(crate) fn surface_along_curves() -> bool {
+    SURFACE_ALONG_CURVES.with(Cell::get)
+}
+
+/// Set Project to Surface's direction: along each curve's own sketch (true) or this sketch.
+pub(crate) fn set_surface_along_curves(along: bool) {
+    SURFACE_ALONG_CURVES.with(|c| c.set(along));
+}
+
+/// Project to Surface's options at the top left of the free viewport while it runs: Direction,
+/// along this sketch's normal or along the normal of the sketch each curve is drawn in (#6994).
+fn project_surface_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
+    if app.tool.as_ref().map(|t| t.cmd) != Some("sketch.project_to_surface") {
+        return;
+    }
+    let tk = solidcraft_theme::Tokens::get();
+    let available = crate::shell::workspace_content(app, crate::shell::content_rect(app, proj.rect));
+    let width = tk.form_card_width.min(available.width() - 2.0 * tk.space_16).max(0.0);
+    let mut selected = usize::from(surface_along_curves());
+    let tip = tr!(app, "ui.project_surface_direction_tip").to_string();
+    let labels = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
+    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let shown = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Canvas)
+        .area(egui::Id::unique("sc_project_surface_options"))
+        .fixed_pos(available.left_top() + egui::vec2(tk.space_16, tk.space_16))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            crate::ui_kit::Container::popup_frame(ui.style()).fill(tk.dialog_body).inner_margin(tk.space_8).show(ui, |ui| {
+                crate::ui_kit::scope(ui, |ui| {
+                    ui.set_width(width);
+                    crate::ui_kit::with_row_label_tooltip(ui, &tip, |ui| {
+                        crate::ui_kit::row(ui, "ui.direction", |ui| {
+                            crate::ui_kit::segmented(
+                                ui,
+                                &mut selected,
+                                &options,
+                                crate::ui_kit::Segments {
+                                    targets: &["project_surface:along_sketch", "project_surface:along_curves"],
+                                    // Each label as wide as its text, never folded into a dropdown.
+                                    proportional: true,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                    });
+                });
+            });
+        });
+    crate::scenario::publish_rect("project_surface_options", shown.response.rect);
+    set_surface_along_curves(selected == 1);
 }
 
 /// Curvature combs (`Session::comb`): teeth and the envelope through their tips.
@@ -2205,7 +2261,11 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 if staged {
                     if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("face").is_some()) {
                         let curves: Vec<Value> = tool.picks.iter().filter(|x| *x != "|").filter_map(|x| serde_json::from_str(x).ok()).collect();
-                        let _ = app.run(cmd, json!({"curves": curves, "face": r["face"], "body": r["body"]}));
+                        let mut params = json!({"curves": curves, "face": r["face"], "body": r["body"]});
+                        if surface_along_curves() {
+                            params["direction"] = json!("curve");
+                        }
+                        let _ = app.run(cmd, params);
                         tool.picks.clear();
                     }
                 } else if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("curve").is_some()) {
@@ -3495,6 +3555,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     snap_hint(app, painter, proj);
     combs(app, painter, proj);
     comb_options_card(app, ui.ctx(), proj);
+    project_surface_options_card(app, ui.ctx(), proj);
     if DEFERRED.with(|d| d.replace(false)) {
         analysis(app, "inspect.center_of_mass", json!({}));
     }
@@ -4060,3 +4121,61 @@ mod continuity_tests;
 #[cfg(test)]
 #[path = "sketch_trim_drag_ui_tests.rs"]
 mod trim_drag_ui_tests;
+
+#[cfg(test)]
+mod project_surface_tests {
+    use serde_json::json;
+
+    /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
+    /// front plane meets a vertical cylinder only along its own sketch's normal. Choosing Curves'
+    /// sketch in the tool's options card and picking as a user does puts its four sides on the
+    /// cylinder; the choice stays for the next use and This sketch sets it back.
+    #[test]
+    fn the_options_card_projects_along_the_curves_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the rectangle is x -8..8, z 10..30, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app
+            .run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}))
+            .unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("project_surface_options").is_some(), "the options card shows while the tool runs");
+        let at = crate::scenario::handle_at("project_surface:along_curves").expect("the card offers Curves' sketch");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(super::surface_along_curves());
+
+        // The picks the tool takes: four curves of the other sketch, a right-click, the face.
+        for curve in ["l0", "l1", "l2", "l3"] {
+            let pick = json!({"sketch": src, "curve": curve}).to_string();
+            h.app.tool.as_mut().unwrap().picks.push(pick);
+        }
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [0, -20, 20]}})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 4, "the four sides on the cylinder");
+        for w in &sketch.wires {
+            assert!(w.pts.iter().all(|p| (p.x.hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
+        }
+        drop(state);
+
+        let at = crate::scenario::handle_at("project_surface:along_sketch").expect("the card offers This sketch");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(!super::surface_along_curves());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("project_surface_options").is_none(), "the card goes with the tool");
+    }
+}
