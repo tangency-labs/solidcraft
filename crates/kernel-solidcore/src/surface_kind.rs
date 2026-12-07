@@ -222,17 +222,33 @@ pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.
 pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
-    use solidcore_ops::face_surface::{Analytic, same_surface};
-    let arr = |v: Vec3| [v.x, v.y, v.z];
-    let ops = |s: &FaceSurface| match *s {
+    solidcore_ops::face_surface::same_surface(analytic(a), analytic(b), tol, arr(region.min), arr(region.max)).unwrap_or(false)
+}
+
+/// Whether any of `olds` (a face with no analytic surface is `None`) is one surface with
+/// `candidate` by [`same_surface`], as scanning them all by it answers: the test whether a face
+/// lies on a surface a body had. The kernel compares only the pairs it cannot rule out by the
+/// comparison's own tests ([`solidcore_ops::face_surface::any_same_surface`]).
+pub fn any_same_surface(olds: &[Option<FaceSurface>], candidate: &FaceSurface, tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
+    let olds = olds.iter().flatten().map(analytic);
+    solidcore_ops::face_surface::any_same_surface(olds, analytic(candidate), tol, arr(region.min), arr(region.max))
+}
+
+/// `s` as solidcore-ops reads an analytic surface, for [`same_surface`].
+fn analytic(s: &FaceSurface) -> solidcore_ops::face_surface::Analytic {
+    use solidcore_ops::face_surface::Analytic;
+    match *s {
         FaceSurface::Plane { normal, point } => Analytic::Plane { point: arr(point), normal: arr(normal.vec()) },
         FaceSurface::Cylinder { origin, axis, radius } => Analytic::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
         FaceSurface::Cone { apex, axis, half_angle } => Analytic::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
         FaceSurface::Sphere { center, radius } => Analytic::Sphere { centre: arr(center), radius },
         FaceSurface::Torus { center, axis, major, minor } => Analytic::Torus { centre: arr(center), axis: arr(axis.vec()), major, minor },
-    };
-    same_surface(ops(a), ops(b), tol, arr(region.min), arr(region.max)).unwrap_or(false)
+    }
 }
+
+#[cfg(test)]
+#[path = "surface_kind_any_tests.rs"]
+mod any_tests;
 
 /// Whether two non-analytic face records lie on one surface within `tol`: identical definitions,
 /// or tensor-product B-spline / NURBS nets with matching knots (and weights, for rational nets)
