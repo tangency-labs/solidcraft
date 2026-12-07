@@ -588,7 +588,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;

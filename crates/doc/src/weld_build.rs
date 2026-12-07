@@ -679,7 +679,8 @@ fn nearest<'j>(joints: &'j [FoundJoint], kind: Option<JointKind>, picks: &[Picke
         let far = point.map_or(0.0, |q| to_segment(q, j.path));
         (hits, -far)
     };
-    joints.iter().filter(|j| kind.is_none_or(|k| j.kind == k)).max_by(|a, b| {
+    // A run round a bend is not built from a saved weld yet: straight runs only.
+    joints.iter().filter(|j| j.arc.is_none() && kind.is_none_or(|k| j.kind == k)).max_by(|a, b| {
         let (ha, fa) = score(a);
         let (hb, fb) = score(b);
         ha.cmp(&hb).then(fa.total_cmp(&fb))
