@@ -454,9 +454,14 @@ fn flanges_side_by_side_round_a_corner_are_one_run_straight_and_round_the_bend()
     turns.iter().for_each(|&t| close(t, std::f64::consts::FRAC_PI_2));
     // Welds go only on the straight runs for now; the bends wait for the edge weld along a run.
     let welds = welds_of("edge", &joints, &[&inside, &outside], &["Inside", "Outside"]);
+    let of = |bent: bool| joints.iter().enumerate().filter(|(_, j)| j.joint.arc.is_some() == bent).map(|(i, _)| i).collect::<Vec<_>>();
     let round: Vec<usize> = welds.not_applied.iter().filter(|(_, why)| *why == NotApplied::RoundABend).map(|&(i, _)| i).collect();
-    assert_eq!(round, joints.iter().enumerate().filter(|(_, j)| j.joint.arc.is_some()).map(|(i, _)| i).collect::<Vec<_>>());
-    assert!(welds.welds.iter().all(|(i, _)| joints[*i].joint.arc.is_none()));
+    assert_eq!(round, of(true));
+    // Every straight run gets its weld.
+    let mut welded: Vec<usize> = welds.welds.iter().map(|(i, _)| *i).collect();
+    welded.sort_unstable();
+    welded.dedup();
+    assert_eq!(welded, of(false), "{:?}", welds.not_applied);
 }
 
 #[test]

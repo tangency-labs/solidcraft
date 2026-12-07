@@ -15,6 +15,7 @@
 //! Planar faces and straight edges only. Any other face or edge, and a seam, is no candidate
 //! and is passed over; a query that fails is the caller's error, never taken for no contact.
 
+use crate::curve::curve::CurveKind;
 use crate::error::EntityRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType, ANG_TOL_RAD};
 use crate::intersect::api_intersectors::curve_plane_parameters;
@@ -600,8 +601,8 @@ pub struct SideArc {
 
 /// The circular edges of `b` ([`SideArc`]), each with exactly two faces, neither on both sides of
 /// it: a planar face square to the circle's axis and a cylinder about that axis, of the circle's
-/// radius within `tol`. Any other edge is passed over, and so is a cylinder the kernel holds as a
-/// spline surface.
+/// radius within `tol`. Any other edge is passed over, and so is a circle or a cylinder the kernel
+/// holds as a spline.
 ///
 /// # Errors
 /// Those of reading the body's topology, and of the arc, planarity, normal and evaluation
@@ -613,13 +614,18 @@ pub fn side_arcs(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Vec<SideArc>> {
     }
     let parallel = det::cos(ANG_TOL_RAD);
     for e in get_edges(b)? {
-        // The edge's evaluation copy, which carries the edge's tolerance: the arc test of a
-        // spline edge reads it, and the edge's own curve has none recorded (SmEdge::GetTolerance
-        // unported for a bare curve, `geom::tol::zone_tol_3d_of_curve`).
+        // The edge's evaluation copy, which carries the edge's tolerance (the edge's own curve has
+        // none recorded: SmEdge::GetTolerance unported for a bare curve). Only a circle the kernel
+        // holds as one is an arc here: a spline is not taken for one from samples of it, which
+        // bound nothing between them.
         let Some(ev) = edge::evaluation_curve(b, e)? else {
             continue;
         };
-        let Some((frame, radius, _, _)) = ev.is_arc(k, 9, tol)? else {
+        let arc = match ev.kind() {
+            CurveKind::Ellipse(circle) if circle.is_circle() => circle.is_arc(k, 9, tol)?,
+            _ => None,
+        };
+        let Some((frame, radius, _, _)) = arc else {
             continue;
         };
         let (centre, axis) = (frame.origin(), frame.z_axis());
@@ -630,11 +636,12 @@ pub fn side_arcs(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Vec<SideArc>> {
         let &[Some(v0), Some(v1)] = vertices.as_slice() else {
             continue;
         };
-        let ends = [vertex::point(b, v0)?, vertex::point(b, v1)?];
-        // A whole circle has one vertex at both ends: no run with two ends.
-        if Vec3::between(ends[0], ends[1]).length() <= tol {
+        // A whole circle has one vertex at both ends: no run with two ends. An arc that nearly
+        // closes has two, however close, and is kept.
+        if v0 == v1 {
             continue;
         }
+        let ends = [vertex::point(b, v0)?, vertex::point(b, v1)?];
         let span = edge::interval(b, e)?;
         let Some(&mid) = ev.evaluate(k, span.mid(), 0, true, false)?.first() else {
             continue;
@@ -734,8 +741,9 @@ pub struct FlushArcs {
 
 /// Circular edges of two bodies (each from [`side_arcs`]) side by side within `reach`: on one
 /// axis (parallel within [`ANG_TOL_RAD`], centres within `tol` of it), their flat faces flush
-/// (parallel, pointing the same way, in one plane within `tol`), and their cylinders facing each
-/// other (the outside of one bend towards the inside of the other) no farther apart than `reach`.
+/// (parallel, pointing the same way, the second's whole circle within `tol` of the first's plane),
+/// and their cylinders facing each other (the outside of one bend towards the inside of the other)
+/// no farther apart than `reach` anywhere round.
 /// Each stretch of angle the two arcs share is its own entry; a stretch no longer than `tol` is
 /// none.
 #[must_use]
@@ -748,12 +756,17 @@ pub fn flush_arcs(a: &[SideArc], b: &[SideArc], reach: f64, tol: f64) -> Vec<Flu
     for sa in a {
         let na = sa.flat.1.normal;
         for sb in b {
+            let off = off_axis(sb.centre, sa.centre, sa.axis);
+            // The sine of the angle between the axes.
+            let tilt = sb.axis.cross(sa.axis).length();
+            // Off the first flat face, a point of the second circle is its centre's height and at
+            // most its radius times the sine of the angle between that face's normal and the
+            // circle's axis more: bounded so over the whole circle, the stretch shared included.
+            let height = sa.flat.1.height(sb.centre).abs() + sb.radius * na.cross(sb.axis).length();
             if sb.flat.1.normal.dot(na) < parallel
                 || sb.axis.dot(sa.axis).abs() < parallel
-                || off_axis(sb.centre, sa.centre, sa.axis) > tol
-                || [sb.ends[0], sb.ends[1], sb.mid]
-                    .iter()
-                    .any(|&p| sa.flat.1.height(p).abs() > tol)
+                || off > tol
+                || height > tol
             {
                 continue;
             }
@@ -763,7 +776,10 @@ pub fn flush_arcs(a: &[SideArc], b: &[SideArc], reach: f64, tol: f64) -> Vec<Flu
                 (false, true) => sa.radius - sb.radius,
                 _ => continue,
             };
-            if gap.abs() > reach {
+            // A point of the second circle lies off the first circle's axis by its radius, give or
+            // take the centre's offset and its radius times the squared sine of the tilt: the gap
+            // anywhere round is within that of the radii's difference.
+            if gap.abs() + off + sb.radius * tilt * tilt > reach {
                 continue;
             }
             let Some(frame) = ArcFrame::new(sa) else {
