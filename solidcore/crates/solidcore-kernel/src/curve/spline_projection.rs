@@ -540,7 +540,7 @@ pub fn split_planar_at(
             if den <= 0.0 || den.is_nan() {
                 break;
             }
-            let next = (t - (p - at3).dot(d1) / den).clamp(ta, tb);
+            let next = (t - (p - at3).dot(d1) / den).max(ta).min(tb);
             let done = next == t;
             t = next;
             if done {
