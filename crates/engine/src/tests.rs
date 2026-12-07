@@ -4939,6 +4939,56 @@ fn split_body_by_sketch_curves() {
     assert_eq!(split["extend"], json!(false), "{split}");
 }
 
+/// Split Body by a fit spline through five points: each piece holds one face where the spline cut
+/// it, as Surface Extrude's wall of it is one face, where it held one per span the box crosses
+/// (four); `whole_curves: false` cuts with a face per span; a split saved before (no field) keeps
+/// its faces, through a reopening and an Edit Feature; the pieces are the same either way.
+#[test]
+fn split_body_by_a_spline_cuts_one_face_per_side() {
+    let make = |extra: Value| -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 15], [5, 22], [20, 8], [35, 20], [50, 12]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"body": "Block", "sketch": sk, "line": "s1", "name": "Split1"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.split_body", p);
+        s
+    };
+    let faces = |s: &Session| {
+        let st = s.world_state().unwrap();
+        let mut v: Vec<usize> = st.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| b.body.face_count()).collect();
+        v.sort_unstable();
+        v
+    };
+    let whole = make(json!({}));
+    let spans = make(json!({"whole_curves": false}));
+    let (w, a) = (faces(&whole), faces(&spans));
+    assert_eq!(w.len(), 2);
+    assert_eq!(a.iter().map(|n| n - 3).collect::<Vec<_>>(), w, "one cut face where four spans cut: {w:?} and {a:?}");
+    let (vw, va) = (volumes_of(&whole, "Block"), volumes_of(&spans, "Block"));
+    assert!(vw.iter().zip(&va).all(|(x, y)| rel(*x, *y) < 1e-9), "{vw:?} and {va:?}");
+    // A design saved before the field: its split has none, and keeps a face per span.
+    let mut old: Value = serde_json::from_str(&whole.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "split" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), a, "a split saved before keeps its faces");
+    let sk = reopened.doc.find_feature("Cut").unwrap().id;
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Split1", "command": "solid.split_body", "params": {"body": "Block", "sketch": sk, "line": "s1"}}),
+    );
+    assert_eq!(faces(&reopened), a, "Edit Feature keeps the faces the split has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&whole.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), w);
+}
+
 /// A 10 mm block in a new component, then the design's root active again.
 fn block_in_component(s: &mut Session) -> (u64, u64) {
     let created = run(s, "component.create", json!({"name": "Part"}));

@@ -27561,7 +27561,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend } => {
+        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend, whole_curves } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
             let input = mb.traced();
@@ -27586,7 +27586,7 @@ fn eval_feature_kind(
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
                             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
-                            let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend)?;
+                            let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend, *whole_curves)?;
                             // A surface body, even split by one straight line, is cut into its
                             // regions, each a surface body, as by a whole surface body tool
                             // (#22525): a sheet has no sides to keep, so its regions come in the
@@ -31457,7 +31457,7 @@ fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) 
 /// from the chain run backwards, so its back is the side a straight line's plane puts first (the
 /// line's direction crossed with the sketch's normal) and the pieces come in the plane's order.
 /// Two continued ends that cross each other are refused: the sheet would cut itself.
-fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bool) -> Result<Body> {
+fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bool, whole_curves: bool) -> Result<Body> {
     let mut chains = surface::curve_chains(ss, ids)?.into_iter();
     let (Some(mut chain), None) = (chains.next(), chains.next()) else {
         return Err(DocError::Invalid("the sketch curves must join end to end into one chain".into()));
@@ -31508,7 +31508,7 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         chain.push(tail_line);
     }
     let backwards: Vec<cad_values::Seg2> = chain.iter().rev().map(|s| s.reversed()).collect();
-    Ok(kernel::extrude_sheet(&ss.plane, &[backwards], below - pad, above + pad)?)
+    surface::sheet_walls(ss, &[backwards], below - pad, above + pad, whole_curves)
 }
 
 /// The plane a straight sketch line sweeps along its sketch's normal: through the line, its x

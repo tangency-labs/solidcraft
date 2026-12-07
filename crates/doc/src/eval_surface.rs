@@ -1146,7 +1146,7 @@ const SHEET_REACH_GROWTH: f64 = 8.0;
 /// `whole_curves` each run of spans of one spline or ellipse is one wall, as Extrude's solid walls
 /// are (#11687): a fit spline through five points made four faces, each joint between two an
 /// edge. A Surface Extrude saved before keeps a wall per span, so its stored face names resolve.
-fn sheet_walls(ss: &SolvedSketch, chains: &[Vec<Seg2>], a: f64, b: f64, whole_curves: bool) -> Result<kernel::Body> {
+pub(super) fn sheet_walls(ss: &SolvedSketch, chains: &[Vec<Seg2>], a: f64, b: f64, whole_curves: bool) -> Result<kernel::Body> {
     if !whole_curves {
         return Ok(kernel::extrude_sheet(&ss.plane, chains, a, b)?);
     }
