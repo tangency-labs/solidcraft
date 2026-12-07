@@ -2,8 +2,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
@@ -371,6 +371,63 @@ fn a_pose_keeps_its_limits_on_reading() {
     for (pose, says) in cases {
         let e = with(pose.clone());
         assert!(if says.is_empty() { e != "read" } else { e.contains(says) }, "{}: {e}", pose.to_string().chars().take(60).collect::<String>());
+    }
+}
+
+/// A view's overlays, the other positions it draws over its own, save in its settings as a list of
+/// positions and follow down its chain until a view sets its own: `[]` is a setting of its own, as
+/// `designed` is for a position. A view that sets none saves none and draws no overlay.
+#[test]
+fn overlays_follow_their_parent_and_save_as_they_are() {
+    let (mut d, _, [front, right, top]) = three();
+    let resolved = |d: &Drawing, id: u64| d.resolve_view(id).unwrap().overlays;
+    assert_eq!(resolved(&d, top), Setting { value: Arc::from([]), set_by: SetBy::Default });
+    let opened = Pose::Joints(Arc::from([JointPose { joint: 77, values: vec![std::f64::consts::FRAC_PI_2] }]));
+    let overlays: Arc<[Pose]> = Arc::from([opened, Pose::Study(StudyStep { id: 31, step: 40 })]);
+    view_mut(&mut d, front).settings.overlays = Some(overlays.clone());
+    d.validate().unwrap();
+    assert_eq!(resolved(&d, top), Setting { value: overlays.clone(), set_by: SetBy::Parent(front) });
+    assert_eq!(resolved(&d, front), Setting { value: overlays, set_by: SetBy::This });
+    view_mut(&mut d, right).settings.overlays = Some(Arc::from([]));
+    assert_eq!(resolved(&d, top), Setting { value: Arc::from([]), set_by: SetBy::Parent(right) });
+    let v = file(&d);
+    let listed = v["views"].as_array().unwrap();
+    let saved = |id: u64| listed.iter().find(|view| view["id"] == json!(ids::encode(id))).unwrap();
+    let overlays = json!([{"joints": [{"joint": 77, "values": [std::f64::consts::FRAC_PI_2]}]}, {"study": {"id": 31, "step": 40}}]);
+    assert_eq!(saved(front)["settings"], json!({"scale": "1:2", "overlays": overlays}));
+    assert_eq!(saved(right)["settings"], json!({"visual_style": "visible_hidden", "overlays": []}));
+    assert_eq!(saved(top).get("settings"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+}
+
+/// A view's overlays keep their limits on reading: at most 8, each a position a view may hold
+/// ([`check_pose`]); `designed` is one.
+#[test]
+fn overlays_keep_their_limits_on_reading() {
+    let (d, _, _) = three();
+    let at = d.views.iter().position(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap();
+    let with = |overlays: Value| {
+        refused(&d, |v| {
+            v["views"][at]["settings"]["overlays"] = overlays;
+        })
+    };
+    let posed = json!({"joints": [{"joint": 7, "values": [1]}]});
+    let cases = [
+        (json!(vec![posed.clone(); 8]), "read"),
+        (json!(vec![posed.clone(); 9]), "at most 8 overlays"),
+        (json!([]), "read"),
+        (json!(["designed", {"study": {"id": 3, "step": 2}}]), "read"),
+        (json!([{"joints": []}]), "at least one joint"),
+        (json!([{"joints": [{"joint": 7, "values": [1]}, {"joint": 7, "values": [2]}]}]), "each joint once"),
+        (json!(null), "read"),
+        (json!("designed"), ""),
+        (json!([1.5]), ""),
+    ];
+    for (overlays, says) in cases {
+        let e = with(overlays.clone());
+        assert!(if says.is_empty() { e != "read" } else { e.contains(says) }, "{}: {e}", overlays.to_string().chars().take(60).collect::<String>());
     }
 }
 
@@ -782,7 +839,7 @@ fn complete_rim_uses_angular_union_not_sum() {
 fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::{PI, TAU};
 
     let edge = |name: &str, radius, depth, faces: &[u32], path: &[u64], spans: Vec<(f64, f64)>| CircularEdge {
@@ -829,7 +886,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
 fn a_split_keyway_bore_with_one_piece_left_out_still_gets_a_mark() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::PI;
 
     let edge = |name: &str, spans: Vec<(f64, f64)>, bore: Option<usize>| CircularEdge {
@@ -1726,7 +1783,7 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
 fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::TAU;
 
     // A hole of radius 3 at (10, 20) with a keyway 0.6 rad wide: each rim (the top at depth 0,
@@ -1754,7 +1811,7 @@ fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
 #[test]
 fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
     use crate::drawing::auto_marks::{BoltCircles, MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let mark = |x: f64, y: f64, radius: f64| MarkCandidate { center: Vec2::new(x, y), radius, sources: Vec::new(), exact: true };
@@ -1802,7 +1859,7 @@ fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
 fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     use crate::drawing::auto_marks::{MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };

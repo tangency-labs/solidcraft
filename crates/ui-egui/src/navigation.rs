@@ -10,9 +10,9 @@
 //! canvases must call `navigation::handle` rather than reading drags or the wheel themselves;
 //! `hand_rolled_camera_input_is_rejected` fails when they do.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, point_distance};
 use solidcraft_viewport::Camera;
@@ -847,6 +847,50 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.session.camera = request;
     app.viewport.orbit_free = free;
     app.viewport.spin = spin;
+}
+
+/// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
+/// Connector's sketch), swapped in round its navigation: neither view takes up the other's drag,
+/// nor ends it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ViewDrag {
+    button_nav: Option<crate::viewport::ButtonNav>,
+    primary_nav: Option<NavMode>,
+    modifier_nav: Option<(NavMode, Pos2)>,
+    right_drag: bool,
+    zoom_shortcut_drag: bool,
+    form_shift_press: bool,
+    orbit_from: Option<OrbitFrom>,
+    orbit_flip: Option<bool>,
+    orbit_roll: Option<bool>,
+    orbit_pivot: Option<Vec3>,
+    orbit_pivot_at: Option<Pos2>,
+    orbit_mark: Option<Vec3>,
+    cursor_wrap: Option<egui::Vec2>,
+}
+
+impl ViewDrag {
+    /// A drag of this view's is under way: its button still down, or let go this frame.
+    pub(crate) fn active(&self) -> bool {
+        self.button_nav.is_some() || self.primary_nav.is_some() || self.right_drag || self.zoom_shortcut_drag || self.orbit_from.is_some()
+    }
+
+    pub(crate) fn swap(&mut self, app: &mut SolveApp) {
+        let v = &mut app.viewport;
+        std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
+        std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
+        std::mem::swap(&mut self.right_drag, &mut v.right_drag);
+        std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+        std::mem::swap(&mut self.form_shift_press, &mut v.form_shift_press);
+        std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
+        std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
+        std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
+        std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
+        std::mem::swap(&mut self.cursor_wrap, &mut v.cursor_wrap);
+    }
 }
 
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
@@ -1931,7 +1975,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
 }
 
-/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// Orbit drag for the custom Navigator: rotates about `Origin` when configured, otherwise
 /// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
 pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
     let free_style = app.preferences.free_orbit;
@@ -2473,7 +2517,7 @@ impl TouchNavigation {
         });
         let events: Vec<egui::Event> = promoted.chain(own).collect();
         let mut ended_last = false;
-        let mut lifted_pair = None;
+        let mut lifted_pair: Option<[egui::Pos2; 2]> = None;
         let mut replaced = false;
         for event in &events {
             let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
@@ -2534,6 +2578,11 @@ impl TouchNavigation {
                     {
                         if pos.is_finite() {
                             if let Some((_, _, at)) = self.contacts.first_mut() {
+                                *at = *pos;
+                            }
+                            if let Some(index) = before.iter().position(|(d, t, _)| d == device_id && t == id)
+                                && let Some(at) = lifted_pair.as_mut().and_then(|pair| pair.get_mut(index))
+                            {
                                 *at = *pos;
                             }
                             ended_last = true;
@@ -4080,6 +4129,8 @@ mod tests {
         // Shift+middle is Fusion's orbit: Shift is needed, and Alt on top of it is spare.
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT), Some(false));
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::ALT), Some(true));
+        // Ctrl+Shift+middle is Fusion's zoom (#26242), not an orbit with Ctrl to spare.
+        assert_eq!(flip("fusion", "ctrl", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::CTRL), Some(false));
         // Ctrl+middle pans in Solidworks: no orbit, so nothing to switch.
         assert_eq!(flip("solidworks", "ctrl", Some(NavButton::Middle), Modifiers::CTRL), Some(false));
         assert_eq!(flip("solidworks", "alt", Some(NavButton::Middle), Modifiers::ALT), Some(true));
@@ -6267,6 +6318,42 @@ mod tests {
     }
 
     #[test]
+    fn touchscreen_twist_uses_both_terminal_positions_for_a_same_frame_lift() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{End, Start};
+        for snap in [TouchTwistSnap::Off, TouchTwistSnap::Ninety] {
+            for degrees in [0.0_f64, 50.0] {
+                for reverse in [false, true] {
+                    let ctx = crate::fonts::test_context();
+                    let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.preferences.touchscreen_navigation = true;
+                    app.preferences.touch_twist_turns = true;
+                    app.preferences.touch_twist_snap = snap;
+                    let mut time = 0.0;
+                    touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+                    let mut events = pointer(300.0, 300.0, Some(true));
+                    events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
+                    touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    let a = (300.0 - 100.0 * cos as f32, 400.0 + 100.0 * sin as f32);
+                    let b = (300.0 + 100.0 * cos as f32, 400.0 - 100.0 * sin as f32);
+                    let mut ends = vec![finger(1, End, a.0, a.1), finger(2, End, b.0, b.1)];
+                    if reverse {
+                        ends.reverse();
+                    }
+                    touchscreen_frame(&mut app, &ctx, ends, &mut time, true);
+                    let expected = if snap == TouchTwistSnap::Ninety && degrees != 0.0 { 90.0_f64 } else { degrees };
+                    assert!(
+                        (app.settled_cam().roll + expected.to_radians()).abs() < 1e-6,
+                        "both terminal positions define the lift twist: snap {snap:?}, degrees {degrees}, reverse {reverse}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn touchscreen_twist_keeps_3d_rotation_when_lift_follows_motion_in_one_frame() {
         use egui::TouchPhase::{End, Move, Start};
         let ctx = crate::fonts::test_context();
@@ -7559,7 +7646,7 @@ mod view_key_tests {
     /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
     #[test]
     fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_viewport::{Camera, ViewFrame};
         let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
         let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);

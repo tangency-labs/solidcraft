@@ -5111,7 +5111,7 @@ mod corners {
         let err = got
             .err()
             .unwrap_or_else(|| panic!("the weld beside the bent wall was built"));
-        println!("beside the bent wall: {err:?}");
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
         assert!(smb(&k, &part) == before, "the part changed");
     }
 
