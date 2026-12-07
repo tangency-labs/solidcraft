@@ -158,7 +158,7 @@ impl Exchanged {
 /// Builds that register no kernel never come here.
 pub(crate) mod imports {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
     use super::Exchanged;
     use crate::body::{LazyMove, RecordCell};
@@ -199,32 +199,53 @@ pub(crate) mod imports {
         }
     }
 
-    type Store = HashMap<usize, Vec<(Record, &'static str, Imported)>>;
+    /// Per record (by address), each kernel's import of it, made once ([`imported`]).
+    type Store = HashMap<usize, Vec<(Record, &'static str, Arc<OnceLock<Imported>>)>>;
 
     static KEPT: Mutex<Option<Store>> = Mutex::new(None);
 
+    /// What `kernel` made of `record`, made by `import` the first time it is asked (once, even
+    /// when two threads ask at once: the second waits for the first's), and whether this call
+    /// made it. `None` for a body another kernel holds (it is not imported).
+    pub(crate) fn imported(kernel: &'static str, record: &RecordCell, import: impl FnOnce() -> Imported) -> Option<(Imported, bool)> {
+        let (at, weak) = Record::of(record)?;
+        let cell = {
+            let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+            let store = kept.get_or_insert_with(HashMap::new);
+            // Each time the store doubles, forget the records that are gone.
+            if store.len().is_power_of_two() {
+                store.retain(|_, v| {
+                    v.retain(|(r, _, _)| r.alive());
+                    !v.is_empty()
+                });
+            }
+            let here = store.entry(at).or_default();
+            here.retain(|(r, _, _)| r.alive());
+            match here.iter().find(|(r, k, _)| *k == kernel && r.is(record)) {
+                Some((_, _, cell)) => cell.clone(),
+                None => {
+                    let cell = Arc::new(OnceLock::new());
+                    here.push((weak, kernel, cell.clone()));
+                    cell
+                }
+            }
+        };
+        let mut made = false;
+        let got = cell
+            .get_or_init(|| {
+                made = true;
+                import()
+            })
+            .clone();
+        Some((got, made))
+    }
+
     /// What `kernel` made of `record` before, if it was asked.
+    #[cfg(test)]
     pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
         let (at, _) = Record::of(record)?;
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).map(|(_, _, got)| got.clone())
-    }
-
-    /// Keeps what `kernel` made of `record`, dropping what was kept for records gone since.
-    pub(crate) fn keep(kernel: &'static str, record: &RecordCell, got: Imported) {
-        let Some((at, weak)) = Record::of(record) else { return };
-        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        let store = kept.get_or_insert_with(HashMap::new);
-        // Each time the store doubles, forget the records that are gone.
-        if store.len().is_power_of_two() {
-            store.retain(|_, v| {
-                v.retain(|(r, _, _)| r.alive());
-                !v.is_empty()
-            });
-        }
-        let here = store.entry(at).or_default();
-        here.retain(|(r, k, _)| r.alive() && !(*k == kernel && r.is(record)));
-        here.push((weak, kernel, got));
+        kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).and_then(|(_, _, got)| got.get().cloned())
     }
 
     /// The one body `record` was imported as, when one kernel imported it; `None` when none did,
@@ -232,7 +253,8 @@ pub(crate) mod imports {
     pub(crate) fn only(record: &RecordCell) -> Option<Arc<Exchanged>> {
         let (at, _) = Record::of(record)?;
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut made = kept.as_ref()?.get(&at)?.iter().filter(|(r, _, _)| r.is(record)).filter_map(|(_, _, got)| got.as_ref().ok().cloned().flatten());
+        let mut made =
+            kept.as_ref()?.get(&at)?.iter().filter(|(r, _, _)| r.is(record)).filter_map(|(_, _, got)| got.get()?.as_ref().ok().cloned().flatten());
         let one = made.next()?;
         made.next().is_none().then_some(one)
     }

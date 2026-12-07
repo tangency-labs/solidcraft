@@ -163,29 +163,24 @@ fn import(body: &crate::body::Body, kernel: &dyn HeldKernel, what: &str) -> Resu
         return Ok(None);
     }
     let name = kernel.backend().0;
-    if let Some(kept) = crate::held::imports::get(name, &body.record) {
-        return kept;
-    }
     let started = std::time::Instant::now();
-    let made = crate::guard("import into a routed kernel", || {
-        let record = body.record.arc();
-        let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
-        let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
-        crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(std::sync::Arc::new(e)))
-    });
-    let made = match made {
-        Ok(None) => Ok(None),
-        Ok(Some(e)) => {
-            solidcraft_kernel_api::asked::counted(what, name, solidcraft_kernel_api::asked::Outcome::Imported);
-            solidcraft_kernel_api::asked::import_took(what, name, started.elapsed());
-            Ok(Some(e))
-        }
-        Err(e) => {
+    let import = || {
+        let made = crate::guard("import into a routed kernel", || {
+            let record = body.record.arc();
+            let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
+            let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
+            crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(std::sync::Arc::new(e)))
+        });
+        made.map_err(|e| {
             log::warn!("{what}: the kernel {name} did not import a solidcore body ({e}); solidcore runs it");
-            Err(e.to_string())
-        }
+            e.to_string()
+        })
     };
-    crate::held::imports::keep(kernel.backend().0, &body.record, made.clone());
+    let Some((made, fresh)) = crate::held::imports::imported(name, &body.record, import) else { return Ok(None) };
+    if fresh && matches!(made, Ok(Some(_))) {
+        solidcraft_kernel_api::asked::counted(what, name, solidcraft_kernel_api::asked::Outcome::Imported);
+        solidcraft_kernel_api::asked::import_took(what, name, started.elapsed());
+    }
     made
 }
 
