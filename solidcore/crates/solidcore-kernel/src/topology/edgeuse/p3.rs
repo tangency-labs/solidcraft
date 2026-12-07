@@ -6284,7 +6284,8 @@ mod tests {
     /// down the side of a cylinder (radius 5) that ends 0.025 below the face's lower border
     /// `v = 0`, so its last three of the 101 samples solve to that border's point under it.
     /// The point-drop trim still ends where its edge ends (a trim shares its edge's
-    /// interval, Edgeuse test 25), at that point, instead of a hundredth of the edge short.
+    /// interval, Edgeuse test 25), at that point, instead of at the first of those samples
+    /// (0.98), and on its way there stays on the face without slowing to a stop.
     #[test]
     fn point_drop_whose_last_samples_meet_on_the_border_ends_where_its_edge_ends() {
         use crate::curve::line::Line;
@@ -6336,6 +6337,38 @@ mod tests {
         assert!(
             end.distance(Vec3::new(5.0, 0.0, 0.0)) < 1e-9,
             "the trim ends at {end:?}"
+        );
+        // Between its samples it stays on the face (v >= 0) and keeps moving: the samples
+        // at 0.98 and 0.99 alone would leave a gap after the bend at the border, past which
+        // the cubic dips to v = -0.005 and nearly stops (SmBSplineCurve test 11).
+        let n = 4000;
+        let at = |i: u32| {
+            let t = interval.min() + interval.length() * f64::from(i) / f64::from(n);
+            (t, made.curve.evaluate_point(&k, t).unwrap())
+        };
+        let (_, mut previous) = at(0);
+        let mut slowest = f64::INFINITY;
+        for i in 1..=n {
+            let (t, uv) = at(i);
+            assert!(
+                uv.y >= -1e-12,
+                "the trim leaves the face at {t}: v = {}",
+                uv.y
+            );
+            slowest = slowest.min(uv.distance(previous));
+            previous = uv;
+        }
+        // as fast on average as the edge falls in v, 1.025 per unit of parameter
+        let step = 1.025 * interval.length() / f64::from(n);
+        assert!(
+            slowest > step / 100.0,
+            "the trim's slowest step is {slowest}, against {step} on average"
+        );
+        // and its distance from the surface is the edge's end, 0.025 under the border
+        assert!(
+            (made.max_dist_to_surf - 0.025).abs() < 1e-9,
+            "the trim's distance from the surface is {}",
+            made.max_dist_to_surf
         );
     }
 
