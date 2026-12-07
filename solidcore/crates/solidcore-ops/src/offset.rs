@@ -645,7 +645,9 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
                 reason = "the asked distance's size: a sign, not geometry"
             )]
             let inward = -distance;
-            if let Err(e) = room(k, b, &others, inward)? {
+            // `expect` is a solid's, so `b` was proved a valid solid facing out just above
+            // and is unchanged since: the room test does not prove it again
+            if let Err(e) = room_of_proved(k, b, &others, inward)? {
                 return Ok(Err(e));
             }
         }
