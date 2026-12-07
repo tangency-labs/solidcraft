@@ -632,22 +632,6 @@ pub fn take_failure_detail() -> Option<String> {
     DETAIL.with(std::cell::RefCell::take)
 }
 
-/// Not upstream (#27249): this thread's failure detail and code, taken (as
-/// [`take_failure_detail`] and [`take_failure_code`] take them), for an operation that tries a
-/// second way after a failed call and answers with the first failure when the second fails
-/// too ([`put_back_failure`]).
-pub(crate) fn take_failure() -> (Option<String>, Option<FailureCode>) {
-    (DETAIL.with(std::cell::RefCell::take), CODE.with(Cell::take))
-}
-
-/// Not upstream (#27249): puts back the failure detail and code [`take_failure`] took, so the
-/// failure they describe is the thread's last again, whatever a later call left.
-pub(crate) fn put_back_failure(failure: (Option<String>, Option<FailureCode>)) {
-    let (detail, code) = failure;
-    DETAIL.with(|d| d.replace(detail));
-    CODE.with(|c| c.set(code));
-}
-
 /// What the last call on this thread that failed failed with, as stable data
 /// ([`FailureCode`]): for an application's failure reports, to group them by and to match a
 /// replay against, beside the typed error it words for its users. Every failure of a call the

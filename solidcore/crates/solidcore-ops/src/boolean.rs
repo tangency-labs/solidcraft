@@ -523,43 +523,31 @@ fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
 /// the union of its faces whatever its topology, so the union answers the same question; the
 /// operand's faces can be fewer where touching faces were merged. An operand with no such
 /// touch is used as given, with no extra work but the test ([`sm::faces_that_meet`], which
-/// compares every two faces' boxes). When a union is refused (or panics), the operand is used
-/// as given, as before, so the result may then be the wrong one this union is for; the
-/// union's failure detail is dropped, and an application's failure callback has seen it, on
-/// each call that meets the same refusal.
+/// compares every two faces' boxes). An operand whose touching faces cannot be united is
+/// refused, not used as given, as the boolean would then give the wrong result this union is
+/// for.
 ///
 /// # Errors
-/// The kernel's error.
+/// The kernel's error; those of the face test; [`Error::Refused`] (`boolean2d`, naming the
+/// union of touching faces) when such a union is refused or comes out empty, the kernel's
+/// words in the thread's failure detail. A cancellation, work out of fuel or a panic is
+/// returned as it is.
 pub fn boolean2d(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     let a = as_one_where_touching(a)?;
     let b = as_one_where_touching(b)?;
     boolean2d_as_given(a, b, op)
 }
 
-/// `x` with its touching faces united ([`united_faces`]), or `x` as given when none touch or
-/// the union is refused. The thread's failure detail and code are put back as they were
-/// before the union was tried, but after work out of fuel, which states its own. A
-/// cancellation, or work out of fuel, goes on.
+/// `x` with its touching faces united ([`united_faces`]), or `x` as given when none touch.
 ///
 /// # Errors
-/// [`Error::Cancelled`]; [`Error::OutOfFuel`].
+/// [`boolean2d`]'s.
 fn as_one_where_touching(x: Body) -> Result<Body> {
     let several = x.counts().is_ok_and(|c| c[0] > 1);
     if !several {
         return Ok(x);
     }
-    let failure = crate::session::take_failure();
-    let united = united_faces(&x);
-    // an operation out of fuel states its own failure; every other way out leaves the thread's
-    // last failure as it was before the union was tried
-    if !matches!(united, Err(Error::OutOfFuel { .. })) {
-        crate::session::put_back_failure(failure);
-    }
-    match united {
-        Ok(Some(united)) => Ok(united),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Ok(None) | Err(_) => Ok(x),
-    }
+    Ok(united_faces(&x)?.unwrap_or(x))
 }
 
 /// Not upstream (#27249): `b` with each group of its faces that touch with their boundaries
@@ -572,8 +560,8 @@ fn as_one_where_touching(x: Body) -> Result<Body> {
 /// size of `b`.
 ///
 /// # Errors
-/// Those of the face test, the copies and the unions; [`Error::Empty`] for a union that came
-/// out empty.
+/// Those of the face test; [`Error::Refused`] when a copy or a union is refused or a union
+/// comes out empty (a cancellation, work out of fuel or a panic as it is).
 fn united_faces(b: &Body) -> Result<Option<Body>> {
     let order = b.own_order();
     let n = order.faces.len();
@@ -589,7 +577,16 @@ fn united_faces(b: &Body) -> Result<Option<Body>> {
     if groups.iter().all(|group| group.len() < 2) {
         return Ok(None);
     }
-    united_groups(b, &order, &groups).map(Some)
+    united_groups(b, &order, &groups)
+        .map(Some)
+        .map_err(|e| match e {
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_) => e,
+            _ => Error::Refused {
+                operation: "boolean2d",
+                reason: "an operand's faces that touch with their boundaries apart could not be \
+                         united first",
+            },
+        })
 }
 
 /// [`united_faces`]'s union: the faces of `b` in no group of two or more as they are, then

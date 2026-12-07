@@ -1534,6 +1534,54 @@ fn faces_that_touch_through_another_are_one_group() {
     assert_eq!(groups, vec![vec![0], vec![1]]);
 }
 
+/// Two parallelograms of a sheet with long diagonal sides close to each other: the lower,
+/// (0, 0), (100, 100), (100, 101), (0, 1), and the upper, the same moved up by 1.1, so the
+/// lower one's top side and the upper one's bottom side run along (1, 1) 0.1 apart (0.07
+/// across) for 141. The proof that the two sides are apart runs out of pieces there
+/// (tangency-labs/solidcraft#27249), so the sides are intersected: they meet nowhere, and
+/// `faces_that_meet` keeps the two faces apart, with no union. A stock [-10, 110] x
+/// [-10, 112] cut by the pair loses each one's area, 100.
+#[test]
+fn faces_with_long_close_diagonal_sides_are_not_grouped() {
+    all_fixes();
+    let parallelogram = |dy: f64| -> Outline {
+        let p = [
+            [0.0, dy],
+            [100.0, 100.0 + dy],
+            [100.0, 101.0 + dy],
+            [0.0, 1.0 + dy],
+        ];
+        (0..4)
+            .map(|i| solidcore_ops::sweep::Curve::Line {
+                start: [p[i][0], p[i][1], 0.0],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], 0.0],
+            })
+            .collect()
+    };
+    let outlines: Outline = parallelogram(0.0)
+        .into_iter()
+        .chain(parallelogram(1.1))
+        .collect();
+    let tool = solidcore_ops::sweep::planar_faces(&outlines).unwrap();
+    let (_, order) = tool.to_record().unwrap();
+    let groups = session::run("faces_that_meet", |k| {
+        let g = tool.lock();
+        solidcore::boolean::api_brep::faces_that_meet(k, &g, &order.faces).map(Some)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(groups, vec![vec![0], vec![1]]);
+    let stock =
+        solidcore_ops::sweep::planar_faces(&rectangle_curves(-10.0, -10.0, 110.0, 112.0)).unwrap();
+    let left = solidcore_ops::boolean::boolean2d(stock, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+        .area(1e-9)
+        .unwrap();
+    let want = 120.0 * 122.0 - 200.0;
+    assert!((left - want).abs() < 1e-9 * want, "{left}, want {want}");
+}
+
 /// Whether `a` and `b` are the same regions in the same order: loop for loop, segment for
 /// segment of the same kind, every number within 1e-12.
 fn same_regions(a: &[Region2], b: &[Region2]) -> bool {

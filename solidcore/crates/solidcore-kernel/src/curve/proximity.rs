@@ -1671,6 +1671,27 @@ mod tests {
         }
     }
 
+    /// #27249: the long close sides of `faces_with_long_close_diagonal_sides_are_not_grouped`
+    /// (solidcore-ops' prism tests): (0, 1) to (100, 101) and (0, 1.1) to (100, 101.1), 0.07
+    /// apart along (1, 1) for 141. The proof runs out of pieces before it shows them apart even
+    /// by 1e-6, so `faces_that_meet` intersects them instead.
+    #[test]
+    fn long_close_diagonal_segments_are_not_proved_apart() {
+        let k = Kernel::default();
+        let one = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(100.0, 101.0, 0.0),
+            3,
+        ));
+        let other = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.1, 0.0),
+            Point3::new(100.0, 101.1, 0.0),
+            3,
+        ));
+        let (i, j) = (one.natural_interval(), other.natural_interval());
+        assert!(!one.proved_apart(&k, i, &other, j, 1e-6).unwrap());
+    }
+
     /// A chord of a circle strays from its arc by the sagitta, and the arc from the chord
     /// by as much: 1.25e-3 for a chord 0.2 long on a radius of 4.
     #[test]

@@ -2017,21 +2017,19 @@ pub fn piecewise_merge(
 
 /// Not upstream (#27249): the faces of `faces` (faces of `b`) that touch with their boundaries
 /// apart, directly or through others, as groups of indices into `faces`. Two faces touch so
-/// when they share no vertex and an edge of one comes within twice `b`'s tolerance of an
-/// edge of the other: their tight boxes ([`crate::query::api_queries::face_bounding_box`])
-/// and those of the two edges, each grown by the tolerance, are not disjoint (`AreDisjoint`,
-/// a prefilter on numeric boxes), and the two edges' curves are not proved apart by twice
-/// the tolerance ([`Curve::proved_apart`] on their outward native hulls, never samples).
+/// when they share no vertex and an edge of one meets an edge of the other within `b`'s
+/// tolerance. Their tight boxes ([`crate::query::api_queries::face_bounding_box`]) and those
+/// of the two edges, each grown by the tolerance, must not be disjoint (`AreDisjoint`, a
+/// prefilter on numeric boxes). A pair of edges whose curves are proved apart by the
+/// tolerance ([`Curve::proved_apart`] on their outward native hulls, never samples) does not
+/// meet; any other pair is intersected (`GlobalCurveIntersect` within the tolerance), and
+/// meets when that finds a point or a range. So a group holds only faces that meet, and two
+/// close edges the proof cannot settle cost an intersection, not a union.
 ///
-/// A pair not proved apart is taken for a touch, so the groups can hold faces that do not
-/// touch: two long edges close to each other and not along an axis can take the proof past
-/// its piece limit, and edges between once and twice the tolerance apart, a curve kind with
-/// no hull or an edge without a curve are not proved apart either. Such faces are united
-/// though they meet nowhere, which changes no result but costs a union on every call. Faces
-/// that share a vertex are taken to be related where they meet (an earlier boolean gave
-/// them that vertex) and are not grouped by that pair; a face wholly inside another, its
-/// boundary away from the other's, is not grouped either (whether the 2D boolean takes such
-/// an operand right is not settled here).
+/// Faces that share a vertex are taken to be related where they meet (an earlier boolean
+/// gave them that vertex) and are not grouped by that pair; a face wholly inside another,
+/// its boundary away from the other's, is not grouped either (whether the 2D boolean takes
+/// such an operand right is not settled here).
 ///
 /// The 2D boolean (`SmApiBoolean2d`) relates the entities of its two operands, never those of
 /// one operand to each other, so an operand whose faces touch with their boundaries apart (a
@@ -2043,8 +2041,8 @@ pub fn piecewise_merge(
 ///
 /// # Errors
 ///
-/// Those of the box queries and the proofs; [`SolidError::Cancelled`] when the call is
-/// cancelled.
+/// Those of the box queries, the proofs and the intersections; `SolidError::InvalidInput`
+/// for an edge with no curve; [`SolidError::Cancelled`] when the call is cancelled.
 pub fn faces_that_meet(
     k: &Kernel,
     b: &Brep,
@@ -2069,9 +2067,9 @@ pub fn faces_that_meet(
     }
     let grow = b.tolerance();
     // each face's grown box, vertices, and edges with their grown boxes
-    let mut boxes = Vec::with_capacity(faces.len());
-    let mut corners = Vec::with_capacity(faces.len());
-    let mut rims = Vec::with_capacity(faces.len());
+    let mut boxes = Vec::new();
+    let mut corners = Vec::new();
+    let mut rims = Vec::new();
     for &f in faces {
         k.check_cancelled(OP)?;
         let mut tight = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
@@ -2110,10 +2108,24 @@ pub fn faces_that_meet(
                 }
                 let (de, dh) = (b.edge(e)?, b.edge(h)?);
                 let (Some(ce), Some(ch)) = (de.curve.as_ref(), dh.curve.as_ref()) else {
-                    // an edge without a curve is not proved apart
-                    return Ok(true);
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "an edge of a face has no curve",
+                    ));
                 };
-                if !ce.proved_apart(k, de.interval, ch, dh.interval, 2.0 * grow)? {
+                // the proof settles most near pairs cheaply; the rest are intersected
+                if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
+                    continue;
+                }
+                let met = ce.global_curve_intersect::<crate::topology::ObjectHandle>(
+                    k,
+                    &de.interval,
+                    ch,
+                    &dh.interval,
+                    grow,
+                    &crate::curve::curve::p8::CurveIntersectOptions::default(),
+                )?;
+                if !met.is_empty() {
                     return Ok(true);
                 }
             }
