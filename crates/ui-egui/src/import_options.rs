@@ -152,16 +152,6 @@ fn from_file(o: &OptionSpec, path: &str) -> Option<Choice> {
     }
 }
 
-/// `#rrggbb` (or `rrggbb`) as sRGB bytes.
-fn parse_hex(s: &str) -> Option<[u8; 3]> {
-    let hex = s.trim().trim_start_matches('#');
-    if hex.len() != 6 || !hex.is_ascii() {
-        return None;
-    }
-    let byte = |i: usize| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
-    Some([byte(0)?, byte(2)?, byte(4)?])
-}
-
 /// A command parameter's value as the option's row holds it; `None` when it is not one of its values.
 fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
     match &o.kind {
@@ -172,7 +162,7 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
         }
         OptionKind::Text { .. } => v.as_str().map(|s| Choice::Text(s.to_string())),
         OptionKind::Number { min, max, .. } => v.as_f64().filter(|n| n.is_finite() && (*min..=*max).contains(n)).map(Choice::Number),
-        OptionKind::Color { .. } => v.as_str().and_then(parse_hex).map(Choice::Color),
+        OptionKind::Color { .. } => crate::dialogs_appearance::parse_color(v).map(Choice::Color),
     }
 }
 
@@ -193,7 +183,7 @@ fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
         (OptionKind::Choice { choices, .. }, Choice::Choice(i)) => choices.get(*i).map(|(value, _)| json!(value)),
         (OptionKind::Text { .. }, Choice::Text(s)) => Some(json!(s)),
         (OptionKind::Number { min, max, .. }, Choice::Number(n)) if n.is_finite() => Some(json!(n.clamp(*min, *max))),
-        (OptionKind::Color { .. }, Choice::Color([r, g, b])) => Some(json!(format!("#{r:02x}{g:02x}{b:02x}"))),
+        (OptionKind::Color { .. }, Choice::Color(rgb)) => Some(json!(crate::dialogs_appearance::hex(*rgb))),
         _ => None,
     }
 }
@@ -848,6 +838,38 @@ mod tests {
         v.fields[1].value = Choice::Choice(1);
         assert!(!v.params().contains_key("copper"));
         let _ = std::fs::remove_dir_all(board.parent().unwrap());
+    }
+
+    /// A board colour the caller prefers is read as `doc.open` reads it (`#rrggbb`, the `#`
+    /// optional, or `[r, g, b]`), so the colour row starts there. A second `#`, a sign, the short
+    /// `#rgb` or an alpha leaves the row at the table's colour.
+    #[test]
+    fn a_preferred_board_colour_is_read_as_doc_open_reads_it() {
+        let start = |color: &Value| {
+            let mut preferred = Map::new();
+            preferred.insert("color".into(), color.clone());
+            let v = Values::for_path("b.kicad_pcb", &[], &preferred).expect("a board imports");
+            v.fields.iter().find(|f| f.param == "color").map(|f| f.initial.clone())
+        };
+        for (color, rgb) in [(json!("#c81e1e"), [200, 30, 30]), (json!(" 103C2A\t"), [16, 60, 42]), (json!([1, 2, 3]), [1, 2, 3])] {
+            assert_eq!(start(&color), Some(Choice::Color(rgb)), "{color}");
+        }
+        for color in [
+            json!("##c81e1e"),
+            json!("+81e1e"),
+            json!("#+81e1e"),
+            json!("#fff"),
+            json!("#c81e1e80"),
+            json!(""),
+            json!("#"),
+            json!("c81e\u{e9}"),
+            json!("f".repeat(1 << 20)),
+            json!([1, 2]),
+            json!([1, 2, 300]),
+            json!(7),
+        ] {
+            assert_eq!(start(&color), Some(Choice::Color([13, 84, 46])), "{color}");
+        }
     }
 
     /// Every way of opening a board from the window asks its options before anything is read, and

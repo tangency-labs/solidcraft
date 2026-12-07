@@ -119,19 +119,39 @@ fn replies_match_the_output_schema() {
 }
 
 /// A colour's text pattern allows what `inspect::color_param` reads: spaces at either end, as
-/// `trim` drops them, any number of `#` before the three bytes, and a byte written as `+` and
-/// one digit, as `from_str_radix` reads it. `conforms` doesn't read patterns, so the pattern's
-/// text is pinned here, next to the reader's answers.
+/// `trim` drops them, then one optional `#` and six hex digits, as `solidcraft_color::hex` reads
+/// them. A second `#`, a sign, the short `#rgb` and an alpha are refused. `conforms` doesn't read
+/// patterns, so the pattern's text is pinned here, next to the reader's answers.
 #[test]
 fn the_colour_pattern_allows_what_the_reader_trims() {
-    for text in ["#ff00ff", "ff00ff", "  #FF00ff\t", "##ff00ff"] {
-        assert_eq!(crate::cmd::inspect::color_param(&json!(text)), Some([255, 0, 255]), "{text}");
+    let read = |text: &str| crate::cmd::inspect::color_param(&json!(text));
+    for text in ["#ff00ff", "ff00ff", "  #FF00ff\t", "\u{3000}#ff00FF\u{85}"] {
+        assert_eq!(read(text), Some([255, 0, 255]), "{text:?}");
     }
-    assert_eq!(crate::cmd::inspect::color_param(&json!("# ff00ff")), None, "a space after the `#` isn't trimmed");
-    assert_eq!(crate::cmd::inspect::color_param(&json!("+fff00")), Some([15, 255, 0]), "`from_str_radix` takes a leading `+`");
+    for text in [
+        "",
+        "#",
+        "##ff00ff",
+        "+fff00",
+        "#+fff00",
+        "ff00f+",
+        "# ff00ff",
+        "ff 00ff",
+        "#fff",
+        "fff",
+        "#ff00ff80",
+        "#ff00f",
+        "#ff00ff0",
+        "#ff00\u{e9}",
+        "\u{ff03}ff00ff",
+        "\u{feff}#ff00ff",
+    ] {
+        assert_eq!(read(text), None, "{text:?}");
+    }
+    assert_eq!(read(&"f".repeat(1 << 20)), None, "a megabyte of digits");
     let schema = schemars::schema_for!(super::ColorParam);
     let ws = crate::schema::types::whitespace_class();
-    let pattern = format!("^[{ws}]*#*(?:[0-9A-Fa-f]{{2}}|\\+[0-9A-Fa-f]){{3}}[{ws}]*$");
+    let pattern = format!("^[{ws}]*#?[0-9A-Fa-f]{{6}}[{ws}]*$");
     assert_eq!(schema.as_value()["anyOf"][0]["pattern"], json!(pattern), "{}", schema.as_value());
 }
 

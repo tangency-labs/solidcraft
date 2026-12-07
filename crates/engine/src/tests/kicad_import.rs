@@ -229,6 +229,11 @@ fn a_bad_option_is_refused_before_the_board_is_read() {
     let mut s = Session::default();
     let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "copper": "brep"})).unwrap_err();
     assert!(format!("{error}").contains("copper"), "{error}");
+    // The board colour takes `#rrggbb` only: not the short form, a second `#` or a sign.
+    for color in ["#fff", "##0d542e", "#+d542e"] {
+        let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "color": color})).unwrap_err();
+        assert!(format!("{error}").contains("color"), "{color}: {error}");
+    }
     assert!(s.doc.features.is_empty(), "a refused option left a feature behind");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

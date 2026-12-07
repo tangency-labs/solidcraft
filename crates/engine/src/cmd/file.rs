@@ -1699,46 +1699,13 @@ pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::Kicad
         options.holes = solidcraft_io::KicadHoles::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
     }
     if let Some(v) = p.get("color").filter(|v| !v.is_null()) {
-        options.color = Some(parse_kicad_color(v).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0-255"))?);
+        options.color = Some(super::color_param(v).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0-255"))?);
     }
     if let Some(v) = p.get("representation").or(p.get("mode")).filter(|v| !v.is_null()) {
         let refused = || bad(cmd, "`representation` must be \"brep\" or \"mesh\"");
         options.representation = solidcraft_io::KicadRepresentation::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
     }
     Ok(options)
-}
-
-fn parse_kicad_color(v: &Value) -> Option<[u8; 3]> {
-    if let Some(s) = v.as_str() {
-        let hex = s.trim().trim_start_matches('#');
-        let expand = |c: u8| c * 17;
-        return match hex.len() {
-            3 => Some([
-                expand(u8::from_str_radix(hex.get(0..1)?, 16).ok()?),
-                expand(u8::from_str_radix(hex.get(1..2)?, 16).ok()?),
-                expand(u8::from_str_radix(hex.get(2..3)?, 16).ok()?),
-            ]),
-            6 => Some([
-                u8::from_str_radix(hex.get(0..2)?, 16).ok()?,
-                u8::from_str_radix(hex.get(2..4)?, 16).ok()?,
-                u8::from_str_radix(hex.get(4..6)?, 16).ok()?,
-            ]),
-            _ => None,
-        };
-    }
-    let values = v.as_array()?;
-    if values.len() != 3 {
-        return None;
-    }
-    let mut out = [0u8; 3];
-    for (i, value) in values.iter().enumerate() {
-        let n = value.as_f64()?;
-        if !n.is_finite() || !(0.0..=255.0).contains(&n) {
-            return None;
-        }
-        out[i] = n.round() as u8;
-    }
-    Some(out)
 }
 
 /// The options a KiCad link keeps, as `doc.open` takes them, so the board is read again with the
@@ -5971,14 +5938,48 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(schema.iter().all(|name| properties.contains_key(*name)));
     }
 
-    /// Three-digit hex colours expand one digit per channel, as CSS does: `#fff` is white.
+    /// A KiCad board's colour is read as every command colour is (`color_param`): `"#rrggbb"`, the
+    /// `#` optional, or `[r, g, b]`. The short `#rgb`, a second `#` and a sign are refused.
     #[test]
-    fn a_three_digit_colour_expands_each_digit() {
-        assert_eq!(parse_kicad_color(&json!("#fff")), Some([255, 255, 255]));
-        assert_eq!(parse_kicad_color(&json!("#1a9")), Some([17, 170, 153]));
-        assert_eq!(parse_kicad_color(&json!("#123456")), Some([0x12, 0x34, 0x56]));
-        assert_eq!(parse_kicad_color(&json!([1, 2, 3])), Some([1, 2, 3]));
-        assert_eq!(parse_kicad_color(&json!("#12")), None);
+    fn the_board_colour_is_read_as_every_command_colour() {
+        let color = |v: &Value| kicad_options(&json!({ "color": v }), "doc.open").map(|o| o.color);
+        assert_eq!(color(&json!("#123456")).ok(), Some(Some([0x12, 0x34, 0x56])));
+        assert_eq!(color(&json!(" 103C2A ")).ok(), Some(Some([0x10, 0x3c, 0x2a])));
+        assert_eq!(color(&json!([1, 2.4, 255])).ok(), Some(Some([1, 2, 255])));
+        for v in [
+            json!("#fff"),
+            json!("#1a9"),
+            json!("##123456"),
+            json!("#+f0000"),
+            json!("+f+f+f"),
+            json!(""),
+            json!("#12"),
+            json!("#12345678"),
+            json!([1, 2]),
+            json!([1, 2, 256]),
+            json!([-1, 2, 3]),
+            json!(7),
+        ] {
+            assert!(color(&v).is_err(), "{v}");
+        }
+    }
+
+    /// The KiCad guide once offered `#rgb` for the board colour, so a script may still send it to
+    /// doc.open: it is refused, the refusal names the forms the colour takes, and nothing opens.
+    #[test]
+    fn doc_open_refuses_a_short_board_colour_and_names_the_forms_it_takes() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kicad-short-colour-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("board.kicad_pcb");
+        std::fs::write(&path, "(kicad_pcb)").unwrap();
+        let mut s = Session::default();
+        let name = s.doc.name.clone();
+        let err = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "color": "#0f0"})).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { .. }), "{err:?}");
+        let why = err.to_string();
+        assert!(why.contains("`color`") && why.contains("\"#rrggbb\"") && why.contains("[r, g, b]"), "{why}");
+        assert_eq!(s.doc.name, name, "nothing opened");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// While the profiler records, a STEP import's reply carries its own profile: the import's

@@ -1166,15 +1166,13 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, param_warnings: Vec::new() })
 }
 
-/// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
+/// A colour parameter, the one reader for every command that takes a colour: `"#rrggbb"` (the
+/// `#` optional, spaces at either end ignored) or `[r, g, b]` (0–255). The digits are read by
+/// `solidcraft_color::hex`, so a second `#`, a sign, the short `#rgb` and an alpha are refused.
 pub(crate) fn color_param(v: &Value) -> Option<[u8; 3]> {
     if let Some(t) = v.as_str() {
-        let h = t.trim().trim_start_matches('#');
-        if h.len() != 6 || !h.is_ascii() {
-            return None;
-        }
-        let byte = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
-        return Some([byte(0)?, byte(2)?, byte(4)?]);
+        let t = t.trim();
+        return solidcraft_color::hex::parse_digits(t.strip_prefix('#').unwrap_or(t)).and_then(|(rgb, alpha)| alpha.is_none().then_some(rgb));
     }
     let a = v.as_array().filter(|a| a.len() == 3)?;
     let c = |i: usize| a.get(i).and_then(Value::as_f64).filter(|x| x.is_finite() && (0.0..=255.0).contains(x)).map(|x| x.round() as u8);
