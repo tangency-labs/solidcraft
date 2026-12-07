@@ -2663,15 +2663,25 @@ fn each_kind_of_line_is_painted_in_its_colour() {
     assert!(roles.iter().filter(|(owner, _)| *owner == 2).all(|(_, role)| *role == LineRole::Line), "{roles:?}");
 
     let ctx = egui::Context::default();
-    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    // On the screen: the sheet's lines are tessellated within the painter's clip, which drops what
+    // lies off it (paper y 20 to 60 mm is screen y 400 to 800 here).
+    let at = OnScreen { centre: Pos2::new(0.0, 1000.0), target: Vec2::ZERO, scale: 10.0 };
     let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
     let [ink, hidden, centre, annotation, text] = [Color32::BLACK, Color32::RED, Color32::GREEN, Color32::BLUE, Color32::YELLOW];
-    let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
-        marks.paint(ui.painter(), &at, visible, [ink, hidden, centre, annotation, text], 1.0, &PictureTextures::default())
-    });
-    let colours = painted_colours(&shapes.shapes);
+    let palette = [ink, hidden, centre, annotation, text];
+    // Each mark's shape, before the sheet tessellates them: one stroke per dash.
+    let shapes: Vec<_> = marks
+        .ink_shapes(&at, visible, palette, 1.0, None, false)
+        .into_iter()
+        .map(|s| egui::epaint::ClippedShape::new(egui::Rect::EVERYTHING, s))
+        .collect();
+    let colours = painted_colours(&shapes);
     assert_eq!(colours.iter().filter(|c| **c == hidden).count(), dashes, "{colours:?}");
     assert!(colours.contains(&ink) && colours.contains(&annotation) && !colours.contains(&centre) && !colours.contains(&text), "{colours:?}");
+    // The sheet paints them as meshes, in the same colours.
+    let painted = frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, palette, 1.0, &PictureTextures::default()));
+    let painted = painted_colours(&painted.shapes);
+    assert!([ink, hidden, annotation].iter().all(|c| painted.contains(c)) && !painted.contains(&centre) && !painted.contains(&text), "{painted:?}");
     let accent = Color32::from_rgb(1, 2, 3);
     let lit = frame_on(&ctx, egui::RawInput::default(), |ui| {
         marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[1, 2], accent)
