@@ -9,12 +9,13 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why) }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
-    let round = Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit) }.to_string();
+    let round =
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -27,6 +28,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         at: Some([5.0, 0.0, 10.0]),
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
+        builds: false,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -169,11 +171,11 @@ const ANSWERING: &[&str] = &[
     "union_all_tagged",
     "boolean2d",
     "imprint",
+    "imprint_edges",
     "solid_count",
     "fillet",
     "chamfer",
     "blend",
-    "tangent_chain_with",
     "blend_dropping",
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
@@ -333,12 +335,11 @@ fn every_entry_point_answers() {
     says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
     says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
     says("imprint", a.imprint(&t));
+    says("imprint_edges", a.imprint_edges(&t));
     says("solid_count", a.solid_count());
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
     says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
-    let angles = solidcore_ops::ChainAngles { join: 2f64.to_radians(), smooth: 0.5f64.to_radians(), stop_where_creases_close: true };
-    says("tangent_chain_with", a.tangent_chain_with(&[0], &[], angles));
     says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
     says(
         "blend_dropping_turns",

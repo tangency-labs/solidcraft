@@ -147,7 +147,8 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
         | ObjectKind::RevisionTag
         | ObjectKind::Sketch
         | ObjectKind::Provenance
-        | ObjectKind::Fill => LineRole::Ink,
+        | ObjectKind::Fill
+        | ObjectKind::PlacedSymbol => LineRole::Ink,
     }
 }
 

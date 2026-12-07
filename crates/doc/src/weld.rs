@@ -169,6 +169,12 @@ pub struct WeldSettings {
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
@@ -248,6 +254,7 @@ impl Default for WeldSettings {
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -438,6 +445,11 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
@@ -451,10 +463,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

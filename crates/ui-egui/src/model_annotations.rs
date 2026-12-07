@@ -201,6 +201,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let Some(rect) = screen_rect(p, proj) else { continue };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(3.0).intersect(tile))));
+        crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
         paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
@@ -240,6 +241,16 @@ pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<cad_values::Plane> {
     worked(app).planes.iter().find(|p| p.id == id).and_then(|p| p.plane)
 }
 
+/// Placed frame or datum `id`'s plane as it lies now, and its place on it (mm on the plane): where
+/// a drag moves it from.
+pub(crate) fn place_of(app: &SolveApp, id: u64) -> Option<(cad_values::Plane, [f64; 2])> {
+    let (plane, at) = app.session.doc.annotations.planes.iter().find_map(|p| {
+        let frame = p.frames.iter().find(|f| f.id == id).map(|f| f.at);
+        frame.or_else(|| p.datums.iter().find(|d| d.id == id).map(|d| d.at)).map(|at| (p.id, at))
+    })?;
+    Some((plane_of(app, plane)?, at))
+}
+
 /// Where placed frame or datum `id`'s leader ends on the model now, when it has one.
 pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
     worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end)
@@ -249,6 +260,12 @@ pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
 /// overlap: what a right-click there is about.
 pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
     DRAWN.with(|d| d.borrow().iter().rev().find(|(tile, _, rect)| tile.contains(at) && rect.contains(at)).map(|(_, id, _)| *id))
+}
+
+/// Where frame or datum `id`'s box was drawn last (screen), in any tile.
+#[cfg(test)]
+pub(crate) fn drawn_rect(id: u64) -> Option<Rect> {
+    DRAWN.with(|d| d.borrow().iter().find(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect))
 }
 
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
@@ -323,10 +340,21 @@ pub(crate) const FRAMES: &str = "frames";
 pub(crate) const DATUMS: &str = "datums";
 pub(crate) const NOTES: &str = "notes";
 
-/// Whether the view draws notes: they are design-wide, so the root component's Annotations folder
-/// and its Notes eye show or hide them.
-pub(crate) fn notes_shown(app: &SolveApp) -> bool {
-    !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, NOTES))
+/// Whether the view draws note `note` (not hidden itself): its component's Annotations folder and
+/// Notes eye show it, and the annotation plane it lies on, when it has one, is shown.
+pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) -> bool {
+    let c = note.component;
+    !app.session.folder_hidden(&folder_key(c))
+        && !app.session.folder_hidden(&kind_key(c, NOTES))
+        && note.plane.and_then(|id| app.session.doc.annotations.plane(id)).is_none_or(|plane| !plane.hidden)
+}
+
+/// The notes of component `component` on plane `plane` (None: on no plane of the component's,
+/// which a note whose plane is gone is), as the Browser lists them: id, label, hidden.
+fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(u64, String, bool)> {
+    let annotations = &app.session.doc.annotations;
+    let on = |n: &solidcraft_engine::doc::Note| n.plane.filter(|id| annotations.plane(*id).is_some_and(|p| p.component == component));
+    app.session.doc.notes.iter().filter(|n| n.component == component && on(n) == plane).map(|n| (n.id, note_label(&n.text), n.hidden)).collect()
 }
 
 /// The key the type filter hides kind `kind` of component `component`'s annotations by.
@@ -352,6 +380,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
         (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
         (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
         (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
+        (crate::model_weld_symbols::WELDS, tr!("ui.annotations_show_welds"), tr!("ui.annotations_hide_welds")),
     ]
     .into_iter()
     .map(|(kind, show, hide)| {
@@ -379,10 +408,12 @@ pub(crate) fn browser_rows(
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
-    // Notes are design-wide: they sit in the root component's folder.
-    let notes: Vec<(u64, String, bool)> =
-        if component == 0 { app.session.doc.notes.iter().map(|n| (n.id, note_label(&n.text), n.hidden)).collect() } else { Vec::new() };
-    if (planes.is_empty() && notes.is_empty()) || app.tree.search.on() {
+    // Each note sits in its component's folder: under the plane it lies on, else in Notes.
+    let notes = notes_on(app, component, None);
+    // Weld symbols are the root's: welds belong to the design.
+    let welds: Vec<(u64, String)> =
+        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
+    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
     let key = folder_key(component);
@@ -412,7 +443,8 @@ pub(crate) fn browser_rows(
     for plane in planes {
         let plane_key = format!("annotation_plane:{}", plane.id);
         let plane_open = is_open(app, &plane_key, true);
-        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty();
+        let plane_notes = notes_on(app, component, Some(plane.id));
+        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty() || !plane_notes.is_empty();
         let r = node_row(
             rows,
             Spec { key: &plane_key, ..Default::default() },
@@ -473,20 +505,72 @@ pub(crate) fn browser_rows(
                 crate::model_gdt::edit(app, id);
             }
         }
+        // The notes on the plane, after its frames, read faded when the Notes eye hides them.
+        let notes_hidden = app.session.folder_hidden(&kind_key(component, NOTES));
+        note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden);
     }
-    notes_rows(app, rows, &notes, depth + 1, folder_shown);
+    notes_rows(app, rows, component, &notes, depth + 1, folder_shown);
+    weld_rows(app, rows, &welds, depth + 1, folder_shown);
     menu
+}
+
+/// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's
+/// eye shows or hides them all, as the folder menu's Weld Symbols item does.
+fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, welds: &[(u64, String)], depth: usize, folder_shown: bool) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    if welds.is_empty() {
+        return;
+    }
+    let key = kind_key(0, crate::model_weld_symbols::WELDS);
+    let open = is_open(app, &key, true);
+    let shown = !app.session.folder_hidden(&key);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(shown),
+            icon: "folder",
+            label: tr!("ui.annotations_welds"),
+            dim: !shown || !folder_shown,
+            ..Default::default()
+        },
+    );
+    if r.eye {
+        let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [key], "visible": !shown}));
+    } else if r.fold || r.clicked {
+        toggle(app, &key, true);
+    }
+    if !open {
+        return;
+    }
+    for (id, label) in welds {
+        let row_key = format!("weld_symbol:{id}");
+        node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row { depth: depth + 1, icon: "weld", label, name: true, dim: !shown || !folder_shown, ..Default::default() },
+        );
+    }
 }
 
 /// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden
 /// note comes back from its row; the group's eye shows or hides them all, as the folder menu's
 /// Notes item does. A click on a note's row selects it, as a click on its callout does.
-fn notes_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, folder_shown: bool) {
+fn notes_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    component: u64,
+    notes: &[(u64, String, bool)],
+    depth: usize,
+    folder_shown: bool,
+) {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if notes.is_empty() {
         return;
     }
-    let key = kind_key(0, NOTES);
+    let key = kind_key(component, NOTES);
     let open = is_open(app, &key, true);
     let shown = !app.session.folder_hidden(&key);
     let r = node_row(
@@ -510,19 +594,26 @@ fn notes_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, n
     if !open {
         return;
     }
+    note_rows(app, rows, notes, depth + 1, !shown || !folder_shown);
+}
+
+/// One row per note, with its eye; a click selects it, as a click on its callout does. `faded`:
+/// what holds them (the folder, a plane, the Notes eye) is hidden.
+fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, faded: bool) {
+    use crate::browser::{Row, Spec, node_row};
     for (id, label, hidden) in notes {
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
             Spec { key: &row_key, ..Default::default() },
             Row {
-                depth: depth + 1,
+                depth,
                 eye: Some(!hidden),
                 icon: "drawing_note",
                 label,
                 name: true,
                 selected: app.viewport.notes.selected == Some(*id),
-                dim: *hidden || !shown || !folder_shown,
+                dim: *hidden || faded,
                 ..Default::default()
             },
         );

@@ -78,12 +78,17 @@ pub enum Error {
     /// An offset whose walls would meet along a line (a shell's): the offsets of two faces
     /// touch without crossing.
     WallsTouch,
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (the kernel's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
+    /// A blend larger than its faces allow, refused with a smaller size: the size, what it
+    /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
+    /// and why there is no room, when the refusal names them. `builds` says whether the blend
+    /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
+    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// size is the kernel's estimate of the largest that fits, not shown to build (building is
+    /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
-        /// The largest size that builds it.
+        /// The size: one the blend built at (`builds`), else the kernel's estimate of the
+        /// largest that fits; 0 where a blend of one size was built at that estimate and
+        /// refused, so no size is named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -93,6 +98,8 @@ pub enum Error {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// Whether the blend was built at `size`.
+        builds: bool,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -1276,6 +1283,9 @@ pub enum RoomReason {
     /// A round passes over the face it ends on: that face falls away under it, so nothing
     /// ends the round there.
     EndPassesOverEndFace,
+    /// No geometry was found for a corner where the rounds meet at this size (the fillet
+    /// executive's "Unable to Compute Geometry"); a smaller size may build.
+    CornerNotBuilt,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1322,6 +1332,9 @@ impl RoomReason {
             }
             RoomReason::EndPassesOverEndFace => {
                 "the round passes over the face it ends on, which falls away under it, so nothing ends the round there"
+            }
+            RoomReason::CornerNotBuilt => {
+                "no corner where its rounds meet could be built at this size"
             }
         }
     }
@@ -1423,9 +1436,18 @@ impl std::fmt::Display for Error {
             Error::DefinitionNotCertified { face, eps } => {
                 write!(f, "the definition of face {face} does not certify its net within {eps}")
             }
-            Error::TooLarge { size, kind, .. } => {
+            Error::TooLarge {
+                size,
+                kind,
+                builds: true,
+                ..
+            } => {
+                write!(f, "too large: it builds at a {kind:?} of {size}")
+            }
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")
             }
+            Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
@@ -1699,6 +1721,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
+        use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
     if let Some(d) = e.develop_failure() {

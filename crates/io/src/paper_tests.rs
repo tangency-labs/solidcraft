@@ -166,6 +166,7 @@ fn every_kind_of_mark_has_its_line_role() {
         ObjectKind::RevisionTag,
         ObjectKind::Sketch,
         ObjectKind::Provenance,
+        ObjectKind::PlacedSymbol,
         ObjectKind::Fill,
     ] {
         for shape in [solid, two, four, Shape::Fill, Shape::Text, Shape::Picture] {

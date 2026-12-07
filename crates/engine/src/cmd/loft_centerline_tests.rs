@@ -118,3 +118,30 @@ fn a_centerline_the_loft_cannot_follow_is_refused() {
     assert!(railed.contains("not supported yet: a loft with both a centerline and guide rails"), "{railed}");
     assert_eq!(s.doc.features.len(), before);
 }
+
+/// One guide rail through the middles of the sections, touching neither outline, is the loft's
+/// centerline (T-5169): picked as a rail, the quarter circle between the circles' middles builds
+/// the same quarter torus, `250 pi^2`, as picked as the centerline, and is still saved as the
+/// rail it was picked as. A rail on the outlines (`Side`'s `rail`) stays a guide rail.
+#[test]
+fn a_single_rail_through_the_sections_middles_is_followed_as_the_centerline() {
+    let mut s = setup();
+    loft(&mut s, ["Start", "End"], "Elbow", json!({"rails": [{"sketch": "Path", "curves": ["quarter"]}], "name": "Railed"})).unwrap();
+    let want = 250.0 * PI * PI;
+    let built = volume(&s, "Elbow");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+    match &s.doc.find_feature("Railed").unwrap().kind {
+        FeatureKind::Loft { centerline, rails, .. } => {
+            assert_eq!(centerline, &None);
+            assert_eq!(rails.len(), 1);
+        }
+        k => panic!("{k:?}"),
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
+    // A rail that starts on Start's outline guides the loft: it is not a centerline.
+    let guided = loft(&mut s, ["Start", "End"], "Guided", json!({"rails": [{"sketch": "Side", "curves": ["rail"]}]}));
+    assert!(guided.is_ok(), "{guided:?}");
+    let guided_volume = volume(&s, "Guided");
+    assert!((guided_volume - want).abs() > 1e-2 * want, "the guide rail was followed as a centerline: {guided_volume}");
+}
