@@ -122,6 +122,84 @@ pub enum ShapeError {
     Straightened { span: usize, anchor: usize },
 }
 
+/// A piece of a centreline made of arcs and lines ([`Shape::arcs`], [`biarcs`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArcPiece {
+    Line {
+        a: Vec3,
+        b: Vec3,
+    },
+    /// From `a`, turning by `angle` (radians, 0 to 2π) about `axis` (unit, right hand) through `center`.
+    Arc {
+        a: Vec3,
+        center: Vec3,
+        axis: Vec3,
+        angle: f64,
+    },
+}
+
+/// Circular arcs (and lines where straight) through `points`, leaving each along its
+/// `directions` entry (unit): two arcs between each pair, meeting where both are tangent (a
+/// biarc, its two tangent lengths equal). Points that coincide are skipped.
+pub fn biarcs(points: &[Vec3], directions: &[Vec3]) -> Vec<ArcPiece> {
+    let mut out = Vec::new();
+    for (p, t) in points.windows(2).zip(directions.windows(2)) {
+        let (p0, p1, t0, t1) = (p[0], p[1], t[0], t[1]);
+        let v = p1 - p0;
+        let vv = v.dot(v);
+        if !(vv > 0.0) {
+            continue;
+        }
+        let sum = t0 + t1;
+        let denominator = 2.0 * (1.0 - t0.dot(t1));
+        let d = if denominator.abs() < 1e-12 {
+            let along = v.dot(t1);
+            if along.abs() < 1e-12 { vv.sqrt() / 2.0 } else { vv / (4.0 * along) }
+        } else {
+            let b = v.dot(sum);
+            (-b + (b * b + denominator * vv).sqrt()) / denominator
+        };
+        let joint = (p0 + t0 * d + p1 - t1 * d) * 0.5;
+        out.push(arc_from(p0, t0, joint));
+        // The second arc leaves the joint as the first arrives there.
+        out.push(arc_from(joint, tangent_at(p0, t0, joint), p1));
+    }
+    out
+}
+
+/// The least turn [`biarcs`] makes an arc of, radians: less is a line.
+const MIN_ARC_TURN: f64 = 1e-9;
+
+/// The tangent at `b` of the arc from `a` leaving along `t` (unit) through `b`: `t` mirrored in
+/// the chord's normal plane.
+fn tangent_at(a: Vec3, t: Vec3, b: Vec3) -> Vec3 {
+    match (b - a).normalized() {
+        Some(c) => c * (2.0 * t.dot(c)) - t,
+        None => t,
+    }
+}
+
+/// The arc from `a` leaving along `t` (unit) to `b`, or the line where it is straight.
+fn arc_from(a: Vec3, t: Vec3, b: Vec3) -> ArcPiece {
+    let c = b - a;
+    let side = c - t * t.dot(c);
+    let off = side.len();
+    if off <= 1e-9 * c.len().max(1e-300) && t.dot(c) >= 0.0 {
+        return ArcPiece::Line { a, b };
+    }
+    let Some(normal) = side.normalized() else { return ArcPiece::Line { a, b } };
+    let radius = c.dot(c) / (2.0 * c.dot(normal));
+    let center = a + normal * radius;
+    let axis = t.cross(normal).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    // The tangent–chord angle, doubled.
+    let angle = 2.0 * off.atan2(t.dot(c));
+    // An arc that does not turn is a line.
+    if angle < MIN_ARC_TURN {
+        return ArcPiece::Line { a, b };
+    }
+    ArcPiece::Arc { a, center, axis, angle }
+}
+
 /// A direction given at an anchor (a clip's axis) as a unit vector; `None` for one of no
 /// length or not finite.
 pub fn unit_direction(d: Vec3) -> Option<Vec3> {
@@ -135,6 +213,81 @@ impl Shape {
         for span in &self.spans {
             let skip = usize::from(!out.is_empty());
             out.extend(span.points.iter().skip(skip).copied());
+        }
+        out
+    }
+
+    /// The centreline as circular arcs and lines, tangent to one another, for a sweep. Points
+    /// are kept where the cable has turned `turn` radians since the last (and at each anchor); a
+    /// stretch between two that turns less than a fifth of that is a line, and the others are
+    /// biarcs ([`biarcs`]), leaving each point along the cable (along the line, beside one). A
+    /// sweep along exact arcs holds for any bend wider than the cable's radius, where a spline's
+    /// control net folds back sooner; and no arc is so nearly straight that its torus is beyond
+    /// the kernel's precision.
+    pub fn arcs(&self, turn: f64) -> Vec<ArcPiece> {
+        let turn = if turn > 0.0 { turn } else { 0.05 };
+        let points = self.points();
+        let segments: Vec<Vec3> = self.spans.iter().flat_map(|span| span.tangents.iter().copied()).collect();
+        let turn_at = |k: usize| match (k.checked_sub(1).and_then(|b| segments.get(b)), segments.get(k)) {
+            (Some(b), Some(a)) => b.cross(*a).len().atan2(b.dot(*a)),
+            _ => 0.0,
+        };
+        // The kept nodes, and the turn from each to the next.
+        let mut kept: Vec<usize> = vec![0];
+        let mut turned: Vec<f64> = Vec::new();
+        let mut offset = 0;
+        let mut since = 0.0;
+        for span in &self.spans {
+            let n = span.tangents.len();
+            for j in 1..=n {
+                let k = offset + j;
+                // The turn at k is between the segments either side of it: up to k, the turn at
+                // the nodes before.
+                since += turn_at(k - 1).min(std::f64::consts::PI) * f64::from(u8::from(k > 1));
+                if j == n || since >= turn {
+                    kept.push(k);
+                    turned.push(since);
+                    since = 0.0;
+                }
+            }
+            offset += n;
+        }
+        let straight: Vec<bool> = turned.iter().map(|t| *t < 0.2 * turn).collect();
+        let mut at = Vec::with_capacity(kept.len());
+        let mut directions = Vec::with_capacity(kept.len());
+        for (i, &k) in kept.iter().enumerate() {
+            let Some(&p) = points.get(k) else { continue };
+            let chord = |a: usize, b: usize| match (kept.get(a).and_then(|&x| points.get(x)), kept.get(b).and_then(|&x| points.get(x))) {
+                (Some(&pa), Some(&pb)) => unit_direction(pb - pa),
+                _ => None,
+            };
+            // Beside a line: the line's direction, so the arcs either side meet it tangent.
+            let along_line = if i > 0 && straight.get(i - 1).copied().unwrap_or(false) {
+                chord(i - 1, i)
+            } else if straight.get(i).copied().unwrap_or(false) {
+                chord(i, i + 1)
+            } else {
+                None
+            };
+            let before = k.checked_sub(1).and_then(|b| segments.get(b)).copied();
+            let after = segments.get(k).copied();
+            let along_cable = match (before, after) {
+                (Some(b), Some(a)) => unit_direction(b + a).or(Some(a)),
+                (Some(d), None) | (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
+            if let Some(d) = along_line.or(along_cable) {
+                at.push(p);
+                directions.push(d);
+            }
+        }
+        let mut out = Vec::new();
+        for (i, (p, d)) in at.windows(2).zip(directions.windows(2)).enumerate() {
+            if straight.get(i).copied().unwrap_or(false) {
+                out.push(ArcPiece::Line { a: p[0], b: p[1] });
+            } else {
+                out.extend(biarcs(p, d));
+            }
         }
         out
     }
@@ -1394,6 +1547,72 @@ mod tests {
         assert!(taut.taut);
         let slack = shape(&at(90.0), &[100.0], Some(&taut), ShapeOptions::default()).unwrap();
         assert!((slack.length_mm() - 100.0).abs() < 1e-6 && slack.tightest().is_some(), "{slack:?}");
+    }
+
+    /// Where arc piece `piece` ends, and its direction there.
+    fn end_of(piece: &ArcPiece) -> (Vec3, Vec3) {
+        match *piece {
+            ArcPiece::Line { a, b } => (b, (b - a).normalized().unwrap()),
+            ArcPiece::Arc { a, center, axis, angle } => {
+                // Rodrigues: `a - center` turned by `angle` about `axis`.
+                let r = a - center;
+                let turned = r * angle.cos() + axis.cross(r) * angle.sin() + axis * (axis.dot(r) * (1.0 - angle.cos()));
+                (center + turned, axis.cross(turned).normalized().unwrap())
+            }
+        }
+    }
+
+    #[test]
+    fn biarcs_join_tangent_and_end_where_and_as_asked() {
+        let points = [v(0.0, 0.0, 0.0), v(10.0, 4.0, 1.0), v(12.0, 15.0, -3.0), v(0.0, 20.0, 0.0)];
+        let directions = [v(1.0, 0.0, 0.0), unit_direction(v(1.0, 1.0, 0.0)).unwrap(), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0)];
+        let arcs = biarcs(&points, &directions);
+        assert_eq!(arcs.len(), 6);
+        for pair in arcs.windows(2) {
+            let (end, along) = end_of(&pair[0]);
+            let (start, leaving) = match pair[1] {
+                ArcPiece::Line { a, b } => (a, (b - a).normalized().unwrap()),
+                ArcPiece::Arc { a, center, axis, .. } => (a, axis.cross(a - center).normalized().unwrap()),
+            };
+            assert!((end - start).len() < 1e-9 && (along - leaving).len() < 1e-9, "{pair:?}");
+        }
+        for (k, piece) in arcs.iter().enumerate().skip(1).step_by(2) {
+            let (end, along) = end_of(piece);
+            assert!((end - points[k / 2 + 1]).len() < 1e-9 && (along - directions[k / 2 + 1]).len() < 1e-9, "{k}: {end:?} {along:?}");
+        }
+        // Points on a circle, along it: arcs of its radius.
+        let r = 7.0;
+        let on = |a: f64| v(r * a.cos(), r * a.sin(), 0.0);
+        let along = |a: f64| v(-a.sin(), a.cos(), 0.0);
+        let angles = [0.0, 0.7, 1.5, 2.6];
+        let arcs = biarcs(&angles.map(on), &angles.map(along));
+        for piece in &arcs {
+            let ArcPiece::Arc { a, center, .. } = piece else { panic!("{piece:?}") };
+            assert!(((*a - *center).len() - r).abs() < 1e-9 && center.len() < 1e-9, "{piece:?}");
+        }
+    }
+
+    #[test]
+    fn a_solved_cable_as_arcs_keeps_its_length_and_bends() {
+        let a = [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) }, tied(v(30.0, 0.0, 0.0))];
+        let solved = shape(&a, &[50.0], None, ShapeOptions::default()).unwrap();
+        let arcs = solved.arcs(0.2);
+        let length: f64 = arcs
+            .iter()
+            .map(|p| match *p {
+                ArcPiece::Line { a, b } => (b - a).len(),
+                ArcPiece::Arc { a, center, angle, .. } => (a - center).len() * angle,
+            })
+            .sum();
+        assert!((length - 50.0).abs() < 0.05, "{length}");
+        let tightest = arcs
+            .iter()
+            .filter_map(|p| if let ArcPiece::Arc { a, center, .. } = p { Some((*a - *center).len()) } else { None })
+            .fold(f64::INFINITY, f64::min);
+        let solved_tightest = solved.tightest().unwrap().radius_mm;
+        assert!((tightest - solved_tightest).abs() < 0.1 * solved_tightest, "{tightest} against {solved_tightest}");
+        let (end, _) = end_of(arcs.last().unwrap());
+        assert!((end - v(30.0, 0.0, 0.0)).len() < 1e-9);
     }
 
     #[test]

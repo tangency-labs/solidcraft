@@ -4652,3 +4652,23 @@ fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
     // Where the lid is shut the cable lies low, clear of the block.
     assert_ne!(checked["collisions"][0]["first_step"], json!(0), "{steps}");
 }
+
+#[test]
+fn a_cable_body_builds_through_bends_twice_its_radius_at_every_pose() {
+    // The lid's tie turned back, 15 mm spare and a 4.3 mm cable: bends from 4.2 mm (shut) to
+    // 11 mm, at most 2 radii. A spline's swept control net folded back on these, and a path of
+    // short lines or nearly straight arcs was beyond the kernel; tangent arcs sweep at every pose.
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(true), "cut_length": 72.2, "od": 4.3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    // The tube's wall and ends: π · 4.3 · 72.2 + 2 · π · 2.15² = 1004.4 mm².
+    let area = std::f64::consts::PI * 4.3 * 72.2 + 2.0 * std::f64::consts::PI * 2.15 * 2.15;
+    for angle in (0..=120).step_by(10) {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string));
+        assert!(error.is_none(), "{angle}°: {error:?}");
+        let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().area;
+        assert!((made - area).abs() < 0.002 * area, "{angle}°: area {made} against {area}");
+    }
+}

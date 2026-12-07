@@ -1,7 +1,7 @@
 //! A Cable feature's body ([`FeatureKind::CableBody`]): its saved route's outside diameter swept
 //! along the cable where the parts are placed now. A route that holds its cable's lengths lays
 //! the cable as the least-bending curve of those lengths through its anchors
-//! ([`solidcraft_feature_route::shape`]), swept along a spline through that curve; a route
+//! ([`solidcraft_feature_route::shape`]), swept along tangent circular arcs fitted to it; a route
 //! without lays it along its anchors, its rounded corners as arcs.
 //!
 //! Every shape is solved afresh from the anchors where they are, without the pose before: the
@@ -11,12 +11,12 @@
 
 use super::*;
 use crate::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{Hold, ShapeAnchor, ShapeError, ShapeOptions, shape, unit_direction};
+use solidcraft_feature_route::shape::{ArcPiece, Hold, ShapeAnchor, ShapeError, ShapeOptions, shape, unit_direction};
 
-/// Segments of the solved shape between two fit points of the swept spline, at most: 160
-/// segments over the route make about 20 fit points, and the spline through them is within a
-/// few hundredths of a millimetre of the solved curve for any bend the cable can take.
-const SEGMENTS_PER_FIT: usize = 8;
+/// How far the cable turns between two points the swept arcs pass through, radians. Exact arcs
+/// sweep to tori, which hold for any bend wider than the cable's radius; a spline's swept control
+/// net folds back on the inside of a bend several times wider.
+const TURN_PER_ARC_PAIR: f64 = 0.2;
 
 /// Steps each rounded corner's arc is drawn in, on a route without lengths.
 const ARC_STEPS: usize = 16;
@@ -37,18 +37,26 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
         .map(|d| d / 2.0)
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
     let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let path = match &route.lengths {
-        Some(lengths) => solved(route, &placed, lengths)?,
-        None => laid(route, &placed)?,
-    };
-    let points = path.points();
-    let (Some(&a), Some(&b)) = (points.first(), points.get(1)) else {
-        return Err(invalid("the cable has no length"));
-    };
-    let t = unit_direction(b - a).ok_or_else(|| invalid("the cable's first anchors are at one point"))?;
-    let plane = Plane::from_normal(a, t).ok_or_else(|| invalid("the cable's section plane"))?;
     let region = Region2 { outer: Loop2::circle(Vec2::ZERO, radius), holes: Vec::new() };
-    let body = kernel::sweep_point_path_with(&plane, &region, &path, &kernel::SweepControl::default())?;
+    let body = match &route.lengths {
+        Some(lengths) => {
+            let segs = solved(route, &placed, lengths)?;
+            let first = segs.first().ok_or_else(|| invalid("the cable has no length"))?;
+            let (t, _) = first.tangents().ok_or_else(|| invalid("the cable's first anchors are at one point"))?;
+            let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("the cable's section plane"))?;
+            kernel::sweep(&plane, &region, &segs)?
+        }
+        None => {
+            let path = laid(route, &placed)?;
+            let points = path.points();
+            let (Some(&a), Some(&b)) = (points.first(), points.get(1)) else {
+                return Err(invalid("the cable has no length"));
+            };
+            let t = unit_direction(b - a).ok_or_else(|| invalid("the cable's first anchors are at one point"))?;
+            let plane = Plane::from_normal(a, t).ok_or_else(|| invalid("the cable's section plane"))?;
+            kernel::sweep_point_path_with(&plane, &region, &path, &kernel::SweepControl::default())?
+        }
+    };
     Ok(crate::lineage::pipe_tool(body, region.outer.segs.len()))
 }
 
@@ -81,9 +89,9 @@ fn anchor_frame(doc: &Document, a: &RouteAnchor) -> Option<Mat> {
     (c == a.component).then_some(m)
 }
 
-/// The least-bending cable of `lengths` through the placed anchors, as a spline through its
+/// The least-bending cable of `lengths` through the placed anchors, as tangent arcs through its
 /// solved centreline: each anchor and evenly spaced points of each span between.
-fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) -> Result<kernel::PointPath> {
+fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) -> Result<Vec<kernel::PathSeg>> {
     let anchors: Vec<ShapeAnchor> = route
         .anchors
         .iter()
@@ -107,22 +115,18 @@ fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) 
         )),
         ShapeError::Unsettled { .. } => invalid(format!("the shape of the cable of route `{}` did not settle where the parts are now", route.name)),
     })?;
-    let mut fit: Vec<Vec3> = Vec::new();
-    for span in &solved.spans {
-        let n = span.points.len().saturating_sub(1);
-        let pieces = n.div_ceil(SEGMENTS_PER_FIT).max(2);
-        // The span's first point is the last span's end, already in.
-        let first = if fit.is_empty() { 0 } else { 1 };
-        for k in first..=pieces {
-            if let Some(&p) = span.points.get(k * n / pieces) {
-                fit.push(p);
-            }
-        }
-    }
-    if fit.len() < 3 {
+    let segs: Vec<kernel::PathSeg> = solved
+        .arcs(TURN_PER_ARC_PAIR)
+        .into_iter()
+        .map(|piece| match piece {
+            ArcPiece::Line { a, b } => kernel::PathSeg::Line { a, b },
+            ArcPiece::Arc { a, center, axis, angle } => kernel::PathSeg::Arc { a, center, axis, angle },
+        })
+        .collect();
+    if segs.is_empty() {
         return Err(invalid("the cable has no length"));
     }
-    Ok(kernel::PointPath { pieces: vec![kernel::PathPiece::Spline { fit, reversed: false }] })
+    Ok(segs)
 }
 
 /// The cable along its placed anchors, each corner it may round as its arc.
