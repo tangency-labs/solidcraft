@@ -101,6 +101,19 @@ pub fn take_failure_code() -> Option<FailureCode> {
     kernel().take_failure_code()
 }
 
+/// `f` over `items`, results in item order (`None` where an item panicked), on up to
+/// `max_threads` threads that run under this thread's rigor, watch and the kernel's other
+/// thread settings. The build without solidcore runs the items in turn on this thread.
+#[cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
+pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::map_on_threads(items, max_threads, f),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => items.iter().map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok()).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,18 +134,5 @@ mod tests {
         let counted = CancelToken::after_polls(3);
         assert_eq!([counted.is_cancelled(), counted.is_cancelled(), counted.is_cancelled()], [false, false, true]);
         assert!(stop_token().is_none(), "no work runs on this thread");
-    }
-}
-
-/// `f` over `items`, results in item order (`None` where an item panicked), on up to
-/// `max_threads` threads that run under this thread's rigor, watch and the kernel's other
-/// thread settings. The build without solidcore runs the items in turn on this thread.
-#[cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
-pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
-    match which(OpKind::Runtime) {
-        #[cfg(feature = "solidcore")]
-        Which::Solidcore => solidcraft_kernel_solidcore::map_on_threads(items, max_threads, f),
-        #[cfg(not(feature = "solidcore"))]
-        Which::Stub => items.iter().map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok()).collect(),
     }
 }
