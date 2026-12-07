@@ -7080,4 +7080,121 @@ mod tests {
         assert_eq!(k_boolean.work_counters.fit_gap_calcs(), 0);
         assert_eq!(fit_boolean.to_bits(), fit_exact.to_bits());
     }
+
+    /// T-5017, T-5010: a trim written with a run of micro-spans (a drop along a traced edge,
+    /// here a box's straight trim as a cubic whose middle holds 20 spans of `1e-9`) has
+    /// coincident control points the check refuses (test 15). It is refitted compact: fewer
+    /// control points, no span under the floor, the check passes it, and its proved distance
+    /// from the drop leaves the edge's tolerance unraised. A trim the check passes is kept.
+    #[test]
+    fn a_dropped_trim_the_check_refuses_for_micro_spans_is_refitted_compact() {
+        use crate::geom::assert_array::ObjectKey;
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            20.0,
+            30.0,
+        )
+        .unwrap();
+        let (eu, e, trim) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| Some((eu, u.edge?, u.uv_trim_curve.clone()?)))
+            .unwrap();
+        let domain = crate::topology::edge::interval(&b, e).unwrap();
+        let (t0, t1) = (domain.min(), domain.max());
+        let p0 = trim.evaluate_point(&k, t0).unwrap();
+        let p1 = trim.evaluate_point(&k, t1).unwrap();
+        // the straight trim as a cubic: knots t0 x4, the middle run, t1 x4; control points at
+        // the knots' Greville abscissae (a cubic B-spline reproduces a line exactly there)
+        let mid = 0.5 * (t0 + t1);
+        let mut knots = vec![t0];
+        knots.extend((0..20).map(|i| mid + 1e-9 * f64::from(i)));
+        knots.push(t1);
+        let mut mults = vec![4];
+        mults.extend(std::iter::repeat_n(1, 20));
+        mults.push(4);
+        let flat: Vec<f64> = knots
+            .iter()
+            .zip(&mults)
+            .flat_map(|(&t, &m)| std::iter::repeat_n(t, m))
+            .collect();
+        let points: Vec<Vec3> = (0..flat.len() - 4)
+            .map(|i| {
+                let g = (flat[i + 1] + flat[i + 2] + flat[i + 3]) / 3.0;
+                let s = (g - t0) / (t1 - t0);
+                Vec3::new(
+                    p0.x + s * (p1.x - p0.x),
+                    p0.y + s * (p1.y - p0.y),
+                    0.0,
+                )
+            })
+            .collect();
+        let mut dense = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        dense.convert_to_2d().unwrap();
+        let fu = faceuse(&b, eu).unwrap().unwrap();
+        let f = faceuse_face(&b, fu).unwrap().unwrap();
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let passes = |c: &BSplineCurve| {
+            c.assert_valid_on(&k, None, true, ObjectKey(0), Some(&surface))
+                .unwrap()
+        };
+        assert!(!passes(&dense), "the dense trim is refused");
+        let made = compact_refused_trim(
+            &k,
+            &b,
+            eu,
+            CreatedUvTrimCurve {
+                curve: Curve::from(dense),
+                max_dist_to_surf: 0.0,
+                max_deviation: None,
+            },
+        )
+        .unwrap();
+        let CurveKind::BSpline(compact) = made.curve.kind() else {
+            panic!("a B-spline");
+        };
+        assert!(compact.nurb_ref().unwrap().cpts().len() < points.len());
+        assert!(passes(compact), "the refit passes the check");
+        let tol = b.edge(e).unwrap().tolerance;
+        assert!(
+            made.max_dist_to_surf <= 0.5 * tol,
+            "{} raises {tol}",
+            made.max_dist_to_surf
+        );
+        for i in 0..=100 {
+            let t = t0 + (t1 - t0) * f64::from(i) / 100.0;
+            let a = made.curve.evaluate_point(&k, t).unwrap();
+            let s = (t - t0) / (t1 - t0);
+            let gap = (a.x - (p0.x + s * (p1.x - p0.x))).hypot(a.y - (p0.y + s * (p1.y - p0.y)));
+            assert!(gap <= made.max_dist_to_surf + 1e-12, "at {t}: {gap:e}");
+        }
+        // the box's own trim passes the check and is kept to the bit
+        let kept = compact_refused_trim(
+            &k,
+            &b,
+            eu,
+            CreatedUvTrimCurve {
+                curve: trim.clone(),
+                max_dist_to_surf: 0.0,
+                max_deviation: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(format!("{:?}", kept.curve), format!("{trim:?}"));
+    }
 }
