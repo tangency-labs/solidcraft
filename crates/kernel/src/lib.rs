@@ -37,7 +37,6 @@ pub use solidcraft_kernel_solidcore::*;
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
 pub mod continuity;
 pub mod curves;
