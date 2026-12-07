@@ -286,7 +286,6 @@ fn add_sing_dir(sing_vec: Vec3, count: &mut usize, dirs: &mut [Vec3; MAX_SING_DI
     Ok(())
 }
 
-/// `pPrev->CrvDeriv().AngleBetween(dir, angle)` under `SER`.
 /// Not upstream (#27461): how many times [`AdvSurfaceIntersector::patches_apart`] may
 /// quarter the larger patch of a leaf pair. Measured on the shell of #27461: three levels
 /// prove all 2 212 pairs of a lofted face and its 2 mm offset apart; four and five prove
@@ -319,6 +318,7 @@ fn frame_of(normal: Vec3) -> Option<[[f64; 3]; 3]> {
     Some([n, across, third].map(|a| [a.x, a.y, a.z]))
 }
 
+/// `pPrev->CrvDeriv().AngleBetween(dir, angle)` under `SER`.
 fn angle(prev: Vec3, dir: Vec3) -> Result<f64> {
     prev.angle_between(dir)
 }
