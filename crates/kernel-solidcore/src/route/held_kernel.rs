@@ -22,11 +22,6 @@ pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<S
     solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
 }
 
-/// The name of the kernel asked first for operation `op` ([`solidcraft_kernel_api::asked::active_for`]).
-pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::BackendId> {
-    solidcraft_kernel_api::asked::active_for(op).map(|k| k.backend())
-}
-
 /// The continuity orders the active kernel builds for `by`; `None` when solidcore is the kernel.
 pub(crate) fn active_continuity_levels(by: solidcraft_kernel_api::Construction) -> Option<solidcraft_kernel_api::ContinuityLevels> {
     solidcraft_kernel_api::asked::active().map(|k| k.continuity_levels(by))
