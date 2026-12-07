@@ -156,7 +156,7 @@ pub fn slot_groove(slot: &TabInSlot, depth: Option<f64>) -> Result<Option<Body>>
 /// reaches as far onto the tab as onto the plate past the gap on that side (the widest gap to
 /// `plate` along the side, read at its ends and middle). With no `width`, the clearance and the plate's thickness (the cap spans what an
 /// edge weld's stack would). `flush`: a flat mark instead of a convex cap (the edge weld's). `corner`:
-/// the cap wrapped round the tab's corners or run on to a sharp mitre at each.
+/// the cap run on to a mitre at each of the tab's corners (following the material) or wrapped round them.
 ///
 /// # Errors
 /// [`SlotRefusal::Invalid`] for a tab with a curved side, a side with no plate beside it or a width

@@ -937,10 +937,10 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     Ok(BuiltWeld { bodies: t.bodies, notices: t.notices.into_iter().map(WeldNotice::Tack).collect() })
 }
 
-/// How an edge weld's cap turns its path's corners: wrapped round unless the user asked for a
-/// sharp mitre.
+/// How an edge weld's cap turns its path's corners: following the material (a mitre at a square
+/// corner) unless the user asked to wrap them round.
 fn corner_of(s: &WeldSettings) -> EdgeCorner {
-    if s.sharp_mitre { EdgeCorner::Sharp } else { EdgeCorner::Wrap }
+    if s.wrap_corners { EdgeCorner::Wrap } else { EdgeCorner::Material }
 }
 
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {

@@ -133,7 +133,7 @@ fn with_no_clearance_the_butt_weld_is_a_flat_mark_round_the_tab() {
 fn a_cap_round_the_tab_asked_sharp_meets_at_mitres() {
     let (slot, [plate, _]) = read(0.0);
     let wrap = slot_cap(&slot, &plate, None, true, EdgeCorner::Wrap).unwrap();
-    let sharp = slot_cap(&slot, &plate, None, true, EdgeCorner::Sharp).unwrap();
+    let sharp = slot_cap(&slot, &plate, None, true, EdgeCorner::Material).unwrap();
     assert_eq!(sharp.lumps().unwrap().len(), 1);
     let volume = |b: &Body| b.volume_at(1e-9).unwrap();
     let more = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 9.0 * crate::weld_edge::FLUSH_MARK;

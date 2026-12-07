@@ -1,5 +1,5 @@
 //! Edge welds: the cap along a line and along a line and an arc against their closed-form volumes,
-//! the flush mark, a corner wrapped round or sharp; and the weld on plates standing side by side: the cap
+//! the flush mark, a corner wrapped round or sharp, legs over a fold; and the weld on plates standing side by side: the cap
 //! read from the stack, a step and a gap within and beyond the tolerance, each refusal, the plates
 //! unchanged; the weld along a flush joint found between two plates (as on its picks, following the
 //! plates turned, moved and read back; an inside corner or a third part refused).
@@ -136,7 +136,7 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
                 face,
             };
             let wrap = edge_weld(&weld).unwrap();
-            let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Sharp).unwrap();
+            let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
             check(&sharp.body, "sharp corner");
             assert_eq!(sharp.body.lumps().unwrap().len(), 1);
             assert_eq!(sharp.notices, wrap.notices);
@@ -147,8 +147,50 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
                 let near = |b: &Body| !b.face_hits_by_ray([-2.9, 32.9, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty();
                 assert!(near(&sharp.body) && !near(&wrap.body));
             }
+            if square && matches!(face, EdgeFace::Concave { .. }) {
+                // the inner sides meet at the mitre: past it the next piece's dip, not the first's toe
+                let top = |b: &Body| {
+                    b.face_hits_by_ray([2.0, 29.5, 10.0], [0.0, 0.0, -1.0]).unwrap().iter().fold(f64::NEG_INFINITY, |m, h| m.max(h.point[2]))
+                };
+                let want = 3.95 - (3.75_f64.powi(2) - 0.25).sqrt();
+                for b in [&sharp.body, &wrap.body] {
+                    close(top(b), want, 1e-6, "inner side at the mitre");
+                }
+            }
         }
     }
+}
+
+#[test]
+fn legs_over_a_fold_flow_round_it_or_stop_at_its_mitre() {
+    // a 12 wide flush cap along a block's top to its end at x 0, then down the end; and along a
+    // floor into a wall at x 40, then up the wall
+    let leg = |start: [f64; 3], to: [f64; 3], normal: [f64; 3]| EdgeWeld {
+        start,
+        path: vec![SeamPiece::Line { to }],
+        normal,
+        across: vec![[-6.0, 6.0]],
+        face: EdgeFace::Flush,
+    };
+    let over = [leg([40.0, 6.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 1.0]), leg([0.0, 6.0, 0.0], [0.0, 6.0, -40.0], [-1.0, 0.0, 0.0])];
+    let into = [leg([0.0, 6.0, 0.0], [40.0, 6.0, 0.0], [0.0, 0.0, 1.0]), leg([40.0, 6.0, 0.0], [40.0, 6.0, 40.0], [-1.0, 0.0, 0.0])];
+    let legs = 2.0 * 40.0 * 12.0 * FLUSH_MARK;
+    let square = 12.0 * FLUSH_MARK * FLUSH_MARK;
+    let flows = edge_weld_folded(&over, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
+    check(&flows.body, "flows round");
+    // the section turned a quarter about its foot: a quarter of a disc as high as the mark, 12 long
+    close(volume(&flows.body), legs + FRAC_PI_4 * square, 1e-6, "flows round");
+    assert_eq!(flows.body.lumps().unwrap().len(), 1);
+    // following the material, the legs' own corners mitre; the fold flows round the same
+    let material = edge_weld_folded(&over, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
+    close(volume(&material.body), legs + FRAC_PI_4 * square, 1e-6, "following the material");
+    // into a fold the legs stop at the mitre, the corner's square once
+    let inside = edge_weld_folded(&into, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
+    check(&inside.body, "into a fold");
+    close(volume(&inside.body), legs - square, 1e-6, "into a fold");
+    // legs that do not meet are refused
+    let apart = [over[0].clone(), leg([0.0, 6.0, -1.0], [0.0, 6.0, -40.0], [-1.0, 0.0, 0.0])];
+    assert!(matches!(edge_weld_folded(&apart, [EdgeEnd::Square; 2], EdgeCorner::Wrap), Err(EdgeRefusal::Invalid(_))));
 }
 
 #[test]

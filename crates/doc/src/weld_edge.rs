@@ -16,9 +16,12 @@
 //! normal). A convex cap is a circular segment rising `height` in its middle (Q40; a new weld opens
 //! at a quarter of the stack's width, Q169); a flush one is a mark [`FLUSH_MARK`] thick (Q169, as
 //! the groove's seam mark). The section is extruded along a line and turned about an arc's centre;
-//! at a corner of the path the section is turned about the corner on its outer side, so the cap
-//! wraps round it, or, asked sharp ([`EdgeCorner`]), each piece's outer side runs on to the
-//! corner's mitre, so the cap comes to a point. A concave face dips `depth` in its middle: the cap stands [`FLUSH_MARK`] thick
+//! at a corner of the path each piece's outer side runs on to the corner's mitre, so the cap
+//! follows the material and covers the plates' square corner, or, asked to wrap ([`EdgeCorner`]),
+//! the section is turned about the corner on its outer side; the pieces' inner sides meet at the
+//! mitre. Legs on faces either side of a fold of the parts
+//! ([`edge_weld_folded`]) flow round an outside fold, the section turned about the fold's edge, and
+//! stop at the mitre in an inside fold. A concave face dips `depth` in its middle: the cap stands [`FLUSH_MARK`] thick
 //! there and `depth` more at its toes, so the dip shows above the ends (the parts are not cut).
 //! A crowned face ([`EdgeFace::Crowned`]) takes its height and its bulge or dip apart: its sides
 //! stand as high as the height less a bulge, or it dips below its full height at the toes.
@@ -177,12 +180,13 @@ pub enum EdgeSide {
 /// How an edge weld's cap turns a corner of its path ([`edge_weld_cornered`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EdgeCorner {
-    /// The section turned about the corner on its outer side: the cap wraps round it.
+    /// The cap follows the material: the pieces' outer sides run on to the corner's mitre, so the
+    /// cap covers the plates' square corner and comes to a point there (the default).
     #[default]
+    Material,
+    /// The section turned about the corner on its outer side: the cap wraps round it, leaving the
+    /// plates' square corner bare.
     Wrap,
-    /// The pieces' outer sides run on to the corner's mitre: the cap comes to a point, as plates
-    /// meeting square do.
-    Sharp,
 }
 
 /// What the user asked of an edge weld along a found joint ([`edge_weld_found_as`]).
@@ -309,7 +313,7 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
     };
     let sites = end_sites(&laid, &weld.across, ends, height, &quarter, tol)?;
 
-    let mut bodies = Vec::new();
+    let mut pieces = Vec::new();
     let last = laid.len().saturating_sub(1);
     for (i, piece) in laid.iter().enumerate() {
         let (a, _) = piece.ends();
@@ -337,16 +341,26 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
                 body = site.shape(body, sec)?;
             }
         }
-        bodies.extend(body);
+        pieces.push(body);
     }
-    // at each corner, the section before it turned about the corner on its outer side, or (sharp)
-    // the pieces' outer sides run on to the corner's mitre
+    // at each corner the pieces' inner sides meet at its mitre (each runs past the corner's
+    // section there, into the other); the section before it turned about the corner on its outer
+    // side, or (sharp) the pieces' outer sides run on to the mitre
     let turns = corners(&laid, n, tol / narrowest)?;
+    let mut bodies = Vec::new();
     for notice in &turns {
         let SeamNotice::Corner { joint, angle } = *notice;
         let (_, b) = laid[joint - 1].ends();
         let (_, t1) = laid[joint - 1].tangents();
-        if corner == EdgeCorner::Sharp {
+        let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
+        let r = wide * (1.0 + (angle.abs() / 2.0).tan()) + height + 1.0;
+        for (k, way) in [(joint - 1, middle), (joint, scale(middle, -1.0))] {
+            if let Some(body) = pieces[k].take() {
+                let cut = past(b, way, affine::apply_point(&quarter, middle), n, r)?;
+                pieces[k] = solidcraft_kernel::boolean(&body, &cut, BoolOp::Cut)?;
+            }
+        }
+        if corner == EdgeCorner::Material {
             let (t2, _) = laid[joint].tangents();
             bodies.extend(mitre([section(joint - 1), section(joint)], b, [t1, t2], angle, &quarter)?);
             continue;
@@ -357,12 +371,94 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
             bodies.push(profiles::revolve_curves(&profile, b, axis, angle.abs(), true, None)?);
         }
     }
+    bodies.extend(pieces.into_iter().flatten());
     let body = match bodies.len() {
         0 => return bad("an edge weld cut away whole by its ends"),
         1 => bodies.remove(0),
         _ => solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?,
     };
     Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).collect() })
+}
+
+/// Edge welds on `legs` that run on from one to the next over a fold of the parts (an edge's end
+/// where the parts turn a corner, the cap on a face of each side): the first leg's start and the
+/// last's end shaped as `ends` say, square where legs meet. Over an outside fold the cap flows
+/// round, the section at the fold turned about the fold's edge on to the next leg, so it covers the
+/// edge; in an inside fold each leg stops at the mitre. Each leg's own corners are turned as
+/// `corner` says.
+///
+/// # Errors
+/// Those of [`edge_weld_cornered`] for each leg; [`EdgeRefusal::Invalid`] for no legs, or legs that
+/// do not meet end to start, fold about anything but their cap's width, or change width or face
+/// at the fold.
+pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corner: EdgeCorner) -> Result<Edge> {
+    let Some(last) = legs.len().checked_sub(1) else {
+        return bad("an edge weld with no legs");
+    };
+    let tol = profiles::zone_tolerance()?;
+    let apart = |p: [f64; 3], q: [f64; 3]| sub(p, q).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let mut pieces = Vec::new();
+    let mut notices = Vec::new();
+    for (i, leg) in legs.iter().enumerate() {
+        let own = [if i == 0 { ends[0] } else { EdgeEnd::Square }, if i == last { ends[1] } else { EdgeEnd::Square }];
+        let e = edge_weld_cornered(leg, own, corner)?;
+        notices.extend(e.notices);
+        pieces.push(Some(e.body));
+    }
+    let mut bodies = Vec::new();
+    for i in 1..legs.len() {
+        let (a, b) = (&legs[i - 1], &legs[i]);
+        if a.face != b.face {
+            return bad("edge weld legs that change face at a fold");
+        }
+        let (height, shape) = cap_shape(a.face)?;
+        let [na, _] = affine::orthonormal_axes(a.normal, [1.0, 0.0, 0.0])?;
+        let [nb, _] = affine::orthonormal_axes(b.normal, [1.0, 0.0, 0.0])?;
+        let (la, lb) = (lay(a.start, &a.path, na, tol)?, lay(b.start, &b.path, nb, tol)?);
+        let (Some(pa), Some(pb), Some(&[lo, hi]), Some(&across_b)) = (la.last(), lb.first(), a.across.last(), b.across.first()) else {
+            return bad("an edge weld leg with no path");
+        };
+        let ((_, at), (_, ta), (from, _), (tb, _)) = (pa.ends(), pa.tangents(), pb.ends(), pb.tangents());
+        if apart(at, from) > tol {
+            return bad("edge weld legs that do not meet end to start");
+        }
+        let left_a = affine::apply_point(&affine::rotation([0.0; 3], na, FRAC_PI_2)?, ta);
+        let left_b = affine::apply_point(&affine::rotation([0.0; 3], nb, FRAC_PI_2)?, tb);
+        let fold = affine::signed_unit_angle(left_a, na, nb)?;
+        let turn = affine::rotation([0.0; 3], left_a, fold)?;
+        if apart(affine::apply_point(&turn, ta), tb) > 1e-6 || apart(left_a, left_b) > 1e-6 {
+            return bad("edge weld legs that do not fold about their cap's width");
+        }
+        if apart([lo, hi, 0.0], [across_b[0], across_b[1], 0.0]) > tol {
+            return bad("edge weld legs that change width at a fold");
+        }
+        if fold.abs() < 1e-9 {
+            continue;
+        }
+        let middle = affine::apply_point(&affine::rotation([0.0; 3], left_a, fold / 2.0)?, ta);
+        let up = affine::apply_point(&affine::rotation([0.0; 3], left_a, FRAC_PI_2)?, middle);
+        let slope = (fold.abs() / 2.0).tan();
+        let r = lo.abs().max(hi.abs()) + height * (1.0 + slope) + 1.0;
+        if fold < 0.0 {
+            // in a fold each leg's cap stops at the mitre
+            for (k, way) in [(i - 1, middle), (i, scale(middle, -1.0))] {
+                if let Some(body) = pieces[k].take() {
+                    pieces[k] = solidcraft_kernel::boolean(&body, &past(at, way, left_a, up, r)?, BoolOp::Cut)?;
+                }
+            }
+        } else if let Some(profile) = (Section { n: na, lo, hi, height, shape, tol }).part_at(at, left_a, Part::Whole)? {
+            // over an outside fold the section turned about the fold's edge (its foot) on to the
+            // next leg: the cap covers the edge and flows round it
+            bodies.push(profiles::revolve_curves(&profile, at, left_a, fold, true, None)?);
+        }
+    }
+    bodies.extend(pieces.into_iter().flatten());
+    let body = match bodies.len() {
+        0 => return bad("an edge weld cut away whole by its ends"),
+        1 => bodies.remove(0),
+        _ => solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?,
+    };
+    Ok(Edge { body, notices })
 }
 
 /// The cap's section: its toes at offsets `lo` and `hi`, `height` at its highest.
@@ -610,12 +706,19 @@ fn mitre(secs: [Section; 2], b: [f64; 3], ways: [[f64; 3]; 2], angle: f64, quart
         }
         let (way, beyond) = if k == 0 { (ways[0], middle) } else { (scale(ways[1], -1.0), scale(middle, -1.0)) };
         let run_on = profiles::extrude_curves(&profile, way, run, true)?;
-        // everything past the mitre on this piece's far side
-        let p = |u: f64, z: f64| add(add(b, scale(across, u)), scale(n, z));
-        let past = profiles::extrude_curves(&closed(&[p(-r, -r), p(r, -r), p(r, r), p(-r, r)]), beyond, r, true)?;
-        bodies.extend(solidcraft_kernel::boolean(&run_on, &past, BoolOp::Cut)?);
+        bodies.extend(solidcraft_kernel::boolean(&run_on, &past(b, beyond, across, n, r)?, BoolOp::Cut)?);
     }
     Ok(bodies)
+}
+
+/// Everything within `r` of `b` past the plane through it along unit `u` and `v` on `way`'s side:
+/// a block `r` deep, `2r` square, to cut what runs past a mitre.
+fn past(b: [f64; 3], way: [f64; 3], u: [f64; 3], v: [f64; 3], r: f64) -> Result<Body> {
+    if !(r.is_finite() && r <= profiles::MAX_COORD) {
+        return bad("an edge weld corner so sharp that its point passes the model's size limit");
+    }
+    let p = |x: f64, y: f64| add(add(b, scale(u, x)), scale(v, y));
+    Ok(profiles::extrude_curves(&closed(&[p(-r, -r), p(r, -r), p(r, r), p(-r, r)]), way, r, true)?)
 }
 
 /// The closed polygon through `corners`.
