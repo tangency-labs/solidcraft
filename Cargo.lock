@@ -751,6 +751,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -6204,6 +6212,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "rayon",
  "serde",
  "solidcore",
