@@ -423,6 +423,10 @@ moves to the boundary when that point can move with it. When the point has to st
 line takes a new end and the old point stays. When a dimension or another constraint on
 that line stops it from lengthening, Extend names that constraint and leaves the sketch
 unchanged.
+A conic grows along the conic itself, out to the first curve in its way: its end and apex
+move onto the longer piece of the same conic, and it keeps its id. When something else holds
+that end or the apex, or the longer piece would curve past half an ellipse, a new conic of the
+same curve is added from the end instead.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume

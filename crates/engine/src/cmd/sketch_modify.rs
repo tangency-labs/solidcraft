@@ -1482,12 +1482,12 @@ pub fn extend_preview(sk: &solidcraft_sketch::Sketch, ci: usize, hover_pos: Vec2
     line_aim(sk, ci, hover_pos).ok().flatten().map(|aim| aim.hit)
 }
 
-/// Which end of line or arc `ci` an Extend at `at` grows, as `sketch.extend` and its previews
+/// Which end of line, arc, conic or open spline `ci` an Extend at `at` grows, as `sketch.extend` and its previews
 /// choose it: `Some(true)` for its `b` end. Unless the sketch has an infinite line (which is cut
 /// short about the cursor), [`extend_preview`] and [`extend_arc_preview`] depend on `at` only
 /// through this choice, so a hover may keep a preview while the cursor stays nearer that end.
 pub fn extend_end_at(sk: &Sketch, ci: usize, at: Vec2) -> Option<bool> {
-    if let Some(at_b) = super::sketch_extend_freeform::spline_end_at(sk, ci, at) {
+    if let Some(at_b) = super::sketch_extend_freeform::spline_end_at(sk, ci, at).or_else(|| super::sketch_extend_freeform::conic_end_at(sk, ci, at)) {
         return Some(at_b);
     }
     let (CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. }) = sk.curves.get(ci)?.kind else { return None };
@@ -1854,8 +1854,12 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { periodic: false, .. })) {
             return super::sketch_extend_freeform::extend_spline(sk, ci, at, cmd);
         }
+        // A conic grows along the conic itself ([`super::sketch_extend_freeform::extend_conic`]).
+        if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Conic { .. })) {
+            return super::sketch_extend_freeform::extend_conic(sk, ci, at, cmd);
+        }
         let Some(aim) = line_aim(sk, ci, at)? else {
-            return Err(bad(cmd, "only lines, arcs and open splines can be extended"));
+            return Err(bad(cmd, "only lines, arcs, conics and open splines can be extended"));
         };
         grow_line(sk, ci, aim)
     })?;
