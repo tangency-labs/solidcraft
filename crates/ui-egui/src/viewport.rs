@@ -217,8 +217,8 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
-    /// The platform identified this frame's tip press.
-    pub(crate) pen_line_press: Option<Pos2>,
+    /// The tip press and any reported samples deferred with it.
+    pub(crate) pen_line_press: Option<(Pos2, Vec<crate::input_sources::PointerEvent>)>,
     /// The current stroke's measured shake and whether it deliberately changed mode.
     pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
     /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
@@ -11023,11 +11023,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
-    let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
-    if pen_press.is_some() {
-        app.viewport.pen_line_press = None;
-    }
-    if let Some(p) = pen_press.filter(|p| inside && rect.contains(*p))
+    let mut pen_replay = Vec::new();
+    let pen_press = app.viewport.pen_line_press.take_if(|(p, _)| rect.contains(*p));
+    if let Some((p, replay)) = pen_press.filter(|(p, _)| inside && rect.contains(*p))
         && ui.input(|i| i.pointer.primary_pressed())
         && !held
         && primary_nav.is_none()
@@ -11049,12 +11047,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::tools::on_click(app, &proj, p, mods.shift);
         }
         app.viewport.pen_line_wiggle = Default::default();
+        pen_replay = replay;
         app.viewport.pen_line_stroke = Some((app.viewport.tile, previous, cancelled));
     }
     let mut pen_line_handled =
         app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _, _)| *view == app.viewport.tile);
     if pen_line_handled && !app.viewport.pen_line_lost && !held && primary_nav.is_none() && mode.is_none() {
-        crate::sketch_line_arc::follow_pen(app);
+        crate::sketch_line_arc::follow_pen(app, &pen_replay);
     }
     if pen_line_handled
         && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()

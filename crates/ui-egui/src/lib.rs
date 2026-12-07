@@ -1254,7 +1254,7 @@ pub struct SolveApp {
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
     held_pen_release: Option<egui::Pos2>,
-    held_pen_line_press: Option<egui::Pos2>,
+    held_pen_line_press: Option<(egui::Pos2, Vec<input_sources::PointerEvent>)>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
     tip_pressing: Option<i64>,
     /// egui's click distance before a pen press widened it, to put back when the press ends.
@@ -5698,7 +5698,7 @@ impl SolveApp {
         if self.viewport.pen_line_lost {
             self.pen_release = None;
             if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
-                && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
+                && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
             {
                 self.tool = Some(previous);
             }
@@ -5729,7 +5729,7 @@ impl SolveApp {
             self.held_pen_release = None;
         }
         self.pen_release = pen_release;
-        self.viewport.pen_line_press = pen_press;
+        self.viewport.pen_line_press = pen_press.map(|p| (p, Vec::new()));
         self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
@@ -5754,7 +5754,7 @@ impl SolveApp {
             events.append(&mut raw.events);
             raw.events = events;
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
-            self.viewport.pen_line_press = self.viewport.pen_line_press.or(self.held_pen_line_press.take());
+            self.viewport.pen_line_press = self.viewport.pen_line_press.take().or(self.held_pen_line_press.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button {
@@ -5770,6 +5770,20 @@ impl SolveApp {
                 }
                 self.held_pen_release = self.pen_release.take();
                 self.held_pen_line_press = self.viewport.pen_line_press.take();
+                if let Some((p, replay)) = self.held_pen_line_press.as_mut() {
+                    let reported = &self.pointers.frame().events;
+                    if let Some(contact) = replay.first().map(|e| e.id) {
+                        replay.extend(reported.iter().filter(|e| e.source == input_sources::Source::Pen && e.id == contact).cloned());
+                    } else if let Some((start, down)) = reported
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, e)| e.source == input_sources::Source::Pen && e.phase == input_sources::Phase::Down && e.sample.pos == *p)
+                    {
+                        let contact = down.id;
+                        replay.extend(reported.iter().skip(start).filter(|e| e.source == input_sources::Source::Pen && e.id == contact).cloned());
+                    }
+                }
             }
         }
     }

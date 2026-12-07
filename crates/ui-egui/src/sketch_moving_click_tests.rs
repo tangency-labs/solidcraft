@@ -1080,3 +1080,144 @@ fn pen_wiggle_the_final_real_samples_on_lift_can_complete_a_shake() {
     assert!(detector.event(&lift));
     assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::pos2(0., 0.), 0.2)), "the lift ended this contact");
 }
+
+#[test]
+fn pen_wiggle_sideways_travel_does_not_supply_the_backtracking_distance() {
+    use crate::input_sources::{Phase, Source};
+    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+    for (i, [x, y]) in [[0., 0.], [6., 0.], [6., 3.], [5., -3.], [6., 3.]].into_iter().enumerate() {
+        assert!(
+            !detector.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(x, y), i as f64 * 0.04)),
+            "sideways motion is not five points of reverse travel"
+        );
+    }
+}
+
+fn pen_wiggle_screen(h: &mut Harness, point: [f64; 2]) -> egui::Pos2 {
+    let at = h.call("ui.at", json!({"sketch":point}))["result"].clone();
+    egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32)
+}
+
+#[test]
+fn pen_wiggle_a_deferred_press_retains_its_reported_contact() {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::{Event, PointerButton};
+    for batched in [false, true] {
+        let mut h = chain_with_a_line(false);
+        let a = pen_wiggle_screen(&mut h, [0., 0.]);
+        let b = pen_wiggle_screen(&mut h, [20., 15.]);
+        let mut reported = vec![wiggle_event(Source::Pen, Phase::Down, a, 0.0)];
+        // A key release is part of the typing stream, without changing the live Length box.
+        let mut events = vec![
+            Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() },
+            Event::PointerMoved(a),
+            Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ];
+        if batched {
+            let mut moved = wiggle_event(Source::Pen, Phase::Move, b + egui::vec2(6., 0.), 0.2);
+            moved.coalesced = [(b, 0.05), (b + egui::vec2(6., 0.), 0.1), (b, 0.15)]
+                .into_iter()
+                .map(|(pos, time)| crate::input_sources::Sample { pos, time, ..Default::default() })
+                .collect();
+            reported.push(moved);
+            events.push(Event::PointerMoved(b + egui::vec2(6., 0.)));
+        }
+        h.frame_with_input(events, PointerFrame { events: reported, ..Default::default() });
+        assert!(h.app.viewport.pen_line_stroke.is_none());
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        assert!(h.app.viewport.pen_line_stroke.is_some());
+        if !batched {
+            pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+            for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+                pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+            }
+        }
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "the replayed press seeds this contact's shake, batched={batched}");
+        pen_wiggle_frame(&mut h, Phase::Up, b, 0.3);
+        h.settle();
+        assert!(matches!(sketch(&h).curves.last().unwrap().kind, CurveKind::Arc { .. }));
+    }
+}
+
+#[test]
+fn pen_wiggle_two_shakes_in_one_frame_keep_both_switches() {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::Event;
+    for coalesced in [false, true] {
+        let mut h = chain_with_a_line(false);
+        let a = pen_wiggle_screen(&mut h, [0., 0.]);
+        let end = a + egui::vec2(20., 0.);
+        pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+        let events: Vec<_> = [(6., 0.05), (0., 0.1), (6., 0.15), (0., 0.65), (6., 0.7), (0., 0.75), (20., 0.8)]
+            .into_iter()
+            .map(|(x, time)| wiggle_event(Source::Pen, Phase::Move, a + egui::vec2(x, 0.), time))
+            .collect();
+        let input = if coalesced {
+            let mut event = events.last().unwrap().clone();
+            event.coalesced = events.iter().map(|e| e.sample).collect();
+            vec![event]
+        } else {
+            events
+        };
+        h.frame_with_input(vec![Event::PointerMoved(end)], PointerFrame { events: input, ..Default::default() });
+        assert_eq!(tool(&h), Some("sketch.line"), "two shakes switch to Arc and back, coalesced={coalesced}");
+        assert!(h.app.viewport.pen_line_wiggle.switched);
+        pen_wiggle_frame(&mut h, Phase::Up, end, 0.85);
+        h.settle();
+        assert_eq!(curves(&h), 2);
+        assert!(matches!(sketch(&h).curves.last().unwrap().kind, CurveKind::Line { .. }));
+    }
+}
+
+#[test]
+fn pen_wiggle_lost_contact_restores_the_line_chain_after_an_arc_switch() {
+    use crate::input_sources::{Phase, PointerFrame};
+    for hidden in [false, true] {
+        let mut h = chain_with_a_line(false);
+        let a = pen_wiggle_screen(&mut h, [0., 0.]);
+        let b = pen_wiggle_screen(&mut h, [20., 15.]);
+        pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+        pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+        for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+            pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+        }
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        if hidden {
+            h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(u64::MAX);
+        }
+        h.frame_with_input(vec![egui::Event::WindowFocused(false), egui::Event::PointerGone], PointerFrame { lost: true, ..Default::default() });
+        assert_eq!(tool(&h), Some("sketch.line"), "contact loss restores the chain before painting, hidden={hidden}");
+        assert!(h.app.viewport.pen_line_stroke.is_none());
+        assert_eq!(curves(&h), 1);
+        h.frame_with(vec![egui::Event::WindowFocused(true)]);
+        click_at(&mut h, [20., 15.]);
+        assert!(matches!(sketch(&h).curves.last().unwrap().kind, CurveKind::Line { .. }));
+    }
+}
+
+#[test]
+fn pen_wiggle_a_typed_length_keeps_a_deliberate_line_switch_through_lift() {
+    use crate::input_sources::{Phase, PointerFrame};
+    let mut h = chain_with_a_line(true);
+    leave_and_rest(&mut h, [0., 0.], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    h.app.preferences.line_hover_tangent_arc = false;
+    h.app.preferences.first_dimension_scales = false;
+    let a = pen_wiggle_screen(&mut h, [0., 0.]);
+    pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+    for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+        pen_wiggle_frame(&mut h, Phase::Move, a + egui::vec2(x, 0.), 0.05 + i as f64 * 0.05);
+    }
+    assert_eq!(tool(&h), Some("sketch.line"));
+    h.ctx.memory_mut(|m| m.request_focus(crate::sketch_dims::box_id(0)));
+    h.frame_with_input(vec![egui::Event::Text("30".into())], PointerFrame::default());
+    assert!(h.app.tool.as_ref().unwrap().dims.iter().any(|b| b.label == "Length" && b.locked && b.value == "30"));
+    h.frame_with_input(Vec::new(), PointerFrame::default());
+    assert!(h.app.viewport.pen_line_wiggle.switched, "typing does not turn a deliberate switch into a tap");
+    pen_wiggle_frame(&mut h, Phase::Up, a + egui::vec2(6., 0.), 0.3);
+    h.settle();
+    assert_eq!(tool(&h), Some("sketch.line"));
+    assert_eq!(curves(&h), 2, "the typed Line draft is placed");
+    let last = *lines(&h).last().unwrap();
+    assert!((last[0].dist(last[1]) - 30.).abs() < 1e-6);
+}

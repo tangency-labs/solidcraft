@@ -100,11 +100,12 @@ impl PenWiggle {
             } else {
                 0.0
             };
-            x + y
+            [x, y]
         };
+        let [dx, dy] = signed_travel(delta, axis);
         let corridor = delta.x * axis.y - delta.y * axis.x;
         if corridor * corridor > WIGGLE_CORRIDOR * WIGGLE_CORRIDOR * axis.length_sq() {
-            if self.reversals == 0 && signed_travel(delta, axis) < 0.0 {
+            if self.reversals == 0 && dx + dy < 0.0 {
                 axis = -delta;
                 self.axis = Some(axis);
             } else {
@@ -116,13 +117,16 @@ impl PenWiggle {
                 return false;
             }
         }
+        let [dx, dy] = signed_travel(delta, axis);
         let travel = p - self.extreme;
-        if signed_travel(travel, axis) >= 0.0 {
+        let [tx, ty] = signed_travel(travel, axis);
+        let backtrack = egui::vec2((-tx).max(0.0), (-ty).max(0.0));
+        if tx + ty >= 0.0 {
             self.extreme = p;
-            if self.reversals == 0 && signed_travel(delta, axis) > 0.0 {
+            if self.reversals == 0 && dx + dy > 0.0 {
                 self.origin = Some((p, time));
             }
-        } else if travel.length() >= WIGGLE_LEG {
+        } else if backtrack.length() >= WIGGLE_LEG {
             self.axis = Some(-axis);
             self.extreme = p;
             self.reversals += 1;
@@ -138,15 +142,15 @@ impl PenWiggle {
         false
     }
 
-    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+    pub(crate) fn switches(&mut self, e: &crate::input_sources::PointerEvent) -> usize {
         use crate::input_sources::{Phase, Source};
         if e.source != Source::Pen {
-            return false;
+            return 0;
         }
         if e.phase == Phase::Down {
             // egui can paint another pass with the same platform frame.
             if self.contact == Some(e.id) && self.latest.is_some_and(|(_, last)| e.sample.time <= last) {
-                return false;
+                return 0;
             }
             *self = Self::default();
             self.contact = (e.on_canvas && e.buttons == 1 && e.button == Some(0)).then_some(e.id);
@@ -154,21 +158,21 @@ impl PenWiggle {
             if self.contact.is_some() {
                 self.sample(e.sample.pos, e.sample.time);
             }
-            return false;
+            return 0;
         }
         if self.contact != Some(e.id) {
-            return false;
+            return 0;
         }
         let lift = e.phase == Phase::Up && e.buttons == 0;
         if !e.on_canvas || (e.buttons != 1 && !lift) || matches!(e.phase, Phase::Cancel | Phase::Leave) {
             let switched = self.switched;
             *self = Self { switched, ..Self::default() };
-            return false;
+            return 0;
         }
-        let mut detected = false;
+        let mut detected = 0;
         // Predicted positions never count as travel. Duplicate coalesced timestamps count once.
         for s in e.coalesced.iter().chain(std::iter::once(&e.sample)) {
-            detected |= self.sample(s.pos, s.time);
+            detected += usize::from(self.sample(s.pos, s.time));
         }
         if lift {
             let switched = self.switched;
@@ -176,20 +180,26 @@ impl PenWiggle {
         }
         detected
     }
+
+    #[cfg(test)]
+    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+        self.switches(e) > 0
+    }
 }
 
 /// Read the reported tip samples while the viewport owns a pen stroke. This shares the hold
 /// trigger's switch and chip, but does not require the mouse hover preference.
-pub(crate) fn follow_pen(app: &mut SolveApp) {
+pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::PointerEvent]) {
     if !app.tool.as_ref().is_some_and(can_switch) || app.dialog.is_some() || crate::dim_view::editing() {
-        app.viewport.pen_line_wiggle = PenWiggle::default();
+        let switched = app.viewport.pen_line_wiggle.switched;
+        app.viewport.pen_line_wiggle = PenWiggle { switched, ..PenWiggle::default() };
         return;
     }
-    let mut detected = false;
-    for e in &app.pointers.frame().events {
-        detected |= app.viewport.pen_line_wiggle.event(e);
+    let mut detected = 0;
+    for e in replay.iter().chain(&app.pointers.frame().events) {
+        detected += app.viewport.pen_line_wiggle.switches(e);
     }
-    if detected {
+    for _ in 0..detected {
         switch(app);
         app.viewport.pen_line_wiggle.switched = true;
     }
