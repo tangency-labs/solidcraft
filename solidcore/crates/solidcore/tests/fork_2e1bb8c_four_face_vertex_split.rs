@@ -261,6 +261,92 @@ fn pocket_shell_volume() -> f64 {
     pocket_solid_volume() - (boxed - grown)
 }
 
+/// The duct of #10333, stood on its end: a loft over `z` in `[0, DUCT_LOFT]` from the
+/// rectangle `[0, 120] x [0, 40]` to `[0, DUCT_END[0]] x [0, DUCT_END[1]]` (its `x` side
+/// narrows, its `y` side widens), and that end's rectangle extruded flush to `DUCT_TOP`.
+/// Four faces meet at `(DUCT_END[0], DUCT_END[1], DUCT_LOFT)`: the loft's two slanted
+/// sides and the extrusion's two sides; the edge between the two `x` sides is concave
+/// (the side narrows, then runs straight), the other three are convex.
+const DUCT_LOFT: f64 = 120.0;
+const DUCT_TOP: f64 = 135.0;
+const DUCT_START: [f64; 2] = [120.0, 40.0];
+const DUCT_END: [f64; 2] = [83.2551, 90.0];
+const DUCT_T: f64 = 2.0;
+
+fn duct(k: &mut Kernel) -> Brep {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (l, h) = (DUCT_LOFT, DUCT_TOP);
+    let p = Point3::new;
+    let faces = vec![
+        rect(0.0, a0, 0.0, b0, 0.0),
+        rect(0.0, a1, 0.0, b1, h),
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(0.0, b0, 0.0),
+            p(0.0, b1, l),
+            p(0.0, b1, h),
+            p(0.0, 0.0, h),
+        ],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(a0, 0.0, 0.0),
+            p(a1, 0.0, l),
+            p(a1, 0.0, h),
+            p(0.0, 0.0, h),
+        ],
+        vec![p(a0, 0.0, 0.0), p(a0, b0, 0.0), p(a1, b1, l), p(a1, 0.0, l)],
+        vec![p(0.0, b0, 0.0), p(a0, b0, 0.0), p(a1, b1, l), p(0.0, b1, l)],
+        vec![p(a1, 0.0, l), p(a1, b1, l), p(a1, b1, h), p(a1, 0.0, h)],
+        vec![p(0.0, b1, l), p(a1, b1, l), p(a1, b1, h), p(0.0, b1, h)],
+    ];
+    polyhedron(k, &faces, &[])
+}
+
+/// `f`'s integral over `[a, b]` by Simpson's rule, exact for a quadratic.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    (b - a) / 6.0 * (f(a) + 4.0 * f((a + b) / 2.0) + f(b))
+}
+
+/// The duct's cross-section `[0, x(z)] x [0, y(z)]` moved in by `t` on its sides (`t = 0`:
+/// the duct's own), each side the loft's while it lies outside (`x`) or inside (`y`) the
+/// extrusion's, `max` and `min` of the two sides' lines: on the loft the moved side is the
+/// slanted plane moved along its normal.
+fn duct_section(z: f64, t: f64) -> (f64, f64) {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (sx, sy) = ((a0 - a1) / DUCT_LOFT, (b1 - b0) / DUCT_LOFT);
+    let x = (a0 - sx * z - t * (1.0 + sx * sx).sqrt()).max(a1 - t);
+    let y = (b0 + sy * z - t * (1.0 + sy * sy).sqrt()).min(b1 - t);
+    (x - t, y - t)
+}
+
+/// The area under `duct_section(.., t)` from `z0` to `DUCT_TOP`, split where each side
+/// turns from the loft's to the extrusion's (each piece a product of two lines).
+fn duct_volume(z0: f64, t: f64) -> f64 {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (sx, sy) = ((a0 - a1) / DUCT_LOFT, (b1 - b0) / DUCT_LOFT);
+    let zx = (a0 - t * (1.0 + sx * sx).sqrt() - (a1 - t)) / sx;
+    let zy = (b1 - t - b0 + t * (1.0 + sy * sy).sqrt()) / sy;
+    let mut cuts = [z0, zx.clamp(z0, DUCT_TOP), zy.clamp(z0, DUCT_TOP), DUCT_TOP];
+    cuts.sort_by(f64::total_cmp);
+    let area = |z: f64| {
+        let (x, y) = duct_section(z, t);
+        x * y
+    };
+    cuts.windows(2).map(|w| simpson(area, w[0], w[1])).sum()
+}
+
+/// The shelled duct: the duct less the cavity, its sides and bottom moved in by `DUCT_T`
+/// up to the open top. Near the four-face corner the cavity's `x` side is the
+/// extrusion's (moved) from where it passes the loft's, its `y` side the loft's until
+/// that reaches the extrusion's: the offset corner is two vertices joined by a new edge
+/// between the loft's `y` side and the extrusion's `x` side.
+fn duct_shell_volume() -> f64 {
+    duct_volume(0.0, 0.0) - duct_volume(DUCT_T, DUCT_T)
+}
+
 #[derive(Debug, PartialEq)]
 struct Shelled {
     volume: f64,
@@ -310,6 +396,10 @@ fn shell_pocket(fixes: &UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, pocket, SLAB[2], POCKET_T)
 }
 
+fn shell_duct(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+    shell(fixes, duct, DUCT_TOP, DUCT_T)
+}
+
 /// The split pieces shell to their closed forms on the default path.
 fn split() -> UpstreamFixes {
     UpstreamFixes::default()
@@ -353,4 +443,19 @@ fn trough_shells_to_its_closed_form() {
 fn pocket_shells_to_its_closed_form() {
     let got = shell_pocket(&split()).unwrap();
     assert_closed_form(&got, pocket_shell_volume(), 28, "pocket");
+}
+
+/// The duct of #10333 (three convex edges and one concave at its four-face corner, mixed)
+/// shells to the closed form open at its top: its 7 other faces, their 7 offsets and the
+/// rim. It was refused as "not a manifold solid": the four-face split took only corners
+/// whose edges are all convex or all concave, and kept here the nearest cuts.
+#[test]
+fn a_duct_whose_loft_meets_its_extrusion_flush_shells_to_its_closed_form() {
+    let mut k = Kernel::default();
+    let mut b = duct(&mut k);
+    assert_eq!(b.face_list().len(), 8);
+    let v = volume(&k, &mut b).unwrap();
+    assert!((v - duct_volume(0.0, 0.0)).abs() <= 1e-9 * v, "{v}");
+    let got = shell_duct(&split()).unwrap();
+    assert_closed_form(&got, duct_shell_volume(), 15, "duct");
 }

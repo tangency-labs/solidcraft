@@ -2,7 +2,7 @@
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Helix, Modelling, OpKind, Primitive, RailFit, RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Helix, Modelling, OpKind, RailFit, RevolveSides, Taper, TrimKeep,
 };
 
 use crate::{PathSeg, PointPath, SplitTool, SweepControl};
@@ -10,107 +10,6 @@ use crate::{PathSeg, PointPath, SplitTool, SweepControl};
 use crate::Result;
 use crate::backend::Solidcore;
 use crate::body::Body;
-
-/// The axis-aligned box between two opposite corners.
-pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
-    primitive(&Primitive::Box { a, b })
-}
-
-/// A cylinder standing on `base`, along `axis`, `height` long.
-pub fn cylinder(base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
-    primitive(&Primitive::Cylinder { base, axis, radius, height })
-}
-
-/// A sphere.
-pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
-    primitive(&Primitive::Sphere { center, radius })
-}
-
-/// A ring torus about the z axis through `center`; needs `major > minor > 0`.
-pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
-    primitive(&Primitive::Torus { center, major, minor })
-}
-
-/// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
-/// `top_x` and z in `top_z`, each `[low, high]` measured from `corner`; a span past the box flares
-/// that face outward, and a collapsed span makes it an edge ([`Primitive::Wedge`]).
-pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
-    primitive(&Primitive::Wedge { corner, size, top_x, top_z })
-}
-
-fn primitive(p: &Primitive) -> Result<Body> {
-    if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        // With the history the kernel gives, renumbered and checked over no operands as any body
-        // it makes from nothing, and named as solidcore names its own, as another kernel's
-        // primitive is.
-        let body = made_from_nothing(held?)?;
-        return match *p {
-            Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
-            _ => named_primitive(p, body),
-        };
-    }
-    #[cfg(feature = "backend-occt")]
-    if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
-        let named =
-            made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the primitive is empty".into()))).and_then(|b| named_primitive(p, b));
-        match named {
-            Ok(b) => return Ok(b),
-            Err(e) => log::warn!("{}: Open CASCADE's faces don't name as solidcore's do ({e}); solidcore runs it", OpKind::of_primitive(p).name()),
-        }
-    }
-    Solidcore.primitive(p)
-}
-
-/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
-/// own box's faces, each found by the plane the kernel gives it: square to an axis, at the box's
-/// low or high end of it within the body's tolerance (a kernel puts a face at the end it reaches:
-/// the top of a box from z 2.4 asked 4.0 tall is at 6.3999999999999995, where its corner says
-/// 6.4). A box whose faces are not six such planes, one at each end of each axis, keeps none.
-fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
-    use solidcraft_geom::prelude::*;
-    let (lo, hi) = (a.min(b), a.max(b));
-    let tolerance = body.tolerance();
-    let along = |v: Vec3| [v.x, v.y, v.z];
-    // A box face lies square to the axis its plane does not run along, at the box's low or high
-    // end of it.
-    let role = |f: usize| {
-        let p = body.planar_face(f)?;
-        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
-        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
-        let near = |end: Vec3| (at[axis] - along(end)[axis]).abs() <= tolerance;
-        let high = match (near(hi), near(lo)) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => return None,
-        };
-        Some((u8::try_from(axis).ok()?, high))
-    };
-    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
-    match roles {
-        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
-            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
-            body.with_face_sources(Some(std::sync::Arc::new(sources)))
-        }
-        _ => {
-            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
-            body
-        }
-    }
-}
-
-/// Another kernel's primitive with the history and construction sources solidcore gives its own:
-/// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
-/// box or a wedge keeps what came back.
-fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
-    match *p {
-        Primitive::Cylinder { base, axis, radius, height } => {
-            let c = crate::build::cylinder_plan(base, axis, radius, height)?;
-            crate::smlib_sweeps::name_cylinder(body, &c.plane, c.lo, c.hi, &c.region)
-        }
-        Primitive::Sphere { .. } | Primitive::Torus { .. } => crate::smlib_sweeps::name_revolved_primitive(body),
-        Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
-    }
-}
 
 /// `regions` on `plane`, extruded from `start` to `end` along the plane's normal: one body per
 /// region that stays apart.
@@ -312,18 +211,7 @@ fn held_make(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(made_from_nothing))
-}
-
-/// A body the registered kernel made from no operands, held, with its history renumbered and
-/// checked over none.
-fn made_from_nothing(made: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Result<Body> {
-    let result = Body::held(made);
-    match result.kernel_history(Some(&[])) {
-        Some(Ok(history)) => result.with_history(history, &[]),
-        Some(Err(e)) => Err(e),
-        None => Ok(result),
-    }
+    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(crate::adopt::made_from_nothing))
 }
 
 /// [`held_make`] for an operation that makes several bodies (an extrusion of regions that stay
@@ -335,7 +223,7 @@ fn held_make_each(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Vec<Body>>> {
-    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(|made| made.into_iter().map(made_from_nothing).collect()))
+    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(|made| made.into_iter().map(crate::adopt::made_from_nothing).collect()))
 }
 
 /// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
@@ -370,7 +258,7 @@ pub(crate) fn held_make_named(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    super::held_kernel::ask(what, ask).map(|made| made.and_then(made_from_nothing))
+    super::held_kernel::ask(what, ask).map(|made| made.and_then(crate::adopt::made_from_nothing))
 }
 
 /// [`held_one`] for an operation `what` names that has no [`OpKind`] of its own (a surface
