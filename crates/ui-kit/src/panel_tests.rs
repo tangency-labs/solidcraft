@@ -2350,7 +2350,7 @@ fn a_hole_in_a_floating_card_lets_the_pointer_through_to_the_view() {
     let row = egui::Rect::from_min_max(egui::pos2(10.0, 40.0), egui::pos2(110.0, 60.0));
     let hole = egui::Rect::from_min_max(egui::pos2(120.0, 40.0), egui::pos2(200.0, 60.0));
     let (in_hole, on_row) = (hole.center(), row.center());
-    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("card"));
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("card"));
     #[derive(Default, Debug)]
     struct Seen {
         view_clicked: bool,
@@ -2367,7 +2367,7 @@ fn a_hole_in_a_floating_card_lets_the_pointer_through_to_the_view() {
             ..Default::default()
         };
         raw_frame(&ctx, input, |ui| {
-            let view = ui.interact(ui.max_rect(), egui::Id::new("view"), egui::Sense::click_and_drag());
+            let view = ui.interact(ui.max_rect(), egui::Id::unique("view"), egui::Sense::click_and_drag());
             seen.view_clicked = view.clicked();
             seen.view_dragged = view.dragged();
             let mut area = egui::Area::new(layer.id).order(layer.order).fixed_pos(card.min).movable(false);
@@ -2376,7 +2376,7 @@ fn a_hole_in_a_floating_card_lets_the_pointer_through_to_the_view() {
             }
             area.show(ui.ctx(), |ui| {
                 ui.set_min_size(card.size());
-                let r = ui.interact(row, egui::Id::new("row"), egui::Sense::click_and_drag());
+                let r = ui.interact(row, egui::Id::unique("row"), egui::Sense::click_and_drag());
                 seen.row_clicked = r.clicked();
                 seen.row_dragged = r.dragged();
                 if holes {
