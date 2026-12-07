@@ -39,6 +39,21 @@ pub fn validity(body: &Body) -> Validity {
     Validity { record: checked, smlib: smlib_validity(body) }
 }
 
+/// The largest distance the shared check measures between points of `body`'s record that should
+/// coincide (`solidcore_ops::record_check::largest_gap`: an edge's curve and its vertices, a
+/// pcurve on its surface and its edge's curve, a vertex loop's vertex and its surface), in mm,
+/// past the record's tolerances or within them: the comparison table's measured accuracy
+/// (`docs/design/kernel-layer.md` §8). Read from the record, after the exchange for a body another
+/// kernel holds. `Ok(None)` for a record with nothing to measure.
+///
+/// # Errors
+/// The record cannot be made, or the check refuses it other than by a gap (a point it cannot
+/// evaluate, a loop that runs the wrong way).
+pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
+}
+
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
     let b = match crate::smlib_body(body) {
         Ok(b) => b,

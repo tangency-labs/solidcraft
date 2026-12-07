@@ -55,6 +55,7 @@
 //! Not upstream (solidcore's). No recursion.
 
 pub mod bead_end;
+pub mod foot_end;
 pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
 use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
 
@@ -4657,7 +4658,6 @@ impl FootBlend {
         use crate::blend::fillet_cliff_overflow::{face_of_loop, LoopCurve};
         use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::surface::plane::Plane;
-
         let [lo, hi] = span;
         let (a, b) = (self.interval.min(), self.interval.max());
         let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
@@ -5257,7 +5257,11 @@ pub fn close_bead_body(k: &mut Kernel, body: &mut Brep, tol: f64) -> Result<()> 
     use crate::topology::brep::p3::{orient_trimmed_surfaces, with_kernel_callbacks};
     use crate::topology::topology_traverser::Marks;
     let tolerance = body.tolerance().max(tol);
-    let stitched = crate::topology::brep::p4::stitch_faces(k, body, tolerance, None, false)?;
+    // (T349: the bead's new trims are proved closing at the largest gap, about a second each
+    // otherwise: `Caches::close_trim_proofs_at_largest_gap`)
+    let stitched = k.with_trim_proofs_closed_at_largest_gap(|k| {
+        crate::topology::brep::p4::stitch_faces(k, body, tolerance, None, false)
+    })?;
     let mut open = stitched.lamina_edges != 0;
     if !open {
         let oriented = with_kernel_callbacks(k, body, |k, b, env| {

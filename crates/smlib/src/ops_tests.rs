@@ -273,7 +273,8 @@ fn hostile_inputs_are_errors() {
     let past = c.chamfer(&mid, 0.1, 30.0).unwrap();
     assert!((volume(&past) - 1000.0).abs() < 1e-6 * 1000.0, "{}", volume(&past));
     // A wall with no room inside it never reaches SMLib's offset.
-    assert_eq!(c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err(), Error::NoRoom);
+    let e = c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err();
+    assert!(matches!(e, Error::WallLeavesNoRoom { wall: 15.0, deepest: Some(d), .. } if d <= 10.0), "{e:?}");
     assert_eq!(c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, -20.0).unwrap_err(), Error::NoRoom);
     assert_eq!(c.thicken(1.0, false).unwrap_err(), Error::Argument, "a solid is no sheet");
     assert_untouched(&c, 8000.0, [6, 12, 8]);

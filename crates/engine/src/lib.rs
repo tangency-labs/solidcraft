@@ -92,8 +92,11 @@ pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::OpenSteps;
+pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
 pub use cmd::addition;
+pub use cmd::annotation_plane_now;
+pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
 pub use cmd::dimension_roles;
@@ -863,6 +866,22 @@ pub struct DragPreview {
     pub moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 }
 
+/// What `motion.play` with `preview` shows its steps over: the design, the world placed before
+/// the first previewed step and the moves not captured then. Each previewed step is a
+/// [`DragPreview`] frame over this world, so the view moves the parts on the GPU and places,
+/// builds and uploads no body, as it does for a joint drag. It stands while the design and those
+/// moves are unchanged; a `motion.play` without `preview` ends it.
+#[derive(Clone, Debug)]
+pub struct PlayPreview {
+    pub design: Arc<Document>,
+    pub world: Arc<solidcraft_doc::ModelState>,
+    pub pending: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The step shown turns parts of a flexible subassembly, shown by their poses
+    /// (`Session::pending_poses`, set by the preview). The GPU moves only occurrences, so such a
+    /// step is drawn from the placed world, as the Motion Study dialog draws it.
+    pub poses: bool,
+}
+
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
 /// the undo history then, so `sketch.cancel` can tell the entry still describes the history.
 #[derive(Clone, Debug)]
@@ -1249,6 +1268,8 @@ pub struct Session {
     pub model_focus: bool,
     /// The design as it was when the open sketch was entered, for Cancel Sketch.
     pub(crate) sketch_entry: Option<SketchEntry>,
+    /// Annotate mode, while it is open (`annotation.begin`).
+    pub(crate) annotating: Option<cmd::annotation_mode::AnnotateEntry>,
     /// Sketch temporarily shown while editing a feature that consumes it. View state only.
     pub feature_edit_sketch: Option<u64>,
     pub selection: Vec<Sel>,
@@ -1413,6 +1434,8 @@ pub struct Session {
     pub(crate) row_models: Vec<(u64, Model)>,
     /// A joint drag's frame, drawn before the drag applies it (#6325): see [`DragPreview`].
     pub drag_preview: Option<DragPreview>,
+    /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
+    pub play_preview: Option<PlayPreview>,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -1619,6 +1642,8 @@ pub(crate) struct Checkpoint {
     pub sketching_view: Option<u64>,
     /// The edit to resume, including the timeline position to restore when it ends.
     sketch_entry: Option<SketchEntry>,
+    /// Annotate mode then, with its history.
+    annotating: Option<cmd::annotation_mode::AnnotateEntry>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
@@ -2217,6 +2242,7 @@ impl Session {
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
+            annotating: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
@@ -2267,6 +2293,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
+            play_preview: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
@@ -3063,15 +3090,19 @@ impl Session {
             Some(shown) => shown.as_ref(),
             None => self.doc.as_ref(),
         };
-        let w = solidcraft_doc::world_state_moved_reusing(source, &st, moves, &mut reuse);
+        let w = if self.is_copy {
+            solidcraft_doc::world_state_moved_reusing_keeping_forms(source, &st, moves, &mut reuse)
+        } else {
+            solidcraft_doc::world_state_moved_reusing(source, &st, moves, &mut reuse)
+        };
         if let Ok(mut p) = placed.lock() {
             *p = reuse;
         }
         let w = w.map_err(EngineError::from).and_then(|w| self.authored_sketches(w)).map(|w| self.sketch_copies(source, w, moves)).map(Arc::new);
-        if let Ok(mut c) = self.world_cache.lock() {
-            *c = Some(WorldCache {
+        let prev = if let Ok(mut c) = self.world_cache.lock() {
+            c.replace(WorldCache {
                 doc: self.doc.clone(),
-                model: st,
+                model: st.clone(),
                 pending_moves: self.pending_moves.clone(),
                 pending_poses: self.pending_poses.clone(),
                 drag_moves: drag.clone(),
@@ -3080,7 +3111,25 @@ impl Session {
                 world: w.as_ref().map(Arc::clone).map_err(ToString::to_string),
                 placed,
                 frames: Arc::default(),
-            });
+            })
+        } else {
+            None
+        };
+        if !self.is_copy
+            && let Some(prev) = prev
+            && let Ok(old_world) = prev.world
+        {
+            let mut keep_ids: std::collections::HashSet<usize> = st.bodies.iter().map(|b| b.body.solid_id()).collect();
+            if let Ok(new_world) = &w {
+                for b in &new_world.bodies {
+                    keep_ids.insert(b.body.solid_id());
+                }
+            }
+            for b in &old_world.bodies {
+                if !keep_ids.contains(&b.body.solid_id()) {
+                    b.body.release_kernel_form();
+                }
+            }
         }
         w
     }
@@ -3341,6 +3390,56 @@ impl Session {
     pub fn release_left(&mut self) {
         if !self.is_copy {
             self.model.release_left();
+            self.release_superseded_world_cache();
+        }
+    }
+
+    /// Release kernel forms of superseded `WorldCache` placed bodies when the cached world no
+    /// longer matches the active session state, while keeping active placed bodies intact.
+    fn release_superseded_world_cache(&self) {
+        let st = self.model.state();
+        let stale = self.world_cache.lock().ok().and_then(|cache| {
+            let entry = cache.as_ref()?;
+            if entry.matches(self, &st) {
+                return None;
+            }
+            Some((entry.world.as_ref().ok().cloned(), entry.placed.clone()))
+        });
+        let Some((old_world, placed)) = stale else { return };
+        let held_sources = self.model.held_solid_ids();
+        let mut keep_ids = held_sources.clone();
+        if let Ok(placed_guard) = placed.lock() {
+            placed_guard.retain_reusable_ids(&held_sources, &mut keep_ids);
+            placed_guard.release_superseded(&keep_ids);
+        }
+        if let Some(world) = old_world {
+            for b in &world.bodies {
+                if !keep_ids.contains(&b.body.solid_id()) {
+                    b.body.release_kernel_form();
+                }
+            }
+        }
+    }
+
+    /// Release all kernel forms (`smlib`, `ops`) held by this session's model and `WorldCache`,
+    /// while preserving all B-rep records and display meshes. Intended for an idle tab moving to
+    /// the background; copies do nothing because their source session still owns those forms.
+    pub fn release_background_forms(&mut self) {
+        if self.is_copy {
+            return;
+        }
+        self.model.release_background_forms();
+        let cached =
+            self.world_cache.lock().ok().and_then(|cache| cache.as_ref().map(|entry| (entry.world.as_ref().ok().cloned(), entry.placed.clone())));
+        if let Some((world, placed)) = cached {
+            if let Some(world) = world {
+                for b in &world.bodies {
+                    b.body.release_kernel_form();
+                }
+            }
+            if let Ok(placed) = placed.lock() {
+                placed.release_kernel_forms();
+            }
         }
     }
 
@@ -5164,6 +5263,7 @@ impl Session {
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
+            annotating: self.annotating.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
@@ -5222,6 +5322,7 @@ impl Session {
             }
         }
         self.sketch_entry = c.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
+        self.annotating = c.annotating;
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
@@ -5304,6 +5405,7 @@ impl Session {
             save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
+            annotating: self.annotating.clone(),
             feature_edit_sketch: self.feature_edit_sketch,
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,
@@ -5361,6 +5463,7 @@ impl Session {
             study_model_baseline: None,
             row_models: self.row_models.clone(),
             drag_preview: None,
+            play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
@@ -6103,10 +6206,33 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
         self.release_left();
-        self.world_cache = computed.world_cache;
+        if !self.is_copy
+            && let Ok(Some(prev)) = prev_world_cache.into_inner()
+        {
+            let mut keep_ids = self.model.held_solid_ids();
+            if let Ok(current) = self.world_cache.lock()
+                && let Some(active) = current.as_ref()
+                && let Ok(world) = &active.world
+            {
+                for b in &world.bodies {
+                    keep_ids.insert(b.body.solid_id());
+                }
+            }
+            if let Ok(world) = &prev.world {
+                for b in &world.bodies {
+                    if !keep_ids.contains(&b.body.solid_id()) {
+                        b.body.release_kernel_form();
+                    }
+                }
+            }
+            if let Ok(placed) = prev.placed.lock() {
+                placed.release_superseded(&keep_ids);
+            }
+        }
         self.forms_prototype = computed.forms_prototype;
         let replaces = |part| {
             Some(part) == implicit_part
@@ -6160,6 +6286,7 @@ impl Session {
             .or_else(|| self.sketch_entry.take().filter(|entry| Some(entry.sketch) == self.active_sketch));
         self.active_sheet_sketch = computed.active_sheet_sketch;
         self.open_drawing = computed.open_drawing;
+        self.adopt_annotating(computed.annotating.take());
         self.prune_sheet_sketch_edit();
         drawing_scene::forget_closed(self);
         if self.model_focus == computed.model_focus {
@@ -6784,12 +6911,16 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plane_extents,
         view_frame,
         plugin_data,
+        markup_images,
         linked_bodies_left_out,
         container_generator,
+        kernel,
     } = a;
     *plugin_data == b.plugin_data
+        && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *kernel == b.kernel
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending

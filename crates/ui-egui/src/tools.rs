@@ -1837,7 +1837,7 @@ pub(crate) fn highlight_point(painter: &egui::Painter, sp: Pos2) {
 fn external_pick_screen_pos(app: &SolveApp, v: &Value, proj: &Proj) -> Option<Pos2> {
     if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array) {
         let (x, y, z) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?, pt.get(2)?.as_f64()?);
-        return proj.to_screen(solidcraft_kernel::api::record::Vec3::new(x, y, z));
+        return proj.to_screen(cad_values::Vec3::new(x, y, z));
     }
     let sid = v.get("sketch").and_then(Value::as_u64)?;
     let pid = v.get("point").and_then(Value::as_str)?;

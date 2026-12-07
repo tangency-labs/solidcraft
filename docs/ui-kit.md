@@ -266,6 +266,19 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   `hint_row` for a value the form checks before it runs: with a warning, the field is outlined in
   the warning colour and the message sits under it (`warning_caption`), so colour is never the
   only cue.
+- `continuity` is the one continuity picker: every feature that meets or matches neighbouring
+  geometry at a continuity (Patch, Blend, Boundary, Match, Loft, Fillet, Extend, a sketch bridge
+  curve) chooses it here. One table names each level by its friendly name with the code after it,
+  "Position (G0)", "Tangent (G1)", "Curvature (G2)", "Curvature change (G3)", "Smooth curvature
+  change (G4)", with a hover line per level and the command word `g0` … `g4`. A feature passes the
+  run of levels it builds exactly (`continuity::Levels`); the others are hidden, never greyed. The
+  table and its portable form fields live in `solidcraft_panel_layout::continuity` (re-exported
+  as `ui_kit::continuity`), so a tool body builds the field without desktop widgets:
+  `continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]))`, with
+  the hover text from `Levels::help` (`ui_kit::continuity::help` translates it), and
+  `continuity::field_with_own` for a feature's own first option that is no level (Extend's
+  Natural). `ui_kit::continuity::row_ui` is the same choice as a plain desktop row. Per-edge rows
+  (a boundary curve's, a patch edge's) use the same labels. Per-edge rows (a boundary curve's, a patch edge's) use the same labels.
   The label of an `expr_row` or `hint_row` scrubs: dragging it sideways changes a
   literal value (`20 mm`, `45°`) by about a hundredth of its size per point, on that step's
   grid, Shift ten times finer and Ctrl/Cmd ten times coarser. It keeps the unit and decimal

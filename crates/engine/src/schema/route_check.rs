@@ -65,6 +65,19 @@ pub struct RouteAnchorParam {
     /// cable's ends. Default: the cable passes through.
     #[serde(default)]
     pub round: bool,
+    /// The direction the cable must have at this anchor, travelling from the route's first
+    /// anchor towards its last (a clip's or gland's axis), as a world direction where the
+    /// anchor's point is read (`route.create` and `route.edit`: as shown; `route.check`: where
+    /// the parts are placed, as Motion Trace reads the point); any length above 0. It turns
+    /// with the part. Read only for a route with
+    /// `lengths`. Default: the cable takes whatever direction bends it least.
+    #[serde(default)]
+    pub direction: Option<[f64; 3]>,
+    /// Whether the cable slides through this anchor (a ring or guide) instead of being tied
+    /// there, so length can move between the spans on either side. Only a corner between two
+    /// spans can slide. Read only for a route with `lengths`. Default: tied.
+    #[serde(default)]
+    pub slides: bool,
 }
 
 /// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
@@ -103,6 +116,11 @@ pub struct RouteCheckParams {
     /// what it found, and the reply says where. Default: a work budget.
     #[serde(default)]
     pub budget_s: Option<f64>,
+    /// With `anchors`: the cable's length on each span, in mm (one a span, each at least its
+    /// anchors' distance at every pose). With it, the check solves the shape a cable of those
+    /// lengths takes at every pose and reports its bends (`shape`). A saved route uses its own.
+    #[serde(default)]
+    pub lengths: Option<Vec<f64>>,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
 }
@@ -317,9 +335,73 @@ pub struct RouteChecked {
     /// With `against`: the tube's clearance to the parts listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clearance: Option<RouteClearance>,
+    /// With lengths (the call's or the saved route's): the shape the cable takes at every pose
+    /// — the curve of least bending through the anchors that holds the lengths — and its bends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<RouteShape>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The shape a cable of set lengths takes along the motion: the curve of least bending through
+/// the anchors, holding each tied span's length (across a sliding anchor, only the sum), and
+/// leaving an anchor along its direction where it has one. Each pose is solved from the one
+/// before, so a loop stays on its side.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteShape {
+    /// Every pose the motion reached.
+    pub samples: Vec<RouteShapeSample>,
+    /// The tightest bend over the poses solved, or `null`: none of them bends the cable. Poses
+    /// not solved (too short, straightened, unsettled) are in `samples` only: read them there
+    /// before taking `null` for a straight cable.
+    pub tightest: Option<RouteBend>,
+    /// With `radius`: how many poses bend the cable tighter than it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poses_below_radius: Option<usize>,
+    /// With an outside diameter (the call's `od` or the saved route's): the nearest the cable
+    /// comes to itself, where two parts of it more than two diameters apart along it lie nearer
+    /// than the diameter, or `null`: nowhere on the poses solved (`samples` lists the others).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_contact: Option<Option<RouteSelfContact>>,
+}
+
+/// One pose's shape.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RouteShapeSample {
+    /// Solved: the tightest bend's radius, in mm (`null`: straight).
+    Solved { sample: usize, tightest_mm: Option<f64> },
+    /// A span (or a run of spans joined by sliding anchors, `first` to `last`) is shorter than
+    /// its anchors are apart: the cable cannot reach, by `deficit_mm`.
+    TooShort { sample: usize, first: usize, last: usize, deficit_mm: f64 },
+    /// The solve did not settle; `residual_mm` is how far a span's end still missed its anchor.
+    Unsettled { sample: usize, residual_mm: f64 },
+    /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` along that
+    /// anchor's direction: it needs more length to turn there.
+    Straightened { sample: usize, span: usize, anchor: usize },
+}
+
+/// A bend of the solved cable.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteBend {
+    pub sample: usize,
+    /// The span it is on (between anchors `span` and `span` + 1).
+    pub span: usize,
+    /// The bend's radius, in mm.
+    pub radius_mm: f64,
+    /// Where on the cable, as a world point at that pose.
+    pub at: [f64; 3],
+}
+
+/// Where the cable comes nearest itself.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteSelfContact {
+    pub sample: usize,
+    /// Centreline to centreline, in mm.
+    pub distance_mm: f64,
+    /// Midway between the two nearest points, as a world point at that pose.
+    pub at: [f64; 3],
 }
 
 #[cfg(test)]

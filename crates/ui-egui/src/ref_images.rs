@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 
 use crate::SolveApp;
@@ -348,7 +348,7 @@ fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: 
     // The point of the picture at image coordinates (s, t), on the screen.
     let vertex = |s: f64, t: f64| {
         let [x, y, z] = at(s, t);
-        proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
+        proj.to_screen(Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
     };
     let mut mesh = Mesh::with_texture(texture);
     // Behind the camera: skip rather than draw a torn image.
@@ -641,8 +641,8 @@ mod codec_tests {
 
         // A region's triangles in image coordinates, their area, and whether one of them holds a
         // point, as the kernel reads them.
+        use cad_values::{Loop2, Vec2};
         use solidcraft_kernel::affine::{loop_holds, loop_signed_area};
-        use solidcraft_kernel::api::record::{Loop2, Vec2};
         let loops = |r: &[[[f32; 5]; 3]]| -> Vec<Loop2> {
             r.iter().map(|tri| Loop2::polygon(&tri.map(|[_, _, _, s, t]| Vec2::new(f64::from(s), f64::from(t))))).collect()
         };

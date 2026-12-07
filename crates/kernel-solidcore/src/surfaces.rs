@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -314,6 +314,38 @@ pub fn morph_surface(
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("morph"));
     }
+    if let Some(asked) = crate::route::asked_holds(&[target, base, control], "morph") {
+        asked?;
+        use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+        // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
+        let faces = match &options.faces {
+            Some(f) if !f.is_empty() => target.held_face_ids(f),
+            _ => Some(Vec::new()),
+        };
+        let (base_id, control_id) = (base.held_face_ids(&[base_face]), control.held_face_ids(&[control_face]));
+        let made = crate::route::held_of_many(&[target, base, control], "morph", |k, held| {
+            let held_options = solidcraft_kernel_api::HeldMorph {
+                along: match options.projection {
+                    MorphProjection::Normal => None,
+                    MorphProjection::Direction(d) => Some(d),
+                },
+                translate: matches!(options.map_mode, MorphMapMode::Translate),
+                scale: options.scale,
+                flip_u: options.flip_u,
+                flip_v: options.flip_v,
+                swap_uv: options.swap_uv,
+                tolerance: options.tolerance,
+                faces: faces.clone().filter(|f| !f.is_empty()),
+            };
+            match (held, base_id.as_deref()?, control_id.as_deref()?, &faces) {
+                ([t, b, c], [bf], [cf], Some(_)) => k.morph(*t, *b, *bf, *c, *cf, &held_options),
+                _ => None,
+            }
+        });
+        if let Some(made) = made {
+            return made;
+        }
+    }
     target.require_brep("Morph")?;
     base.require_brep("Morph base surface")?;
     control.require_brep("Morph target surface")?;
@@ -503,7 +535,8 @@ pub(crate) type Chain = Vec<(usize, bool)>;
 /// `[body]`: the face is new, its edges the body's own.
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() || at.len() > 10_000 { Err(invalid("pick the edges of a closed loop")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "patch") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "patch", |k, h| k.patch_edges(h, at)) {
             return made;
@@ -642,11 +675,27 @@ fn supported_cap_chain(body: &Body, at: &[Vec3], tolerance: f64) -> Result<Chain
 /// Close one rim on an existing exact support surface, retaining the original
 /// rim curves and support surface record. History is over `[body, support]`.
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
+    let checked = || {
+        if at.is_empty() || at.len() > 4096 || at.iter().any(|p| !p.is_finite()) || !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
+            return Err(invalid("a supported cap needs 1..4096 finite edge picks and a bounded tolerance"));
+        }
+        Ok(())
+    };
+    if let Some(asked) = crate::route::asked_holds(&[body, support], "supported cap") {
+        asked?;
+        checked()?;
+        let ids = support.held_face_ids(&[face]);
+        let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| match (held, ids.as_deref()?) {
+            ([hb, hs], [id]) => k.patch_edges_on_face(*hb, at, *hs, *id, tolerance),
+            _ => None,
+        });
+        if let Some(made) = made {
+            return made;
+        }
+    }
     body.require_brep("supported cap")?;
     support.require_brep("supported cap")?;
-    if at.is_empty() || at.len() > 4096 || at.iter().any(|p| !p.is_finite()) || !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
-        return Err(invalid("a supported cap needs 1..4096 finite edge picks and a bounded tolerance"));
-    }
+    checked()?;
     crate::guard("supported cap", || {
         let original = support.record().faces.get(face).ok_or_else(|| invalid("support face index is outside the body"))?;
         let geometry = crate::face_geometry(support, face)?;
@@ -738,7 +787,8 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 /// over `[body]`: the faces and their edges are the body's.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() { Err(invalid("pick the faces to copy")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "copy faces") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "copy faces", |k, h| k.copy_faces(h, at)) {
             return made;
@@ -832,7 +882,8 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// is over `[body]`: each face is the body's, turned over or not.
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if !body.is_surface() { Err(invalid("a solid's faces face out: unstitch it into surfaces first")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "reverse normal") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "reverse normal", |k, h| k.reverse_faces(h, at)) {
             return made;
@@ -850,7 +901,8 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// each face left is the body's.
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let checked = || if faces.is_empty() { Err(invalid("no faces given")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "delete face") {
+        asked?;
         checked()?;
         let ids = body.held_face_ids(faces);
         if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, ids.as_deref()?)) {
@@ -1132,7 +1184,8 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let checked = || if !(distance.is_finite() && distance > 0.0) { Err(invalid("the extension distance must be positive")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "extend") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "extend", |k, h| k.extend_edges(h, at, distance)) {
             return made;
@@ -1267,7 +1320,9 @@ fn check_chains(chains: &[Vec<Seg2>], what: &str) -> Result<()> {
 /// The faces of the sheet `r` swept from `pieces` that start on `start`: each face comes from the
 /// pieces its edges lying in `start` run along (the edges' middles on the pieces' curves), none
 /// where no edge does.
-fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered]) -> Vec<FaceProv> {
+/// A face that comes from a piece of one of the `runs` (the numbers of the pieces swept as one
+/// curve) comes from every piece of that run.
+fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered], runs: &[BTreeSet<usize>]) -> Vec<FaceProv> {
     let mut from: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); r.faces.len()];
     for e in &r.edges {
         let Some(mid) = CurveEval::new(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
@@ -1286,6 +1341,12 @@ fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered]) -> Vec<FaceProv> {
                 }
             }
         }
+    }
+    // A face swept over a run of one curve comes from all of its pieces, though its edges'
+    // middles lie on only one of them.
+    for set in &mut from {
+        let whole: Vec<usize> = runs.iter().filter(|run| !run.is_disjoint(set)).flatten().copied().collect();
+        set.extend(whole);
     }
     from.iter().map(|set| if set.is_empty() { record::generated(Vec::new()) } else { record::profile(set.iter()) }).collect()
 }
@@ -1360,6 +1421,126 @@ pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<Face
 /// mm). The walls it sweeps form one surface body with no caps. Its history has no operands:
 /// every face is new, from the segments it was swept from.
 pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> Result<Body> {
+    let (lo, hi) = sheet_range(plane, chains, start, end)?;
+    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
+        return made;
+    }
+    let base = plane.offset(lo);
+    let n = plane.normal().normalized().ok_or_else(|| invalid("extrude frame has no normal"))?;
+    let pieces = numbered(chains)
+        .into_iter()
+        .map(|chain| {
+            let r = imp::extruded(&base, &chain, n, hi - lo)?;
+            let h = swept_from(&r, &base, &chain, &[]);
+            Ok((r, h))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    sheet_of(pieces, false, &[])
+}
+
+/// [`extrude_sheet`] with each run of free-form segments that `one_curve` says are pieces of one
+/// curve (the Bézier spans of one spline or ellipse, of one degree, each starting where the one
+/// before ends) swept as that curve into one face, as the solid extrude's walls are
+/// ([`crate::extrude_whole_sides`]): a spline through five points is one wall, not one per span.
+/// A closed chain starts where such a run starts, so no run wraps round its end; a closed run
+/// that turns back on itself at its start is two faces, as the solid's wall is. Each face's
+/// history names every segment of its run.
+pub fn extrude_sheet_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    start: f64,
+    end: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    let (lo, hi) = sheet_range(plane, chains, start, end)?;
+    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
+        return made;
+    }
+    let base = plane.offset(lo);
+    let n = crate::body::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
+    let joins = joining(one_curve);
+    let pieces = numbered(chains)
+        .into_iter()
+        .map(|chain| {
+            let swept = SweptChain::of(&base, &chain, Some(&joins))?;
+            let r = imp::extruded_curves(&swept.curves, n, hi - lo)?;
+            let h = swept_from(&r, &base, &swept.numbered, &swept.runs);
+            Ok((r, h))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    sheet_of(pieces, false, &[])
+}
+
+/// When a sheet sweeps segment `t` after `s` as one curve with it: free-form segments of one
+/// degree that `one_curve` says are pieces of one curve (the Bezier spans of one spline or
+/// ellipse).
+fn joining(one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> impl Fn(&Seg2, &Seg2) -> bool + '_ {
+    move |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t)
+}
+
+/// One chain of a sheet as SMLib sweeps it: its curves on a plane, its segments in the order the
+/// curves run (with their numbers), and the numbers of each run of segments swept as one curve.
+struct SweptChain {
+    curves: Vec<solidcraft_smlib::sweeps::Curve>,
+    numbered: Vec<Numbered>,
+    runs: Vec<BTreeSet<usize>>,
+}
+
+impl SweptChain {
+    /// `chain` placed on `plane`: with `joins`, each run of segments it joins one curve
+    /// ([`runs_of`], [`crate::smlib_sweeps::sheet_curves`]); without, a curve a segment, as
+    /// sheets were swept before whole curves.
+    fn of(plane: &Plane, chain: &[Numbered], joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<SweptChain> {
+        let Some(joins) = joins else {
+            return Ok(SweptChain { curves: imp::curves(plane, chain)?, numbered: chain.to_vec(), runs: Vec::new() });
+        };
+        let (curves, swept) = crate::smlib_sweeps::sheet_curves(plane, &runs_of(chain, joins))?;
+        let numbered = swept.iter().filter_map(|x| x.numbers.first().map(|k| (x.seg, *k))).collect();
+        Ok(SweptChain { curves, numbered, runs: whole_runs(&swept) })
+    }
+}
+
+/// The segments of one chain as the pieces a sheet sweeps, each run of segments that `joins` the
+/// one before it marked to go in as one curve. A closed chain starts where a run starts, so no run
+/// wraps round its end (a chain that is all one run, a closed spline or ellipse, stays as it is).
+fn runs_of(chain: &[Numbered], joins: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+    let n = chain.len();
+    let closed = match (chain.first(), chain.last()) {
+        (Some((first, _)), Some((last, _))) => n > 1 && last.end().dist(first.start()) <= 1e-9 * (1.0 + first.start().len()),
+        _ => false,
+    };
+    let joined = |i: usize| -> bool {
+        let before = if i == 0 { if closed { n.checked_sub(1) } else { None } } else { Some(i - 1) };
+        matches!((before.and_then(|j| chain.get(j)), chain.get(i)), (Some((s, _)), Some((t, _))) if joins(s, t))
+    };
+    let start = if closed { (0..n).find(|i| !joined(*i)).unwrap_or(0) } else { 0 };
+    (0..n)
+        .filter_map(|k| {
+            let i = (start + k) % n;
+            let (seg, number) = chain.get(i)?;
+            Some(crate::smlib_sweeps::Piece { seg: *seg, numbers: vec![*number], drawn: *seg, joins_previous: k > 0 && joined(i) })
+        })
+        .collect()
+}
+
+/// The numbers of the pieces of each run of `pieces` (a run starting at a piece that does not
+/// join the one before it).
+fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
+    let mut runs: Vec<BTreeSet<usize>> = Vec::new();
+    for x in pieces {
+        if !x.joins_previous || runs.is_empty() {
+            runs.push(BTreeSet::new());
+        }
+        if let Some(run) = runs.last_mut() {
+            run.extend(x.numbers.iter().copied());
+        }
+    }
+    runs
+}
+
+/// The nearer and farther ends of a sheet extrusion of `chains` on `plane` from `start` to `end`,
+/// checked: an orthonormal frame, finite ends apart, and chains that run end to end.
+fn sheet_range(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> Result<(f64, f64)> {
     if !crate::build::frame_ok(plane) {
         return Err(invalid("extrude frame is not finite and orthonormal"));
     }
@@ -1371,20 +1552,7 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
         return Err(invalid("extrude distance is zero"));
     }
     check_chains(chains, "extrude")?;
-    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
-        return made;
-    }
-    let base = plane.offset(lo);
-    let n = plane.normal().normalized().ok_or_else(|| invalid("extrude frame has no normal"))?;
-    let pieces = numbered(chains)
-        .into_iter()
-        .map(|chain| {
-            let r = imp::extruded(&base, &chain, n, hi - lo)?;
-            let h = swept_from(&r, &base, &chain);
-            Ok((r, h))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    sheet_of(pieces, false, &[])
+    Ok((lo, hi))
 }
 
 /// [`extrude_sheet`] with leaning walls: the side walls of [`crate::extrude_tapered_between`]'s
@@ -1457,7 +1625,7 @@ pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crat
 /// with no caps, as its record: a surface builder's sector.
 pub(crate) fn revolved_record(plane: &Plane, segs: &[Seg2], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
     let chain: Vec<Numbered> = segs.iter().copied().zip(0..).collect();
-    imp::revolved(plane, &chain, origin, axis, angle)
+    imp::revolved(&imp::curves(plane, &chain)?, origin, axis, angle)
 }
 
 /// A surface revolved from chains of sketch segments on `plane` about the sketch line through
@@ -1471,17 +1639,41 @@ pub(crate) fn revolved_record(plane: &Plane, segs: &[Seg2], origin: Vec3, axis: 
 /// sketch normal, so out of a profile (its outer loop runs counter-clockwise about the normal, its
 /// holes clockwise), and the faces of one chain agree across the edges they share.
 pub fn revolve_sheet(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
-    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true)
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, None)
+}
+
+/// [`revolve_sheet`] with each run of free-form segments that `one_curve` says are pieces of one
+/// curve (the Bezier spans of one spline or ellipse) turned as that curve into one face, as
+/// [`extrude_sheet_whole_curves`] extrudes them: a spline through five points is one wall, not
+/// one per span. Each face's history names every segment of its run.
+pub fn revolve_sheet_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    start: f64,
+    sweep: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, Some(&joining(one_curve)))
 }
 
 /// [`revolve_sheet`] as designs saved before it faced its faces built it: each face along its
 /// surface's own normal (a plane's, a cylinder's outward one), whichever way the curve runs, so
 /// the faces of a profile can disagree.
 pub fn revolve_sheet_legacy_sides(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
-    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, false)
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, false, None)
 }
 
-fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): (Vec2, Vec2), start: f64, sweep: f64, faced: bool) -> Result<Body> {
+fn revolved_sheet(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    (axis_origin, axis_dir): (Vec2, Vec2),
+    start: f64,
+    sweep: f64,
+    faced: bool,
+    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+) -> Result<Body> {
     use std::f64::consts::TAU;
     if !crate::build::frame_ok(plane) || !axis_origin.is_finite() || !axis_dir.is_finite() {
         return Err(invalid("revolve frame is not finite and orthonormal"));
@@ -1520,9 +1712,10 @@ fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): 
         let turn = |v: Vec3| crate::build::rotate_about(v, Vec3::ZERO, a, start);
         let turned = Plane { origin: crate::build::rotate_about(plane.origin, origin, a, start), x: turn(plane.x), y: turn(plane.y) };
         let (k, angle) = if sweep < 0.0 { (a * -1.0, -sweep) } else { (a, sweep) };
-        let r = imp::revolved(&turned, &chain, origin, k, angle.min(TAU))?;
-        let r = if faced { faced_by_curves(r, &turned, &chain)? } else { r };
-        let h = swept_from(&r, &turned, &chain);
+        let swept = SweptChain::of(&turned, &chain, joins)?;
+        let r = imp::revolved(&swept.curves, origin, k, angle.min(TAU))?;
+        let r = if faced { faced_by_curves(r, &turned, &swept.numbered)? } else { r };
+        let h = swept_from(&r, &turned, &swept.numbered, &swept.runs);
         pieces.push((r, h));
     }
     sheet_of(pieces, false, &[])
@@ -1540,6 +1733,43 @@ pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg])
 /// chains at stations along the path by [`crate::sweep_path`]'s laws (each section the chain's
 /// exact image) for SMLib to skin the walls through.
 pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    swept_sheet(plane, chains, path, ctl, None)
+}
+
+/// [`sweep_sheet_with`] with each run of free-form segments that `one_curve` says are pieces of
+/// one curve (the Bezier spans of one spline or ellipse) swept as that curve into one wall, as
+/// [`extrude_sheet_whole_curves`] extrudes them; at a corner of the path the run's walls meet in
+/// one mitre. A twist, an end scale, guide rails or an orientation direction place the chains at
+/// stations along the path as [`sweep_sheet_with`] does, whatever `one_curve` says, as the solid
+/// sweep's walls ([`crate::sweep_whole_sides`]) are.
+pub fn sweep_sheet_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[crate::PathSeg],
+    ctl: &crate::SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    swept_sheet(plane, chains, path, ctl, Some(&joining(one_curve)))
+}
+
+/// [`sweep_sheet_point_path_with`] with whole curves ([`sweep_sheet_whole_curves`]).
+pub fn sweep_sheet_point_path_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &crate::PointPath,
+    ctl: &crate::SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    sweep_sheet_whole_curves(plane, chains, &path.segs()?, ctl, one_curve)
+}
+
+fn swept_sheet(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[crate::PathSeg],
+    ctl: &crate::SweepControl,
+    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+) -> Result<Body> {
     ctl.check()?;
     if !crate::build::frame_ok(plane) {
         return Err(invalid("sweep frame is not finite and orthonormal"));
@@ -1562,11 +1792,18 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::Path
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
-            pieces.extend(imp::cornered(plane, &chain, path, &runs, translate)?);
+            pieces.extend(imp::cornered(plane, &chain, path, &runs, translate, joins)?);
             continue;
         }
-        let r = if controlled { imp::swept_stations(plane, &chain, path, ctl)? } else { imp::swept(plane, &chain, path, translate)? };
-        let h = swept_from(&r, plane, &chain);
+        if controlled {
+            let r = imp::swept_stations(plane, &chain, path, ctl)?;
+            let h = swept_from(&r, plane, &chain, &[]);
+            pieces.push((r, h));
+            continue;
+        }
+        let swept = SweptChain::of(plane, &chain, joins)?;
+        let r = imp::swept(&swept.curves, path, translate)?;
+        let h = swept_from(&r, plane, &swept.numbered, &swept.runs);
         pieces.push((r, h));
     }
     sheet_of(pieces, runs.len() > 1, &[])
@@ -1676,6 +1913,49 @@ pub fn loft_sheet_shaped(
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
+/// [`loft_sheet_shaped`] whose ends meet the straight extrusion of their section square to its
+/// plane (#20545), as a solid loft's do ([`LoftShape::continuity`]): `continuity[e]` `g0` passes
+/// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,
+/// `g3` also with no change of that bend, all exactly (solidcore's square ends,
+/// `solidcore_ops::sweep::loft_sheet_with_ends`). `crown[e]` (−0.9 to 3) scales how fast a square
+/// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
+/// section. The sections are planar sketch chains, joined as [`loft_sheet_shaped`] takes them, with
+/// no rails, connectors or end angles; at least one end is above `g0`.
+///
+/// # Errors
+/// Both ends `g0`, an end past `g3`, a crown outside −0.9 to 3, and what [`loft_sheet_shaped`]
+/// refuses.
+pub fn loft_sheet_square_ends(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    faced: bool,
+    continuity: [crate::Continuity; 2],
+    crown: [f64; 2],
+) -> Result<Body> {
+    use crate::continuity_order::Construction;
+    use solidcore_ops::sweep::LoftEnd;
+    if continuity == [crate::Continuity::G0; 2] {
+        return Err(invalid("a surface loft with square ends needs an end above g0"));
+    }
+    let mut ends = [LoftEnd::Free; 2];
+    for ((end, g), c) in ends.iter_mut().zip(continuity).zip(crown) {
+        let g = g.built_by(Construction::LoftEnds)?;
+        if !(-0.9..=3.0).contains(&c) {
+            return Err(invalid("a surface loft's crown must be within -0.9 and 3"));
+        }
+        if g != crate::Continuity::G0 {
+            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order() };
+        }
+    }
+    let shape = LoftShape::default();
+    let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
+    let lofted = sheet_rows(&matched, all_closed, &[], crate::RailFit::default())?;
+    // The rows run as the sections were matched: last section first when `reversed`.
+    let [a, b] = ends;
+    let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] })?;
+    named_sheet(r, sources, &matched, all_closed, faced)
+}
+
 /// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
 /// or a chain of 3D sketch curves ([`crate::PointPath`]).
 #[derive(Clone, Debug)]
@@ -1720,6 +2000,13 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
 #[must_use]
 pub fn loft_section_closed(chain: &[Seg2]) -> bool {
     solidcore_ops::sweep::loft_section_closed(chain, 1e-6)
+}
+
+/// Whether a planar sketch chain spans a plane of its own (solidcore's
+/// `loft_section_spans_plane`): a section [`loft_sheet_square_ends`] can be square to.
+#[must_use]
+pub fn loft_section_spans_plane(chain: &[Seg2]) -> bool {
+    solidcore_ops::sweep::loft_section_spans_plane(chain)
 }
 
 /// An uncapped loft through two closed planar sketch sections with a single G1 end. The
@@ -1843,6 +2130,12 @@ fn lofted_sheet(
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
+    named_sheet(r, sources, &matched, all_closed, faced)
+}
+
+/// The sheet a planar loft's skin `r` makes, each face named by the section curves `sources` says
+/// it is skinned from, and faced as [`lofted_sheet`] faces it.
+fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft_rails::Section], all_closed: bool, faced: bool) -> Result<Body> {
     let h = match sources {
         // each face named by the curves of every section in the columns of its curves (curve k
         // of a section of n is any s n + k)
@@ -2443,20 +2736,24 @@ mod imp {
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
     }
 
-    fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
+    pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
         chain.iter().map(|(s, _)| crate::smlib_sweeps::curve(plane, s)).collect()
     }
 
     pub(super) fn extruded(base: &Plane, chain: &[Numbered], n: Vec3, distance: f64) -> Result<Brep> {
+        extruded_curves(&curves(base, chain)?, n, distance)
+    }
+
+    /// The sheet of SMLib's `curves` extruded `distance` along the unit `n`: one face each.
+    pub(super) fn extruded_curves(curves: &[Curve], n: Vec3, distance: f64) -> Result<Brep> {
         checked(
-            &SmBrep::extrude(&curves(base, chain)?, a3(n), distance, 0.0, solidcraft_smlib::sweeps::DraftCorner::default(), false)
-                .map_err(sm("surface extrude"))?,
+            &SmBrep::extrude(curves, a3(n), distance, 0.0, solidcraft_smlib::sweeps::DraftCorner::default(), false).map_err(sm("surface extrude"))?,
             "surface extrude",
         )
     }
 
-    pub(super) fn revolved(plane: &Plane, chain: &[Numbered], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
-        checked(&SmBrep::revolve(&curves(plane, chain)?, a3(origin), a3(axis), angle, false).map_err(sm("surface revolve"))?, "surface revolve")
+    pub(super) fn revolved(curves: &[Curve], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
+        checked(&SmBrep::revolve(curves, a3(origin), a3(axis), angle, false).map_err(sm("surface revolve"))?, "surface revolve")
     }
 
     fn route(path: &[crate::PathSeg]) -> Result<Vec<Curve>> {
@@ -2469,8 +2766,8 @@ mod imp {
 
     /// The chain swept along the smooth `path`, turning with it, or only moving along it when
     /// `translate`.
-    pub(super) fn swept(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], translate: bool) -> Result<Brep> {
-        checked(&SmBrep::sweep(&curves(plane, chain)?, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?, "surface sweep")
+    pub(super) fn swept(curves: &[Curve], path: &[crate::PathSeg], translate: bool) -> Result<Brep> {
+        checked(&SmBrep::sweep(curves, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?, "surface sweep")
     }
 
     /// `q` moved by the motion `a`.
@@ -2565,6 +2862,7 @@ mod imp {
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
         translate: bool,
+        joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
     ) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
         let bad = || invalid("a path segment has no direction");
         let start = path.first().map(crate::PathSeg::start).ok_or_else(|| invalid("empty path"))?;
@@ -2606,9 +2904,10 @@ mod imp {
                 along.push(crate::PathSeg::Line { a: b1, b: b1 + t1 * post });
             }
             let from = Plane { origin: pose.origin - t0 * pre, ..pose };
+            let swept = super::SweptChain::of(&from, chain, joins)?;
             let (sheet, [_, _, at_last]) =
-                SmBrep::sweep_placed(&curves(&from, chain)?, &route(&along)?, frame(translate), false).map_err(sm("surface sweep"))?;
-            let prov = swept_from(&sheet.to_native().map_err(|e| failed(format!("SMLib surface sweep: {e}")))?, &from, chain);
+                SmBrep::sweep_placed(&swept.curves, &route(&along)?, frame(translate), false).map_err(sm("surface sweep"))?;
+            let prov = swept_from(&sheet.to_native().map_err(|e| failed(format!("SMLib surface sweep: {e}")))?, &from, &swept.numbered, &swept.runs);
             // Kept: after the entry mitre, before the exit one.
             let cuts: Vec<(Vec3, Vec3)> = entry.map(|(at, m, _)| (at, m * -1.0)).into_iter().chain(exit.map(|(m, _)| (b1, m))).collect();
             pieces.push(cut_back(&sheet, &prov, &cuts, size)?);
@@ -2754,6 +3053,26 @@ mod imp {
     /// accepts it. `leaves` say how it leaves its first row and arrives at its last (#16528; both
     /// at their default, the sheet without them); `reversed` says the rows run from the section
     /// given last, so a refusal names the end as given.
+    /// [`lofted`] with square `ends` (#20545; at least one), in the order of the rows:
+    /// solidcore's skin with those ends (`solidcore_ops::sweep::loft_sheet_with_ends`), checked as
+    /// [`lofted`] checks its sheet.
+    pub(super) fn lofted_with_ends(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let (curves, _) = sheet_skin(sections);
+        let (body, sources) = solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends).map_err(|e| match e {
+            solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+            e => failed(format!("surface loft: {e}")),
+        })?;
+        let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
+        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
+        if !check.is_valid() {
+            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
+        }
+        Ok((r, sources))
+    }
+
     pub(super) fn lofted(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
@@ -2777,7 +3096,7 @@ mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
     use solidcore_record::Loop2;
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -2920,6 +3239,107 @@ mod tests {
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
     /// more, a taper that runs a hole into the outer wall (as the solid refuses it), no distance,
     /// and numbers that are not finite.
+    /// One cubic from (0, 0) to (30, 0), bulging up, cut into three Bézier pieces at a third and
+    /// two thirds: the spans of one spline.
+    fn three_spans() -> [Seg2; 3] {
+        let cubic = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(8.0, 12.0), p2: Vec2::new(22.0, 12.0), p3: Vec2::new(30.0, 0.0) };
+        let (first, rest) = cubic.split_at(1.0 / 3.0);
+        let (second, third) = rest.split_at(0.5);
+        [first, second, third]
+    }
+
+    /// The profile segments each face of `body` is swept from.
+    fn faces_from(body: &Body) -> Vec<Vec<usize>> {
+        body.history()
+            .unwrap()
+            .faces
+            .iter()
+            .map(|f| f.origins.iter().filter_map(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect())
+            .collect()
+    }
+
+    /// A Surface Extrude of a spline's spans is one face over the whole curve when the caller says
+    /// the spans are one curve, one face per span when it does not (as sheets were made before);
+    /// the joined face comes from every span.
+    #[test]
+    fn extrude_sheet_whole_curves_sweeps_one_face_over_the_spans_of_one_curve() {
+        let chain = three_spans().to_vec();
+        let apart = extrude_sheet(&Plane::XY, std::slice::from_ref(&chain), 0.0, 10.0).unwrap();
+        assert_eq!(apart.record().faces.len(), 3);
+        let whole = extrude_sheet_whole_curves(&Plane::XY, std::slice::from_ref(&chain), 0.0, 10.0, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 1);
+        assert_eq!(faces_from(&whole), vec![vec![0, 1, 2]]);
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        let kept = extrude_sheet_whole_curves(&Plane::XY, std::slice::from_ref(&chain), 0.0, 10.0, &|_, _| false).unwrap();
+        assert_eq!(kept.record().faces.len(), 3, "spans not of one curve stay apart");
+    }
+
+    /// A closed chain whose run of one curve wraps round its start (the spans given from the
+    /// second on, a line closing it) is still one face for the curve and one for the line.
+    #[test]
+    fn extrude_sheet_whole_curves_joins_a_run_across_a_closed_chain_start() {
+        let [first, second, third] = three_spans();
+        let line = Seg2::Line { a: Vec2::new(30.0, 0.0), b: Vec2::new(0.0, 0.0) };
+        let chain = vec![second, third, line, first];
+        let curve = |s: &Seg2, t: &Seg2| !matches!(s, Seg2::Line { .. }) && !matches!(t, Seg2::Line { .. });
+        let sheet = extrude_sheet_whole_curves(&Plane::XY, std::slice::from_ref(&chain), 0.0, 10.0, &curve).unwrap();
+        let mut from = faces_from(&sheet);
+        from.sort();
+        assert_eq!(from, vec![vec![0, 1, 3], vec![2]]);
+    }
+
+    /// A Surface Revolve of a spline's spans (about the line y = -5, a quarter turn) is one face
+    /// over the whole curve when the caller says the spans are one curve, one face per span when
+    /// it does not (as sheets were made before); the joined face comes from every span and is the
+    /// same surface.
+    #[test]
+    fn revolve_sheet_whole_curves_turns_one_face_over_the_spans_of_one_curve() {
+        let chain = vec![three_spans().to_vec()];
+        let (o, d, quarter) = (Vec2::new(0.0, -5.0), Vec2::new(1.0, 0.0), std::f64::consts::FRAC_PI_2);
+        let apart = revolve_sheet(&Plane::XY, &chain, o, d, 0.0, quarter).unwrap();
+        assert_eq!(apart.record().faces.len(), 3);
+        let whole = revolve_sheet_whole_curves(&Plane::XY, &chain, o, d, 0.0, quarter, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 1);
+        assert_eq!(faces_from(&whole), vec![vec![0, 1, 2]]);
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        let kept = revolve_sheet_whole_curves(&Plane::XY, &chain, o, d, 0.0, quarter, &|_, _| false).unwrap();
+        assert_eq!(kept.record().faces.len(), 3, "spans not of one curve stay apart");
+    }
+
+    /// A Surface Sweep of a spline's spans along a straight path is one wall over the whole curve
+    /// when the spans are one curve; along a path with a corner, one wall each side of the mitre.
+    /// A twist places the curves at stations as the sweep without whole curves does, whatever the
+    /// caller says.
+    #[test]
+    fn sweep_sheet_whole_curves_sweeps_one_wall_over_the_spans_of_one_curve() {
+        let chain = vec![three_spans().to_vec()];
+        let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }];
+        let plain = crate::SweepControl::default();
+        let apart = sweep_sheet_with(&Plane::XY, &chain, &up, &plain).unwrap();
+        assert_eq!(apart.record().faces.len(), 3);
+        let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &plain, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 1);
+        assert_eq!(faces_from(&whole), vec![vec![0, 1, 2]]);
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        // A corner: up 10, then along -y 10 (away from the curve, which bulges toward +y).
+        let bent = [up[0], crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(0.0, -10.0, 10.0) }];
+        let apart = sweep_sheet_with(&Plane::XY, &chain, &bent, &plain).unwrap();
+        assert_eq!(apart.record().faces.len(), 6);
+        let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &bent, &plain, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 2, "one wall each side of the mitre");
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        let twisted = crate::SweepControl { twist: 0.5, ..crate::SweepControl::default() };
+        let stations = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &twisted, &|_, _| true).unwrap();
+        let before = sweep_sheet_with(&Plane::XY, &chain, &up, &twisted).unwrap();
+        assert_eq!(stations.record().faces.len(), before.record().faces.len(), "a twist sweeps as before");
+        let (a, w) = (measure(&before).unwrap(), measure(&stations).unwrap());
+        assert!((a.area - w.area).abs() < 1e-9 * a.area, "the same sheet: {} and {}", a.area, w.area);
+    }
+
     #[test]
     fn extrude_sheet_tapered_refuses_bad_input() {
         let corner = [crate::DraftCorner::default()];
@@ -3798,7 +4218,7 @@ mod tests {
     /// moves by at most 2πr·t·(R1/R)²·τ(1 + sin α_r)/cos α_r. The result's own edge
     /// tolerances stay within τ·R1/R, the offset of the input's.
     fn thicken_a_sphere_patch_across_its_seam(outer: f64) {
-        use crate::profiles::{ProfileCurve, revolve_curves};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
         use std::f64::consts::{PI, TAU};
         let (a, t, top, inner) = (2.655, 0.03, 0.5f64, outer - 1.0);
         let arc = |r: f64| ProfileCurve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: r, start: 0.0, end: top };
@@ -3812,7 +4232,7 @@ mod tests {
             ProfileCurve::Line { start: at(outer), end: at(inner) },
             arc(inner),
         ];
-        let cap = revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
+        let cap = crate::backend::Solidcore.revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
         let face = (0..cap.face_count())
             .find(|f| measure(&crate::offset_surface(&cap, &[*f], 0.0, 0.01).unwrap()).unwrap().bbox.max.z > outer - 0.1)
             .unwrap();

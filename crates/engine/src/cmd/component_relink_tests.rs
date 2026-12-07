@@ -2123,7 +2123,7 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
         let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
         }
         run(&mut source, "file.save", json!({"path": file}));
         let mut s = Session::default();

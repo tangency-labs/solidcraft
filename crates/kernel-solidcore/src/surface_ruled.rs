@@ -25,8 +25,8 @@ use std::collections::HashMap;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
@@ -1524,7 +1524,7 @@ mod tests {
             .edges
             .iter()
             .filter(|e| {
-                let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+                let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
                 on(c.point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
             })
             .count()
