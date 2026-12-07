@@ -5476,6 +5476,83 @@ fn plane_through_three_points_edit_in_a_moved_component_keeps_its_points() {
     assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
 }
 
+/// #28024: every construction axis reopens its own form from Edit Feature (instead of
+/// "Nothing to Edit"), every pick shown, and OK unchanged keeps the saved references exactly.
+#[test]
+fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
+    let cases = [
+        ("construct.axis.through_cylinder", json!({"face": {"face": [65, 0, 5]}})),
+        ("construct.axis.normal_to_face", json!({"face": {"face": [20, 15, 20]}, "point": {"point": [20, 15, 25]}})),
+        ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})),
+        ("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}})),
+        ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [60, 0, 0], "radius": 5, "height": 10})).unwrap();
+        let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let before = h.app.session.doc.to_json();
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert!(!h.app.ui.palette_open, "{command} {params}: no command box");
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} {params}: the axis's form"));
+        assert!(matches!(&d.kind, crate::dialogs::Kind::Construct { command: c, .. } if *c == command), "{command}: {:?}", d.kind);
+        assert!(d.inputs.iter().all(|i| i.items.len() == 1), "{command} {params}: every pick shown: {:?}", d.inputs);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command} {params}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "{command} {params}: OK unchanged keeps the saved references");
+    }
+}
+
+/// #28024: a new pick in a reopened Axis Through Two Points replaces only its own point.
+#[test]
+fn axis_through_two_points_edit_replaces_only_the_picked_point() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let made = h
+        .app
+        .run("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}, "name": "Brace"}))
+        .unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Vertex { body: "Body1".into(), point: Vec3::new(40., 30., 0.) });
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let definition = h.app.run("timeline.inspect", json!({"feature": "Brace"})).unwrap();
+    let def = &definition["definition"]["def"];
+    assert_eq!(def["a"]["type"], "vertex", "{def}");
+    assert_eq!(def["a"]["at"], json!([0., 0., 0.]), "{def}");
+    assert_eq!(def["b"]["type"], "vertex", "the new pick: {def}");
+    assert_eq!(def["b"]["at"], json!([40., 30., 0.]), "the new pick: {def}");
+}
+
+/// #28024: in a moved component, an unchanged edit of an axis through two points maps its saved
+/// references through the world and back once.
+#[test]
+fn axis_through_two_points_edit_in_a_moved_component_keeps_its_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
+    let made = h
+        .app
+        .run("construct.axis.two_points", json!({"a": {"point": [50, 20, 0]}, "b": {"point": [60, 20, 10]}, "name": "Brace"}))
+        .unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    assert!(h.app.dialog.is_some(), "the axis's form");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
+}
+
 /// #11228: a plane through an axis and a snapped middle reopens to edit and keeps the snap.
 #[test]
 fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
