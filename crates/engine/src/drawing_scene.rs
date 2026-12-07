@@ -85,6 +85,7 @@ use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::note::{Anchor, Note};
+use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
@@ -125,6 +126,7 @@ pub mod fill;
 mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
 pub mod sketch;
+pub mod symbol;
 use marks::Mark;
 #[path = "drawing_scene_gdt.rs"]
 pub mod gdt;
@@ -558,6 +560,9 @@ pub struct LineHit {
     /// The stroke as the view draws it, in paper millimetres from the sheet's lower-left corner: the
     /// edge projected, which a Dimension tool reads to tell a straight edge from a round one.
     pub path: Vec<Seg2>,
+    /// How far the view is turned on its sheet, as `path` is drawn: a dimension's direction is read on
+    /// the view's own axes, before the turn (#27445).
+    pub turn: crate::drawing_dimension_paper::Turn,
 }
 
 /// The line under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: in the view
@@ -596,8 +601,8 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let drawn = s.drawing_scenes.views.get(&view).map(|e| &e.drawn);
-    let (Some(centre), Some(Drawn { group: Some(group), owners: Some(owners), .. })) = (centre, drawn) else { return Ok(None) };
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
+    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
     // The group is centred on the view, as it was drawn.
     let Some((at, distance_mm)) = nearest_stroke(&group.items, point_mm - centre, band_mm) else { return Ok(None) };
     let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
@@ -609,7 +614,8 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         Some(Item::Stroke { path, .. }) => shifted(path, centre),
         _ => Vec::new(),
     };
-    Ok(Some(LineHit { view, body, source, distance_mm, path }))
+    let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+    Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -886,7 +892,7 @@ fn built_sheet(
     let lettering = Lettering::of(s, drawing);
     let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
-    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, true);
+    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
     let (images, logos) = (crate::drawing_pictures::groups(drawing, sheet), crate::drawing_pictures::logo_items(drawing, sheet));
     let mut assembly = assemble(
@@ -949,6 +955,7 @@ fn built_sheet(
     let filled = fills.iter().map(|record| (record.id, draw_fill(drawing, record, regions.get(&record.sketch))));
     assembly.add_fills(filled);
     assembly.add_sketches(sketched, |view| view_turn(drawing, view));
+    assembly.add_symbols(&symbols_on(drawing, sheet), &texts);
     let fills = std::mem::take(&mut assembly.fills);
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
@@ -2069,7 +2076,9 @@ fn sheet_note_preview(copy: &Session, d: &Drawing, sheet: u64, id: u64) -> Resul
 fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait: bool) -> (Vec<SheetText>, bool) {
     let on: Vec<&Arc<Note>> = d.notes.iter().filter(|note| note.anchor == Anchor::Sheet(sheet)).collect();
     let tags: Vec<_> = d.revisions.tags().iter().filter(|tag| tag.sheet == sheet).collect();
-    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty()) else {
+    // The placed symbols with a text, each with what its texts say there.
+    let lettered: Vec<SymbolMark> = symbols_on(d, sheet).into_iter().filter(|mark| mark.symbol.texts().next().is_some()).collect();
+    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty() || !lettered.is_empty()) else {
         return (Vec::new(), false);
     };
     let line_mm = sheet_note_line_mm(d, at);
@@ -2079,11 +2088,20 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
         pending |= paper.pending;
         SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why }
     };
-    let mut texts = Vec::with_capacity(on.len() + tags.len());
+    let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
         let state = s.model.state();
         let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
         texts.extend(on.iter().zip(read).map(|(note, text)| set(note.id, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, &fonts))));
+    }
+    // Each placement's texts read the sheet's fields as a note's do and its prompts from its own answers.
+    for mark in &lettered {
+        let state = s.model.state();
+        let read = title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, mark.symbol.texts(), |values| {
+            let values = solidcraft_doc::drawing::fields::Values { answers: Some(&mark.placed.answers), ..*values };
+            mark.symbol.texts().map(|content| values.text(content)).collect::<Vec<String>>()
+        });
+        texts.push(set(mark.placed.id, symbol::text_group(&mark.placed, &mark.symbol, &read, &fonts)));
     }
     for tag in tags {
         let shows = crate::drawing_revision_paper::shows(&d.revisions, tag);
@@ -2146,6 +2164,18 @@ const MARK_GAP_MM: f64 = 2.0;
 /// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
 /// paper millimetres.
 const CUT_GAP_MM: f64 = 2.0;
+
+/// Whether `view` contributes to sheet `sheet`'s labels: it stands on the sheet, or it is a detail
+/// or a section whose mark or cutting line draws on its parent there. A child moved to a sheet of
+/// its own keeps its label text there, but ISO 128 puts its mark and cut on the parent wherever
+/// that stands (#26730).
+fn labels_on(d: &Drawing, view: &View, sheet: u64) -> bool {
+    view.sheet == sheet
+        || match &view.kind {
+            ViewKind::Detail { parent, .. } | ViewKind::Section { parent, .. } => d.view(*parent).is_some_and(|p| p.sheet == sheet),
+            _ => false,
+        }
+}
 
 /// A cutting line through `points` on paper in line `group`, as ISO 128 draws a cutting plane
 /// (#26788): a narrow long-dash dotted line (type 04) along the whole path, and on top of it a wide
@@ -2434,7 +2464,8 @@ impl Assembly {
     /// Adds `texts`, the sheet's own notes and revision tags, after the views' dimensions and notes.
     /// One that would take the scene past a paper scene's limits is left out and says why.
     fn add_sheet_texts(&mut self, texts: &[SheetText]) {
-        for one in texts {
+        // A placed symbol's text is drawn with the symbol ([`Assembly::add_symbols`]).
+        for one in texts.iter().filter(|one| one.group.kind != ObjectKind::PlacedSymbol) {
             let mut why = one.why.clone();
             let kind = one.group.kind;
             let drawn = !left_blank(&one.group, why.as_deref())
@@ -2676,6 +2707,53 @@ impl Assembly {
                 }
             }
             self.sketches.push(SketchState { sketch, status });
+        }
+    }
+
+    /// Adds the placed `symbols` after the sketches: a sheet's as they are, a view's moved to its
+    /// view's centre, as its dimensions are. One whose view isn't in the scene, or that would take
+    /// the scene past a paper scene's limits, is left out and says why.
+    fn add_symbols(&mut self, symbols: &[SymbolMark], texts: &[SheetText]) {
+        for mark in symbols {
+            let (object, view) = (mark.placed.id, mark.placed.anchor.view());
+            let failure = |reason: String| AnnotationFailure { object, view: view.unwrap_or_default(), kind: ObjectKind::PlacedSymbol, reason };
+            let origin = match view {
+                None => Vec2::ZERO,
+                Some(view) => match self.placed.get(&view) {
+                    Some((_, centre)) => *centre,
+                    None => {
+                        self.annotation_failures.push(failure(NOT_DRAWN.into()));
+                        continue;
+                    }
+                },
+            };
+            let group = match symbol::paper_group(&mark.placed, &mark.symbol, mark.line_group, origin) {
+                Ok(group) => group,
+                Err(reason) => {
+                    self.annotation_failures.push(failure(reason));
+                    continue;
+                }
+            };
+            let mut group = group;
+            let mut fonts = Vec::new();
+            if let Some(text) = texts.iter().find(|text| text.object == object && text.group.kind == ObjectKind::PlacedSymbol) {
+                group.items.extend(moved(&text.group, origin).items);
+                fonts.extend(text.fonts.iter().cloned());
+                if let Some(why) = &text.why {
+                    self.annotation_failures.push(failure(why.clone()));
+                }
+            }
+            if group.items.is_empty() {
+                continue;
+            }
+            let of = if view.is_some() { DrawnFor::View } else { DrawnFor::Sheet };
+            match self.admit(&group, &fonts, of, || group.clone()) {
+                Ok(_) => {}
+                Err(LeftOut::TooManyRecords) => {
+                    self.annotation_failures.push(failure(format!("with its lines the sheet exceeds the {MAX_RECORDS} record budget")));
+                }
+                Err(LeftOut::Invalid(reason)) => self.annotation_failures.push(failure(reason)),
+            }
         }
     }
 
@@ -2985,6 +3063,35 @@ fn resolved_on(d: &Drawing, sheet: u64) -> Result<Vec<(u64, ResolvedView, Vec2)>
     on.into_iter()
         .map(|id| -> Result<(u64, ResolvedView, Vec2)> { Ok((id, d.resolve_view(id).map_err(fail)?, d.view_centre(id).map_err(fail)?)) })
         .collect()
+}
+
+/// A symbol placed on a sheet or one of its views, with what it is drawn from: its definition and
+/// the line group its strokes are in (its view's, else its sheet's, else the drawing's).
+#[derive(Clone, Debug, PartialEq)]
+struct SymbolMark {
+    placed: Arc<PlacedSymbol>,
+    symbol: Arc<Symbol>,
+    line_group: LineGroup,
+}
+
+/// The symbols placed on sheet `sheet` of `d` and on its views, in id order. A placement whose
+/// definition is missing is left out: the drawing's rules name it.
+fn symbols_on(d: &Drawing, sheet: u64) -> Vec<SymbolMark> {
+    let mut on: Vec<SymbolMark> = d
+        .placed_symbols
+        .iter()
+        .filter(|placed| d.sheet_of(&placed.anchor).and_then(|at| d.sheets.get(at)).is_some_and(|one| one.id == sheet))
+        .filter_map(|placed| {
+            let symbol = d.symbols.iter().find(|symbol| symbol.id == placed.symbol)?;
+            let line_group = match placed.anchor.view() {
+                Some(view) => d.resolve_view(view).ok()?.line_group.value,
+                None => d.sheets.iter().find(|one| one.id == sheet)?.line_group.unwrap_or(d.line_group),
+            };
+            Some(SymbolMark { placed: placed.clone(), symbol: symbol.clone(), line_group })
+        })
+        .collect();
+    on.sort_unstable_by_key(|mark| mark.placed.id);
+    on
 }
 
 /// The sketches on sheet `sheet`: its own, and its views' (drawn through their view).
@@ -3414,6 +3521,8 @@ struct Inputs {
     automatic: Vec<(u64, solidcraft_doc::drawing::view::AutoMarks)>,
     sketches: Vec<(u64, u64)>,
     fills: Vec<(u64, u64)>,
+    /// The symbols placed on the sheet or its views, with what each draws from.
+    symbols: Vec<SymbolMark>,
 }
 
 /// The last answer of [`extract`], for the sheet, drawing, design, world state, lettering and serial
@@ -3593,6 +3702,7 @@ impl Cache {
             dimensions,
             sketches,
             fills,
+            symbols: symbols_on(d, record.id),
             marks,
             lines,
             frames,
@@ -3819,7 +3929,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
             let record = sheet_of(&d, sheet)?;
             let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
-            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, false);
+            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
             let pending = block_pending || notes_pending || labels_pending || tables.pending;
             (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending)
@@ -3907,6 +4017,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let filled = fills.iter().filter_map(|record| cache.fills.get(&record.id).map(|entry| (record.id, &entry.drawn)));
                 assembly.add_fills(filled);
                 assembly.add_sketches(sketched, |view| view_turn(&d, view));
+                assembly.add_symbols(&inputs.symbols, &notes);
                 let fills = std::mem::take(&mut assembly.fills);
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);
