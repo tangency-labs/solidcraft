@@ -278,10 +278,21 @@ passes the kernel's status. That mapping is open.
 ### 4.3 Room for an inward wall
 
 Before an inward shell or faces moved inward, ops asks `shell_wall_room` (`offset/wall_room.rs`)
-for a witness: a point inside the solid farther than the wall plus max(10 tol, 1e-3 wall) from
-every offset face, found from 5 × 5 samples per face and certified by lower bounds on the face
-distances (`face_distance_lower_bound`). No witness (`WallRoom::NotShown`) is `Error::NoRoom` in
-ops, so a body with room that no sample finds is refused.
+for a witness: a point inside the solid certified farther than the wall plus 5 tol from every
+offset face, so a cavity at least 10 tol (1e-4 mm) across, whatever the part's size or the wall
+(solidcraft#27213; the margin was max(10 tol, 1e-3 wall), which refused a 0.02 mm cavity under a
+12.49 mm wall). The search starts from 5 × 5 samples per face: a direct step of the wall plus
+10 tol inward, then a climb away from the nearest offset face that halves a step that would not
+go deeper, so it closes in on the middle of a slab or the centre of a ball. A witness is
+certified by lower bounds on the face distances: the exact distance from the whole plane or
+sphere for a face on one (`plane_distance_lower_bound`, `sphere_distance_lower_bound`), else
+the NURBS patches' (`face_distance_lower_bound`), which closes in on a cylinder, cone or torus
+only to about a thousandth of its size. No witness (`WallRoom::NotShown`, with the depth asked,
+the deepest point the search reached and whether a point that deep went unproved) is
+`Error::WallLeavesNoRoom` for a shell and the bare `Error::NoRoom` for faces moved in and a
+closed sheet thickened inward; a body with room that no sample finds is refused. The search is
+no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
+before the shell) keeps the old margin, `feature_wall_room`.
 
 ## 5. The construction
 
@@ -786,7 +797,8 @@ A reviewer checks each of these on a change to offsets or shells.
 6. **The input's tolerance.** The offset body, the shell's net replacements and the shell's
    boolean run at the input body's tolerance; tolerances only grow.
 7. **Bounded work.** Certificates and searches run fixed budgets (14 rounds, 2048 spans, 20,000
-   patches, 2048 room samples, 48 climbing steps) over explicit stacks, and poll the cancel token.
+   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride) over
+   explicit stacks, and poll the cancel token.
 8. **Tests gate on values a wrong result changes:** exact volumes (the tube formula
    20 (t L ∓ t² π/4) for the parabolic sheet, closed forms for the cup, the sphere and the torus),
    the named radius, distances to the exact offset, face and edge counts. Never timings.
@@ -807,7 +819,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
+| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |

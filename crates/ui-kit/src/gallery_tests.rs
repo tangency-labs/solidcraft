@@ -1888,6 +1888,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
     }),
+    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+        let mut level = 2;
+        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
+    }),
     element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
         multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
     }),

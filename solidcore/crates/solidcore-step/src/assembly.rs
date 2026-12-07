@@ -785,7 +785,8 @@ impl<'t> Assembly<'t> {
         let starts = crate::kernel::Starts::default();
         let period = on.domain().period;
         // The form's box in the label's angles, along the directions that are angles (a cylinder's
-        // or cone's height is the form's own parameter, and its form does not end short of it).
+        // or cone's height is the form's own parameter, and its form does not end short of it,
+        // but on a cone's apex where the domain ends within the tolerance of it).
         let angular = match surface {
             BSurface::Cylinder { .. } | BSurface::Cone { .. } => [true, false],
             BSurface::Sphere { .. } | BSurface::Torus { .. } => [true, true],
@@ -1552,9 +1553,11 @@ impl<'t> Assembly<'t> {
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 // A solid without voids already has consistent sides. Checking whether it
-                // faces outward is optional, so cap the enclosure even for small nets.
+                // faces outward is optional: an estimate that agrees with the file keeps its
+                // sides, and only a certified negative sign, within a capped enclosure even for
+                // small nets, turns it (#24948).
                 let sign = if kind == Kind::Solid {
-                    crate::kernel::shell_volume_positive_within_budget(&brep, shell)
+                    crate::kernel::solid_faces_out(&brep, shell)
                 } else {
                     crate::kernel::shell_volume_positive(&brep, shell)
                 };
@@ -3434,8 +3437,8 @@ fn loop_area_sampled(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2], ste
 /// on a sphere's meridian or a torus's tube; along a cylinder's or cone's height, the height that
 /// moves the surface by `tolerance` along its line (the whole of it on a cylinder, its cosine of
 /// the half angle on a cone). `form::surface_within` ends a face's form on a quarter line its
-/// domain ends within these angles of, and at the heights its domain ends at; zero along another
-/// direction.
+/// domain ends within these angles of, and at the heights its domain ends at (on a cone's apex
+/// where a height lies within this reach of it); zero along another direction.
 fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
     let reach = |radius: f64| if tolerance > 0.0 && radius > 0.0 && radius.is_finite() { tolerance / radius } else { 0.0 };
     let along = |cosine: f64| if tolerance > 0.0 && cosine.is_finite() { tolerance * cosine } else { 0.0 };
@@ -3457,7 +3460,7 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// `tolerance` past it: a pcurve control point past the form's end by no more than the form
 /// parameter of that angle (less than the angle: a quarter's parameter changes by at most 1/√2
 /// per radian, [`form_reach`]) is moved onto the end. Along a cylinder's or cone's height the form
-/// ends where the domain does, and a pcurve fitted a few µm past it (an edge's end that lies
+/// ends where the domain does (or on a cone's apex, where the domain ends that near it), and a pcurve fitted a few µm past it (an edge's end that lies
 /// within its tolerance of the vertex, not on it, or a rim whose middle rises a little over the
 /// face) is moved onto it where that height moves the surface by no more than `tolerance`. There a
 /// point is moved together with the points beside a joint it is part of ([`joint_groups`]), all by
