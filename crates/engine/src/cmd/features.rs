@@ -1,7 +1,7 @@
 //! Solid feature commands: extrude, revolve, fillet, chamfer, primitives, combine, move.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
@@ -22,7 +22,7 @@ use crate::schema::features::{
     AppliedRadius, BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams,
     ExtrudeParams, FeatureNotice, FeatureResult, FilletParams, FilletResult, FingerJointParams, MirrorParams, MoveParams, MoveResult, NoticeAction,
     OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams, SphereParams,
-    TorusParams,
+    TorusParams, WedgeParams,
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
@@ -38,6 +38,7 @@ const CYLINDER_CONTRACT: TypedContract<CylinderParams> = TypedContract::new();
 const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
 const TORUS_CONTRACT: TypedContract<TorusParams> = TypedContract::new();
 const CONE_CONTRACT: TypedContract<ConeParams> = TypedContract::new();
+const WEDGE_CONTRACT: TypedContract<WedgeParams> = TypedContract::new();
 const PIPE_CONTRACT: TypedContract<PipeParams> = TypedContract::new();
 const SWEEP_CONTRACT: TypedContract<SweepParams> = TypedContract::new();
 const BOUNDING_SOLID_CONTRACT: TypedContract<BoundingSolidParams> = TypedContract::new();
@@ -138,7 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
-            "operation?, touching?, targets?, name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
         "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
@@ -147,7 +148,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
         "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
-        "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
+        "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
         .at("SOLID", "CREATE")
@@ -183,6 +184,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TORUS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?, touching?, targets?: [body], name?, body_name?"),
+    CommandSpec::new("solid.wedge", "Wedge", crate::checked!("solid.wedge", prim_wedge)).begins_edit()
+        .icon("wedge")
+        .contract(&WEDGE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "length, width, height: expr (the box along x, y, z); ",
+            "top_x_min, top_x_max, top_z_min, top_z_max: expr (the x and z spans of the face at y = width, from the corner); ",
+            "corner?: [x,y,z] (numbers in mm or length expressions; default: the origin); ",
+            "operation?, touching?, targets?: [body], name?, body_name?",
+        )),
     CommandSpec::new("solid.cone", "Cone", crate::checked!("solid.cone", prim_cone)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("cone")
@@ -1312,7 +1323,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
     let primitive = matches!(
         kind,
-        FeatureKind::Box { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Sphere { .. } | FeatureKind::Torus { .. } | FeatureKind::Cone { .. }
+        FeatureKind::Box { .. }
+            | FeatureKind::Cylinder { .. }
+            | FeatureKind::Sphere { .. }
+            | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     );
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
@@ -2086,7 +2102,7 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
 }
 
 /// The regions of a thin wall in its (solved) sketch, with the current parameter values.
-fn thin_regions(s: &Session, ss: &solidcraft_doc::SolvedSketch, thin: &ThinWall) -> std::result::Result<Vec<solidcore_record::Region2>, String> {
+fn thin_regions(s: &Session, ss: &solidcraft_doc::SolvedSketch, thin: &ThinWall) -> std::result::Result<Vec<cad_values::Region2>, String> {
     let length = |e: &str| s.doc.eval(&s.doc.with_design_unit(e, Kind::Length), Kind::Length).map_err(|e| e.to_string());
     let t = length(&thin.thickness)?;
     let (inside, outside) = match thin.side {
@@ -2095,7 +2111,7 @@ fn thin_regions(s: &Session, ss: &solidcraft_doc::SolvedSketch, thin: &ThinWall)
         ThinSide::Outside => (0.0, t),
         ThinSide::TwoSides => (t, length(thin.thickness2.as_deref().unwrap_or("0"))?),
     };
-    let curves: Vec<Vec<solidcore_record::Seg2>> = thin
+    let curves: Vec<Vec<cad_values::Seg2>> = thin
         .curves
         .iter()
         .filter_map(|id| ss.sketch.curve_index(id))
@@ -2234,7 +2250,7 @@ fn object_target(s: &Session, v: &Value, base: Vec3, n: Vec3, component: u64) ->
     match solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), component, &r).ok()? {
         ObjectAt::Point(q) => Some(ObjectTarget::Point(q)),
         ObjectAt::Plane(pl) => {
-            let sketch = solidcore_record::Plane::from_normal(base, n)?;
+            let sketch = cad_values::Plane::from_normal(base, n)?;
             solidcraft_kernel::level_on_plane(&sketch, base, &pl).ok().map(ObjectTarget::Level)
         }
     }
@@ -2627,6 +2643,31 @@ fn prim_torus(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &minor, Kind::Length, cmd, "minor")?;
     let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     add_feature(s, p, FeatureKind::Torus { center, major, minor, operation: operation(p, cmd)? })
+}
+
+/// A wedge (#23228): a box from its corner whose face at y = `width` spans the given x and z
+/// ranges.
+fn prim_wedge(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.wedge";
+    let corner = point_param(s, p, "corner", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
+    let size = |key: &str| -> Result<solidcraft_doc::Expr> {
+        let e = req_expr(cmd, p, key)?;
+        check_expr(s, &e, Kind::Length, cmd, key)?;
+        Ok(e)
+    };
+    let kind = FeatureKind::Wedge {
+        corner,
+        length: size("length")?,
+        width: size("width")?,
+        height: size("height")?,
+        top_x_min: size("top_x_min")?,
+        top_x_max: size("top_x_max")?,
+        top_z_min: size("top_z_min")?,
+        top_z_max: size("top_z_max")?,
+        operation: operation(p, cmd)?,
+        turn: None,
+    };
+    add_feature(s, p, kind)
 }
 
 /// A cone or truncated cone (#5641), placed and sized like a cylinder, with the top circle's
@@ -4132,13 +4173,18 @@ pub(super) fn copy_keeps_appearance_for(
                 s.doc_mut().appearances.bodies.remove(&copy);
             }
         }
-        // A new copy, or one whose source changed, takes the source's edge lines; a copy rebuilt
-        // from the same body keeps what was set on it.
+        // A new copy, or one whose source changed, takes the source's edge lines and triangle
+        // edges; a copy rebuilt from the same body keeps what was set on it.
         if !same_source {
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
                 s.doc_mut().edgeless_bodies.remove(&copy);
+            }
+            if s.doc.triangle_edge_bodies.contains(&source) {
+                s.doc_mut().triangle_edge_bodies.insert(copy.clone());
+            } else {
+                s.doc_mut().triangle_edge_bodies.remove(&copy);
             }
         }
         if !same_source && s.doc.materials.contains_key(&copy) {
@@ -4232,7 +4278,7 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
             });
             (source, found)
         }
-        PlaneRef::Origin { name } => (s.active_component_frame(), solidcore_record::Plane::named(name)),
+        PlaneRef::Origin { name } => (s.active_component_frame(), cad_values::Plane::named(name)),
         _ => return,
     };
     let alike = |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
@@ -5558,7 +5604,7 @@ pub(super) fn check_plane_name(name: &str, cmd: &str) -> Result<()> {
 
 /// What [`check_plane_name`] says about `name`, or `None` when a construction plane may take it.
 pub(crate) fn plane_name_problem(name: &str) -> Option<String> {
-    solidcore_record::Plane::named(name.trim()).map(|_| {
+    cad_values::Plane::named(name.trim()).map(|_| {
         format!("`{}` is reserved for an origin plane (XY, XZ, YZ, Top, Front, Right); give the construction plane another name", name.trim())
     })
 }
@@ -5569,10 +5615,10 @@ pub(crate) const PLANE_FORMS: &str =
 
 /// The plane an explicit plane object gives through `origin`, as [`plane_param`] reads it: from
 /// `x_dir` and `y_dir` when both are points, else from `normal`; `None` when they don't make one.
-pub(crate) fn explicit_plane(o: &Value, origin: Vec3) -> Option<solidcore_record::Plane> {
+pub(crate) fn explicit_plane(o: &Value, origin: Vec3) -> Option<cad_values::Plane> {
     match (o.get("x_dir").and_then(direction3), o.get("y_dir").and_then(direction3), o.get("normal").and_then(direction3)) {
-        (Some(x), Some(y), _) => solidcore_record::Plane::new(origin, x, y),
-        (_, _, Some(n)) => solidcore_record::Plane::from_normal(origin, n),
+        (Some(x), Some(y), _) => cad_values::Plane::new(origin, x, y),
+        (_, _, Some(n)) => cad_values::Plane::from_normal(origin, n),
         _ => None,
     }
 }
@@ -5594,7 +5640,7 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
         None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
     };
     match v {
-        Some(Value::String(n)) if solidcore_record::Plane::named(n.trim()).is_some() => {
+        Some(Value::String(n)) if cad_values::Plane::named(n.trim()).is_some() => {
             if let Some(f) = s.doc.find_feature(n.trim())
                 && matches!(f.kind, FeatureKind::ConstructionPlane { .. })
             {
@@ -5797,6 +5843,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: false,
             wires: Vec::new(),
             direction: None,
+            drawn_polylines: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -5832,6 +5879,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: bool_(p, "loops").unwrap_or(false),
             wires,
             direction,
+            drawn_polylines: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -5844,6 +5892,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: false,
             wires: Vec::new(),
             direction: None,
+            drawn_polylines: false,
         }
     };
     add_face_feature(&picked, s, p, kind)
@@ -7129,6 +7178,11 @@ pub(crate) fn sketch_key(v: Option<&Value>) -> Option<String> {
 }
 
 fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.sweep", sweep_body)
+}
+
+/// The sweep `p` asks for, in the active component.
+fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.sweep";
     let face = p.get("face").filter(|v| !v.is_null());
     if face.is_some() && (p.get("sketch").is_some_and(|v| !v.is_null()) || p.get("profiles").is_some()) {
@@ -7533,6 +7587,11 @@ fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
 }
 
 fn loft(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.loft", loft_body)
+}
+
+/// The loft `p` asks for, in the active component.
+fn loft_body(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = loft_kind(s, p)?;
     add_feature(s, p, kind)
 }
@@ -8322,7 +8381,7 @@ mod corner_tests {
         // rational form): every point on the horn torus about its upright edge.
         let mut corners = 0;
         for f in &body.record().faces {
-            if !matches!(f.surface, solidcore_record::brep::Surface::RationalSpline { .. }) {
+            if !matches!(f.surface, solidcraft_kernel::api::record::brep::Surface::RationalSpline { .. }) {
                 continue;
             }
             corners += 1;

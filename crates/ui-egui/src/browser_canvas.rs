@@ -4,9 +4,9 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -669,7 +669,15 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
 fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+    Some(crate::gpu::GpuImage {
+        id: u64::MAX,
+        version: overlay.version,
+        size: overlay.size,
+        rgba: overlay.rgba.clone(),
+        corners,
+        opacity: 1.0,
+        region: None,
+    })
 }
 
 fn tracing(panel: &crate::browser::CanvasPanel) -> bool {
@@ -2565,7 +2573,7 @@ mod tests {
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let screen = |x| {
             let point = placement.point(super::Vec2::new(x, 20.0));
-            proj.to_screen(solidcore_record::Vec3::new(point.x, point.y, 0.0)).unwrap()
+            proj.to_screen(cad_values::Vec3::new(point.x, point.y, 0.0)).unwrap()
         };
         let first = screen(11.0);
         let second = screen(14.0);
