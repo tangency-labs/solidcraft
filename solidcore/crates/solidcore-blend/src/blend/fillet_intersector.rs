@@ -157,6 +157,7 @@ use crate::math::{max2, max4, min2, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::Binomials;
+use crate::query::distance_bound::BezierPatches;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
@@ -2625,7 +2626,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             if held {
                 let mut mid = mid;
                 mid.curve_parameter = at;
-                pending.push((j, at, mid, skin, domain));
+                pending.push((j, at, mid, net, domain));
                 continue;
             }
             if !held {
@@ -2637,7 +2638,10 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // each span the samples pass, against the closed-form family of balls through the
         // solved ones about it (`skin_bound`): its stations, its middle and, past a station
         // where the round goes on smoothly, the next span's middle
-        for (j, at, mid, skin, domain) in pending {
+        // (each skin decomposed into its Bézier patches once for all its spans, when its first
+        // span is bounded: a skin without them bounds no span)
+        let mut patches: Vec<Option<Option<BezierPatches>>> = vec![None; nets.len()];
+        for (j, at, mid, net, domain) in pending {
             k.check_cancelled(OP_FLUSH)?;
             let ball = |i: usize| station_balls.get(i).copied().flatten();
             let mut nodes = Vec::new();
@@ -2655,15 +2659,37 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 pnts.get(j + 1).map_or(f64::NAN, |p| p.curve_parameter),
             );
             let bound = match BallFamily::through(&nodes, at, [lo, hi]) {
-                Some(family) => skin_bound::span_bound(
-                    k,
-                    skin,
-                    &family,
-                    [lo, hi],
-                    [domain.min().y, domain.max().y],
-                    tol,
-                    &binomials,
-                )?,
+                Some(family) => {
+                    let (Some(slot), Some(&(skin, _))) = (patches.get_mut(net), nets.get(net))
+                    else {
+                        return Err(SolidError::port_invariant(
+                            OP_FLUSH,
+                            "no skin runs over a span's middle",
+                        ));
+                    };
+                    let skin = match slot {
+                        Some(made) => made.as_ref(),
+                        None => slot
+                            .insert(match BezierPatches::of(k, skin) {
+                                Ok(made) => Some(made),
+                                Err(SolidError::Unsupported { .. }) => None,
+                                Err(e) => return Err(e),
+                            })
+                            .as_ref(),
+                    };
+                    match skin {
+                        Some(skin) => skin_bound::span_bound(
+                            k,
+                            skin,
+                            &family,
+                            [lo, hi],
+                            [domain.min().y, domain.max().y],
+                            tol,
+                            &binomials,
+                        )?,
+                        None => f64::INFINITY,
+                    }
+                }
                 None => f64::INFINITY,
             };
             worst = worst.max(bound);
