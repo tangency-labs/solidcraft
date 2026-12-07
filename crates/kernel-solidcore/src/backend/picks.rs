@@ -1,9 +1,9 @@
 //! solidcore's face and edge picks ([`FacePicks`]): the calls of this crate's topology,
-//! surface-kind and curvature-comb modules, unchanged.
+//! surface-kind, curvature-comb and split-face modules, unchanged.
 
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks};
+use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks, PieceSides};
 
 use super::Solidcore;
 use crate::Result;
@@ -60,5 +60,9 @@ impl FacePicks for Solidcore {
 
     fn edge_middle_offset(&self, body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
         crate::curvature_comb::edge_middle_offset(body, edge, other)
+    }
+
+    fn split_piece_sides(&self, split: &Body, faces: &[usize], tool: &crate::SplitTool<'_>) -> Result<PieceSides> {
+        crate::splitface::split_piece_sides(split, faces, tool)
     }
 }

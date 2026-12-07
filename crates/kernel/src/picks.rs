@@ -1,7 +1,8 @@
 //! The router's face and edge picks ([`solidcraft_kernel_api::FacePicks`]): the edges round a
 //! face, the circle an edge lies on, the cylinder or cone a face lies on, and whether material
 //! fills a ring about a face's axis; the edge nearest a point, an edge's closest point, distance
-//! and middle. The build without solidcore picks nothing.
+//! and middle; which side of a split tool the pieces of a split face lie. The build without
+//! solidcore picks nothing.
 // The stub build answers without reading the arguments.
 #![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
@@ -10,11 +11,11 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{Mesh, OpKind};
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle};
+pub use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FieldKind, PieceSides};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
-use crate::{Body, Result, Which, which};
+use crate::{Body, Result, SplitTool, Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -182,5 +183,19 @@ pub fn edge_middle_offset(b: &Body, edge: usize, other: &Body) -> Result<Option<
         Which::Solidcore => Solidcore.edge_middle_offset(b, edge, other),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("edge_middle_offset: {NO_KERNEL}"))),
+    }
+}
+
+/// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
+/// with `split_faces`) lies on, told at a point inside each face.
+///
+/// # Errors
+/// The kernel's refusal of the body or the tool.
+pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
+    match which(OpKind::Split) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.split_piece_sides(split, faces, tool),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("split_piece_sides: {NO_KERNEL}"))),
     }
 }

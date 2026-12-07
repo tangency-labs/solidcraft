@@ -1,13 +1,14 @@
 //! Faces and edges picked out of a body by their shape ([`FacePicks`]): the edges round a face,
 //! the circle an edge lies on, the cylinder or cone a face lies on and how far it runs, and
 //! whether material fills a ring about a face's axis; the edge nearest a point, an edge's
-//! closest point, distance and middle.
+//! closest point, distance and middle; which side of a split tool the pieces of a split face lie.
 
 use cad_geom::UnitVec3;
 use cad_mesh::Mesh;
 use cad_values::Vec3;
 
 use crate::Backend;
+use crate::modelling::SplitTool;
 use crate::vec_maths::VecMaths;
 
 /// A cylindrical face of a body: where its axis is, which way, its radius, the extent of the face
@@ -47,6 +48,30 @@ pub struct EdgeCircle {
     pub angle: f64,
 }
 
+/// What one field of a split tool is, which says what its two sides are called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A plane: the side its normal points to, or the other.
+    Plane,
+    /// Another body's face: outside that body (the face's outward side), or inside.
+    Face,
+    /// A sketch curve that closes on itself: inside it, or outside.
+    Loop,
+    /// An open sketch curve: on its left (looking down the sketch normal), or its right.
+    Curve,
+}
+
+/// The pieces of a Split Face told apart by the tool: what each field of the tool is, and for
+/// each face asked about, which side of each field it lies on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieceSides {
+    pub fields: Vec<FieldKind>,
+    /// By face asked about, then by field: `Some(true)` on the field's first side (a plane's
+    /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
+    /// on the other, `None` where it can't be told.
+    pub sides: Vec<Vec<Option<bool>>>,
+}
+
 /// The face and edge picks of one kernel ([`crate::OpKind::Query`]).
 pub trait FacePicks: Backend {
     /// The record edges that bound face `face` (none for a face out of range).
@@ -80,4 +105,7 @@ pub trait FacePicks: Backend {
     fn edge_middle(&self, body: &Self::Form, edge: usize) -> Result<Option<Vec3>, Self::Error>;
     /// How far the middle of edge `edge` of `body` lies from `other`'s nearest face.
     fn edge_middle_offset(&self, body: &Self::Form, edge: usize, other: &Self::Form) -> Result<Option<f64>, Self::Error>;
+    /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool`
+    /// split) lies on.
+    fn split_piece_sides(&self, split: &Self::Form, faces: &[usize], tool: &SplitTool<'_, Self::Form>) -> Result<PieceSides, Self::Error>;
 }
