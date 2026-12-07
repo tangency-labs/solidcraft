@@ -191,6 +191,26 @@ reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
+**Two edges at one place (#21822).** Where an operand thins to a knife within the tolerance, it
+can hold two edges between the same two vertices, proved within the sum of their tolerances
+(`edges_beside`, `merge/p4.rs`): a loft that comes down tangent to an insert's floor meets the
+round of a bin's pocket corner along the edge of the insert's bottom and along the edge of its
+top, 1.66e-5 apart against 2e-5. The relation step mates the other operand's edge with one of
+them only (#16937), so the sector read at that common edge holds the faces of one edge and
+misses those of the other: the sector of the knife's bottom faces put the bin's wall, which rises
+above the knife, in the insert's material. In a union, difference or intersection such a sector
+classifies no face; the face is classified at another of its common edges or by a point (§4.3).
+The edge left unmated lies on the other operand's boundary too, so it stops the flood as a
+common edge does (`mark_edges_beside_common`): the flood from the insert's bottom inside the
+bin's corner otherwise went on across it to the insert's top and side, outside the bin, and the
+union deleted them. Last, before the other operand's faces are copied: where none of the mate's
+faces is copied and the edge beside it has a face that is, the common edge is mated with that
+edge instead (`remate_edges_beside`), when `coincidence_bound` proves the two within the sum of
+their tolerances, the bound by which two edges of one operand stand at one place (#16937). Left
+as it was, the insert's top was copied onto an edge of its own beside the bin's floor arc, where
+the bin's wall stayed, each edge with one face, and the solid leaked out through the slit between
+them.
+
 ### 4.3 Away from the edges: a ray
 
 `classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of each edge's
