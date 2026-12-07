@@ -221,7 +221,8 @@ fn a_view_with_hidden_lines_exports_dashed() {
     let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
     assert_eq!(svg.matches(&hidden).count(), 7, "{svg}");
     let black = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str().unwrap().to_string();
-    assert_eq!((black.matches(&hidden).count(), black.matches("stroke-dasharray=\"3 0.75\"").count()), (0, 7), "{black}");
+    let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
+    assert_eq!((black.matches(&hidden).count(), black.matches(dashed).count()), (0, 7), "black keeps the same dashes: {black}");
     assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str(), Some(svg));
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
     // Your own hidden line colour (Preferences › Design › Drawings) in place of ours; none with black.
