@@ -2747,7 +2747,9 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     // it again would make a second copy and could lose the unsaved edits of the first.
     if id == "doc.open"
         && let Some(path) = params.get("path").and_then(Value::as_str)
-        && params.as_object().is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null()))
+        && params
+            .as_object()
+            .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
         && reuse_path(app, path)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);

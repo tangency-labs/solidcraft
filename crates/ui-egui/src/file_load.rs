@@ -995,10 +995,12 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     let reused: Result<Option<(String, bool)>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
-        // caller's own `verify` is such an option; the Verify preference's automatic one is not.
-        let only_auto_verify =
-            request.auto_verify && request.options.len() == 1 && request.options.get("verify").and_then(Value::as_bool) == Some(true);
-        if !request.options.is_empty() && !only_auto_verify {
+        // caller's own `verify` is such an option; the Verify preference's automatic one and a
+        // boolean `read_only` flag do not block showing a design already open in a tab.
+        let only_reuse_safe = request.options.iter().all(|(key, value)| {
+            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (key == "read_only" && value.is_boolean())
+        });
+        if !only_reuse_safe {
             return Ok(None);
         }
         // A drawing file whose design is open already opens on that design's tab.
@@ -3655,6 +3657,33 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("outside the folders")));
         assert!(reuse_open(&mut app, &Request::new("existing.solidcraft", Kind::Insert)).is_none());
         assert!(reuse_open(&mut app, &Request::new("existing.solidcraft", Kind::Recover { id: "test".into(), dir: None })).is_none());
+    }
+
+    #[test]
+    fn doc_open_with_read_only_reuses_already_open_tab() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("existing.sc").to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        part.execute("file.save_as", &json!({"path": file})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.session.path = Some(file.clone());
+        crate::documents::new_tab(&mut app);
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+        let (req, rx) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": file, "new_tab": false, "read_only": true}}),
+        );
+        assert!(control(&mut app, req).is_none());
+        tick(&mut app, &egui::Context::default());
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse open tab without creating a duplicate");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
