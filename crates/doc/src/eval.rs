@@ -4971,6 +4971,19 @@ fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 
     if any { h.finish() } else { 0 }
 }
 
+/// What the kind of plane its sketch lies on adds to the keys of a hole at points of a sketch:
+/// a spot inside a body stays where the sketch puts it on a derived plane and moves back to the
+/// surface otherwise ([`hole_from_inside`]), and the sketch's key holds its solved plane and
+/// geometry, not which kind of plane that is. Nothing for a hole whose spots move back.
+fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
+    if hole_from_inside(doc, f) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "hole starts at its sketch's plane".hash(&mut h);
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4992,7 +5005,8 @@ impl EvalKey {
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
             ^ depth_digest(st)
-            ^ missing_sketches_digest(doc, f, st);
+            ^ missing_sketches_digest(doc, f, st)
+            ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
