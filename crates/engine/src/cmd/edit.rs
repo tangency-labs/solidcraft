@@ -3880,6 +3880,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.pipe", FeatureKind::Pipe { .. })
             | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
             | ("surface.thicken", FeatureKind::Thicken { .. })
+            | ("solid.coil", FeatureKind::Coil { .. })
     ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
