@@ -268,6 +268,32 @@ fn a_butt_weld_between_two_plates_builds_from_its_record() {
     same_moved(&build(false), &build(true), "butt");
 }
 
+/// T208: a butt weld between a plate 120 long and one 100 long builds from its record up to the
+/// shorter plate's end (the 1 × 8 gap along 100, 800 mm³) with a note naming 100 of 120 mm, and
+/// moves with its parts.
+#[test]
+fn a_butt_weld_past_a_plate_s_end_stops_there_with_a_note() {
+    let build = |there: bool| {
+        let [left, right] = placed([block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 100.0])], there);
+        let (x, y) = (dir([1.0, 0.0, 0.0], there), dir([0.0, 1.0, 0.0], there));
+        let (lw, rw, lo, ro) =
+            (at([-0.5, -4.0, 60.0], there), at([0.5, -4.0, 60.0], there), at([-20.0, 0.0, 60.0], there), at([20.0, 0.0, 60.0], there));
+        let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+        let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+        build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let here = build(false);
+    let v = here.bodies[0].volume_at(1e-9).unwrap();
+    assert!((v - 800.0).abs() <= 1e-6 * 800.0, "{v}");
+    let notices = &here.notices;
+    assert!(
+        matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("100.00 mm of the joint's 120.00 mm") && !n.warning),
+        "{notices:?}"
+    );
+    same_moved(&here.bodies, &build(true).bodies, "butt past a plate's end");
+}
+
 #[test]
 fn a_butt_weld_round_two_tubes_builds_from_its_record() {
     let build = |there: bool| {

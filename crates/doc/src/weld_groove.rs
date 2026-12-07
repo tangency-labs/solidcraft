@@ -16,6 +16,7 @@
 //! | [`joint_frame`]   | The joint's frame: a plane whose normal is the joint's direction    |
 //! | [`groove_weld`]   | The weld: the groove's walls, its fill and its body                  |
 //! | [`groove_weld_over`] | The weld over one stretch of the joint                           |
+//! | [`groove_weld_to_part_end`] | The weld up to where one part ends (T208)                 |
 //! | [`Stretch`]       | A stretch of the joint that keeps one section                       |
 //! | [`GrooveWeld`]    | What [`groove_weld`] gives                                          |
 //! | [`WeldNote`]      | What the weld tool tells the user about a weld that built           |
@@ -35,8 +36,9 @@
 //! ([`groove_fillet_weld`]) is built at T joints only, over the whole joint. A joint whose section
 //! changes along it, or whose parts do not run alongside each other all along it, is refused
 //! with the stretches that keep one section ([`GrooveRefusal::SectionChanges`], brett19 on
-//! #18500, Q56); each one builds on its own ([`groove_weld_over`]). Building them all at once
-//! comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
+//! #18500, Q56); each one builds on its own ([`groove_weld_over`]). Where the one stretch is
+//! just where both parts run alongside (a part ends before the other), the saved weld builds it
+//! with a note ([`groove_weld_to_part_end`], T208). Building them all at once comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
 //! along the joint into faces side by side is refused there ([`GrooveRefusal::ArrowFaceNotAtToe`]);
 //! [`groove_weld`] reads the chain piece by piece (brett19's point 7 on #22033). An outer face
 //! split along the joint into faces side by side is not covered: one outer face is picked, so
@@ -566,13 +568,44 @@ pub struct Stretch {
 /// [`GrooveRefusal::Sliver`] where they are only just apart. The errors of the kernel calls otherwise, a
 /// fill's input the kernel refuses among them.
 pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
+    whole_joint(picks, options, false)
+}
+
+/// [`groove_weld`], except where one part ends before the other along the joint (T208): where the
+/// joint's one stretch is the stretch both parts' groove faces span, the weld is built over it,
+/// stopping where the shorter part ends (or where its whole section ends, at an end cut at an
+/// angle), with a note naming the length built and the joint's. Any other joint as
+/// [`groove_weld`], refused with its stretches where its section changes.
+///
+/// # Errors
+/// As [`groove_weld`].
+pub fn groove_weld_to_part_end(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
+    whole_joint(picks, options, true)
+}
+
+/// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`].
+fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let (picks, parts, through) = stem_first(picks)?;
     let joint = cut(picks, parts, through, zone)?;
-    match joint.stretches.as_slice() {
-        [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => build(picks, &joint, *s, walls, options, zone),
-        _ => Err(joint.refusal()),
+    let length = joint.end - joint.start;
+    let [(s, walls)] = joint.stretches.as_slice() else {
+        return Err(joint.refusal());
+    };
+    if s.from <= zone && s.to >= length - zone {
+        return build(picks, &joint, *s, walls, options, zone);
     }
+    let shared = joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone);
+    if !(to_part_end && shared) {
+        return Err(joint.refusal());
+    }
+    let mut weld = build(picks, &joint, *s, walls, options, zone)?;
+    let built = s.to - s.from;
+    weld.own.push(WeldNote {
+        text: format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm"),
+        warning: false,
+    });
+    Ok(weld)
 }
 
 /// [`groove_weld`] over `over` only: a stretch of the joint, or a part of one, that keeps one
@@ -781,6 +814,15 @@ impl Joint {
     /// The refusal that names the joint's stretches.
     fn refusal(&self) -> GrooveRefusal {
         GrooveRefusal::SectionChanges { stretches: self.stretches.iter().map(|(s, _)| *s).collect() }
+    }
+
+    /// The stretch both parts' groove faces span, from the joint's start (each part from its
+    /// faces' lowest start to their highest end), if they overlap: where the parts run alongside.
+    fn shared(&self) -> Option<[f64; 2]> {
+        let span = |reads: &[FaceRead]| reads.iter().map(|r| r.span).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        let ([a0, a1], [b0, b1]) = (span(&self.reads[0])?, span(&self.reads[1])?);
+        let [lo, hi] = [a0.max(b0) - self.start, a1.min(b1) - self.start];
+        (hi > lo).then_some([lo, hi])
     }
 }
 
