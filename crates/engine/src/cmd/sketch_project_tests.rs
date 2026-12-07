@@ -1366,7 +1366,7 @@ fn three_d_sketch_curves() {
     assert!((ends[0].x + ends[1].x).abs() < tol, "{ends:?}");
     // Along its exact curves (the wire's points are its spans' polygon), on the sphere's top.
     for c in &w.exact {
-        let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+        let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&c.curve).unwrap();
         for k in 0..=32 {
             let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
             assert!((p.len() - 20.0).abs() < tol && p.y.abs() < tol && p.z >= top - tol, "{p:?}");
@@ -4954,8 +4954,11 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let lc = linked_curves(&si);
     assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
     let knots: Vec<f64> = lc[0]["knots"].as_array().unwrap().iter().map(|k| k.as_f64().unwrap()).collect();
-    let tripled = knots.windows(3).skip(4).take(knots.len().saturating_sub(10)).filter(|w| w[0] == w[1] && w[1] == w[2]).count();
-    assert_eq!(tripled, 0, "no interior knot three times: {knots:?}");
+    // (its pieces meet with at least one tangent: no interior knot as many times as the degree)
+    let p = knots.len() - lc[0]["points"].as_array().unwrap().len() - 1;
+    let inner = &knots[p + 1..knots.len() - p - 1];
+    let joints = inner.windows(p).filter(|w| w.iter().all(|k| *k == w[0])).count();
+    assert_eq!(joints, 0, "no interior knot {p} times: {knots:?}");
     // On the rim: every point of the projection against the rim edge's own curve drawn as
     // 200000 chords, each bulging from it by a few nanometres (spans 0.02 to 1.3 mm long on a
     // rim curving no tighter than about 2 mm), at 16 points a span.
@@ -4966,7 +4969,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let on_top =
         |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
     let rim = record.edges.iter().find(|e| on_top(e) && !matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })).unwrap();
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(rim.parameters()).unwrap();
+    let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rim.parameters()).unwrap();
     let [t0, t1] = rim.interval;
     let line: Vec<_> = (0..=200_000).map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 200_000.0).unwrap()).collect();
     let ci = ss.sketch.curve_index(lc[0]["id"].as_str().unwrap()).unwrap();
@@ -4991,6 +4994,65 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 3, "operation": "join", "targets": ["Blob"]}));
 }
 
+/// The owner's case (12-06): a filleted closed spline wall. The round between a wall pushed
+/// straight out of a plane and that plane is built on the profile itself (solidcore's
+/// `fillet_section::wall_plane`), so its rim on the top face is the profile's offset by the
+/// radius as one compact spline, where the traced build made it one cubic Hermite piece per
+/// station (536 control points, every interior knot three times, before #23883 merged the
+/// copies), and a sketch on the top face reads it as one spline of the same size. The rim is
+/// the offset: every point of it lies the radius from the profile (the wall's bottom edge, the
+/// sketch's spline, drawn as 200000 chords) to within a tenth of the round's tolerance.
+#[test]
+fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    filleted_spline_blob(&mut s);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "Blob").unwrap();
+    let record = body.body.record();
+    let at_height =
+        |e: &solidcraft_kernel::api::record::brep::Edge, z: f64| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - z).abs() < 1e-6);
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let rim = record.edges.iter().find(|e| at_height(e, 10.0) && spline_points(e).is_some()).unwrap();
+    let base = record.edges.iter().find(|e| at_height(e, 0.0) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    // at least three times fewer than the traced rail's 536
+    assert!(rim_points < 536 / 3, "the rim holds {rim_points} control points");
+    let eval = |e: &solidcraft_kernel::api::record::brep::Edge| solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+    let (rim_curve, base_curve) = (eval(rim), eval(base));
+    let [b0, b1] = base.interval;
+    let line: Vec<_> = (0..=200_000).map(|i| base_curve.point(b0 + (b1 - b0) * f64::from(i) / 200_000.0).unwrap()).collect();
+    let [r0, r1] = rim.interval;
+    let mut worst = 0.0_f64;
+    for i in 0..=400 {
+        let p = rim_curve.point(r0 + (r1 - r0) * f64::from(i) / 400.0).unwrap();
+        let mut flat = p;
+        flat.z = 0.0;
+        let d = line
+            .windows(2)
+            .map(|w| {
+                let (a, ab) = (w[0], w[1] - w[0]);
+                let t = ((flat - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+                flat.dist(a + ab * t)
+            })
+            .fold(f64::INFINITY, f64::min);
+        worst = worst.max((d - 2.0).abs());
+    }
+    // a tenth of the round's tolerance (4e-5), plus the chords' bulge (under 1e-7)
+    assert!(worst <= 4e-6, "the rim is {worst} mm off the profile's offset");
+    // The sketch on the top face reads it as one spline of that size.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    let lc = linked_curves(&si);
+    assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
+    let n = lc[0]["points"].as_array().unwrap().len();
+    assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
+}
+
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
 /// sketch Top on its top face holding the rim as the two splines s1 and s2 (the budget split the
 /// rail), and Extrude2, a 3 mm boss on the profile named by exactly those curves. The rim is read
@@ -5008,10 +5070,12 @@ fn a_design_saved_with_the_rim_in_two_pieces_keeps_them() {
     assert!(!top.sketch.links[0].lost, "the rim is read afresh, not kept from the file");
     let linked: Vec<&solidcraft_sketch::Curve> = top.sketch.curves.iter().filter(|c| c.link.is_some()).collect();
     assert_eq!(linked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
-    // The fresh reading, cut where the saved pieces met: no knot of either three times.
+    // The fresh reading, cut where the saved pieces met: no knot of either as many times as its
+    // degree (its pieces meet with at least one tangent).
     for c in &linked {
-        let solidcraft_sketch::CurveKind::Spline { nurbs: Some(n), .. } = &c.kind else { panic!("{:?}", c.kind) };
-        assert!(n.knots[4..n.knots.len() - 4].windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2])), "{}: {:?}", c.id, n.knots);
+        let solidcraft_sketch::CurveKind::Spline { nurbs: Some(n), degree, .. } = &c.kind else { panic!("{:?}", c.kind) };
+        let p = usize::from(*degree);
+        assert!(n.knots[p + 1..n.knots.len() - p - 1].windows(p).all(|w| !w.iter().all(|k| *k == w[0])), "{}: {:?}", c.id, n.knots);
     }
     let [area] = top.profiles.iter().map(|p| p.area).collect::<Vec<_>>()[..] else { panic!("one profile: {}", top.profiles.len()) };
     let boss = st.bodies.iter().find(|b| b.name == "Boss").unwrap();
@@ -5250,4 +5314,39 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     let sk = &st.sketch(coplanar).unwrap().sketch;
     assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
+}
+
+/// Where a spline's extrusion meets a sphere, the intersection curve's pieces come from the kernel
+/// as cubic spans joined at knots held three times. They meet with one derivative there, so each
+/// joint keeps two copies: about two control points a span instead of three (a 21-span piece holds
+/// 44, not 64), the same curve within rounding of the bodies' size.
+#[test]
+fn intersection_curve_pieces_keep_no_joint_they_run_through_smoothly() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 30, "center": [20, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": 2, "curve": "s1"}, "b": {"body": "Body1"}}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let mut pieces = 0;
+    for w in &sk.wires {
+        for piece in &w.exact {
+            let solidcraft_kernel::api::record::brep::Curve::Spline { knots, points } = &piece.curve else { continue };
+            pieces += 1;
+            let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+            let mut inner: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            inner.dedup();
+            let spans = inner.len() + 1;
+            // A cubic on single or double inner knots holds at most 2 spans + 2 points; the Bezier
+            // form held 3 spans + 1.
+            assert!(points.len() <= 2 * spans + 2, "{} points over {spans} spans", points.len());
+            assert!(
+                knots.windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2] && w[0] > lo && w[2] < hi)),
+                "a joint is still held three times: {knots:?}"
+            );
+        }
+    }
+    assert!(pieces > 0, "the intersection curve has spline pieces");
 }

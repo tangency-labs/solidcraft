@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -180,8 +180,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -290,7 +289,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
 }
 
 /// The points a patch passes through (at most 64, each a finite point).
-fn patch_points(p: &Value, cmd: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn patch_points(p: &Value, cmd: &str) -> Result<Vec<cad_values::Vec3>> {
     let Some(v) = p.get("points") else { return Ok(Vec::new()) };
     let list = v
         .as_array()
@@ -315,8 +314,7 @@ fn crown_param(p: &Value, cmd: &str) -> Result<f64> {
 fn blend_side(p: &Value, cmd: &str, key: &str) -> Result<BlendSide> {
     let side = p.get(key).ok_or_else(|| bad(cmd, format!("`{key}` must be {{body, edges}}")))?;
     let body = str_(side, "body").ok_or_else(|| bad(cmd, format!("`{key}.body` must name a body")))?;
-    let edges: Vec<solidcore_record::Vec3> =
-        side.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = side.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, format!("`{key}.edges` must list 1 to 10000 points on the edges of a chain")));
     }
@@ -396,13 +394,12 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
-fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<solidcore_record::Vec3>)> {
+fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let faces: Vec<solidcore_record::Vec3> =
-        p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.len() > 10_000 {
         return Err(bad(cmd, "too many faces"));
     }
@@ -434,7 +431,7 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
             if points.len() > 10_000 {
                 return Err(bad(cmd, "too many holes"));
             }
-            let points: Option<Vec<solidcore_record::Vec3>> = points.iter().map(vec3).collect();
+            let points: Option<Vec<cad_values::Vec3>> = points.iter().map(vec3).collect();
             Some(points.ok_or_else(|| bad(cmd, "`holes` must list points [x, y, z] on the inner loops"))?)
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
@@ -555,7 +552,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         // A section is a chain of sketch curves, or an edge chain of a body whose face the end of
         // the loft repeats.
         if let Some(body) = str_(sec, "body") {
-            let edges: Vec<solidcore_record::Vec3> =
+            let edges: Vec<cad_values::Vec3> =
                 sec.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
             if edges.is_empty() || edges.len() > 10_000 {
                 return Err(bad(cmd, "`sections.edges` must list 1 to 10000 points on the edges of a chain"));
@@ -580,14 +577,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
-    let continuity = match p.get("continuity") {
-        None => [Continuity::G0, Continuity::G0],
-        Some(v) => {
-            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
-            [word(list.first())?, word(list.get(1))?]
-        }
-    };
+    let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
         None | Some(Value::Null) => [0.0, 0.0],
         Some(v) => {
@@ -610,13 +600,16 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
-    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave })
+    let sampled_ends = match p.get("sampled_ends") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
+    };
+    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
-    let faces: Vec<solidcore_record::Vec3> =
-        p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
@@ -706,7 +699,7 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
 }
 
 /// A list of points under `key`, or an error naming the form.
-fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<cad_values::Vec3>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) if items.len() <= 10_000 => {
@@ -782,7 +775,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let max_expr = input.max_expr.unwrap_or_else(|| Expr::from(format!("{} mm", input.max)));
     // The aspect limit is stored when asked for, so the rebuild's warning judges pairs by it.
     let min_aspect = p.get("min_aspect").filter(|v| !v.is_null()).map(|_| input.min_aspect);
-    let faces: Vec<FacePick> = chosen.iter().flat_map(|x| x.points).map(|[x, y, z]| FacePick(solidcore_record::Vec3::new(x, y, z))).collect();
+    let faces: Vec<FacePick> = chosen.iter().flat_map(|x| x.points).map(|[x, y, z]| FacePick(cad_values::Vec3::new(x, y, z))).collect();
     let kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
@@ -971,8 +964,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
     }
@@ -1117,8 +1109,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on the edges to extend"));
     }
@@ -1186,7 +1177,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Points to keep: one `[x, y, z]`, or a list of them (at most 10 000).
-fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<cad_values::Vec3>> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
     if let Some(p) = vec3(v) {
         return Ok(vec![p]);
@@ -2141,7 +2132,7 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::Vec3;
         use solidcraft_kernel::history::{BodyHistory, FaceOrigin};
         use std::collections::BTreeSet;
 
@@ -2294,8 +2285,8 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
-        use solidcore_record::Vec3;
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
+        use solidcraft_kernel::api::Vec3;
         use std::collections::BTreeSet;
 
         for shape in ["base", "refined", "collapsed"] {
@@ -2783,6 +2774,8 @@ mod tests {
 
     /// Check the command's two original rims and stitch independently made sketch caps.
     /// Keep the checks independent of how the kernel sets the G1 derivative magnitude.
+    /// Ends above g0 are built the way surface lofts saved before #20545's square ends keep
+    /// (`sampled_ends`): along the line between the sections' centres.
     fn circular_surface_loft(ends: Option<[&str; 2]>, offset: f64, reverse: bool, crown: [f64; 2]) -> Session {
         let mut s = Session::default();
         // Equal radii on the offset case make the centre displacement unambiguous:
@@ -2797,6 +2790,7 @@ mod tests {
         let mut params = json!({"sections": names.map(|sketch| json!({"sketch":sketch,"profiles":[0]})), "body_name":"Sheet", "crown": crown});
         if let Some(ends) = ends {
             params["continuity"] = json!(ends);
+            params["sampled_ends"] = json!(true);
         }
         run(&mut s, "surface.loft", params);
         // Off the original +X seam. These points test the command, not agreement
@@ -2877,7 +2871,7 @@ mod tests {
             "surface.loft",
             json!({
                 "sections":[{"sketch":"A","curves":ids},{"sketch":"B","curves":ids}],
-                "body_name":"Walls","continuity":["g1","g0"],"faced":false
+                "body_name":"Walls","continuity":["g1","g0"],"faced":false,"sampled_ends":true
             }),
         );
         // The original clockwise chain has tangent +Y on its west side;
@@ -2899,7 +2893,7 @@ mod tests {
         run(
             &mut s,
             "surface.loft",
-            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
         );
         // The west rim is tangent to Y, and its run has no X component.
         // A cancelled centroid moment tips the normal away from X here.
@@ -2927,7 +2921,7 @@ mod tests {
                 run(
                     &mut s,
                     "surface.loft",
-                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown]}),
+                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown],"sampled_ends":true}),
                 );
                 for sketch in ["A", "B"] {
                     run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2963,7 +2957,7 @@ mod tests {
             run(
                 &mut s,
                 "surface.loft",
-                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
             );
             for sketch in ["A", "B"] {
                 run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2977,6 +2971,125 @@ mod tests {
                 assert!((volume(&s, "Sheet") - 12.0 * area).abs() < 1e-5);
             }
         }
+    }
+
+    /// A wall extruded 10 up from a circle of radius 10 on XY, and a surface loft "Neck" from
+    /// that circle drawn again at its top (z = 10) to a circle of radius 5 at z = 30, centred
+    /// `aside` along x, with `extra`; with `stitch`, sewn onto the wall as one body, "Wall".
+    fn wall_and_neck(aside: f64, extra: Value, stitch: bool) -> Session {
+        let mut s = Session::default();
+        for (name, z, radius, x) in [("Base", 0, 10, 0.0), ("Top", 10, 10, 0.0), ("Small", 30, 5, aside)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Base", "profiles": [0], "distance": 10, "body_name": "Wall"}));
+        let mut loft =
+            json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "name": "Neck", "body_name": "Neck"});
+        for (k, v) in extra.as_object().unwrap() {
+            loft[k.as_str()] = v.clone();
+        }
+        run(&mut s, "surface.loft", loft);
+        if stitch {
+            run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Neck"]}));
+        }
+        s
+    }
+
+    /// The seam on the wall's top rim (z = 10), measured with `inspect.continuity` on the exact
+    /// faces: its order, worst normal angle (degrees), curvature jump (1/mm) and jump of the
+    /// curvature's change (1/mm²).
+    fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[h, h, 10.0]], "samples": 65}));
+        let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+        let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+        (
+            e["order"].as_str().unwrap_or_default().to_string(),
+            at("normal_angle_deg"),
+            at("curvature_jump_per_mm"),
+            at("curvature_change_jump_per_mm2"),
+        )
+    }
+
+    /// A surface loft through sketch sections meets the straight extrusion of its end section
+    /// with the continuity asked, exactly, as a solid loft does (#20545): measured across the rim
+    /// where it is stitched onto a wall extruded from that section, at `inspect.continuity`'s
+    /// default tolerances (1°, 0.01 /mm, 0.001 /mm²). g0 is the ruled cone from radius 10 to 5
+    /// over 20, a crease of atan(5 / 20) = 14.04°; g1 leaves square to the section's plane,
+    /// tangent to the wall; g2 also has the wall's zero curvature up the rim; g3 also its zero
+    /// change. At crown 0 the order found is the one asked, and the next one above it fails. Each
+    /// order holds at every crown, which only changes how fast the end leaves.
+    #[test]
+    fn a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked() {
+        let crease = (5.0_f64 / 20.0).atan().to_degrees();
+        let mut seen = Vec::new();
+        for crown in [0.0, -0.9, 3.0] {
+            for g in ["g0", "g1", "g2", "g3"] {
+                let mut s = wall_and_neck(0.0, json!({"continuity": [g, "g0"], "crown": [crown, 0.0]}), true);
+                let (order, angle, bend, change) = rim_seam(&mut s);
+                seen.push((g, crown, order, angle, bend, change));
+            }
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            eprintln!("{g}, crown {crown}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            // The order asked always holds. At crown 0 the next one fails, as for a solid loft's
+            // end; a fuller end (crown 3) leaves the wall so slowly that the bend it keeps falls
+            // under the analysis's curvature tolerance too.
+            assert!(order.as_str() >= *g, "crown {crown}: {seen:?}");
+            if *crown == 0.0 {
+                assert_eq!(order, g, "{seen:?}");
+            }
+            let k = g[1..].parse::<u8>().unwrap();
+            if k == 0 {
+                assert!((angle - crease).abs() < 1e-6, "{g}: {angle} vs {crease}");
+            } else {
+                assert!(*angle < 1e-4, "{g}, crown {crown}: {angle}");
+            }
+            if k >= 2 {
+                assert!(*bend < 1e-6, "{g}, crown {crown}: {bend}");
+            }
+            if k >= 3 {
+                assert!(*change < 1e-7, "{g}, crown {crown}: {change}");
+            }
+        }
+    }
+
+    /// A surface loft saved before square ends (`sampled_ends`, which the format step gives every
+    /// saved surface loft with an end above g0) keeps its surface through reopening and through a
+    /// redefine that keeps its continuity; one that picks other continuity gets square ends, the
+    /// surface a new surface loft with that continuity is, to the bit. With the small circle 3
+    /// aside, the sampled end leaves towards its centre and the square one along the wall, so the
+    /// two are different surfaces.
+    #[test]
+    fn a_surface_loft_saved_with_sampled_ends_keeps_them_until_its_continuity_changes() {
+        let sampled = |s: &Session| matches!(s.doc.find_feature("Neck").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: true, .. });
+        let square = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"]}), false);
+        assert!(!sampled(&square));
+        assert!(!square.doc.to_json().contains("sampled_ends"), "a new surface loft saves no mark");
+        let old = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"], "sampled_ends": true}), false);
+        let area_old = area(&old, "Neck");
+        assert!((area_old - area(&square, "Neck")).abs() > 1e-3, "the two ends are different surfaces: {area_old}");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+        assert!(sampled(&old));
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let params = json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "body_name": "Neck"});
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": params.clone()}));
+        assert!(sampled(&old), "a redefine that names no continuity keeps the sampled ends");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut same = params.clone();
+        same["continuity"] = json!(["G2", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": same}));
+        assert!(sampled(&old), "nor does one that names the same continuity");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut other = params;
+        other["continuity"] = json!(["g3", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": other}));
+        assert!(!sampled(&old), "other continuity gets square ends");
+        let new_g3 = wall_and_neck(3.0, json!({"continuity": ["g3", "g0"]}), false);
+        assert_eq!(area(&old, "Neck").to_bits(), area(&new_g3, "Neck").to_bits());
     }
 
     /// A surface loft's walls face out of the region its closed sections bound, as a solid
@@ -2999,7 +3112,7 @@ mod tests {
             let st = s.world_state().unwrap();
             let faces = st.body(body).unwrap().body.faces(1e-6).unwrap();
             assert_eq!(faces.len(), 4);
-            faces.iter().filter(|f| f.plane_normal.unwrap().dot(f.centroid - solidcore_record::Vec3::new(5.0, 5.0, f.centroid.z)) > 0.0).count()
+            faces.iter().filter(|f| f.plane_normal.unwrap().dot(f.centroid - cad_values::Vec3::new(5.0, 5.0, f.centroid.z)) > 0.0).count()
         };
         let faced = |s: &Session, name: &str| matches!(s.doc.find_feature(name).unwrap().kind, FeatureKind::SurfaceLoft { faced: true, .. });
         assert_eq!(out(&s, "Walls"), 4);
@@ -3148,8 +3261,8 @@ mod tests {
     /// cleanly refused.
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
         use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::services::brep::eval::SurfaceEval;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3187,7 +3300,7 @@ mod tests {
 
         let off = |s: &Session, body_name: &str, pt: [f64; 3]| -> f64 {
             let st = s.world_state().unwrap();
-            let p = solidcore_record::Vec3::new(pt[0], pt[1], pt[2]);
+            let p = cad_values::Vec3::new(pt[0], pt[1], pt[2]);
             st.body(body_name)
                 .unwrap()
                 .body
@@ -3580,16 +3693,16 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
         let (edge, on_skin) = (json!([300, 132.3496, 47.1065]), json!([300, 80.1792, 107.2936]));
-        let ends = [solidcore_record::Vec3::new(0.0, 111.8447, 36.2358), solidcore_record::Vec3::new(600.0, 107.1845, 32.6122)];
+        let ends = [cad_values::Vec3::new(0.0, 111.8447, 36.2358), cad_values::Vec3::new(600.0, 107.1845, 32.6122)];
         for (mode, name) in [("normal", "Lip"), ("tangent", "Run")] {
             run(&mut s, "surface.ruled", json!({"body": "Skin", "edges": [edge], "distance": 20, "mode": mode, "face": on_skin, "body_name": name}));
             let st = s.world_state().unwrap();
             let lip = &st.body(name).unwrap().body;
             assert!(lip.is_surface() && lip.face_count() == 1, "{mode}");
-            let corners: Vec<solidcore_record::Vec3> =
-                lip.record().vertices.iter().map(|v| solidcore_record::Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+            let corners: Vec<cad_values::Vec3> =
+                lip.record().vertices.iter().map(|v| cad_values::Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
             assert_eq!(corners.len(), 4, "{mode}: {corners:?}");
-            let to_end = |p: &solidcore_record::Vec3| p.dist(ends[0]).min(p.dist(ends[1]));
+            let to_end = |p: &cad_values::Vec3| p.dist(ends[0]).min(p.dist(ends[1]));
             let (near, far): (Vec<f64>, Vec<f64>) = corners.iter().map(to_end).partition(|d| *d < 10.0);
             assert!(near.len() == 2 && near.iter().all(|d| *d < 1e-6), "{mode}: {corners:?}");
             assert!(far.len() == 2 && far.iter().all(|d| (d - 20.0).abs() < 1e-6), "{mode}: {far:?}");
@@ -3650,8 +3763,7 @@ mod tests {
         let mut s = Session::default();
         plate_with_three_holes(&mut s);
         let top = [5.0, 5.0, 2.0];
-        let name =
-            solidcraft_doc::naming::face_name_at_body(s.model.state().body("Plate").unwrap(), solidcore_record::Vec3::new(5.0, 5.0, 2.0)).unwrap();
+        let name = solidcraft_doc::naming::face_name_at_body(s.model.state().body("Plate").unwrap(), cad_values::Vec3::new(5.0, 5.0, 2.0)).unwrap();
         run(&mut s, "surface.untrim", json!({"face": {"body": "Plate", "point": top}, "body_name": "Top"}));
         let st = s.world_state().unwrap();
         let made = &st.body("Top").unwrap().body;
@@ -5132,7 +5244,7 @@ mod tests {
         run(&mut s, "surface.patch", json!({"edges": rim, "body": "Saddle", "body_name": "Shell"}));
         let st = s.world_state().unwrap();
         assert!(st.body("Shell").unwrap().body.is_surface(), "a patch on a rim is a sheet");
-        let before: Vec<solidcore_record::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
+        let before: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert!(!before.is_empty());
         let area_before = area(&s, "Shell");
         // The fairing reports both energies. The fit is not the fairest surface on its own rim, so
@@ -5145,7 +5257,7 @@ mod tests {
         // The edges do not move: every boundary point of the faired body is where it was, bit for
         // bit, and the sheet is still the one face.
         let st = s.world_state().unwrap();
-        let after: Vec<solidcore_record::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
+        let after: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert_eq!(after, before, "fairing must not move the face's edges");
         assert_eq!(st.body("Shell").unwrap().body.face_count(), 1);
         // Undo takes the fairing back, redo puts it back, and a cold reopen rebuilds the same.
