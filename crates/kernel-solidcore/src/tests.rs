@@ -4266,10 +4266,16 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
+    // solidcore's estimate is the narrow round's own 2 mm, which is itself refused: the refusal
+    // names a smaller radius solidcore built the round at, and that radius builds.
     for r in [8.0, 5.0] {
         let Err(KernelError::TooLarge(why)) = fillet(&body, &chain, r) else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert!(why.contains("it builds at a radius of "), "{r}: {why}");
+        let named = named_fit(&why).unwrap_or_else(|| panic!("{r}: {why}"));
+        assert!(named < 2.0, "{r}: {why}");
+        assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
+        fillet(&body, &chain, named).unwrap_or_else(|e| panic!("{r}: {named}: {e}"));
     }
 }
 

@@ -164,6 +164,85 @@ fn a_session_failure_says_what_the_session_noted() {
     );
 }
 
+/// The sizes [`sized_by_building`] asks `builds` for, under which contract, where the blend
+/// builds at the sizes `ok` accepts.
+fn sizes_tried(
+    asked: f64,
+    estimate: f64,
+    ok: impl Fn(f64) -> bool,
+) -> (Option<f64>, Vec<(f64, Contract)>) {
+    let mut asks = Vec::new();
+    let named = sized_by_building(asked, estimate, |size, contract| {
+        asks.push((size, contract));
+        Ok(ok(size))
+    })
+    .unwrap();
+    (named, asks)
+}
+
+/// A refusal of one size names the kernel's estimate, as the kernel gives it, where it builds,
+/// at two blends: the estimate, cheaply, then proved.
+#[test]
+fn a_refusal_names_its_estimate_where_that_builds() {
+    let (named, asks) = sizes_tried(85.355339, 24.99, |s| s <= 24.99);
+    assert_eq!(named, Some(24.99));
+    assert_eq!(
+        asks,
+        vec![(24.99, Contract::Closed), (24.99, Contract::Proved)]
+    );
+}
+
+/// Where the estimate is refused the sizes go down by quarters from it until one builds, then
+/// bisect between that and the smallest refused: never above the estimate (a size past both
+/// faces can build again), at most [`SIZE_TRIES`] cheap blends and the proved one. Here the
+/// blend builds below 20: 24.99 refused, 6.24 (a quarter, to three significant digits rounded
+/// down) built, then halfway up 15.6, 20.2 (refused), 17.9, 19 (built); 19 is named.
+#[test]
+fn a_refused_estimate_is_bisected_down_never_up() {
+    let (named, asks) = sizes_tried(85.355339, 24.99, |s| s < 20.0 || s > 40.0);
+    let tried: Vec<f64> = asks.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        tried,
+        vec![24.99, 6.24, 15.6, 20.2, 17.9, 19.0, 19.0],
+        "{asks:?}"
+    );
+    assert_eq!(
+        asks.iter().filter(|(_, c)| *c == Contract::Closed).count(),
+        SIZE_TRIES
+    );
+    assert_eq!(asks.last(), Some(&(19.0, Contract::Proved)));
+    assert_eq!(named, Some(19.0));
+    assert!(tried.iter().all(|s| *s <= 24.99));
+}
+
+/// No size tried builds: none is named, after [`SIZE_TRIES`] cheap blends and no proved one.
+/// Without an estimate below the size asked the search starts a quarter down from it.
+#[test]
+fn a_refusal_where_nothing_tried_builds_names_none() {
+    let (named, asks) = sizes_tried(1000.0, 1000.0, |_| false);
+    let tried: Vec<f64> = asks.iter().map(|(s, _)| *s).collect();
+    assert_eq!(named, None);
+    assert_eq!(
+        tried,
+        vec![250.0, 62.5, 15.6, 3.9, 0.975, 0.243],
+        "{asks:?}"
+    );
+    assert!(asks.iter().all(|(_, c)| *c == Contract::Closed));
+}
+
+/// The size named is built proved: one that builds cheaply but fails proved is not named.
+#[test]
+fn a_size_that_fails_proved_is_not_named() {
+    let mut asks = Vec::new();
+    let named = sized_by_building(10.0, 5.0, |size, contract| {
+        asks.push((size, contract));
+        Ok(contract == Contract::Closed)
+    })
+    .unwrap();
+    assert_eq!(named, None);
+    assert_eq!(asks, vec![(5.0, Contract::Closed), (5.0, Contract::Proved)]);
+}
+
 /// Where both the mitre and Auto's turns are refused, `Turn::MitreFirst` reports the size
 /// refusal whose largest fit is larger (the larger size one of the two turn rules says fits),
 /// and the mitre's refusal otherwise.
@@ -175,6 +254,7 @@ fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
         at: None,
         face: None,
         why: None,
+        builds: false,
     };
     assert_eq!(larger_fit(too_large(1.5), too_large(2.5)), too_large(2.5));
     assert_eq!(larger_fit(too_large(2.5), too_large(1.5)), too_large(2.5));

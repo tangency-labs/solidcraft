@@ -357,6 +357,33 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
     assert!((size - 2.0).abs() < 1e-12 && kind == crate::FitKind::Distance, "{size} {kind:?}");
 }
 
+/// A round refused as too large names a size it was built at, and that size builds: issue1557's
+/// block (25 x 25 x 10, its bottom edges rounded 2) with an upright edge rounded 85.355339. The
+/// kernel's estimate, 24.99 (the 25 mm face less its fit margin), builds here, so it is the size
+/// named, now as one solidcore built. The time of the refusal with the sizes tried is printed
+/// beside the time of the kernel's estimate alone.
+#[test]
+fn a_refused_round_names_a_size_that_builds() {
+    let block = Shape::Box([0.0; 3], [25.0, 25.0, 10.0]).core();
+    let bottom = [[12.5, 0.0, 0.0], [25.0, 12.5, 0.0], [12.5, 25.0, 0.0], [0.0, 12.5, 0.0]];
+    let rounded = blend(&block, Blend::Round, &bottom, &[2.0], TOL, &[], &[], Corners::Filled).unwrap();
+    let edge = [[25.0, 0.0, 6.0]];
+    let refuse = |r: f64| blend(&rounded, Blend::Round, &edge, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
+    let start = std::time::Instant::now();
+    let estimated = solidcore_ops::with_estimated_sizes(|| refuse(85.355339));
+    let alone = start.elapsed();
+    let start = std::time::Instant::now();
+    let e = refuse(85.355339);
+    let sized = start.elapsed();
+    eprintln!("issue1557 refusal: estimate alone {alone:?} ({estimated}); sizes tried {sized:?} ({e})");
+    let Error::TooLarge { size: estimate, builds: false, .. } = estimated else { panic!("{estimated:?}") };
+    let Error::TooLarge { size, kind: crate::FitKind::Radius, builds: true, .. } = e else { panic!("{e:?}") };
+    assert!(size == estimate && (size - 24.99).abs() < 1e-9, "{size} {estimate}");
+    let start = std::time::Instant::now();
+    blend(&rounded, Blend::Round, &edge, &[size], TOL, &[], &[], Corners::Filled).unwrap();
+    eprintln!("issue1557: the named size alone builds in {:?}", start.elapsed());
+}
+
 /// A blend too large reaches SolidCraft's error with ops' reason as ops gives it
 /// ([`solidcore_ops::blend::session_refusal`]), one case per reason a SolidCraft blend of
 /// boxes and cylinders gives, each the kernel's or ops' own case of that reason

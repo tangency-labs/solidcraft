@@ -78,12 +78,16 @@ pub enum Error {
     /// An offset whose walls would meet along a line (a shell's): the offsets of two faces
     /// touch without crossing.
     WallsTouch,
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (the kernel's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
+    /// A blend larger than its faces allow, refused with a smaller size: the size, what it
+    /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
+    /// and why there is no room, when the refusal names them. `builds` says whether the blend
+    /// was built at that size ([`crate::blend`]'s refusals of one size: a few blends tried below
+    /// the size asked, the one named built again under [`crate::Contract::Proved`]), or the size
+    /// is the kernel's estimate of the largest that fits, not shown to build (building is not
+    /// monotone in the size, so the estimate itself can be refused).
     TooLarge {
-        /// The largest size that builds it.
+        /// The size: one the blend built at (`builds`), else the kernel's estimate of the
+        /// largest that fits.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -93,6 +97,8 @@ pub enum Error {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// Whether the blend was built at `size`.
+        builds: bool,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -1422,6 +1428,14 @@ impl std::fmt::Display for Error {
             Error::WallsTouch => write!(f, "the offset's walls meet"),
             Error::DefinitionNotCertified { face, eps } => {
                 write!(f, "the definition of face {face} does not certify its net within {eps}")
+            }
+            Error::TooLarge {
+                size,
+                kind,
+                builds: true,
+                ..
+            } => {
+                write!(f, "too large: it builds at a {kind:?} of {size}")
             }
             Error::TooLarge { size, kind, .. } => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")

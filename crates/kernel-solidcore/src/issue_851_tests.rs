@@ -378,11 +378,8 @@ fn a_ball_as_wide_as_the_round_it_rolls_on_is_refused_saying_why() {
         other => panic!("{:?}", other.map(|b| b.face_count())),
     };
     assert!(why.contains("the ball is as wide as a face it rolls on, so its centre stays put and the round cannot end at the edge's end"), "{why}");
-    // 2 less solidcore's fit margin.
-    let largest: f64 = why
-        .split_once("the largest radius that fits is ")
-        .and_then(|(_, n)| n.split_once(" mm"))
-        .and_then(|(n, _)| n.parse().ok())
-        .unwrap_or_else(|| panic!("{why}"));
+    // 2 less solidcore's fit margin, to three digits, as a radius solidcore built the round at.
+    assert!(why.contains("it builds at a radius of "), "{why}");
+    let largest = crate::named_fit(&why).unwrap_or_else(|| panic!("{why}"));
     assert!(largest < 2.0 && largest > 1.9, "{why}");
 }
