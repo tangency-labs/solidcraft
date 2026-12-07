@@ -5107,6 +5107,94 @@ fn a_later_end_fits_to_an_earlier_member_turned_by_a_rotate_step() {
     assert_one_beam_from(&beam_to_rail(&mut s), 0.0);
 }
 
+/// A rail turned by its own turn (`turns`) is the rail a Rotate step turns, and what is fitted to it meets it turned.
+/// A Rotate step's turn adds to its own.
+#[test]
+fn a_members_own_turn_turns_it_as_a_rotate_step_does() {
+    let mut own = Session::default();
+    channel_rail(&mut own, json!({"turns": {"rail": 180}}));
+    let mut rotated = Session::default();
+    channel_rail(&mut rotated, json!({}));
+    let top = rail_top(&mut rotated);
+    run(&mut rotated, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+    let (a, b) = (measured(&mut own, "Rail"), measured(&mut rotated, "Rail"));
+    assert!(near3(a.2, b.2) && near3(a.3, b.3) && near3(a.4, b.4) && rel(a.1, b.1) < 1e-9, "{a:?} vs {b:?}");
+    assert_one_beam_from(&beam_to_rail(&mut own), 0.0);
+    // A quarter turn lays the channel's height across, about the centre of its box, (y, z) = (−45, −100): it lies in
+    // y −145…55, z −145…−55. A Rotate step's quarter turn on top of it makes the half turn.
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({"turns": {"rail": 90}}));
+    let r = measured(&mut s, "Rail");
+    assert!(near3(r.2, [0.0, -145.0, -145.0]) && near3(r.3, [600.0, 55.0, -55.0]), "{r:?}");
+    // Its flange's outer side, at y = 55, faces +Y now.
+    let side = face_pick(&s, "Rail", [450.0, 55.0, -100.0], [0.0, 1.0, 0.0]);
+    run(&mut s, "frame.rotate_member", json!({"face": side, "angle": "90 deg"}));
+    let r = measured(&mut s, "Rail");
+    assert!(near3(r.2, a.2) && near3(r.3, a.3) && near3(r.4, a.4), "{r:?} vs {a:?}");
+}
+
+/// Two channels of one frame meeting at a Butt corner (lines (0, 0)…(600, 0) and (600, 0)…(600, 400), centred on
+/// them): the longer, along X, runs through and the other butts against its side. Unturned, the through channel lies in
+/// y −45…45, so the butting one runs y 45…400; turned a quarter by its own turn, it lies in y −100…100, and the
+/// butting one stops on its turned side, y 100…400. The turn is saved with the feature and comes back through save
+/// and open; a turn of 0 is not saved.
+#[test]
+fn a_butt_meets_a_member_turned_by_its_own_turn() {
+    let laid = |turns: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ell"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["long"]}));
+        run(&mut s, "sketch.line", json!({"points": [[600, 0], [600, 400]], "ids": ["short"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Ell", "profile": rail_channel(), "anchor": "center", "corner": "butt", "turns": turns,
+            "names": {"long": "Long", "short": "Short"}});
+        run(&mut s, "frame.member", p);
+        s
+    };
+    let mut flat = laid(json!({"long": 0}));
+    let short = measured(&mut flat, "Short");
+    assert!((short.2[1] - 45.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+    let text = flat.doc.to_json();
+    assert!(!text.contains("\"turns\""), "no turn, nothing saved: {text}");
+
+    let mut turned = laid(json!({"long": 90}));
+    let long = measured(&mut turned, "Long");
+    assert!((long.2[1] + 100.0).abs() < 1e-6 && (long.3[1] - 100.0).abs() < 1e-6, "{long:?}");
+    let short = measured(&mut turned, "Short");
+    assert!((short.2[1] - 100.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+
+    // Saved and opened again, the turn and the members are as they were.
+    let doc = solidcraft_doc::Document::from_json(&turned.doc.to_json()).unwrap();
+    let saved = doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::FrameMember { turns, .. } => Some(turns.clone()),
+        _ => None,
+    });
+    assert_eq!(saved, Some([("long".to_string(), 90.0)].into()));
+    let mut reopened = Session::default();
+    *reopened.doc_mut() = doc;
+    reopened.refresh();
+    let short = measured(&mut reopened, "Short");
+    assert!((short.2[1] - 100.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+}
+
+#[test]
+fn frame_member_refuses_a_bad_turn() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (turns, why) in [
+        (json!({"other": 90}), "not a line or pair"),
+        (json!({"rail": "ninety"}), "number of degrees"),
+        (json!({"rail": 1e9}), "number of degrees"),
+        (json!([90]), "must map"),
+    ] {
+        let p = json!({"sketch": "Rail path", "profile": rail_channel(), "turns": turns});
+        let e = s.execute("frame.member", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{turns}: {e}");
+    }
+}
+
 #[test]
 fn fit_ends_fits_a_later_frame_to_an_earlier_short_end_piece() {
     // The rail at y = −120 cuts the brace (300, −200)…(300, 200) in its first quarter: its short piece `T (2)` runs

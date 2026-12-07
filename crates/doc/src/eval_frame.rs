@@ -2282,7 +2282,7 @@ pub(super) fn section(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
 /// The feature's section placed as its first group places it, and in a frame of several groups each line's profile
 /// point and turn: its group's.
 fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<(Section, BTreeMap<String, (Vec2, f64)>)> {
-    let FeatureKind::FrameMember { profile, corner, .. } = &f.kind else {
+    let FeatureKind::FrameMember { profile, corner, turns: own_turns, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let groups = frame::member_groups(&f.kind);
@@ -2331,7 +2331,16 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
         // share one section: it keeps the first group's.
         regions = regions.iter().map(|r| seamed(r, -turn)).collect();
     }
-    let turns = member_turns(doc, vals, FeatureId(f.id)).into_iter().map(|(line, (_, a))| (line, a)).collect();
+    // Each member's own turn (`turns`) and its Rotate steps' turn, added: both turn it about the profile's centre, so
+    // its corners, crossings and fits, and every later feature that lays it out, meet it turned.
+    let mut turns: BTreeMap<String, f64> = member_turns(doc, vals, FeatureId(f.id)).into_iter().map(|(line, (_, a))| (line, a)).collect();
+    for (line, degrees) in own_turns {
+        // A design file is hostile input: the command checks the turn, a file may not.
+        if !degrees.is_finite() {
+            return Err(DocError::Invalid(format!("the turn of frame member `{line}` must be a finite angle")));
+        }
+        *turns.entry(line.clone()).or_default() += degrees.rem_euclid(360.0).to_radians();
+    }
     let centre = frame::anchor_point(&regions, frame::Anchor::Center);
     Ok((Section { regions, description, at, turn, turns, centre, origin }, placing))
 }
