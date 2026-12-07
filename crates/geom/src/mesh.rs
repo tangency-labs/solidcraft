@@ -497,7 +497,7 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        let m = solidcraft_kernel_services::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
         Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 

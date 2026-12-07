@@ -15,6 +15,7 @@ pub mod eigen;
 pub mod exact;
 pub mod frame;
 pub mod interval;
+pub mod mass;
 pub mod planar;
 pub mod vector;
 
