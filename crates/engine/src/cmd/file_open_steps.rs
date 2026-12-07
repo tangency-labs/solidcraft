@@ -48,6 +48,8 @@ pub struct OpenSteps {
     /// The model another build saved, taken as the design's: rebuilt beside the window once the
     /// design is open ([`Session::settle_recheck`]).
     taken: Option<solidcraft_doc::SavedModel>,
+    /// The model is one an earlier build kept here: rebuilt beside the window too.
+    kept_stale: bool,
 }
 
 impl OpenSteps {
@@ -74,11 +76,15 @@ impl OpenSteps {
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
-        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?);
+        // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
+        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
-        // Another build's model where every feature built is taken as saved, as `doc.open` takes it.
-        let taken = !signed && saved.is_none() && file.stale.as_ref().is_some_and(|stale| super::stale_model_taken(stale, &doc));
+        // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
+        let taken = !signed
+            && saved.is_none()
+            && file.stale.as_ref().is_some_and(|stale| super::stale_model_taken(&doc) && super::takes(&doc, stale, validation));
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
@@ -132,6 +138,7 @@ impl OpenSteps {
             // Kept again only when this open evaluates the design.
             kept: kept.filter(|_| !reused),
             taken,
+            kept_stale,
         };
         Ok(Some(steps))
     }
@@ -204,7 +211,7 @@ impl OpenSteps {
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
-        let rebuild = self.taken.is_some() && !evaluated;
+        let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
         if let Some(keep) = keep {
             keep.write(s);

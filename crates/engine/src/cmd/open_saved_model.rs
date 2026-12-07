@@ -640,6 +640,9 @@ pub struct Recheck {
     done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)>,
     /// Called once, on the rebuild's thread, when it ends: the window asks for a frame.
     on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
+    /// is idle, so it never competes with what the user does first.
+    waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A rebuild and the bodies of it that differ from what the design showed: name, the feature
@@ -654,9 +657,10 @@ impl Drop for Recheck {
 }
 
 impl Recheck {
-    /// Start rebuilding `doc` under `validation` and comparing it with `shown`, what the design
-    /// shows: for a design whose model is `saved` (another build's), or `None` for one edited
-    /// since it opened.
+    /// A rebuild of `doc` under `validation`, compared with `shown`, what the design shows: for a
+    /// design whose model is `saved` (another build's), or `None` for one edited since it opened
+    /// or a model this machine kept. It starts when [`Session::begin_recheck`] says (a save that
+    /// waits for it starts it too).
     pub(crate) fn start(
         doc: Arc<Document>,
         saved: Option<SavedModel>,
@@ -688,13 +692,31 @@ impl Recheck {
                 wake();
             }
         };
-        match std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
-            Ok(_) => Some(Arc::new(Recheck { doc, saved: saved.map(Arc::new), progress, done, on_end })),
-            Err(e) => {
+        let failed = done.clone();
+        let spawn = move || {
+            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
                 log::info!("the design is not rebuilt beside the window: {e}");
-                None
+                // Nothing to wait for: the design keeps the model it shows.
+                if let Ok(mut done) = failed.0.lock() {
+                    *done = Some(None);
+                }
+                failed.1.notify_all();
             }
+        };
+        let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
+        Some(Arc::new(Recheck { doc, saved: saved.map(Arc::new), progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+    }
+
+    /// Start the rebuild, once.
+    fn begin(&self) {
+        if let Some(spawn) = self.waiting.lock().ok().and_then(|mut w| w.take()) {
+            spawn();
         }
+    }
+
+    /// Whether the rebuild has started.
+    fn begun(&self) -> bool {
+        self.waiting.lock().map(|w| w.is_none()).unwrap_or(true)
     }
 
     /// The rebuild: `None` while it runs (with `wait`, waiting for it to end first), `Some(None)`
@@ -714,6 +736,19 @@ impl Session {
     /// the window ([`Session::settle_recheck`]).
     pub fn rechecking(&self) -> bool {
         self.recheck.is_some()
+    }
+
+    /// Start the rebuild beside the window ([`Session::settle_recheck`]), if it has not started:
+    /// for the window once it is idle.
+    pub fn begin_recheck(&self) {
+        if let Some(recheck) = &self.recheck {
+            recheck.begin();
+        }
+    }
+
+    /// Whether a rebuild is waiting for the window to be idle before it starts.
+    pub fn recheck_waiting(&self) -> bool {
+        self.recheck.as_ref().is_some_and(|r| !r.begun())
     }
 
     /// Call `wake` when the rebuild ends, so the window takes it. Set before
@@ -739,6 +774,9 @@ impl Session {
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
             self.recheck = Some(recheck);
             return Vec::new();
+        }
+        if wait {
+            recheck.begin();
         }
         let (mut rebuilt, differs) = match recheck.rebuilt(wait) {
             None => {

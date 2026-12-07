@@ -1045,14 +1045,27 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// How long the window must go without input before a design that opened as another build's
+/// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
+const OPEN_REBUILD_IDLE: f32 = 1.5;
+
 /// A design that opened as another build's saved model is the user's at once, while this build
-/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]). The running
-/// rebuild asks for no frames: it wakes the window once when it ends, and that frame takes it,
-/// saying on the status line which bodies came out differently and how.
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
+/// the window has been idle a moment (no input, no file being read or saved), so it never
+/// competes with what the user does first, and taken on an idle frame too. The running rebuild
+/// asks for no frames: it wakes the window once when it ends, and a body that came out
+/// differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.session.rechecking() {
         return;
     }
+    let quiet = ctx.input(|i| i.events.is_empty() && !i.pointer.any_down() && i.pointer.time_since_last_movement() >= OPEN_REBUILD_IDLE);
+    if !quiet || app.file_load.busy() || app.saving.is_some() {
+        // Looked at again once the window could be idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+        return;
+    }
+    app.session.begin_recheck();
     let wake = ctx.clone();
     app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
     let said = app.session.settle_recheck(false);
