@@ -11,9 +11,9 @@ use crate::tool_form::Field;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::construct::ConstructGeom;
 use solidcraft_engine::geom::prelude::*;
