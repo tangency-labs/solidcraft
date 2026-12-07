@@ -1,23 +1,18 @@
 [
-  {"note": "A backing for each row (Preferences › Layout): with floating panels the Browser has no card behind it. Each row has its own see-through backing, only as wide as what it shows, and a click beside it reaches the 3D view behind. The model is fitted clear of the Browser, so the view picks nothing there."},
+  {"note": "With floating panels the Browser has no card behind it: each row stands on a backing of its own, in the panel's colour, only as wide as what it shows. A click on a row still selects it."},
   {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 5, "body_name": "Plate"}}},
   {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Peg"}}},
-  {"call": "ui.prefs", "params": {"browser_row_backings": true}},
+  {"call": "ui.set", "params": {"layout": "floating"}},
   {"frames": 3},
-  {"expect": {"prefs": {"browser_row_backings": true}, "browser_has": ["Plate"], "browser_selected": false}},
+  {"expect": {"browser_has": ["Plate", "Peg"], "browser_selected": false, "same_width": "row_backing:Plate"}},
 
-  {"note": "Past the backing of a row with no eye at its end (its backing hugs its name), the click is the view's."},
-  {"click": {"handle": "row_gap:Named Views"}},
-  {"expect": {"browser_selected": false}},
-
-  {"note": "On its backing, where its depth puts it, the row is the Browser's."},
-  {"click": {"handle": "indent:Plate"}},
+  {"click": {"browser": "Plate"}},
   {"expect": {"browser_selected": true}},
   {"key": "Escape"},
   {"expect": {"browser_selected": false}},
 
-  {"note": "Off again, the card is back and the whole row is the Browser's. Peg, not Plate: a second click on the row last clicked would rename it."},
-  {"call": "ui.prefs", "params": {"browser_row_backings": false}},
+  {"note": "Docked, the Browser keeps its card and its rows as before. Peg, not Plate: a second click on the row last clicked would rename it."},
+  {"call": "ui.set", "params": {"layout": "docked"}},
   {"frames": 3},
   {"click": {"browser": "Peg"}},
   {"expect": {"browser_selected": true}}

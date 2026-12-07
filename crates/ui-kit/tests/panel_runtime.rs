@@ -133,6 +133,8 @@ struct ControllerCounts {
     mount_count: usize,
     paint_count: usize,
     was_presented: bool,
+    /// What the host told the content as it drew it ([`PanelContext::own_backings`]).
+    own_backings: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -150,6 +152,8 @@ struct StubController {
     instance: InstanceId,
     title: String,
     probe: StubProbe,
+    /// Asks for no card ([`PanelPresentation::own_backings`]).
+    own_backings: bool,
 }
 
 impl PanelController for StubController {
@@ -162,7 +166,15 @@ impl PanelController for StubController {
     }
 
     fn presentation(&self) -> PanelPresentation {
-        PanelPresentation { title: self.title.clone(), icon: "list".into(), status: None, attention: false, actions: Vec::new(), menu_heading: None }
+        PanelPresentation {
+            title: self.title.clone(),
+            icon: "list".into(),
+            status: None,
+            attention: false,
+            actions: Vec::new(),
+            menu_heading: None,
+            own_backings: self.own_backings,
+        }
     }
 
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
@@ -180,11 +192,13 @@ impl PanelController for StubController {
         }
     }
 
-    fn render(&mut self, slot: ContentSlot, ui: &mut egui::Ui, _context: &PanelContext, _services: &mut ContentServices<'_>) -> PanelResult<()> {
+    fn render(&mut self, slot: ContentSlot, ui: &mut egui::Ui, context: &PanelContext, _services: &mut ContentServices<'_>) -> PanelResult<()> {
         if slot == ContentSlot::Body {
             ui.label(&self.title);
             let mut map = self.probe.counts.borrow_mut();
-            map.entry(self.instance.clone()).or_default().paint_count += 1;
+            let entry = map.entry(self.instance.clone()).or_default();
+            entry.paint_count += 1;
+            entry.own_backings = Some(context.own_backings);
         }
         Ok(())
     }
@@ -205,6 +219,8 @@ struct TestHost {
     store: MemoryLayoutStore,
     capacity: LogicalRect,
     time: f64,
+    /// What the last frame painted.
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl TestHost {
@@ -256,6 +272,7 @@ impl TestHost {
                             instance: instance.id.clone(),
                             title: format!("Panel {}", instance.id.0),
                             probe: probe.clone(),
+                            own_backings: instance.id.0.starts_with("bare"),
                         }))
                     }),
                 },
@@ -273,6 +290,7 @@ impl TestHost {
             store: MemoryLayoutStore::default(),
             capacity: LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1200.0, height: 800.0 } },
             time: 0.0,
+            shapes: Vec::new(),
         }
     }
 
@@ -296,6 +314,7 @@ impl TestHost {
             self.host.show(ui, &mut self.runtime, &mut self.native, &mut services, &mut self.store).unwrap();
         });
         output.textures_delta.clear();
+        self.shapes = std::mem::take(&mut output.shapes);
         self.host.frame().unwrap().clone()
     }
 
@@ -406,6 +425,34 @@ fn floating_panel_places_resizes_and_clamps_within_viewport() {
     assert!(host.capacity.contains_rect(resized.outer));
     assert!(resized.outer.size.width < before_size.width);
     assert!(resized.outer.size.height < before_size.height);
+}
+
+/// A panel that asks for no card (`PanelPresentation::own_backings`) gets none: the host paints no
+/// card behind it and tells its content, which draws its own backings. Any other panel keeps its card.
+#[test]
+fn a_panel_that_draws_its_own_backings_gets_no_card() {
+    fn flat(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| flat(s, out)),
+            other => out.push(other.clone()),
+        }
+    }
+    for (name, own) in [("bare-a", true), ("plain-a", false)] {
+        let probe = StubProbe::default();
+        let mut host = TestHost::new(false, None, probe.clone());
+        host.dispatch(vec![open_in_zone(name, "sec-float", Zone::Floating, 0)]).unwrap();
+        host.frame(Vec::new());
+        let frame = host.frame(Vec::new());
+        let card = egui_rect(frame.layout.sections.iter().find(|s| s.instance == id(name)).unwrap().outer);
+        let fill = solidcraft_ui_kit::panel_host_frame(&host.ctx, true).fill;
+        let mut shapes = Vec::new();
+        host.shapes.iter().for_each(|clipped| flat(&clipped.shape, &mut shapes));
+        let painted = shapes.iter().any(
+            |shape| matches!(shape, egui::Shape::Rect(r) if r.fill == fill && r.rect.height() > card.height() / 2.0 && card.expand(1.0).contains_rect(r.rect)),
+        );
+        assert_eq!(painted, !own, "{name}: a card behind it");
+        assert_eq!(probe.counts(&id(name)).own_backings, Some(own), "{name}: its content is told");
+    }
 }
 
 #[test]

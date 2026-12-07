@@ -49,11 +49,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
-    // Navigation preferences; 121 -> 122 because browser_row_backings (a see-through backing for
-    // each Browser row) is one more portable Layout preference.
+    // Navigation preferences.
     assert_eq!(
         keys.len(),
-        122,
+        121,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -826,7 +825,6 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "arcball_sensitivity",
         "browser_bodies_folders",
         "browser_eye_left",
-        "browser_row_backings",
         "browser_scroll_wheel",
         "center_arc_follows_cursor",
         "color_vision",
@@ -958,8 +956,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
-    // Test change: one more portable key, browser_row_backings (a backing for each Browser row).
-    assert_eq!(expected.len(), 122);
+    assert_eq!(expected.len(), 121);
     assert_eq!(actual, expected);
 }
 

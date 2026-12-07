@@ -1105,6 +1105,16 @@ pub(crate) fn publish_row_prefs(app: &SolveApp, ctx: &egui::Context) {
     });
 }
 
+/// The panel host drew no card behind the Browser, so each row stands on a backing of its own
+/// (`PanelContext::own_backings`): set while [`panel_contents`] draws the rows.
+fn own_backings_id() -> egui::Id {
+    egui::Id::unique("sc_tree_own_backings")
+}
+
+fn own_backings(ui: &egui::Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(own_backings_id())).unwrap_or(false)
+}
+
 fn eye_left(ui: &egui::Ui) -> bool {
     ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_eye_left"))).unwrap_or(false)
 }
@@ -1265,7 +1275,7 @@ pub(crate) fn present(
 ) -> panel::Output {
     let owner = app.tree.content.active_owner();
     let mut state = std::mem::take(&mut app.tree.content.current_mut().browser);
-    let style = panel::Style { compact: compact_tree(ui), eye_left: eye_left(ui) };
+    let style = panel::Style { compact: compact_tree(ui), eye_left: eye_left(ui), own_backings: own_backings(ui) };
     let output = panel::Browser::new(&mut state, style, app.session.uid)
         .presentation(owner.0)
         .active(crate::semantic_content::presented(ui))
@@ -1770,7 +1780,8 @@ impl Actions {
 }
 
 /// Existing Browser content without placement, title or collapse chrome.
-pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
+/// `own_backings`: the panel host drew no card behind the rows, so each has its own backing.
+pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui, own_backings: bool) {
     sync_reveals(app);
     fold_other_components(app);
     // The rows above a hovered or selected body are marked from its placement's path: a large
@@ -1792,12 +1803,18 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
         // magnifier opens the search then.
         show_search(app);
     }
+    if own_backings {
+        ui.ctx().data_mut(|data| data.insert_temp(own_backings_id(), true));
+    }
     if !crate::render_workspace::browser_mode(app, ui) {
         crate::edit_in_place::browser_strip(app, ui);
         browser_rows(app, ui, !holds_compact_history(app));
     }
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
+    }
+    if own_backings {
+        ui.ctx().data_mut(|data| data.remove::<bool>(own_backings_id()));
     }
 }
 

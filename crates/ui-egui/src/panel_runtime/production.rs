@@ -285,6 +285,9 @@ impl Product {
         if self == Self::DrawingInspector {
             presentation.title = crate::drawing_workspace::inspector_title(app).into();
         }
+        // With floating panels the Browser has no card: its rows stand on the view, each on its own
+        // backing.
+        presentation.own_backings = self == Self::Browser && app.ui.layout == crate::ui_kit::LayoutMode::Floating;
         if self == Self::Browser && crate::drawing_workspace::active(app) && app.session.drawing("drawing.inspect").is_ok() {
             presentation.status = Some(tr!(app, "ui.drawing_browser_one_drawing").into());
         }
@@ -450,6 +453,7 @@ impl Product {
             attention: false,
             actions: Vec::new(),
             menu_heading: None,
+            own_backings: false,
         }
     }
 }
@@ -1953,10 +1957,10 @@ impl FramePanelContent for ProductionFrame<'_> {
             )
         });
         match product {
-            Product::Browser => crate::browser::panel_contents(self.app, ui),
+            Product::Browser => crate::browser::panel_contents(self.app, ui, context.own_backings),
             Product::DrawingSheets => crate::drawing_workspace::sheets_section(self.app, ui),
             Product::DrawingInspector => crate::drawing_workspace::inspector_contents(self.app, ui),
-            Product::RenderBrowser => crate::browser::panel_contents(self.app, ui),
+            Product::RenderBrowser => crate::browser::panel_contents(self.app, ui, context.own_backings),
             // A bottom row tall enough for the 2D Timeline shows it in place of the strip.
             Product::History if context.flow == Flow::Wide && tall_height(context.outer.size.height) => {
                 crate::timeline_2d::panel_contents(self.app, ui)

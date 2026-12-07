@@ -6036,7 +6036,6 @@ mod tests {
             ("browser_rows_start_closed", "prefs.browser_rows_start_closed"),
             ("browser_eye_left", "prefs.browser_eye_left"),
             ("browser_body_features", "prefs.browser_body_features"),
-            ("browser_row_backings", "prefs.browser_row_backings"),
             ("history_folder_kind_icon", "prefs.history_folder_kind_icon"),
             ("history_steps_component", "prefs.history_steps_component"),
             ("history_last_stops_at_component", "prefs.history_last_stops_at_component"),
@@ -6121,7 +6120,7 @@ mod tests {
                 "history_last_stops_at_component",
                 "feature_menus_act_on_selection",
             ],
-            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features", "browser_row_backings"],
+            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features"],
             &[
                 "sketch_tab_always",
                 "persistent_ribbon_pressed",

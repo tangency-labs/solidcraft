@@ -1305,6 +1305,8 @@ impl PanelRuntime {
                 preview_geometry: false,
                 direction: self.environment.direction,
                 motion: self.environment.motion,
+                // The host says, as it draws the panel.
+                own_backings: false,
             };
             let presentation = retained.controller.presentation();
             presentation.validate()?;

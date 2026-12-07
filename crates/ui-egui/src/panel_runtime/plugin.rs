@@ -380,6 +380,7 @@ impl PanelController for PluginController {
             attention: false,
             actions: Vec::new(),
             menu_heading: None,
+            own_backings: false,
         }
     }
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {

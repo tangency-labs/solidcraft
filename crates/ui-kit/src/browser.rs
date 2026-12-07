@@ -110,6 +110,8 @@ pub struct Style {
     pub compact: bool,
     /// The eye beside the fold arrow instead of at the row's end.
     pub eye_left: bool,
+    /// No card behind the rows: each stands on a backing of its own ([`crate::Row::own_backing`]).
+    pub own_backings: bool,
 }
 
 /// The card's title band: title, count text, a chevron folding the card, and a search action.
@@ -637,14 +639,12 @@ impl<'s> Browser<'s> {
             list.done
         };
         let (done, panel, content_height) = if scroll {
-            // Beside rows that have their own backings the wheel is the view's.
-            let wheel = !ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| crate::pointer_in_see_through_hole(ui.ctx(), at));
             let area = egui::ScrollArea::vertical()
                 .id_salt(base.with("rows"))
                 .min_scrolled_height(0.0)
                 .auto_shrink([false, shrink])
                 // A drag on the rows drags rows: only the bar and the wheel scroll.
-                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, mouse_wheel: wheel, ..egui::scroll_area::ScrollSource::NONE })
+                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, mouse_wheel: true, ..egui::scroll_area::ScrollSource::NONE })
                 .show(ui, body);
             (area.inner, area.inner_rect, area.content_size.y)
         } else {
@@ -836,7 +836,11 @@ impl Rows<'_> {
         // While searching every branch with a match is shown open.
         let open = if self.query.is_some() { fold.map(|_| true) } else { fold };
         let widget = self.base.with(id);
-        let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
+        let mut out = tree_row(
+            self.ui,
+            widget,
+            &Row { compact: self.style.compact, eye_left: self.style.eye_left, own_backing: self.style.own_backings, fold: open, ..row },
+        );
         let visible = out.resp.is_some();
         if let Some(rect) = out.rect {
             if visible {

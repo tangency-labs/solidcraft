@@ -35,11 +35,11 @@ pub fn panel_host_surface<R>(
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
 ) -> R {
-    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, false, fill, palette, body)
+    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, Some(fill), palette, body)
 }
 
-/// `bare`: no card at all (no fill, outline or inset); what the body draws stands on the view, each
-/// piece with its own backing (`begin_row_backings`).
+/// `fill`: the card's colour, or None for no card at all (no fill, outline or inset), for a panel
+/// whose content draws its own backings ([`crate::panel_runtime::PanelPresentation::own_backings`]).
 #[allow(clippy::too_many_arguments)]
 pub fn panel_host_surface_reaching<R>(
     ui: &mut egui::Ui,
@@ -47,15 +47,14 @@ pub fn panel_host_surface_reaching<R>(
     bounds: egui::Rect,
     floating: bool,
     reach: f32,
-    bare: bool,
-    fill: egui::Color32,
+    fill: Option<egui::Color32>,
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
 ) -> R {
     let _tokens = palette.map(|tokens| solidcraft_theme::scoped_panel_tokens(*tokens));
     let container = panel_host_container(ui.ctx(), floating);
     let mut frame = panel_host_frame(ui.ctx(), floating);
-    frame.fill = fill;
+    frame.fill = fill.unwrap_or(egui::Color32::TRANSPARENT);
     let clip = ui.clip_rect().intersect(bounds);
     // egui clips to rectangles. This inscribed rectangle keeps arbitrary content
     // fills inside the rounded frame without changing any header hit target.
@@ -66,7 +65,7 @@ pub fn panel_host_surface_reaching<R>(
     let paint = |ui: &mut egui::Ui| {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(bounds));
         child.set_clip_rect(clip);
-        if !bare {
+        if fill.is_some() {
             container.paint_background(child.painter(), frame, bounds - frame.total_margin());
         }
         if let Some(tokens) = palette {
@@ -79,7 +78,7 @@ pub fn panel_host_surface_reaching<R>(
             }
         }
         let result = body(&mut child, content_clip);
-        if !bare {
+        if fill.is_some() {
             Container::paint_inset_clipped(child.painter(), bounds, frame, clip);
         }
         result
@@ -88,10 +87,6 @@ pub fn panel_host_surface_reaching<R>(
         let layer = egui::LayerId::new(egui::Order::Background, id.with("area"));
         Container::bring_to_front(ui.ctx(), layer);
         let mut area = container.area(id.with("area")).fixed_pos(bounds.min - egui::vec2(reach, reach)).movable(false).fade_in(false);
-        // A pointer in one of the card's holes is the view's this pass ([`pass_through_holes`]).
-        if passes_pointer_through(ui.ctx(), layer) {
-            area = area.interactable(false);
-        }
         if reach > 0.0 {
             area = area.constrain(false);
         }
@@ -103,159 +98,6 @@ pub fn panel_host_surface_reaching<R>(
     } else {
         paint(ui)
     }
-}
-
-/// The cards drawn with no backing of their own (`set_row_backings`) and the holes in them, where
-/// the pointer is the view's: this pass's so far, and the last whole pass's, which
-/// [`see_through_cards`] reads.
-#[derive(Clone, Default)]
-struct SeeThrough {
-    pass: u64,
-    current: Vec<(egui::Rect, Vec<egui::Rect>)>,
-    last: Vec<(egui::Rect, Vec<egui::Rect>)>,
-}
-
-fn see_through_id() -> egui::Id {
-    egui::Id::unique("sc_see_through_cards")
-}
-
-/// Records that `card` was drawn this pass with no backing, and where in it (`holes`) the pointer
-/// goes to the view behind.
-pub fn publish_see_through(ctx: &egui::Context, card: egui::Rect, holes: Vec<egui::Rect>) {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| {
-        let seen = d.get_temp_mut_or_default::<SeeThrough>(see_through_id());
-        if seen.pass != pass {
-            seen.last = if seen.pass + 1 == pass { std::mem::take(&mut seen.current) } else { Vec::new() };
-            seen.current.clear();
-            seen.pass = pass;
-        }
-        seen.current.push((card, holes));
-    });
-}
-
-/// The cards with no backing the last whole pass drew, each with its holes
-/// ([`publish_see_through`]): what egui's own hit test reads, the last pass's widgets.
-pub fn see_through_cards(ctx: &egui::Context) -> Vec<(egui::Rect, Vec<egui::Rect>)> {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<SeeThrough>(see_through_id()))
-        .map(|seen| {
-            if seen.pass == pass {
-                seen.last
-            } else if seen.pass + 1 == pass {
-                seen.current
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap_or_default()
-}
-
-/// Whether `at` is in a hole of a card drawn with no backing ([`see_through_cards`]).
-pub fn pointer_in_see_through_hole(ctx: &egui::Context, at: egui::Pos2) -> bool {
-    see_through_cards(ctx).iter().any(|(_, holes)| holes.iter().any(|hole| hole.contains(at)))
-}
-
-/// A floating card with no backing is its own layer, and egui gives the pointer to the topmost
-/// interactable layer under it. Where the card has a hole the pointer belongs to the view behind,
-/// so for a pass whose pointer is in a hole the card's layer is not interactable: egui's own hit
-/// test then passes it by. Call each pass the card is drawn, with its holes; the next pass's
-/// decision reads them, as egui's hit test reads the last pass's widgets.
-pub fn pass_through_holes(ctx: &egui::Context, layer: egui::LayerId, holes: Vec<egui::Rect>) {
-    if ctx.plugin_opt::<PassThrough>().is_none() {
-        ctx.add_plugin(PassThrough::default());
-    }
-    let (pass, viewport) = (ctx.cumulative_pass_nr(), ctx.viewport_id());
-    ctx.data_mut(|d| {
-        let drawn = d.get_temp_mut_or_default::<DrawnHoles>(drawn_holes_id());
-        drawn.retain(|(seen, ..)| seen.saturating_add(1) >= pass);
-        drawn.retain(|(seen, v, l, _)| !(*seen == pass && *v == viewport && *l == layer));
-        drawn.push((pass, viewport, layer, holes));
-    });
-}
-
-/// Whether the pointer goes through `layer` this pass ([`pass_through_holes`]): the card's area
-/// is then not interactable for the whole pass.
-pub fn passes_pointer_through(ctx: &egui::Context, layer: egui::LayerId) -> bool {
-    ctx.plugin_opt::<PassThrough>().is_some_and(|p| p.lock().open.contains(&(ctx.viewport_id(), layer)))
-}
-
-/// The holes cards drew: (pass, viewport, layer, holes).
-type DrawnHoles = Vec<(u64, egui::ViewportId, egui::LayerId, Vec<egui::Rect>)>;
-
-fn drawn_holes_id() -> egui::Id {
-    egui::Id::unique("sc_pass_through_holes")
-}
-
-/// Before egui's hit test, decides which cards the pointer goes through this pass and makes their
-/// layers not interactable ([`pass_through_holes`]). A held button keeps the decision it was
-/// pressed with, so a drag stays with the row or the view it started on.
-#[derive(Default)]
-struct PassThrough {
-    open: std::collections::HashSet<(egui::ViewportId, egui::LayerId)>,
-}
-
-impl egui::Plugin for PassThrough {
-    fn debug_name(&self) -> &'static str {
-        "solidcraft_pass_through"
-    }
-
-    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let viewport = input.viewport_id;
-        let drawn = ctx.data(|d| d.get_temp::<DrawnHoles>(drawn_holes_id())).unwrap_or_default();
-        let pass = ctx.cumulative_pass_nr();
-        let cards: Vec<(egui::LayerId, Vec<egui::Rect>)> = drawn
-            .into_iter()
-            .filter(|(seen, v, ..)| *v == viewport && seen.saturating_add(1) >= pass)
-            .map(|(_, _, layer, holes)| (layer, holes))
-            .collect();
-        // Where egui's hit test will look: the first press of this input, else the pointer's
-        // last position, as egui moves it through the events.
-        let (mut at, held) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
-        let mut press = None;
-        for event in &input.events {
-            match event {
-                egui::Event::PointerMoved(pos) => at = Some(*pos),
-                egui::Event::PointerButton { pos, pressed, .. } => {
-                    at = Some(*pos);
-                    if *pressed && press.is_none() {
-                        press = Some(*pos);
-                    }
-                }
-                egui::Event::PointerGone => at = None,
-                _ => {}
-            }
-        }
-        let decide = press.or(if held { None } else { at });
-        let was: Vec<egui::LayerId> = self.open.iter().filter(|(v, _)| *v == viewport).map(|(_, l)| *l).collect();
-        let open: Vec<egui::LayerId> = match decide {
-            Some(p) => cards.iter().filter(|(_, holes)| holes.iter().any(|h| h.contains(p))).map(|(l, _)| *l).collect(),
-            // A held button keeps the layers its press opened, while they still have holes.
-            None => was.iter().copied().filter(|l| cards.iter().any(|(c, _)| c == l)).collect(),
-        };
-        self.open.retain(|(v, _)| *v != viewport);
-        self.open.extend(open.iter().map(|l| (viewport, *l)));
-        // egui's hit test reads each area's state as the last pass left it: set it for this one.
-        for layer in cards.iter().map(|(l, _)| *l).chain(was) {
-            if let Some(mut state) = egui::AreaState::load(ctx, layer.id) {
-                let interactable = !open.contains(&layer);
-                if state.interactable != interactable {
-                    state.interactable = interactable;
-                    ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
-                }
-            }
-        }
-    }
-}
-
-/// Whether a rectangle of `covers` holds `at`, leaving out a card with no backing
-/// ([`see_through_cards`]) where `at` is in one of its holes. Only the card's own rectangle is
-/// left out: a window or menu over the hole still covers it.
-pub fn covered_except_holes(covers: &[egui::Rect], see_through: &[(egui::Rect, Vec<egui::Rect>)], at: egui::Pos2) -> bool {
-    let same = |a: egui::Rect, b: egui::Rect| (a.min - b.min).abs().max_elem() <= 1.0 && (a.max - b.max).abs().max_elem() <= 1.0;
-    covers
-        .iter()
-        .any(|cover| cover.contains(at) && !see_through.iter().any(|(card, holes)| same(*card, *cover) && holes.iter().any(|hole| hole.contains(at))))
 }
 
 /// Actual accessible egui targets, with IDs independent of ordering and labels.
