@@ -354,7 +354,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let mut output = None;
     for _ in 0..3 {
         output = Some(form_frame(&h.ctx, |ui| {
-            show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+            show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
         }));
     }
     let output = output.unwrap();
@@ -371,7 +371,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     poll(&mut h.app);
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
     });
     assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
     let id = dialog.id;
@@ -379,7 +379,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     run_dialog(&mut h.app, id).unwrap();
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
     });
     assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
 }
@@ -2888,6 +2888,29 @@ fn each_plugin_entry_has_its_own_dialog_with_its_own_values() {
     h.app.plugin_menu.dialogs.remove(0);
     h.frames(2);
     assert_eq!(h.app.plugin_menu.dialogs.iter().map(|d| d.entry.as_str()).collect::<Vec<_>>(), ["hex"]);
+}
+
+/// A plugin command's dialog opens in the docked feature card at the view's right edge, where
+/// built-in tools open theirs. A second dialog open at the same time floats.
+#[test]
+fn plugin_dialog_opens_docked_like_a_built_in_tool() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(4);
+    let first = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let card = h.ctx.memory(|m| m.area_rect(first)).expect("the dialog is drawn");
+    let (_, docked) = crate::shell::floating_editor_anchor(&h.app, &h.ctx);
+    assert!((card.right() - docked.x).abs() <= 2.0 && (card.top() - docked.y).abs() <= 2.0, "docked at {docked:?}: {card:?}");
+
+    open_entry(&mut h.app, 0, 1);
+    h.frames(4);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
+    let second = dialog_window_id(&h.app.plugin_menu.dialogs[1], false);
+    let floating = h.ctx.memory(|m| m.area_rect(second)).expect("the second dialog is drawn");
+    assert!((floating.right() - docked.x).abs() > 2.0, "the second dialog floats: {floating:?}");
+    assert_eq!(h.ctx.memory(|m| m.area_rect(first)).map(|r| r.min), Some(card.min), "the first one stays docked");
 }
 
 /// A reopened plugin command keeps its window position within the design. Another entry gets
