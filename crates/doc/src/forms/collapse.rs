@@ -120,12 +120,14 @@ fn apex(source: &FittedSource, site: BoundaryCollapse) -> Result<Vec3> {
 
 fn connections(body: &kernel::Body, owners: &[usize]) -> Result<BTreeMap<[usize; 2], usize>> {
     let mut result = BTreeMap::new();
-    for edge in &body.record().edges {
-        match edge.uses.as_slice() {
+    let topology = body.topology();
+    for edge in 0..topology.edge_count() {
+        let uses = topology.edge_uses(edge).into_iter().flatten().map(|u| u.face).collect::<Vec<_>>();
+        match uses.as_slice() {
             [_] => {}
-            [a, b] => {
-                let owner = |id| owners.get(id as usize).copied().ok_or_else(|| invalid("missing Collapse edge face owner"));
-                let (a, b) = (owner(a.face)?, owner(b.face)?);
+            &[a, b] => {
+                let owner = |id: u32| owners.get(id as usize).copied().ok_or_else(|| invalid("missing Collapse edge face owner"));
+                let (a, b) = (owner(a)?, owner(b)?);
                 *result.entry([a.min(b), a.max(b)]).or_default() += 1;
             }
             _ => return Err(invalid("refined Collapse found a nonmanifold native edge")),

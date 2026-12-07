@@ -48,13 +48,13 @@ pub(super) fn display_mesh(
         return Err(invalid("Surface display lost its canonical native edge order"));
     }
     let native_curves = kernel::edge_geometry(&native, &(0..native.edge_count()).collect::<Vec<_>>())?;
-    let native_owners = native
-        .record()
-        .edges
-        .iter()
+    let topology = native.topology();
+    let native_owners = (0..topology.edge_count())
         .map(|edge| {
-            edge.uses
-                .iter()
+            topology
+                .edge_uses(edge)
+                .into_iter()
+                .flatten()
                 .map(|use_| roots.get(use_.face as usize).copied().ok_or_else(|| invalid("Surface display edge lost its cell owner")))
                 .collect::<Result<BTreeSet<_>>>()
         })
