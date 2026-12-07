@@ -2307,7 +2307,7 @@ mod tests {
         }
     }
 
-    /// #27461 (CodeRabbit on #27932): the start points go unsolved only for two surfaces whose
+    /// #27461 (a review finding on #27932): the start points go unsolved only for two surfaces whose
     /// met leaf pairs are all proved apart, never in a self intersection. There the pairs
     /// whose domains overlap, touch or neighbour across the closure are rejected before the
     /// hull test, so "every tested pair apart" does not cover the surface, and a start may
