@@ -1,29 +1,38 @@
 {
   "en": {
-    "ui.cable_body": "Cable"
+    "ui.cable_body": "Cable",
+    "cmd.route_body": "Cable Body"
   },
   "ar": {
-    "ui.cable_body": "كابل"
+    "ui.cable_body": "كابل",
+    "cmd.route_body": "جسم الكابل"
   },
   "de": {
-    "ui.cable_body": "Kabel"
+    "ui.cable_body": "Kabel",
+    "cmd.route_body": "Kabelkörper"
   },
   "es": {
-    "ui.cable_body": "Cable"
+    "ui.cable_body": "Cable",
+    "cmd.route_body": "Cuerpo de cable"
   },
   "fr": {
-    "ui.cable_body": "Câble"
+    "ui.cable_body": "Câble",
+    "cmd.route_body": "Corps de câble"
   },
   "he": {
-    "ui.cable_body": "כבל"
+    "ui.cable_body": "כבל",
+    "cmd.route_body": "גוף כבל"
   },
   "ja": {
-    "ui.cable_body": "ケーブル"
+    "ui.cable_body": "ケーブル",
+    "cmd.route_body": "ケーブルボディ"
   },
   "vi": {
-    "ui.cable_body": "Cáp"
+    "ui.cable_body": "Cáp",
+    "cmd.route_body": "Thân cáp"
   },
   "zh": {
-    "ui.cable_body": "线缆"
+    "ui.cable_body": "线缆",
+    "cmd.route_body": "线缆实体"
   }
 }

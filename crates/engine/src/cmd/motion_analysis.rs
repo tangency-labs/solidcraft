@@ -9,14 +9,14 @@ use std::collections::BTreeMap;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
-use solidcraft_doc::{Document, apply_point};
+use solidcraft_doc::{Document, FeatureKind, apply_point};
 
 use super::contact_sweep::{ContactGeometry, Member, MemberKey};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
-use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop};
+use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop, UnbuiltCable};
 use crate::{EngineError, Result, Session};
 
 pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every joint that moves); occurrence? and point? (a point \
@@ -96,6 +96,7 @@ pub(in crate::cmd) fn play(
 
 /// [`play`], with the copy's model rebuilt after each drive when `rebuild`: for a check that
 /// reads a body whose shape follows the joints (a cable's), which moving its mesh does not place.
+/// The rebuild solves no joints, so parts stand where the drive placed them.
 pub(in crate::cmd) fn play_rebuilding(
     s: &Session,
     raw: &MotionStudy,
@@ -126,7 +127,7 @@ pub(in crate::cmd) fn play_rebuilding(
         let want = values_at(&t, &m, step, cmd)?;
         let r = if want.is_empty() { Value::Null } else { drive_with_contact(&mut t, &want, &given)?.0 };
         if rebuild {
-            t.refresh();
+            t.evaluate_in_place();
         }
         let go = each(&t, k, rebuilt)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
@@ -477,16 +478,27 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
-    // A body whose shape follows the joints (a cable's) is rebuilt and read again at every pose;
-    // the others move as they are.
-    let follows = geometry.follows_joints();
+    // A design with a Cable feature, whose body follows the joints, is rebuilt and its geometry
+    // read again at every pose (a body made from the cable's, or one a study's configuration
+    // turns on, follows too); the others move as they are. Where a cable fails to build, the
+    // sample is not clear.
+    let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
+    let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
     let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
         }
-        if rebuilt || (k == 0 && m.has_model_keys()) || (k > 0 && follows) {
+        if rebuilt || (k == 0 && m.has_model_keys()) || follows {
             geometry = checked_pairs(t, p, cmd)?;
+        }
+        if follows {
+            for f in t.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CableBody { .. }) && !f.suppressed) {
+                if let Some(error) = t.model.result(f.id).and_then(|r| r.error.as_ref()) {
+                    let entry = unbuilt.entry(f.id).or_insert_with(|| (f.name.clone(), Vec::new(), error.to_string()));
+                    entry.1.push(k);
+                }
+            }
         }
         // Placing the meshes is work too, also where nothing comes near.
         work = work.saturating_add(geometry.vertex_count());
@@ -565,12 +577,17 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
         })
         .collect();
     // A check cut short says nothing about the steps it did not reach, so it is not clear (#7855).
-    let clear = collisions.is_empty() && !truncated;
+    let clear = collisions.is_empty() && !truncated && unbuilt.is_empty();
+    let unbuilt: Vec<UnbuiltCable> = unbuilt
+        .into_values()
+        .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
+        .collect();
     let reply = MotionInterference {
         study: m.name.clone(),
         steps: m.steps,
         clear,
         collisions,
+        unbuilt,
         pairs: geometry.pair_count(),
         samples: checked,
         truncated,

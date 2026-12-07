@@ -71,9 +71,6 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
-    /// Whether its shape follows the joints, so that moving its mesh does not place it: a
-    /// cable's body, rebuilt from where the parts are.
-    follows_joints: bool,
 }
 
 impl CachedBody {
@@ -328,7 +325,6 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 size: body.body.size(),
                 chord,
                 outlines,
-                follows_joints: s.doc.feature(body.feature).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. })),
             });
         }
     }
@@ -463,12 +459,6 @@ impl ContactGeometry {
     }
 
     /// How many mesh points are placed for each check.
-    /// Whether a body's shape follows the joints (a cable's), so it must be read again at each
-    /// pose rather than moved.
-    pub(super) fn follows_joints(&self) -> bool {
-        self.bodies.iter().any(|b| b.follows_joints)
-    }
-
     pub(super) fn vertex_count(&self) -> usize {
         self.bodies.iter().map(|b| b.mesh.positions.len()).fold(0, usize::saturating_add)
     }

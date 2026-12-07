@@ -374,6 +374,19 @@ pub struct CollidingPair {
     pub not_measured: Option<String>,
 }
 
+/// A Cable feature that could not be built at some of a study's samples.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnbuiltCable {
+    /// The feature's name.
+    pub cable: String,
+    /// The first step where it could not be built.
+    pub first_step: f64,
+    /// The ranges of steps where it could not be built, `[from, to]`.
+    pub steps: Vec<[f64; 2]>,
+    /// Why, at the first of them.
+    pub reason: String,
+}
+
 /// What `motion.interference` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionInterference {
@@ -381,10 +394,15 @@ pub struct MotionInterference {
     pub study: String,
     /// Its steps.
     pub steps: u32,
-    /// Every sample was checked and no two parts collide. Never true when `truncated`.
+    /// Every sample was checked and no two parts collide. Never true when `truncated`, or
+    /// when a cable could not be built at a sample (`unbuilt`).
     pub clear: bool,
     /// In the order they first collide.
     pub collisions: Vec<CollidingPair>,
+    /// The Cable features (`route.body`) that could not be built at some samples, where the
+    /// parts put their anchors: their cable was not checked there. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbuilt: Vec<UnbuiltCable>,
     /// How many pairs of parts were checked.
     pub pairs: usize,
     /// How many samples were checked.

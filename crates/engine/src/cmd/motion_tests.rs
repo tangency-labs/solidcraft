@@ -4619,6 +4619,40 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
     let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
     assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
+    // Motion Interference does not call the samples where the cable fails to build clear.
+    run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 120], [4, 0]]}]}));
+    let checked = run(&mut s, "motion.interference", json!({"study": "Close"}));
+    assert_eq!(checked["clear"], json!(false), "{checked}");
+    let unbuilt = &checked["unbuilt"][0];
+    assert!(unbuilt["first_step"].as_f64().is_some_and(|k| k > 0.0), "{checked}");
+    assert!(unbuilt["reason"].as_str().is_some_and(|r| r.contains("too short")), "{checked}");
+}
+
+#[test]
+fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
+    let mut s = lid();
+    // Along the base plate's top: 30 mm in X, then 30 mm in Y, round or sharp at the turn.
+    let anchors = |round: bool| {
+        json!([
+            {"occurrence": "Base", "point": [-20, -50, -6]},
+            {"occurrence": "Base", "point": [10, -50, -6], "round": round, "radius": 8},
+            {"occurrence": "Base", "point": [10, -20, -6]}
+        ])
+    };
+    let made = run(&mut s, "route.create", json!({"name": "Sharp", "anchors": anchors(false), "od": 3}));
+    let refused = s.execute("route.body", &json!({"route": made["route"], "body_name": "Sharp"}));
+    let error = match refused {
+        Err(e) => e.to_string(),
+        Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
+    };
+    assert!(error.contains("anchor 2") && error.contains("without rounding"), "{error}");
+    let made = run(&mut s, "route.create", json!({"name": "Round", "anchors": anchors(true), "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    // Two 22 mm straights and an R8 quarter circle: 44 + 4π mm of a 3 mm tube.
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let tube = std::f64::consts::PI * 1.5 * 1.5 * length;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - tube).abs() < 1e-3 * tube, "volume {volume} against {tube}");
 }
 
 #[test]
@@ -4646,6 +4680,9 @@ fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
     // At 90° the lid's tie is at (0, -6, 30), the cable leaving it downwards: the block is just below.
     run(&mut s, "solid.box", json!({"corner": [-3, -8, 22], "length": 6, "width": 4, "height": 6, "body_name": "Block"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
+    // Held open where the cable meets the block: the study's first sample shuts the lid, and
+    // the cable is read where that lays it, not where the design has it.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
     let checked = run(&mut s, "motion.interference", json!({"study": "Open", "occurrences": ["root"], "against": ["Base"]}));
     let steps = &checked["collisions"][0]["steps"];
     assert!(!checked["clear"].as_bool().unwrap_or(true), "{checked}");

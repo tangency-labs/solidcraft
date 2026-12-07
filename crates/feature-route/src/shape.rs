@@ -140,8 +140,9 @@ pub enum ArcPiece {
 
 /// Circular arcs (and lines where straight) through `points`, leaving each along its
 /// `directions` entry (unit): two arcs between each pair, meeting where both are tangent (a
-/// biarc, its two tangent lengths equal). Points that coincide are skipped.
-pub fn biarcs(points: &[Vec3], directions: &[Vec3]) -> Vec<ArcPiece> {
+/// biarc, its two tangent lengths equal). Points that coincide are skipped. `None` where a
+/// pair's directions are alike and lead away from the next point (no biarc joins them).
+pub fn biarcs(points: &[Vec3], directions: &[Vec3]) -> Option<Vec<ArcPiece>> {
     let mut out = Vec::new();
     for (p, t) in points.windows(2).zip(directions.windows(2)) {
         let (p0, p1, t0, t1) = (p[0], p[1], t[0], t[1]);
@@ -153,18 +154,29 @@ pub fn biarcs(points: &[Vec3], directions: &[Vec3]) -> Vec<ArcPiece> {
         let sum = t0 + t1;
         let denominator = 2.0 * (1.0 - t0.dot(t1));
         let d = if denominator.abs() < 1e-12 {
+            // Alike directions: a straight line or an S where they lead to the next point (or
+            // across it); none where they lead back from it.
             let along = v.dot(t1);
-            if along.abs() < 1e-12 { vv.sqrt() / 2.0 } else { vv / (4.0 * along) }
+            if along.abs() < 1e-12 * vv.sqrt() {
+                vv.sqrt() / 2.0
+            } else if along > 0.0 {
+                vv / (4.0 * along)
+            } else {
+                return None;
+            }
         } else {
             let b = v.dot(sum);
             (-b + (b * b + denominator * vv).sqrt()) / denominator
         };
+        if !(d.is_finite() && d > 0.0) {
+            return None;
+        }
         let joint = (p0 + t0 * d + p1 - t1 * d) * 0.5;
         out.push(arc_from(p0, t0, joint));
         // The second arc leaves the joint as the first arrives there.
         out.push(arc_from(joint, tangent_at(p0, t0, joint), p1));
     }
-    out
+    Some(out)
 }
 
 /// The least turn [`biarcs`] makes an arc of, radians: less is a line.
@@ -223,8 +235,9 @@ impl Shape {
     /// biarcs ([`biarcs`]), leaving each point along the cable (along the line, beside one). A
     /// sweep along exact arcs holds for any bend wider than the cable's radius, where a spline's
     /// control net folds back sooner; and no arc is so nearly straight that its torus is beyond
-    /// the kernel's precision.
-    pub fn arcs(&self, turn: f64) -> Vec<ArcPiece> {
+    /// the kernel's precision. Lines of no length (a span of none) are left out. `None` when
+    /// the turn between two points is too great for a biarc ([`biarcs`]).
+    pub fn arcs(&self, turn: f64) -> Option<Vec<ArcPiece>> {
         let turn = if turn > 0.0 { turn } else { 0.05 };
         let points = self.points();
         let segments: Vec<Vec3> = self.spans.iter().flat_map(|span| span.tangents.iter().copied()).collect();
@@ -284,12 +297,14 @@ impl Shape {
         let mut out = Vec::new();
         for (i, (p, d)) in at.windows(2).zip(directions.windows(2)).enumerate() {
             if straight.get(i).copied().unwrap_or(false) {
-                out.push(ArcPiece::Line { a: p[0], b: p[1] });
+                if (p[1] - p[0]).len() > 0.0 {
+                    out.push(ArcPiece::Line { a: p[0], b: p[1] });
+                }
             } else {
-                out.extend(biarcs(p, d));
+                out.extend(biarcs(p, d)?);
             }
         }
-        out
+        Some(out)
     }
 
     /// The cable's length, mm.
@@ -1566,7 +1581,7 @@ mod tests {
     fn biarcs_join_tangent_and_end_where_and_as_asked() {
         let points = [v(0.0, 0.0, 0.0), v(10.0, 4.0, 1.0), v(12.0, 15.0, -3.0), v(0.0, 20.0, 0.0)];
         let directions = [v(1.0, 0.0, 0.0), unit_direction(v(1.0, 1.0, 0.0)).unwrap(), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0)];
-        let arcs = biarcs(&points, &directions);
+        let arcs = biarcs(&points, &directions).unwrap();
         assert_eq!(arcs.len(), 6);
         for pair in arcs.windows(2) {
             let (end, along) = end_of(&pair[0]);
@@ -1585,18 +1600,29 @@ mod tests {
         let on = |a: f64| v(r * a.cos(), r * a.sin(), 0.0);
         let along = |a: f64| v(-a.sin(), a.cos(), 0.0);
         let angles = [0.0, 0.7, 1.5, 2.6];
-        let arcs = biarcs(&angles.map(on), &angles.map(along));
+        let arcs = biarcs(&angles.map(on), &angles.map(along)).unwrap();
         for piece in &arcs {
             let ArcPiece::Arc { a, center, .. } = piece else { panic!("{piece:?}") };
             assert!(((*a - *center).len() - r).abs() < 1e-9 && center.len() < 1e-9, "{piece:?}");
         }
+        // Alike directions: along the chord a line; across it an S; back from it none.
+        let ends = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)];
+        let x = v(1.0, 0.0, 0.0);
+        assert_eq!(
+            biarcs(&ends, &[x, x]).unwrap(),
+            vec![ArcPiece::Line { a: ends[0], b: v(5.0, 0.0, 0.0) }, ArcPiece::Line { a: v(5.0, 0.0, 0.0), b: ends[1] }]
+        );
+        let across = biarcs(&ends, &[v(0.0, 1.0, 0.0), v(0.0, 1.0, 0.0)]).unwrap();
+        let (end, along) = end_of(across.last().unwrap());
+        assert!((end - ends[1]).len() < 1e-9 && (along - v(0.0, 1.0, 0.0)).len() < 1e-9, "{across:?}");
+        assert_eq!(biarcs(&ends, &[x * -1.0, x * -1.0]), None);
     }
 
     #[test]
     fn a_solved_cable_as_arcs_keeps_its_length_and_bends() {
         let a = [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) }, tied(v(30.0, 0.0, 0.0))];
         let solved = shape(&a, &[50.0], None, ShapeOptions::default()).unwrap();
-        let arcs = solved.arcs(0.2);
+        let arcs = solved.arcs(0.2).unwrap();
         let length: f64 = arcs
             .iter()
             .map(|p| match *p {
@@ -1620,5 +1646,9 @@ mod tests {
         let a = [tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 10.0, 0.0))];
         let solved = shape(&a, &[0.0, 10.0], None, ShapeOptions::default()).unwrap();
         assert!(solved.tightest().is_none(), "{:?}", solved.bends());
+        // Its arcs start where the cable has length, with no line of none.
+        let arcs = solved.arcs(0.2).unwrap();
+        assert!(!arcs.is_empty() && arcs.iter().all(|p| !matches!(p, ArcPiece::Line { a, b } if a == b)), "{arcs:?}");
+        assert_eq!(arcs.first().map(|p| end_of(p).0.y > 0.0), Some(true), "{arcs:?}");
     }
 }
