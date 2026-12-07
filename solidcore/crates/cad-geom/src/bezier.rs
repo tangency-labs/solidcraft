@@ -16,13 +16,18 @@ use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Vec3};
 /// A homogeneous control point `(x·w, y·w, z·w, w)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HPoint {
+    /// x·w.
     pub x: f64,
+    /// y·w.
     pub y: f64,
+    /// z·w.
     pub z: f64,
+    /// The weight.
     pub w: f64,
 }
 
 impl HPoint {
+    /// All zero, weight included (no point).
     pub const ZERO: HPoint = HPoint {
         x: 0.0,
         y: 0.0,
@@ -48,6 +53,7 @@ impl HPoint {
     pub fn xyz(self) -> Vec3 {
         Vec3::new(self.x, self.y, self.z)
     }
+    /// Whether every coordinate and the weight are finite.
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
     }
@@ -178,6 +184,7 @@ impl SpaceBezier {
         SpaceBezier::new(&p.map(|q| HPoint::weighted(q, 1.0)))
     }
 
+    /// Its degree (1…[`MAX_BEZIER_DEGREE`]).
     pub fn degree(&self) -> usize {
         usize::from(self.n)
     }
@@ -192,6 +199,7 @@ impl SpaceBezier {
         bezier_point(self.ctrl(), x).project()
     }
 
+    /// Its first control point (the origin if that has no point).
     pub fn start(&self) -> Vec3 {
         self.ctrl()
             .first()
@@ -199,6 +207,7 @@ impl SpaceBezier {
             .unwrap_or_default()
     }
 
+    /// Its last control point (the origin if that has no point).
     pub fn end(&self) -> Vec3 {
         self.ctrl()
             .last()
