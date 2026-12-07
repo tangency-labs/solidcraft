@@ -327,7 +327,7 @@ fn offset_moves_a_face() {
     // Into the body by its whole height: nothing is left behind the face.
     let e = crate::offset_faces(&b, &[top], -20.0).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
-    assert!(e.to_string().contains("the face moves in too far"), "{e}");
+    assert!(e.to_string().contains("the face may move in too far"), "{e}");
 }
 
 #[test]
@@ -658,6 +658,7 @@ mod smlib {
         for t in [8.8, 9.5, 12.0] {
             let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
             assert!(e.contains("no room"), "{t}: {e}");
+            assert!(e.contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body: "), "{t}: {e}");
             let deepest =
                 e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
             assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
@@ -668,6 +669,7 @@ mod smlib {
         assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
+        assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
@@ -833,6 +835,25 @@ mod smlib {
             // where no thinner wall builds, the kernel's own refusal, naming its cause
             assert_eq!(thinner_shell_hint(2.4, &failure, first.clone(), |_| false), first, "{failure:?}");
         }
+    }
+
+    /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
+    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
+    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    #[test]
+    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+        use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let failure = SmError::RefusedWithDiagnostic {
+            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
+            diagnostic: "offset::…".into(),
+        };
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
+        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits"), "{e}");
     }
 
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.

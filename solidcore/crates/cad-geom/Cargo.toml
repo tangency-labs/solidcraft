@@ -1,0 +1,18 @@
+[package]
+name = "cad-geom"
+description = "Placement maths shared by kernels and the applications on them: affine maps and points on plain numbers, with no kernel's types. Belongs to no kernel."
+edition = "2024"
+license.workspace = true
+version.workspace = true
+rust-version = "1.88"
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "geometry", "affine"]
+categories = ["mathematics"]
+
+# Layers §3: a kernel-neutral crate depends on no kernel and no geometry crate. Its functions take
+# points, directions and 4x4 maps as plain arrays; `cad-values` is the only crate it may name.
+[dependencies]
+cad-values = { version = "0.1.0", path = "../cad-values" }
+
+[lints]
+workspace = true

@@ -2668,6 +2668,9 @@ fn opened_design(
     }
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+    // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
+    // all the same.
+    let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -2696,7 +2699,7 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).collect(),
+            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).chain(kernel).collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
@@ -3684,6 +3687,12 @@ impl Session {
         // save writes the design alone, so the design keeps it there.
         if !host_saving(self) && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id)) {
             design.to_mut().drawings.retain(|d| !self.drawing_files.contains_key(&d.id));
+        }
+        // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
+        // design records, never what it was opened with.
+        let kernel = solidcraft_doc::kernel_stamp::stamp(&self.model);
+        if design.kernel != kernel {
+            design.to_mut().kernel = kernel;
         }
         design
     }

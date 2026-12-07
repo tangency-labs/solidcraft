@@ -133,7 +133,7 @@ notice, no network code for it and no endpoint in the binary, and Preferences â€
 anyone else who builds from source can build it so:
 
 ```sh
-cargo build --release -p solidcraft --no-default-features --features raytrace-cpu,bundled-render-library,profile,mesh-convert,cadir
+cargo build --release -p solidcraft --no-default-features --features raytrace-cpu,bundled-render-library,profile,mesh-convert,cadir,solidcore
 ```
 
 (the default features without `usage-stats`). CI builds the app without the feature on every
