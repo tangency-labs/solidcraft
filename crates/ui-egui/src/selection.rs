@@ -2,8 +2,8 @@
 //! widget (a fixed size on screen), ray tests against planar quads, and window/crossing box
 //! selection. The pure parts are unit tested; the viewport uses them.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -83,7 +83,7 @@ pub(crate) fn coincident_operands(selection: &[Sel]) -> Option<serde_json::Value
 }
 
 /// The current middle of a finite straight sketch edge.
-pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<solidcore_record::Vec2> {
+pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<cad_values::Vec2> {
     let curve = sk.curves.get(line)?;
     if curve.infinite {
         return None;

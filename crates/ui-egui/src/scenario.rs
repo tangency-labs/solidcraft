@@ -347,6 +347,23 @@ impl Harness {
         raw
     }
 
+    /// Background work `settle` waits for, as a person would: a file opening, recovering or saving
+    /// in the background, the offer to stand it up being worked out (its estimate can end frames
+    /// after the meshing), a view being drawn on a worker, a window checking what its material
+    /// does, a picked drawing being read before its placement window opens, or Drawing Settings
+    /// looking up its font's note.
+    fn busy(&self) -> bool {
+        !self.app.file_load.idle()
+            || self.app.saving.is_some()
+            || self.app.insert_read.is_some()
+            || crate::open_meshing::active(&self.app)
+            || self.app.stand_up_later.is_some()
+            || self.app.op_check.busy()
+            || crate::pattern_skip::busy(&self.app)
+            || !crate::drawing_jobs::idle(&self.app)
+            || crate::drawing_workspace::drawing_settings::looking(&self.app)
+    }
+
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame();
@@ -408,25 +425,20 @@ impl Harness {
             }
             self.frame();
         }
-        // A file opening, recovering or saving in the background, the offer to stand it up being
-        // worked out (its estimate can end frames after the meshing), a view being drawn on a
-        // worker, a window checking what its material does, or a picked drawing being read before
-        // its placement window opens: wait for it (as a person would).
+        // Wait for background work, then run a few frames. Work those frames start (a window opened
+        // by the last input starts its lookup in its first frame) is waited for too, under one bound.
         let began = std::time::Instant::now();
-        while (!self.app.file_load.idle()
-            || self.app.saving.is_some()
-            || self.app.insert_read.is_some()
-            || crate::open_meshing::active(&self.app)
-            || self.app.stand_up_later.is_some()
-            || self.app.op_check.busy()
-            || crate::pattern_skip::busy(&self.app)
-            || !crate::drawing_jobs::idle(&self.app))
-            && began.elapsed() < std::time::Duration::from_secs(120)
-        {
-            self.frame();
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let bound = std::time::Duration::from_secs(120);
+        loop {
+            while self.busy() && began.elapsed() < bound {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.frames(4);
+            if !self.busy() || began.elapsed() >= bound {
+                break;
+            }
         }
-        self.frames(4);
     }
 
     /// One control request, then frames until its input has been handled.
@@ -525,7 +537,11 @@ impl Harness {
             if page.contains(at) {
                 return Ok(point);
             }
-            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {100} else {-100}}));
+            // Scroll by the widget's distance from the page's middle, at least a notch: each scroll
+            // waits out the wheel's smoothing below, and a notch at a time took about 17 s to reach
+            // the driver choice on the 3D mouse page of Preferences (#25666).
+            let distance = (at.y - page.center().y).abs().max(100.0);
+            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {distance} else {-distance}}));
             // Follow the wheel's actual smoothing, rather than clicking its moving content.
             for _ in 0..120 {
                 if self.ctx.input(|input| !input.is_scrolling()) {
@@ -572,7 +588,7 @@ impl Harness {
         for i in 0..240 {
             self.frame();
             let now = basis(&self.app.cam);
-            let ang = |a: solidcore_record::Vec3, b: solidcore_record::Vec3| a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
+            let ang = |a: cad_values::Vec3, b: cad_values::Vec3| a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
             let d = ang(prev.0, now.0).max(ang(prev.2, now.2));
             if d > worst.0 {
                 worst = (d, i);

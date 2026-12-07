@@ -16,6 +16,8 @@ test-support = []
 profile = []
 
 [dependencies]
+# The plain data of a failure (its kinds and responses), shared with the crates above the kernel.
+solidcore-failure = { version = "0.1.0", path = "../solidcore-failure" }
 serde = { version = "1", features = ["derive"] }
 spade = { version = "2.15", default-features = false, features = ["std"] }
 thiserror.workspace = true

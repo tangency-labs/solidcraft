@@ -13,21 +13,50 @@
 //! - The face is flat, convex or concave by its height `h` (Q282); a convex face higher than ISO
 //!   5817 or AWS D1.1 allow for the weld's size still builds, with a notice.
 //! - Spans and end shapes as the kernel lays them (Q280).
+//! - The bead follows the real faces at any angle between them under 180 degrees, very sharp
+//!   (20 degrees) or very open (160 degrees) as at a right angle (T207); a joint whose faces meet
+//!   outside the fusion faces' 60 to 120 degrees builds with a notice ([`FUSION_FACES`]), and a
+//!   size past its faces is refused with the leg that fits, as at any angle. A T joint (the
+//!   web's foot ends inside the base's face, not at its edge) outside 70 to 100 degrees is told
+//!   too that it is outside the recommended preparation angle ([`T_PREPARATION`]); a corner
+//!   joint has only the 60 to 120 degrees. The angle never refuses a weld.
 //! - Among separate parts ([`FilletWeld::others`]): an edge or a face point is looked up on the
 //!   weld's part, then on the others in order. Two faces of different parts are welded along
 //!   every edge of one that lies on the other in an inside corner, straight or curved (a web on a
 //!   base along its foot's line, a rod or a tube standing on a plate round its foot's circle),
 //!   with the same size, face, spans, ends and notices; all the beads are one body, joined where
-//!   their ends meet.
+//!   their ends meet. An edge that runs past the end of the part it lies on (a web longer than its
+//!   plate) is welded up to that end, with a notice (T208).
 
+use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
-use solidcraft_kernel::{Body, KernelError, profiles};
+use solidcraft_kernel::{Body, KernelError, PointClass, profiles};
 
-use crate::weld_tolerance::{Family, Level};
+use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
 
 /// The default height of a convex or concave fillet face when none was used before (Q282).
 pub const DEFAULT_HEIGHT: f64 = 1.0;
+
+/// Where the fusion faces' band ([`FILLET_CORNER_DEGREES`], 60 to 120 degrees) comes from: EN
+/// 1993-1-8 4.3.2.1 (a fillet weld connects parts whose fusion faces form 60 to 120 degrees; under
+/// 60 it counts as a partial penetration butt weld, over 120 its strength is found by testing) and
+/// ISO 9692-1 Table 3 row 3.1.3 (a corner joint's fillet, 60 to 120 degrees). AWS documents use the
+/// same (D1.1's skewed-T limits not read).
+pub const FUSION_FACES: &str = "EN 1993-1-8 4.3.2.1 and ISO 9692-1 Table 3 row 3.1.3: fusion faces at 60° to 120°";
+
+/// Where the preparation band of a T joint ([`FILLET_T_DEGREES`], 70 to 100 degrees) comes from:
+/// ISO 9692-1 Table 3, a T joint's fillet welded from one side. Advice on how the joint is
+/// prepared, not on its strength (that is [`FUSION_FACES`]); a corner joint has no such band.
+pub const T_PREPARATION: &str = "ISO 9692-1 Table 3: recommended preparation angle of a T joint's fillet welded from one side, 70° to 100°";
+
+/// How far past a band an angle may read and still be within it (degrees): an angle read exactly
+/// at a band's end is within.
+const ANGLE_SLACK: f64 = 1e-9;
+
+/// How far (mm) the T check's probe points stand off the joint's faces, at least ten times the
+/// parts' modelling tolerance: well inside any plate a weld joins.
+const PROBE: f64 = 0.01;
 
 /// How a joint of a fillet weld is picked.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +120,18 @@ pub enum FilletNotice {
     /// The convex face's height `height` passes `limit`, the largest `source` allows for this weld's
     /// face width on joint `joint`.
     ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str },
+    /// The faces of joint `joint` meet at `degrees`, outside `band`, the fusion faces' angles
+    /// `source` gives for a fillet weld (T207): the bead builds on the real faces all the same.
+    AngleOutsideStandard { joint: usize, degrees: f64, band: [f64; 2], source: &'static str },
+    /// Joint `joint` is a T (the web's foot ends inside the base's face) whose faces meet at
+    /// `degrees`, outside `band`, the recommended preparation angle `source` gives for a T welded
+    /// from one side (T207): advice on the preparation, not a strength problem; the bead builds on
+    /// the real faces all the same.
+    AngleOutsidePreparation { joint: usize, degrees: f64, band: [f64; 2], source: &'static str },
+    /// On joint `joint` an edge runs past the end of the part it lies on: the bead stops where that
+    /// part ends, `length` of the edge's `edge_length` (T208). Given only where the weld's spans
+    /// reach that end (spans are fractions of the joint, the stretch the faces meet along).
+    StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
 }
 
 /// Why a fillet weld is refused.
@@ -187,13 +228,13 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             }
         }
     }
-    if sagitta > 0.0 {
-        for (run, &joint) in runs.iter().zip(&joints) {
-            let angle = bead::angle(weld.part, run.edge, run.faces)?;
-            convexity(weld, size, sagitta, angle, joint, &mut notices);
-        }
-        notices.dedup();
+    let mut angles = Vec::with_capacity(runs.len());
+    for (run, &joint) in runs.iter().zip(&joints) {
+        let angle = bead::angle(weld.part, run.edge, run.faces)?;
+        let tee = outside(FILLET_T_DEGREES, angle.to_degrees()) && run_is_tee(weld.part, run);
+        angles.push(JointAngle { angle, joint, tee });
     }
+    angle_notices(weld, size, sagitta, &angles, &mut notices);
     let body = bead::weld(weld.part, &runs, sagitta, &weld.spans, weld.ends)?;
     Ok(Fillet { body, notices })
 }
@@ -223,6 +264,143 @@ fn shared_edges(part: &Body, f: usize, g: usize) -> Vec<usize> {
         .filter(|(_, (faces, _))| faces.contains(&(f as u32)) && faces.contains(&(g as u32)))
         .map(|(e, _)| e)
         .collect()
+}
+
+/// One bead's joint as the angle notices read it: the angle between its faces (radians), its
+/// joint (1-based), and whether it is a T joint ([`is_tee`]).
+#[derive(Debug, Clone, Copy)]
+struct JointAngle {
+    angle: f64,
+    joint: usize,
+    tee: bool,
+}
+
+/// Whether `degrees` lies outside `band`, its ends within.
+fn outside([low, high]: [f64; 2], degrees: f64) -> bool {
+    degrees < low - ANGLE_SLACK || degrees > high + ANGLE_SLACK
+}
+
+/// The notices the angles between each joint's faces give, once per joint each: the fusion faces'
+/// angle outside its band ([`FilletNotice::AngleOutsideStandard`]); on a T joint, the angle
+/// outside the preparation band too ([`FilletNotice::AngleOutsidePreparation`]); then a convex
+/// face (`sagitta > 0`) past the standard for the weld's size at that angle. None refuses.
+fn angle_notices(weld: &FilletWeld, size: Size, sagitta: f64, angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
+    for &JointAngle { angle, joint, tee } in angles {
+        let degrees = angle.to_degrees();
+        let told = notices.iter().any(|n| matches!(n, FilletNotice::AngleOutsideStandard { joint: j, .. } if *j == joint));
+        if outside(FILLET_CORNER_DEGREES, degrees) && !told {
+            notices.push(FilletNotice::AngleOutsideStandard { joint, degrees, band: FILLET_CORNER_DEGREES, source: FUSION_FACES });
+        }
+        let told = notices.iter().any(|n| matches!(n, FilletNotice::AngleOutsidePreparation { joint: j, .. } if *j == joint));
+        if tee && outside(FILLET_T_DEGREES, degrees) && !told {
+            notices.push(FilletNotice::AngleOutsidePreparation { joint, degrees, band: FILLET_T_DEGREES, source: T_PREPARATION });
+        }
+    }
+    if sagitta > 0.0 {
+        for &JointAngle { angle, joint, .. } in angles {
+            convexity(weld, size, sagitta, angle, joint, notices);
+        }
+        notices.dedup();
+    }
+}
+
+/// Whether the bead `run` of `part` lies in a T joint ([`is_tee`]), read at the middle of its edge.
+fn run_is_tee(part: &Body, run: &Run) -> bool {
+    let Some([f, g]) = run.faces else { return false };
+    let lines = part.edge_faces_and_points();
+    let Some(p) = lines.get(run.edge).and_then(|(_, points)| middle(points)) else { return false };
+    is_tee(part, f, part, g, p)
+}
+
+/// Whether the joint `meet` between two of `parts` is a T ([`is_tee`]), read at the middle of an
+/// edge of one face that lies on the other.
+fn meet_is_tee(parts: &[&Body], meet: &Meet) -> bool {
+    let (Some(&a), Some(&b)) = (parts.get(meet.parts[0]), parts.get(meet.parts[1])) else { return false };
+    let [f, g] = meet.faces;
+    let Ok(reach) = profiles::zone_tolerance() else { return false };
+    for (on, face, other, other_face) in [(a, f, b, g), (b, g, a, f)] {
+        for (faces, points) in on.edge_faces_and_points() {
+            if !faces.contains(&(face as u32)) {
+                continue;
+            }
+            let Some(p) = middle(&points) else { continue };
+            if matches!(other.point_lies_on_face(other_face, p.into(), reach), Ok(Some(_))) {
+                return is_tee(a, f, b, g, p);
+            }
+        }
+    }
+    false
+}
+
+/// A point of an edge drawn as `points` near its middle: the middle point, or between the two
+/// ends of a straight edge.
+fn middle(points: &[Vec3]) -> Option<[f64; 3]> {
+    match points {
+        [] => None,
+        [a, b] => Some([(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0]),
+        _ => points.get(points.len() / 2).map(|p| [p.x, p.y, p.z]),
+    }
+}
+
+/// Whether the joint between face `f` of `a` and face `g` of `b` at `p`, a point of both, is a T
+/// joint (T207): the web's foot ends inside the base's face, either face being the base's. Past
+/// the web's far side, just under the base's face, is the base's material; at a corner joint the
+/// base ends there. Read exactly on the parts' faces and material, no mesh. A joint the reads
+/// cannot settle counts as no T: it is told only the fusion faces' band.
+fn is_tee(a: &Body, f: usize, b: &Body, g: usize, p: [f64; 3]) -> bool {
+    tee_reads(a, f, b, g, p).unwrap_or(false)
+}
+
+fn tee_reads(a: &Body, f: usize, b: &Body, g: usize, p: [f64; 3]) -> Result<bool> {
+    let reach = profiles::zone_tolerance()?;
+    let (Some(on_f), Some(on_g)) = (a.point_lies_on_face(f, p.into(), reach)?, b.point_lies_on_face(g, p.into(), reach)?) else {
+        return Ok(false);
+    };
+    let (Some(nf), Some(ng)) = (a.face_normal_at(f, on_f)?, b.face_normal_at(g, on_g)?) else {
+        return Ok(false);
+    };
+    let (nf, ng, p) = ([nf.x, nf.y, nf.z], [ng.x, ng.y, ng.z], [on_g.x, on_g.y, on_g.z]);
+    let probe = (10.0 * a.tolerance().max(b.tolerance())).max(PROBE);
+    Ok(base_past_web(a, nf, b, ng, p, probe)? || base_past_web(b, ng, a, nf, p, probe)?)
+}
+
+/// Whether `base`'s material lies past the far side of `web`, `probe` under the base's face: from
+/// a point in the web's foot `probe` off both faces (`nw`, `nb` their outward normals at `p`),
+/// across the web along the base's face away from the bead, `probe` past the web's far face.
+fn base_past_web(web: &Body, nw: [f64; 3], base: &Body, nb: [f64; 3], p: [f64; 3], probe: f64) -> Result<bool> {
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let cross = |u: [f64; 3], v: [f64; 3]| [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let at = |o: [f64; 3], d: [f64; 3], s: f64| [o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s];
+    let along = cross(nw, nb);
+    let length = dot(along, along).sqrt();
+    // into the web's foot: between the base's outward normal and the web face's inward one; its
+    // length 2 cos(θ / 2) for the angle θ between the faces, nothing where they are flat
+    let foot = [nb[0] - nw[0], nb[1] - nw[1], nb[2] - nw[2]];
+    let spread = dot(foot, foot);
+    if length < 1e-9 || spread < 1e-12 {
+        return Ok(false);
+    }
+    // along the base's face across the joint, away from the bead (the bead lies where `nw` points)
+    let away = cross(along, nb);
+    let sense = if dot(away, nw) > 0.0 { -1.0 / length } else { 1.0 / length };
+    let away = [away[0] * sense, away[1] * sense, away[2] * sense];
+    let inside = at(p, foot, 2.0 * probe / spread);
+    if !matches!(web.classify_point(inside.into())?, PointClass::Inside) {
+        return Ok(false);
+    }
+    let Some((across, far)) = web.raycast_face(inside.into(), away.into()) else { return Ok(false) };
+    let exit = at(inside, away, across);
+    // down the web's far face (normal `n`) to the base's face, `probe` under it: a far face that
+    // leans over the base meets it further on than where the probe left the web
+    let Some(n) = web.face_normal_at(far, exit.into())? else { return Ok(false) };
+    let n = [n.x, n.y, n.z];
+    let run = dot(n, away);
+    if run.abs() < 1e-9 {
+        return Ok(false);
+    }
+    let far_foot = at(at(exit, nb, -probe), away, probe * dot(n, nb) / run);
+    let past = at(at(far_foot, away, probe), nb, -probe);
+    Ok(matches!(base.classify_point(past.into())?, PointClass::Inside))
 }
 
 /// The notice for a convex face of `height` past the standard on joint `joint`, its faces at
@@ -289,24 +467,33 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 }
                 // along every edge of one face lying on the other, straight or curved
                 let meet = Meet { parts: [a, b], faces: [f, g], size };
-                let Some(angle) = bead::meet_angle(&parts, &meet)? else {
+                let Some(read) = bead::meet_read(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
-                placed.push((Placed::Meet(meet), joint, Some(angle)));
+                // only where the bead reaches the end the part cuts: spans are fractions of the joint
+                let reaches = |[start, end]: [bool; 2]| {
+                    weld.spans.is_empty() || weld.spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0))
+                };
+                for cut in read.cut_short.iter().filter(|cut| reaches(cut.ends)) {
+                    notices.push(FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length });
+                }
+                placed.push((Placed::Meet(meet), joint, Some(read.angle)));
             }
         }
     }
-    if sagitta > 0.0 {
-        for (joint_placed, joint, read) in &placed {
-            let angle = match (joint_placed, read) {
-                (_, Some(angle)) => *angle,
-                (Placed::Run { part, run }, None) => bead::angle(parts[*part], run.edge, run.faces)?,
-                _ => continue,
-            };
-            convexity(weld, size, sagitta, angle, *joint, &mut notices);
-        }
-        notices.dedup();
+    let mut angles = Vec::with_capacity(placed.len());
+    for (joint_placed, joint, read) in &placed {
+        let (angle, tee) = match (joint_placed, read) {
+            (Placed::Meet(meet), Some(angle)) => (*angle, outside(FILLET_T_DEGREES, angle.to_degrees()) && meet_is_tee(&parts, meet)),
+            (Placed::Run { part, run }, None) => {
+                let angle = bead::angle(parts[*part], run.edge, run.faces)?;
+                (angle, outside(FILLET_T_DEGREES, angle.to_degrees()) && run_is_tee(parts[*part], run))
+            }
+            _ => continue,
+        };
+        angles.push(JointAngle { angle, joint: *joint, tee });
     }
+    angle_notices(weld, size, sagitta, &angles, &mut notices);
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
     let body = bead::weld_among(&parts, &joints, sagitta, &weld.spans, weld.ends)?;
     Ok(Fillet { body, notices })
@@ -559,6 +746,37 @@ mod tests {
         assert_eq!(fillet_weld(&off).unwrap_err(), FilletRefusal::NoFace { joint: 1 });
     }
 
+    /// A part that ends mid-weld (T208): a web 140 long standing on a base 100 long, their faces
+    /// picked. The bead stops at the base's ends (the triangle of legs 6 along 100) and the weld
+    /// says so: 100 of the edge's 140, each end inside the base by a few zone tolerances. Neither part
+    /// changes.
+    #[test]
+    fn a_fillet_weld_past_a_part_s_end_stops_there_with_a_notice() {
+        let web = box_solid(Vec3::new(45.0, -20.0, 10.0), Vec3::new(55.0, 120.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let before = (web.record().clone(), base.record().clone());
+        let mut w = weld(&web, vec![FilletPick::Faces([[45.0, 50.0, 30.0], [30.0, 50.0, 10.0]])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        w.others = vec![&base];
+        let got = fillet_weld(&w).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - 18.0 * 100.0).abs() <= 1e-3, "{v}");
+        assert!(
+            matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, length, edge_length }]
+                if (length - 100.0).abs() <= 1e-4 && (edge_length - 140.0).abs() <= 1e-9),
+            "{:?}",
+            got.notices
+        );
+        assert!(web.record() == &before.0 && base.record() == &before.1, "a part changed");
+        // spans that stop short of both ends the base cuts: no notice
+        w.spans = vec![[0.25, 0.75]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(got.notices.is_empty(), "{:?}", got.notices);
+        // a span that runs to the joint's end does reach it
+        w.spans = vec![[0.5, 1.0]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, .. }]), "{:?}", got.notices);
+    }
+
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and
     /// the plate's top picked, the bead runs round the rod's foot; Pappus, the triangle of legs 6
     /// (area 18) round its centroid's circle at radius 17, to the fitted face's deviation.
@@ -574,6 +792,227 @@ mod tests {
         let v = got.body.volume_at(1e-9).unwrap();
         assert!((v - pappus).abs() <= 1e-3 * pappus, "{v} against {pappus}");
         assert!(rod.record() == &before.0 && plate.record() == &before.1, "a part changed");
+    }
+
+    /// How far a plate leans over its base in [`leaning`] (degrees), T207's very sharp angle; its
+    /// other side meets the base at 180 less it, the very open one.
+    const LEAN: f64 = 20.0;
+
+    /// Half the foot of [`leaning`]'s plate along x: 4 / sin(LEAN).
+    fn half_foot() -> f64 {
+        half_foot_at(LEAN)
+    }
+
+    /// Half the foot along x of a plate 8 thick leaning `lean` degrees over its base.
+    fn half_foot_at(lean: f64) -> f64 {
+        4.0 / lean.to_radians().sin()
+    }
+
+    /// A plate 8 thick leaning left at [`LEAN`] over a base 120 wide (x from -60 to 60) and 8
+    /// thick, both 40 long along y; the plate's foot is cut flat on the base's top (z = 0) between
+    /// x = -h and x = h ([`half_foot`]) and its top at z = 40. Its lower side meets the base at
+    /// x = -h at LEAN, its upper side at x = h at 180 less LEAN. Apart: (plate, base).
+    fn leaning() -> (Body, Body) {
+        leaning_at(LEAN, [-60.0, 60.0])
+    }
+
+    /// [`leaning`]'s plate at `lean` degrees, its base from x = `base[0]` to `base[1]`: a T joint
+    /// where the base runs past both sides of the foot, a corner joint where it ends at x = h.
+    fn leaning_at(lean: f64, base: [f64; 2]) -> (Body, Body) {
+        let slab = box_solid(Vec3::new(-4.0, -20.0, -30.0), Vec3::new(4.0, 20.0, 150.0)).unwrap();
+        // turned about y until its axis, straight up, leans to the left (-x), `lean` above the base
+        let about_y = |a: f64| solidcraft_kernel::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], a).unwrap();
+        let mut turn = (90.0 - lean).to_radians();
+        if solidcraft_kernel::affine::apply_point(&about_y(turn), [0.0, 0.0, 1.0])[0] > 0.0 {
+            turn = -turn;
+        }
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let leant = solidcraft_kernel::transform(&slab, zero, zero, Vec3::new(0.0, 1.0, 0.0), turn).unwrap();
+        let keep = box_solid(Vec3::new(-150.0, -30.0, 0.0), Vec3::new(150.0, 30.0, 40.0)).unwrap();
+        let plate = solidcraft_kernel::boolean(&leant, &keep, BoolOp::Intersect).unwrap().unwrap();
+        let base = box_solid(Vec3::new(base[0], -20.0, -8.0), Vec3::new(base[1], 20.0, 0.0)).unwrap();
+        (plate, base)
+    }
+
+    /// The two joints of [`leaning`]: its angle (degrees), a point on the foot's edge, a point on
+    /// the plate's side 20 up from it, a point on the base 40 out from x = 0 on that side.
+    fn leaning_joints() -> [(f64, [f64; 3], [f64; 3], [f64; 3]); 2] {
+        let (h, (s, c)) = (half_foot(), LEAN.to_radians().sin_cos());
+        let up = |x: f64| [x - 20.0 * c, 0.0, 20.0 * s];
+        [(LEAN, [-h, 0.0, 0.0], up(-h), [-40.0, 0.0, 0.0]), (180.0 - LEAN, [h, 0.0, 0.0], up(h), [40.0, 0.0, 0.0])]
+    }
+
+    /// The largest leg a refusal as too large names.
+    fn fit_named(e: &FilletRefusal) -> f64 {
+        let FilletRefusal::Kernel(KernelError::TooLarge(why)) = e else {
+            panic!("not refused as too large: {e:?}");
+        };
+        let (_, rest) = why.split_once("that fits is ").unwrap_or_else(|| panic!("names no size: {why}"));
+        let number: String = rest.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+')).collect();
+        number.parse().unwrap_or_else(|_| panic!("no size in: {why}"))
+    }
+
+    /// T207: a plate leaning 20° over its base, two separate parts. Each side's bead lies in its
+    /// corner, 20° on one side and 160° on the other: legs z, z give the triangle z² sin(θ) / 2,
+    /// a throat a the legs a / cos(θ / 2) and the triangle a² tan(θ / 2); both build with the
+    /// notice that the fusion faces are outside 60° to 120°, and, the base running past both sides
+    /// of the plate's foot (a T), outside the T's preparation angle. Neither part changes.
+    #[test]
+    fn fillet_welds_at_20_and_160_degrees_between_parts_build_with_the_angle_notice() {
+        let (plate, base) = leaning();
+        let before = (plate.record().clone(), base.record().clone());
+        for (degrees, _, side, on_base) in leaning_joints() {
+            let t = degrees.to_radians();
+            for (size, area) in [
+                (FilletSize::Legs([6.0, 6.0]), 18.0 * t.sin()),
+                (FilletSize::Throat(2.0), 4.0 * (t / 2.0).tan()),
+                (FilletSize::Legs([3.0, 6.0]), 9.0 * t.sin()),
+            ] {
+                let mut w = weld(&plate, vec![FilletPick::Faces([side, on_base])], size, FilletFace::Flat);
+                w.others = vec![&base];
+                let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{degrees}° {size:?}: {e}"));
+                close(got.body.volume_at(1e-9).unwrap(), area * 40.0, &format!("{degrees}° {size:?}"));
+                assert!(
+                    matches!(got.notices.as_slice(), [
+                        FilletNotice::AngleOutsideStandard { joint: 1, degrees: d, band, .. },
+                        FilletNotice::AngleOutsidePreparation { joint: 1, degrees: e, band: t, .. },
+                    ] if (d - degrees).abs() < 1e-6 && *band == FILLET_CORNER_DEGREES && (e - degrees).abs() < 1e-6 && *t == FILLET_T_DEGREES),
+                    "{degrees}° {size:?}: {:?}",
+                    got.notices
+                );
+            }
+        }
+        assert!(plate.record() == &before.0 && base.record() == &before.1, "a part changed");
+    }
+
+    /// T207: the leaning plate and its base as one part, each foot edge picked alone: the bead in
+    /// the 20° and the 160° corner, with both angle notices (a T); a convex face builds too.
+    #[test]
+    fn fillet_welds_at_20_and_160_degrees_on_one_part_build_with_the_angle_notice() {
+        let (plate, base) = leaning();
+        let part = solidcraft_kernel::boolean(&plate, &base, BoolOp::Union).unwrap().unwrap();
+        for (degrees, foot, _, _) in leaning_joints() {
+            let got = fillet_weld(&weld(&part, vec![FilletPick::Edge(foot)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat))
+                .unwrap_or_else(|e| panic!("{degrees}°: {e}"));
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * degrees.to_radians().sin() * 40.0, &format!("{degrees}°"));
+            assert!(
+                matches!(
+                    got.notices.as_slice(),
+                    [FilletNotice::AngleOutsideStandard { joint: 1, .. }, FilletNotice::AngleOutsidePreparation { joint: 1, .. }]
+                ),
+                "{degrees}°: {:?}",
+                got.notices
+            );
+            let convex = fillet_weld(&weld(&part, vec![FilletPick::Edge(foot)], FilletSize::Legs([6.0, 6.0]), FilletFace::Convex { height: 0.5 }))
+                .unwrap_or_else(|e| panic!("{degrees}° convex: {e}"));
+            assert!(convex.body.volume_at(1e-9).unwrap() > 0.0, "{degrees}° convex");
+        }
+    }
+
+    /// T207: legs past the base's edge (60 - h of room on each side) at 20° and at 160° are
+    /// refused naming the leg that fits, which is no more than that room; a retry at it builds.
+    #[test]
+    fn fillet_welds_at_20_and_160_degrees_too_large_are_refused_with_the_leg_that_fits() {
+        let (plate, base) = leaning();
+        let room = 60.0 - half_foot();
+        for (degrees, _, side, on_base) in leaning_joints() {
+            let mut w = weld(&plate, vec![FilletPick::Faces([side, on_base])], FilletSize::Legs([55.0, 55.0]), FilletFace::Flat);
+            w.others = vec![&base];
+            let fit = fit_named(&fillet_weld(&w).map(|_| ()).unwrap_err());
+            assert!(fit > 0.0 && fit <= room + 0.01, "{degrees}°: fits {fit}, room {room}");
+            w.size = FilletSize::Legs([fit, fit]);
+            let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{degrees}° at the fit {fit}: {e}"));
+            close(got.body.volume_at(1e-9).unwrap(), 0.5 * fit * fit * degrees.to_radians().sin() * 40.0, &format!("{degrees}° at the fit"));
+        }
+    }
+
+    /// T207 with T216's motion: the leaning plate and its base turned 37° about (1, 2, 3), moved,
+    /// and read back from their records as a saved document holds them, welded on both sides (20°
+    /// and 160°) by a throat, give the weld here moved, with the same angle notices.
+    #[test]
+    fn fillet_welds_at_20_and_160_degrees_follow_parts_turned_and_read_back() {
+        use crate::weld_motion_tests::{at, moved_read_back, same_moved};
+        let build = |there: bool| -> (Vec<Body>, Vec<FilletNotice>) {
+            let (plate, base) = leaning();
+            let (plate, base) = if there { (moved_read_back(&plate), moved_read_back(&base)) } else { (plate, base) };
+            let picks = leaning_joints().iter().map(|&(_, _, side, on_base)| FilletPick::Faces([at(side, there), at(on_base, there)])).collect();
+            let mut w = weld(&plate, picks, FilletSize::Throat(2.0), FilletFace::Flat);
+            w.others = vec![&base];
+            let got = fillet_weld(&w).unwrap_or_else(|e| panic!("there {there}: {e}"));
+            (vec![got.body], got.notices)
+        };
+        let (here, told_here) = build(false);
+        let (there, told_there) = build(true);
+        same_moved(&here, &there, "fillet at 20° and 160°");
+        let joints = |told: &[FilletNotice]| -> Vec<usize> {
+            told.iter().filter_map(|n| if let FilletNotice::AngleOutsideStandard { joint, .. } = n { Some(*joint) } else { None }).collect()
+        };
+        assert_eq!(joints(&told_here), vec![1, 2], "{told_here:?}");
+        assert_eq!(joints(&told_there), vec![1, 2], "{told_there:?}");
+    }
+
+    /// The fusion faces' band holds its ends: 60° and 120° are within, a hair past them outside;
+    /// the right-angled tee gives no angle notice (the tests above).
+    #[test]
+    fn the_fusion_faces_band_holds_60_and_120_degrees() {
+        let part = tee();
+        let w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        for (degrees, told) in [(60.0, false), (120.0, false), (59.9, true), (120.1, true), (90.0, false)] {
+            let mut notices = Vec::new();
+            let joint = JointAngle { angle: f64::to_radians(degrees), joint: 1, tee: false };
+            angle_notices(&w, Size::Legs([6.0, 6.0]), 0.0, &[joint, joint], &mut notices);
+            assert_eq!(notices.len(), usize::from(told), "{degrees}°: {notices:?}");
+        }
+    }
+
+    /// T207 (7 Dec): a T joint's preparation band holds its ends: 70° and 100° are within, 69.9°
+    /// and 100.1° outside (told once per joint); a corner joint at the same angles is never told it.
+    #[test]
+    fn the_tee_preparation_band_holds_70_and_100_degrees() {
+        let part = tee();
+        let w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        for (degrees, told) in [(70.0, false), (100.0, false), (69.9, true), (100.1, true), (90.0, false)] {
+            for tee in [true, false] {
+                let mut notices = Vec::new();
+                let joint = JointAngle { angle: f64::to_radians(degrees), joint: 1, tee };
+                angle_notices(&w, Size::Legs([6.0, 6.0]), 0.0, &[joint, joint], &mut notices);
+                let preparation = notices.iter().filter(|n| matches!(n, FilletNotice::AngleOutsidePreparation { .. })).count();
+                assert_eq!(preparation, usize::from(told && tee), "{degrees}° tee {tee}: {notices:?}");
+                assert!(!notices.iter().any(|n| matches!(n, FilletNotice::AngleOutsideStandard { .. })), "{degrees}°: {notices:?}");
+            }
+        }
+    }
+
+    /// T207 (7 Dec): a plate leaning over its base, two separate parts, welded on its sharp side.
+    /// A T (the base runs past both sides of the foot) at 65° is told it is outside the T's
+    /// preparation angle (70° to 100°) but not the fusion faces' band (60° to 120°); the same 65° as
+    /// a corner joint (the base ends at the plate's far side) is told neither; a T at 50° is told
+    /// both. Each builds its triangle.
+    #[test]
+    fn a_tee_and_a_corner_at_65_and_50_degrees_are_told_their_own_bands() {
+        for (lean, corner, want) in [(65.0, false, vec!["preparation"]), (65.0, true, vec![]), (50.0, false, vec!["fusion faces", "preparation"])] {
+            let h = half_foot_at(lean);
+            let (plate, base) = leaning_at(lean, [-60.0, if corner { h } else { 60.0 }]);
+            let (s, c) = f64::to_radians(lean).sin_cos();
+            let side = [-h - 20.0 * c, 0.0, 20.0 * s];
+            let mut w = weld(&plate, vec![FilletPick::Faces([side, [-40.0, 0.0, 0.0]])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+            w.others = vec![&base];
+            let what = format!("{lean}° corner {corner}");
+            let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * f64::to_radians(lean).sin() * 40.0, &what);
+            let told: Vec<&str> = got
+                .notices
+                .iter()
+                .map(|n| match n {
+                    FilletNotice::AngleOutsideStandard { joint: 1, band, .. } if *band == FILLET_CORNER_DEGREES => "fusion faces",
+                    FilletNotice::AngleOutsidePreparation { joint: 1, band, source, .. } if *band == FILLET_T_DEGREES && *source == T_PREPARATION => {
+                        "preparation"
+                    }
+                    _ => "other",
+                })
+                .collect();
+            assert_eq!(told, want, "{what}: {:?}", got.notices);
+        }
     }
 
     /// AWS D1.1's convexity bands by face width W: 1/16 in up to and at 5/16 in (8 mm), 1/8 in

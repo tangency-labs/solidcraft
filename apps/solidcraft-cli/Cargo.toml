@@ -41,6 +41,7 @@ profile = ["solidcraft-engine/profile"]
 solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 
 [dependencies]
+cad-values = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
