@@ -3526,7 +3526,7 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let mut copy = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
         memoize_curve_caches: true,
-        recertify_memo: std::sync::Arc::clone(&parent.recertify_memo),
+        certificates: std::sync::Arc::clone(&parent.certificates),
         ..Kernel::default()
     };
     let (second, twice) = certified(&mut copy);
@@ -3673,8 +3673,7 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
             "memo {memo}: the first read certifies each blend"
         );
         // what the read kept is let go: only the write below can keep a certificate
-        *k.recertify_memo.lock().unwrap() =
-            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        *k.certificates.lock().unwrap() = solidcore::geom::certificates::Certificates::default();
         let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
         let (certified, mut again) = read(&mut k, &written);
         assert_eq!(
@@ -15254,6 +15253,136 @@ fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere()
     }
     for v in &volumes {
         assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+    }
+}
+
+/// SolidCraft #27122 (stress-corpus S7545), the cones above past the notch's radius: the same
+/// frustum and Ø0.24 notch, the rim and the notch's edge on the top rounded R0.05 to R0.2. With
+/// the notch beside the cone's seam, R0.13 to R0.16 failed ("Unable to map new Fillet Edge
+/// back to Edge in Target Brep"): the notch edge's round ends on the cone across its seam, and
+/// that end curve's trace stopped at the seam 0.0033 (R0.14) from the rim round's rail end,
+/// within the trace's end allowance (100 times the tolerance), so it was taken whole and its
+/// edge ended short of its vertex, matching no edge of the stitched fillet. At R0.12 the seam
+/// lies 0.0043 from the end, past the allowance, and the trace ran on across it.
+///
+/// The frustum is a solid of revolution about z, so turning the notch and the picks by `t`
+/// about z builds the part of the seam turned by `-t`, the same relative layout as the
+/// issue's `solid.move` of the cone by 20 degrees (the notch then lies 6.877 - t degrees from
+/// the seam). That changes nothing: each radius builds valid with the notch at the issue's
+/// place and turned -20 degrees (and -90 at R0.14), to one volume. `CheckLevel::All` holds the
+/// gaps between each edge's curve and its vertices to their tolerances, which the short end
+/// curve broke.
+///
+/// At R0.14 the end vertex of that curve lies 0.0722 degrees past the seam (y = -0.0013 at
+/// x = 1.0319), 0.0033 along the curve. Turning the notch by 0.03 to 0.0715 degrees towards
+/// +y brings the seam about 0.0019, 0.001, 3e-4, 1e-4, 5e-5 and 2e-5 from the end (the gap
+/// shrinks with the angle left, 0.0033 (0.0722 - t) / 0.0722), through the band from the
+/// allowance down to the tolerance (4e-5), and at 0.075 degrees the end lies before the seam:
+/// every one builds valid, to the same volume.
+///
+/// Checked against the hand-worked values of the test above: the part is 7 pi - 0.041661962815
+/// before the round, and the round takes off a little less than the estimate there, whose
+/// corners it overcounts (0.98 of it at R0.1): the section r^2 0.0962363 along the rim's arc
+/// 2 pi - 2 asin(0.06), and (1 - pi/4) r^2 along the notch's edge 0.24 acos(0.06), together
+/// 0.670926 r^2. The issue's table, which SolidCraft measured
+/// with the seam turned 20 degrees (0.57.0, main 0625eb1bb3), holds each radius's volume to
+/// its 9 decimals; the radii that built beside the seam (0.05, 0.1, 0.12, 0.2) had the same
+/// volume there too.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_at_radii_past_the_notch_s() {
+    all_fixes();
+    let notch = |axis: [f64; 2]| {
+        let circle = Curve::Arc {
+            center: [axis[0], axis[1], 2.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.12,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let before = 7.0 * PI - 0.041_661_962_815;
+    // the issue's table, the seam turned 20 degrees (SolidCraft's volumes, mm^3), and whether
+    // the radius is the issue's own R0.14, which is also built with the seam swept past the end
+    let table = [
+        (0.05, 21.947_837_542, false),
+        (0.10, 21.942_887_506, false),
+        (0.12, 21.939_982_273, false),
+        (0.13, 21.938_331_270, false),
+        (0.14, 21.936_547_969, true),
+        (0.16, 21.932_584_367, false),
+        (0.20, 21.923_068_454, false),
+    ];
+    for (r, want, issues) in table {
+        // the notch's turn about z in degrees: the issue's script (the seam beside the notch),
+        // the seam turned 20 degrees, and at R0.14 also turned 90 and swept past the end
+        let turns: &[f64] = if issues {
+            &[
+                0.0, -20.0, -90.0, 0.03, 0.05, 0.065, 0.07, 0.071, 0.0715, 0.075,
+            ]
+        } else {
+            &[0.0, -20.0]
+        };
+        let mut volumes = Vec::new();
+        for &turn in turns {
+            let (c, s) = if turn == 0.0 {
+                (1.0, 0.0)
+            } else {
+                let t = turn.to_radians();
+                (det::cos(t), det::sin(t))
+            };
+            let at = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
+            let axis = at([0.992_806_241_411_158_9, 0.119_732_063_437_692_67]);
+            let pick = at([0.873_669_492_441_819_9, 0.105_364_215_825_169_55]);
+            let part = solidcore_ops::boolean::boolean(
+                make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap(),
+                notch(axis),
+                solidcore_ops::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            let case = format!("R{r}, notch turned {turn}");
+            assert!(
+                (volume(&part) - before).abs() < 1e-9,
+                "{case}: {} before the round",
+                volume(&part)
+            );
+            let rim = at([0.0, -1.0]);
+            let picks = [
+                edge_at(&part, [rim[0], rim[1], 3.0]),
+                edge_at(&part, [pick[0], pick[1], 3.0]),
+            ];
+            let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
+                .unwrap()
+                .members;
+            blend(&part, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert!(part.is_manifold_solid().unwrap(), "{case}");
+            let v = volume(&part);
+            let estimate = 0.670_926 * r * r;
+            let taken = before - v;
+            assert!(
+                taken > 0.97 * estimate && taken < estimate,
+                "{case}: the round takes off {taken}, the estimate {estimate}"
+            );
+            // the table's 9 decimals
+            assert!((v - want).abs() < 1e-8, "{case}: {v}, want {want}");
+            volumes.push(v);
+        }
+        for v in &volumes {
+            assert!(rel(*v, volumes[0]) < 1e-9, "R{r}: {volumes:?}");
+        }
     }
 }
 
