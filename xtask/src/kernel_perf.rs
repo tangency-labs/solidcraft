@@ -581,8 +581,9 @@ fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
         let _ = write!(
             md,
             "   ```\n\n\
-             2. Nothing is required while this check does not block. If the cause is your change, fix it now: the same finding \
-             blocks once the gate compares with main's exact results.\n\n\
+             2. Nothing is required while this check does not block. If the cause is your change, fix it now: once the gate \
+             blocks (not in its warning-only rollout) and compares with main's results for your base or an equivalent run, \
+             the same finding fails the check.\n\n\
              More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
         );
         return md;
@@ -701,8 +702,8 @@ const WARN_NOTE: &str = "_Shown, not failed: the gate is in its warning-only rol
      What it finds below would fail the check, and does not yet._";
 const OLDER_NOTE: &str = "_Shown, not failed: main's last recorded run is of an older main commit, and main has changed kernel code since \
      (its newer runs were cancelled by later pushes or are still running), so a difference may come from main, not from \
-     this change. Nothing to do unless your change touches the cases below; running CI again later compares with \
-     main's newer run._";
+     this change. Nothing to do unless your change touches the cases below. A new CI run, or a re-run of all jobs, \
+     compares with main's newer run once it has finished; re-running only the failed jobs reuses this comparison._";
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
 /// rollout that reports before it blocks) passes a failing verdict, saying so; so does `older` (CI

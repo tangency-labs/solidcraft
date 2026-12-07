@@ -233,8 +233,8 @@ earlier run of main whose kernel paths are the same (an equivalent run, which bl
 Only when it finds neither (main's newer runs were cancelled or are still running) does it compare
 with main's last recorded run before the base and only show what it finds
 (`KERNEL_PERF_GATE=older`), as a difference may then come from main. In both modes, a report
-with something the check does not fail opens with why it does not block, such a case is marked
-"shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not
+whose verdict would fail a blocking check opens with why it does not block, each such case is
+marked "shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not
 blocking)" that starts with the reason: a red error annotation always means the check failed.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
