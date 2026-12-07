@@ -257,6 +257,9 @@ pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Opti
     Some((width, stretched))
 }
 
+/// A quad's unit normal, and its corners moved along and against it ([`offset_quad`]).
+pub type OffsetQuad = ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4]);
+
 /// A quad lifted off its own plane on both sides (a decal drawn just off its face): `corners`
 /// bottom-left, bottom-right, top-right, top-left. Its unit normal (bottom edge × left edge), the
 /// corners moved `lift` along it and `lift` against it; `None` for numbers that are not finite or

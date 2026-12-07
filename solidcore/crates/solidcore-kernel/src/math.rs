@@ -3404,7 +3404,7 @@ mod cad_geom_pins {
             })
         }
 
-        fn significand_exponent(value: f64) -> (u64, i32) {
+        pub fn significand_exponent(value: f64) -> (u64, i32) {
             let bits = value.to_bits();
             let fraction = bits & ((1_u64 << 52) - 1);
             let exponent = ((bits >> 52) & 0x7ff) as i32;
