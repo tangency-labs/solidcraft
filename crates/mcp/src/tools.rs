@@ -201,7 +201,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              inspect_design (document.inspect), undo, redo, export, save, open, new_design, crash_reports; screenshot, \
              body_topology, batch and pending can't be steps. Before the first step runs, every step's params are checked \
              against its command's schema as call_command checks them: a mismatch refuses the batch, naming the step and \
-             the field. On an error the steps already run are undone (unless \
+             the field (a server run with --param-check warn runs such steps and adds param_warnings instead). On an \
+             error the steps already run are undone (unless \
              rollback: false). Connected to the desktop, rollback batches refuse known commands that open or switch design tabs. \
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \

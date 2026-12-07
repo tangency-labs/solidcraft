@@ -263,7 +263,9 @@ An older app is checked here instead, against the server's own commands' contrac
 anything is sent: `strict` sends nothing that breaks one, and a command the server has no
 contract for goes to the app unchecked. With such an app, use the server from the same release:
 an app newer than the server may take keys the server's contracts don't know yet, and `strict`
-would refuse them.
+would refuse them. At the default `off`, `call_command` and `batch` are also checked here, against
+the server's own contracts, whatever the app checks itself: a key that only a newer app knows is
+refused there too.
 
 ### Which files the agent can reach
 
