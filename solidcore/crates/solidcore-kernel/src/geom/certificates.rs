@@ -273,6 +273,20 @@ pub fn proved_once(
     Ok(value)
 }
 
+/// Keeps `value` under `key` as proved now, counted with the proofs ([`Certificates::counts`]):
+/// for a proof that may find no answer, which [`proved_once`] cannot keep.
+pub(crate) fn keep_proved(k: &Kernel, key: ContentId, value: f64) {
+    let mut store = lock(k);
+    store.proofs += 1;
+    store.keep(
+        key,
+        Certificate {
+            value,
+            rigor: Rigor::Proved,
+        },
+    );
+}
+
 /// Keeps `value` under `key` as reached by `k` (its rigor), for an answer a stage reached
 /// another way than a later stage asks for it (a writer that knows the bound a reader would
 /// prove).
