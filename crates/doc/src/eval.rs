@@ -128,6 +128,10 @@ pub struct ModelBody {
     /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
     /// GPU viewport draws, so a highlight over a face lies exactly on it.
     plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+    /// The display plan the kernel holding the body gives, when another kernel holds it and
+    /// gives one ([`solidcraft_kernel::Body::display_plan`]), asked once per level and shared
+    /// like the mesh. `None` inside: it gives none, and the body is drawn from its mesh.
+    held_plan: Arc<[OnceLock<Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>>>; 4]>,
     /// Identity of this body's content for the evaluation cache: the key of the evaluation
     /// that produced it (kept while later features pass it through unchanged).
     key: u64,
@@ -379,6 +383,7 @@ impl ModelBody {
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
             plan_mesh: Arc::new(Default::default()),
+            held_plan: Arc::new(Default::default()),
             key: 0,
             names: Default::default(),
             made: Default::default(),
@@ -678,11 +683,19 @@ impl ModelBody {
         }
     }
 
-    /// The display plan at a given display quality in the form the GPU evaluates
-    /// ([`ModelBody::display_plan_at`]): shares the cached plan allocation directly without
-    /// cloning it into a second cache (#23914).
-    pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<solidcraft_kernel::services::tess::TessPlan>> {
-        self.display_plan_at(q)
+    /// The display plan at a given display quality as the GPU viewport evaluates it
+    /// ([`solidcraft_kernel::api::DisplayPlan`]): the cached [`ModelBody::display_plan_at`]
+    /// allocation itself, not a copy in a second cache (#23914), or, for a body another kernel
+    /// holds, the plan that kernel gives, asked once per level. `None`: the body is drawn from its
+    /// mesh.
+    pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
+        if self.body.held_body().is_none() || self.mesh_placement.is_some() {
+            return self.display_plan_at(q).map(|plan| plan as Arc<dyn solidcraft_kernel::api::DisplayPlan>);
+        }
+        self.held_plan
+            .get(q.index())?
+            .get_or_init(|| self.body.display_plan(&solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) }))
+            .clone()
     }
 
     /// The display plan's mesh, evaluated on the CPU once per level: the same triangles a GPU
@@ -887,7 +900,7 @@ impl ModelBody {
         k: u8,
     ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
         if k == 0 {
-            return Some((self.gpu_plan_at(q)?, self.plan_mesh_at(q)?));
+            return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
         Some(self.refined_in_place(&self.refined_source(q, k)?))
     }
@@ -30002,6 +30015,7 @@ impl PlacedBodies {
             fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
+            fresh.held_plan = placed.held_plan.clone();
             fresh
         })
     }
@@ -30131,6 +30145,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
+    moved.held_plan = placed.held_plan.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
