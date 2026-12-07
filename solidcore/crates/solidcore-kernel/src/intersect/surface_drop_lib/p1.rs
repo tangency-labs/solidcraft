@@ -97,6 +97,7 @@ use crate::error::{native_failure, Failure, Result, SolidError, SM_ERR_NULL_POIN
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::point_set::PointContainment;
 use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
 use crate::geom::tol::{are_same, are_same_to_tol};
@@ -1495,11 +1496,15 @@ impl Surface {
     /// within `approx_tol_3d` of the surface normal lines along that line. A curve that is
     /// the surface's iso curve at a side of `uv_domain` drops to its exact line, and its
     /// stations are taken on that line (not upstream, #18325: see `exact_iso_ends`).
+    /// Otherwise the line ends where the curve's end point drops onto the iso line (not
+    /// upstream, #27138: see `iso_line_end`), and the stations are taken at even steps
+    /// between its ends.
     ///
     /// # Errors
     ///
     /// Those of the curve and surface evaluations, `AngleBetween` (a curve tangent
-    /// normal to the surface) and `CreateLineSegment`.
+    /// normal to the surface) and `CreateLineSegment`; [`SolidError::Unported`] or a
+    /// cancel from the iso curve and its drop.
     pub fn drop_iso_curve(
         &self,
         k: &Kernel,
@@ -1627,8 +1632,46 @@ impl Surface {
         let exact =
             self.exact_iso_ends(k, uv_domain, curve, interval, dir_vec.x == 0.0, start_uv)?;
 
-        // for every Curve span between knots
+        // `IsoEndsSolved` (not upstream, #27138): the line's length in the moving parameter.
+        // Upstream extrapolates the start's speed ratio over the whole curve
+        // (`ivl_size / scale`), which is the end only where the surface's speed along the
+        // line keeps that ratio; on a face whose speed varies the end ran past the curve's
+        // end (6.0e-3 at a notch corner, under a 6.95e-3 fit tolerance, so the stations
+        // passed it). The end is the drop of the curve's end point onto the iso line, from
+        // the extrapolated value, so an edge that runs a closed face's whole period ends a
+        // period on, not back at the start. Where it cannot be placed the shortcut is not
+        // taken (the drop is traced instead), never the extrapolated end.
         let ivl_size = interval.max() - interval.min();
+        let span = if exact.is_some() {
+            ivl_size / scale
+        } else {
+            let (start_moving, sign) = if dir_vec.x == 0.0 {
+                (start_uv.y, dir_vec.y)
+            } else {
+                (start_uv.x, dir_vec.x)
+            };
+            let guess = start_moving + sign * ivl_size / scale;
+            let Some(end) = self.iso_line_end(
+                k,
+                uv_domain,
+                curve,
+                interval,
+                dir_vec,
+                start_uv,
+                guess,
+                approx_tol_3d,
+            )?
+            else {
+                return Ok(IsoDrop::none());
+            };
+            (end - start_moving) * sign
+        };
+        // a line that does not run ahead of its start along the tangent is not this curve
+        if span <= 0.0 {
+            return Ok(IsoDrop::none());
+        }
+
+        // for every Curve span between knots
         let mut max_deviation = 0.0;
         let mut max_drop = 0.0;
         let num_knots = knots.len();
@@ -1645,7 +1688,7 @@ impl Surface {
             let uv_test = match exact {
                 // not upstream (#18325): the exact line's point at `param` is `(f, param)`
                 Some(iso) => iso.at(param),
-                None => uv_domain.clamp_point(start_uv + dir_vec * step / scale),
+                None => uv_domain.clamp_point(start_uv + dir_vec * (step / ivl_size * span)),
             };
 
             // get curve/surfaceNormal gap for parameter points
@@ -1672,7 +1715,7 @@ impl Surface {
         }
 
         // get the surface parameter start/end points
-        let uv_end = uv_domain.clamp_point(start_uv + dir_vec * ivl_size / scale);
+        let uv_end = uv_domain.clamp_point(start_uv + dir_vec * span);
         let (uv_start, uv_end) = match exact {
             Some(iso) => (Point3::from(iso.at(iso.t0)), Point3::from(iso.at(iso.t1))),
             None => (Point3::from(start_uv), Point3::from(uv_end)),
@@ -1706,12 +1749,74 @@ impl Surface {
         })
     }
 
+    /// Not upstream (#27138): the moving parameter where `curve`'s end point at
+    /// `interval.max()` drops onto this surface's iso line through `start_uv` along
+    /// `dir_vec` (`IsoEndsSolved`): the surface's iso curve at the start's fixed parameter
+    /// ([`Surface::create_iso_parametric_curve`], whose parameter is the surface's moving
+    /// one, as `drop_to_iso_curve` reads it), and its closest point to the end point over
+    /// `uv_domain`'s moving interval, by [`Curve::drop_point`] from `guess` (the end
+    /// extrapolated from the start's speed ratio). A one-parameter solve, so the end stays
+    /// on the line. `None` where the iso curve cannot be made or the drop finds no point:
+    /// the caller then does not take the shortcut. Whether the end lies on the line closely
+    /// enough is the caller's last station (the end point against the normal line at the
+    /// end, within `approx_tol_3d`), as for every other station.
+    ///
+    /// # Errors
+    ///
+    /// The curve's evaluation; [`SolidError::Unported`] or a cancel from the iso curve and
+    /// its drop (their other failures leave the shortcut untaken).
+    #[allow(clippy::too_many_arguments)]
+    fn iso_line_end(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        dir_vec: Vec2,
+        start_uv: Point2,
+        guess: f64,
+        approx_tol_3d: f64,
+    ) -> Result<Option<f64>> {
+        let (fixed_param, fixed, moving) = if dir_vec.x == 0.0 {
+            (SurfParamType::U, start_uv.x, uv_domain.v_interval())
+        } else {
+            (SurfParamType::V, start_uv.y, uv_domain.u_interval())
+        };
+        let iso = match self.create_iso_parametric_curve(
+            k,
+            fixed_param,
+            fixed,
+            approx_tol_3d,
+            None,
+            false,
+        ) {
+            Ok(r) => r.curve,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let end = curve.evaluate_point(k, interval.max())?;
+        let dropped = match iso.drop_point(
+            k,
+            &moving,
+            end,
+            None,
+            approx_tol_3d,
+            Some(moving.clamp_value(guess)),
+            SolverOperation::Minimize,
+        ) {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        Ok(dropped.success.then_some(dropped.parameter))
+    }
+
     /// Not upstream (#18325): the exact ends of [`Surface::drop_iso_curve`]'s UV line
     /// when `curve` is, by construction, this surface's iso curve at a side of
     /// `uv_domain`; `None` otherwise (the computed ends stay).
     ///
     /// The line's computed ends are not inversions of the curve's end points: the start is
-    /// the Newton point solve's and the end extrapolates it by the measured speed ratio
+    /// the Newton point solve's and the end, upstream, extrapolates it by the measured speed ratio
     /// `|S_w| / |C'|`, so both carry a few ulps of error (`0.8999999999999999` for an edge
     /// cut at `v = 0.9`).
     ///

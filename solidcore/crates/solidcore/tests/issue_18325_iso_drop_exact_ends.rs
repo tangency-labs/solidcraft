@@ -303,3 +303,114 @@ fn a_curve_on_the_face_surface_has_its_own_uv_as_foot() {
         assert!(gap < 1e-15, "side {i}: gap {gap}");
     }
 }
+
+/// #27138: the line of an iso drop that is not a side of the domain ends where the curve's
+/// end point drops onto the iso line, not where the start's speed ratio extrapolates it.
+///
+/// The surface is the flat strip `S(u, v) = (x(u), v, 0)` with `x(u) = 0.98 u + 0.02 u²`
+/// (a quadratic in `u` with control `x` 0, 0.49, 1; linear in `v`), so its speed along the
+/// iso line `v = 0.5` runs from 0.98 to 1.02. The curve is the straight line from
+/// `(0, 0.5, 0)` to `(0.5, 0.5, 0)` at unit speed. The start's ratio `|S_u| / |C'|` is
+/// 0.98, so the extrapolated end is `u = 0.5 / 0.98 = 0.5102`, where `x = 0.5052`: 5.2e-3
+/// past the curve's end, and under the 1e-2 approximation tolerance at every station, so
+/// the shortcut took it (the issue's notch corner: 6.0e-3 under 6.95e-3). The curve's end
+/// is at `u = 0.50500` (`0.02 u² + 0.98 u = 0.5`).
+#[test]
+fn an_iso_line_whose_speed_varies_ends_at_the_curves_end() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+
+    let k = Kernel::default();
+    let pw: Vec<Vec<CPoint>> = [0.0, 0.49, 1.0]
+        .iter()
+        .map(|&x| (0..2).map(|j| CPoint::new(x, f64::from(j), 0.0, NOW)).collect())
+        .collect();
+    let s = Surface::from(
+        BSplineSurface::from_data(
+            2,
+            1,
+            2,
+            1,
+            5,
+            3,
+            &pw,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap(),
+    );
+    let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+    let mut curve = Curve::from(
+        BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.5, 0.0),
+            Point3::new(0.5, 0.5, 0.0),
+        )
+        .unwrap(),
+    );
+    let ivl = Extent1d::from_min_max(0.0, 0.5);
+    curve.edit_parameterization(&k, &ivl).unwrap();
+    let iso = s
+        .drop_iso_curve(&k, &dom, &curve, &ivl, Point2::new(0.0, 0.5), 1e-2)
+        .unwrap();
+    assert!(iso.successful, "the shortcut is taken");
+    let cp = iso.iso_uv_curve.as_ref().unwrap().control_points().unwrap();
+    let end = cp.last().unwrap();
+    let on_surface = s.evaluate_point(&k, Point2::new(end.x, end.y)).unwrap();
+    let gap = on_surface.distance(curve.evaluate_point(&k, ivl.max()).unwrap());
+    assert!(gap < 1e-6, "end {end:?} is {gap:e} from the curve's end");
+    assert_eq!(end.y, 0.5, "the end stays on the iso line");
+}
+
+/// #27138: on a closed face the end of an iso drop is solved from the extrapolated value,
+/// so an edge that runs the whole period ends a period on (`u` at the domain's top), not
+/// back at its start, and an edge that ends on the seam ends at the top too. The surface is
+/// a cylinder of radius 5 in its natural domain (`u` over `[0, 10 pi]`), the curve its own
+/// iso circle at mid height, reparameterised to `[0, 1]`.
+#[test]
+fn an_iso_drop_round_a_closed_face_ends_a_period_on() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::surface::cone::Cone;
+
+    let k = Kernel::default();
+    let frame = Axis2Placement::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    let mut cylinder = Cone::create_canonical_cylinder(&k, &frame, 5.0).unwrap();
+    let mut step = Extent2d::default();
+    step.set_min_max_coords(0.0, 0.0, 360.0, 10.0).unwrap();
+    cylinder.adjust_step_uv_domain(&k, &step).unwrap();
+    let s = Surface::from(cylinder);
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    let v = 0.5 * (dom.v_min() + dom.v_max());
+    let made = s
+        .create_iso_parametric_curve(&k, SurfParamType::V, v, 1e-9, None, false)
+        .unwrap();
+    let mut curve = made.curve;
+    let ivl = Extent1d::from_min_max(0.0, 1.0);
+    curve.edit_parameterization(&k, &ivl).unwrap();
+    let u_mid = 0.5 * (dom.u_min() + dom.u_max());
+    for (part, start) in [
+        (ivl, Point2::new(dom.u_min(), v)),
+        (Extent1d::from_min_max(0.5, 1.0), Point2::new(u_mid, v)),
+    ] {
+        let iso = s
+            .drop_iso_curve(&k, &dom, &curve, &part, start, TOL)
+            .unwrap();
+        assert!(iso.successful, "{part:?}: the shortcut is taken");
+        let cp = iso.iso_uv_curve.as_ref().unwrap().control_points().unwrap();
+        let (a, b) = (cp.first().unwrap(), cp.last().unwrap());
+        assert_eq!(a.x, start.x, "{part:?}: start {a:?}");
+        assert!(
+            (b.x - dom.u_max()).abs() < 1e-9 && b.y == v,
+            "{part:?}: end {b:?}, the domain's top is {}",
+            dom.u_max()
+        );
+    }
+}
