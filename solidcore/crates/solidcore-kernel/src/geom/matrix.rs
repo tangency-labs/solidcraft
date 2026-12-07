@@ -1368,6 +1368,7 @@ mod tests {
     /// `cad_geom::eigen::symmetric3` is this solver on a 3x3 matrix: the same values, vectors,
     /// rotation count and refusals, bit for bit.
     #[test]
+    #[allow(clippy::needless_range_loop)] // fills the upper triangle and mirrors it
     fn cad_geom_symmetric3_matches_eigen_system_jacobi_bit_for_bit() {
         use cad_geom::eigen::{symmetric3, EigenRefused};
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;

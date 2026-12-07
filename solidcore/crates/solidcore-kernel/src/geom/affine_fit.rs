@@ -310,7 +310,7 @@ mod tests {
                 "{x:?} {xy:?}"
             );
             for tolerance in [0.0, 1e-12, 1e-6, 0.5, 1.0, f64::NAN] {
-                let axes = oracle::frame(x, xy).unwrap_or([x, xy, x.cross(xy)]);
+                let axes = oracle::frame(x, xy).unwrap_or_else(|| [x, xy, x.cross(xy)]);
                 assert_eq!(
                     proper_axes(axes, tolerance),
                     oracle::proper_axes(axes, tolerance),
