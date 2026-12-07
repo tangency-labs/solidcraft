@@ -174,6 +174,10 @@ fn mode_plane(app: &SolveApp) -> Option<On> {
 /// The Annotate tab's tools, which enter Annotate mode: its GD&T tools wherever they are started
 /// from, and any other tool when it is started from the tab.
 pub(crate) fn enters_mode(app: &SolveApp, id: &str) -> bool {
+    // The 3D Brush draws in its own ink sketch, with its own Finish.
+    if id == crate::brush_3d::COMMAND {
+        return false;
+    }
     matches!(id, DATUM | FRAME)
         || (app.ui.tab == "ANNOTATE"
             && crate::workspace::SECTIONS.iter().any(|s| s.tab == "ANNOTATE" && s.panel != "FINISH ANNOTATE" && s.ids.contains(&id)))
