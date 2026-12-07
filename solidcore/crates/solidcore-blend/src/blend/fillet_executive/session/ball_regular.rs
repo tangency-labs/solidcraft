@@ -112,6 +112,10 @@ const LIMIT_SLACK: f64 = 1.0e-13;
 /// whole limit's bracket end at.
 const RESOLUTION: f64 = 1.0 / (1u64 << (BISECTIONS + 4)) as f64;
 
+/// Not the fork's: how closely (relative) the two sections of a regular solver's margin search
+/// agree once that search has found the margin's least to its rounding.
+const MARGIN_SETTLED: f64 = 1.0e-10;
+
 /// Not the fork's: the sections the stretch about the failing section is tried at, a ball of
 /// the least limit less [`LIMIT_SLACK`], before its golden-section search.
 const REFINE_PROBES: usize = 16;
@@ -1507,6 +1511,18 @@ fn ball_is_regular_scan(
         let (mut f2, mut s2) = margin(solver, target, x2)?;
         let mut i = 0;
         while i < BISECTIONS && f1 > -BIG_DOUBLE && f2 > -BIG_DOUBLE {
+            // Not the fork's: after half the steps, two regular sections whose margins agree
+            // to [`MARGIN_SETTLED`] have found the margin's least to its rounding; the steps
+            // left would only move the section, some 40 solves per margin of every regular
+            // solver. A dip to a failing section between them is narrower than the bracket
+            // left, some 1e-4 of the spacing between sections (0.618^20 of two spacings).
+            if 2 * i >= BISECTIONS
+                && f1 > 0.0
+                && f2 > 0.0
+                && (f1 - f2).abs() <= MARGIN_SETTLED * smos_max(f1, f2)
+            {
+                break;
+            }
             if f1 < f2 {
                 db = x2;
                 x2 = x1;
