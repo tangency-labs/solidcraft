@@ -1431,14 +1431,27 @@ fn editing(h: &crate::scenario::Harness) -> EndPlate {
 
 /// Click the dialog's widget `label` of `role` (a tick box and the segment beside it can show the
 /// same words).
+/// A widget scrolled out of the dialog's body (typing in a field lower down scrolls it there) is
+/// scrolled back into view first, as a person would.
 fn click(h: &mut crate::scenario::Harness, role: egui::accesskit::Role, label: &str) {
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let b = tree
-        .nodes
-        .iter()
-        .find_map(|(_, n)| (n.role() == role && n.label() == Some(label)).then(|| n.bounds()).flatten())
-        .unwrap_or_else(|| panic!("no {role:?} {label}"));
-    h.step(&json!({"click": [(b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0]})).unwrap();
+    let bounds = |h: &crate::scenario::Harness| {
+        let tree = h.output.accesskit_update.as_ref().unwrap();
+        let b = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.role() == role && n.label() == Some(label)).then(|| n.bounds()).flatten())
+            .unwrap_or_else(|| panic!("no {role:?} {label}"));
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    };
+    let mut at = bounds(h);
+    for _ in 0..8 {
+        let Some(body) = crate::scenario::rect_of("dialog:body:viewport").filter(|body| !body.contains(at)) else { break };
+        let delta = if at.y < body.top() { body.top() - at.y + 40.0 } else { body.bottom() - at.y - 40.0 };
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": delta}));
+        h.frames(30);
+        at = bounds(h);
+    }
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
     h.frames_after_preview(5);
 }
 
