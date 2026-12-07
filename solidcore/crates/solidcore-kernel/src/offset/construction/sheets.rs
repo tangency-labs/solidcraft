@@ -2261,10 +2261,30 @@ pub(crate) fn offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
-    use crate::geom::certificates::{key_of_content, proved_once, Proof, Rigor};
+    use crate::geom::certificates::{proved_once, Rigor};
     // check-once: a pure function of these numbers (it reads no tolerance), proved once where the
     // sheet is built and read back by the record's writer and reader and by every later stage
     // that meets the same numbers, on any kernel sharing the certificates
+    let key = offset_net_key(k, s, g, map, d);
+    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
+    proved_once(k, key, Rigor::Proved, || {
+        prove_offset_net_bound(k, s, g, map, d)
+    })
+}
+
+/// The key [`offset_net_bound`] keeps its answer under in the kernel's certificates
+/// ([`crate::geom::certificates::Proof::OffsetNet`]): the two nets' content, the map and the
+/// distance. A builder that already holds the bound of a net it made (the bound its last round
+/// took on every patch) keeps it under this key ([`keep_offset_net_bound`]), so the record's
+/// writer and reader read it instead of proving it.
+pub(crate) fn offset_net_key(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::certificates::{key_of_content, Proof};
     let [(ua, us), (va, vs)] = map;
     // A net with a weight of exactly one on every point is keyed as the polynomial net the
     // proof reads it as (no number changes): a body read back from its record holds its sheets'
@@ -2272,11 +2292,29 @@ pub(crate) fn offset_net_bound(
     // with another weight is refused by the proof and keyed as it is (nothing is kept).
     let held = polynomial_form(g);
     let keyed = held.as_deref().unwrap_or(g);
-    let key = key_of_content(k, Proof::OffsetNet, &[s, keyed], &[ua, us, va, vs, d]);
-    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
-    proved_once(k, key, Rigor::Proved, || {
-        prove_offset_net_bound(k, s, g, map, d)
-    })
+    key_of_content(k, Proof::OffsetNet, &[s, keyed], &[ua, us, va, vs, d])
+}
+
+/// Keeps `bound`, the value [`offset_net_bound`] gives for these numbers bit for bit, as its
+/// answer: for a builder that reached it while building the net.
+pub(crate) fn keep_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+    bound: f64,
+) {
+    use crate::geom::certificates::{lock, Certificate, Rigor};
+    if let Some(key) = offset_net_key(k, s, g, map, d) {
+        lock(k).keep(
+            key,
+            Certificate {
+                value: bound,
+                rigor: Rigor::Proved,
+            },
+        );
+    }
 }
 
 /// [`offset_net_bound`] proved now.
