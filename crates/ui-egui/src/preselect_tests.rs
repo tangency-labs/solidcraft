@@ -4311,7 +4311,11 @@ fn cup() -> (Vec<serde_json::Value>, impl Fn(&SolveApp) -> Vec<Sel>) {
             .iter()
             .enumerate()
             .filter(|(_, e)| e.iter().all(|p| (p.z - 10.0).abs() < 1e-6))
-            .map(|(i, e)| Sel::Edge { body: "Cup".into(), index: i, point: e[e.len() / 2] })
+            .map(|(i, e)| {
+                // The middle of a straight edge: its polyline is only its two ends.
+                let (a, b) = (e[0], e[e.len() - 1]);
+                Sel::Edge { body: "Cup".into(), index: i, point: Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0) }
+            })
             .collect()
     };
     (steps, rim)
