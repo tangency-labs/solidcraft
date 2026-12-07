@@ -19,7 +19,7 @@ pub use solidcraft_kernel_api::{Construction, Continuity, ContinuityLevels};
 pub fn solidcore_levels(by: Construction) -> ContinuityLevels {
     let (lowest, highest) = match by {
         Construction::Patch => (Continuity::G0, Continuity::G4),
-        Construction::Bridge => (Continuity::G0, Continuity::G3),
+        Construction::Bridge | Construction::LoftEnds => (Continuity::G0, Continuity::G3),
         Construction::Network => (Continuity::G0, Continuity::G2),
         Construction::Match => (Continuity::G1, Continuity::G3),
         Construction::BlendCurve => (Continuity::G1, Continuity::G4),
@@ -79,5 +79,11 @@ mod tests {
         for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
             assert_eq!(solidcore_levels(by).offered(), [Continuity::G1, Continuity::G2], "{by:?}");
         }
+        // A loft's ends: free to curvature change, square to the section, what Loft and Surface
+        // Loft offered when they counted under Bridge.
+        assert_eq!(solidcore_levels(Construction::LoftEnds).offered(), [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3]);
+        assert_eq!(solidcore_levels(Construction::LoftEnds), solidcore_levels(Construction::Bridge));
+        let e = built_by(Continuity::G4, Construction::LoftEnds).unwrap_err().to_string();
+        assert!(e.contains("a loft's ends") && e.contains("g0, g1, g2 or g3"), "{e}");
     }
 }

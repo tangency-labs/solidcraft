@@ -142,6 +142,7 @@ mod tests {
         with(Arc::new(Named("probe")), || {
             assert!(built_by(Continuity::G1, Construction::Bridge).is_ok());
             assert!(built_by(Continuity::G3, Construction::Bridge).is_ok(), "solidcore builds it");
+            assert!(built_by(Continuity::G3, Construction::LoftEnds).is_ok(), "solidcore builds a loft's G3 ends");
             assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());
             let refused = built_by(Continuity::G4, Construction::Bridge).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(refused.contains("probe") && refused.contains("g4") && refused.contains("not supported yet"), "{refused}");

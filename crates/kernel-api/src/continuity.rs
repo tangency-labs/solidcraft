@@ -114,7 +114,8 @@ pub enum Construction {
     /// A patch filling a loop of edges (`surface.patch`).
     Patch,
     /// A bridge of Hermite rows: a blend surface, a boundary patch on a loop of sketch curves, a
-    /// loft's ends and a match surface's seam.
+    /// match surface's seam, and a surface loft's ends through a body's edges (or saved with
+    /// sampled ends).
     Bridge,
     /// A surface through a curve network (`surface.boundary` with `u` and `v` curves).
     Network,
@@ -131,6 +132,11 @@ pub enum Construction {
     /// A surface extension that continues its surface (`surface.extend` `mode`): tangent (G1) or
     /// curvature continuous (G2). A natural extension (the surface itself) is not an order.
     Extend,
+    /// A loft's ends (`solid.loft`, and `surface.loft` through planar sketch sections) `continuity`:
+    /// how many derivatives the skin holds across its first and last section, square to the
+    /// section (or along the walls drafted beside it). Not a bridge: a kernel may build bridges
+    /// and not this skin, or the other way round.
+    LoftEnds,
 }
 
 impl Construction {
@@ -141,7 +147,7 @@ impl Construction {
             Construction::Match | Construction::BlendCurve | Construction::Fillet | Construction::FilletCorner | Construction::Extend => {
                 Continuity::G1
             }
-            Construction::Patch | Construction::Bridge | Construction::Network => Continuity::G0,
+            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds => Continuity::G0,
         }
     }
 
@@ -149,13 +155,14 @@ impl Construction {
     pub fn what(self) -> &'static str {
         match self {
             Construction::Patch => "a patch",
-            Construction::Bridge => "a blend, boundary, loft or match surface",
+            Construction::Bridge => "a blend, boundary or match surface, or a surface loft through edges",
             Construction::Network => "a curve network",
             Construction::Match => "a match surface",
             Construction::BlendCurve => "a blend curve",
             Construction::Fillet => "a fillet",
             Construction::FilletCorner => "a fillet's corners",
             Construction::Extend => "a surface extension",
+            Construction::LoftEnds => "a loft's ends",
         }
     }
 }
@@ -283,6 +290,7 @@ mod tests {
     fn a_kernel_that_says_nothing_builds_up_to_tangent() {
         assert_eq!(ContinuityLevels::default_for(Construction::Patch).offered(), [Continuity::G0, Continuity::G1]);
         assert_eq!(ContinuityLevels::default_for(Construction::Match).offered(), [Continuity::G1]);
+        assert_eq!(ContinuityLevels::default_for(Construction::LoftEnds).offered(), [Continuity::G0, Continuity::G1]);
         for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
             assert_eq!(ContinuityLevels::default_for(by).offered(), [Continuity::G1], "{by:?}");
         }

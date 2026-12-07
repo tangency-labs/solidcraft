@@ -1,7 +1,7 @@
 //! Contact Sets, Motion Study and Exploded views.
 
 use solidcraft_geom::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
@@ -360,14 +360,36 @@ pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
     for set in &sets {
         // The member of the set each body belongs to (its innermost occurrence in the set).
         let tagged: Vec<(u64, &Body)> = bodies.iter().filter_map(|(path, b)| path.iter().rev().find(|o| set.contains(o)).map(|o| (*o, b))).collect();
-        for (i, (oa, ba)) in tagged.iter().enumerate() {
-            for (ob, bb) in tagged.iter().skip(i + 1) {
-                if oa == ob {
-                    continue;
-                }
-                if let Some(v) = overlap(ba, bb) {
-                    out.push((name(*oa), name(*ob), v));
-                }
+        for (a, b, v) in collide_set(&tagged) {
+            out.push((name(a), name(b), v));
+        }
+    }
+    out
+}
+
+/// The colliding pairs of one contact set, in pair order. Each body is tessellated at most once,
+/// the first time a pair needs it, instead of once per pair.
+fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
+    let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
+    let mesh = |i: usize| {
+        meshes[i]
+            .get_or_init(|| {
+                #[cfg(test)]
+                MESHED.with(|c| c.set(c.get() + 1));
+                tagged[i].1.mesh(&solidcraft_kernel::MeshTolerance::chord((tagged[i].1.size() * 1e-3).max(1e-3))).ok()
+            })
+            .as_ref()
+    };
+    let mut out = Vec::new();
+    for (i, (oa, ba)) in tagged.iter().enumerate() {
+        for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
+            if oa == ob {
+                continue;
+            }
+            if let (Some(ma), Some(mb)) = (mesh(i), mesh(j))
+                && let Some(v) = mesh_overlap(ma, mb, 1e-4 * ba.size().max(bb.size()).max(1.0))
+            {
+                out.push((*oa, *ob, v));
             }
         }
     }
@@ -379,14 +401,6 @@ pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
 /// tested against the other closed mesh: inside by ray parity, and deeper than the tolerance.
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
-fn overlap(a: &Body, b: &Body) -> Option<f64> {
-    let (ma, mb) = (
-        a.mesh(&solidcraft_kernel::MeshTolerance::chord((a.size() * 1e-3).max(1e-3))).ok()?,
-        b.mesh(&solidcraft_kernel::MeshTolerance::chord((b.size() * 1e-3).max(1e-3))).ok()?,
-    );
-    mesh_overlap(&ma, &mb, 1e-4 * a.size().max(b.size()).max(1.0))
-}
-
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
     let (ba, bb) = (ma.bounds(), mb.bounds());
     if ba.max.x < bb.min.x + tol
@@ -2137,5 +2151,15 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Bodies tessellated by [`collide_set`] (tests).
+    static MESHED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 #[path = "motion_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "motion_collide_tests.rs"]
+mod collide_tests;
