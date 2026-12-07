@@ -657,20 +657,63 @@ pub(crate) struct Region {
     row_h: f64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`Loop::contains`] made by [`container_lists`] on this thread, to count the work in tests.
+    static CONTAINS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "region_tests.rs"]
+mod tests;
+
 /// For each loop, the larger loops that contain it (`areas` are the loops' absolute areas).
+///
+/// The boxes only choose which loops [`Loop::contains`] is asked about: it rejects a point outside
+/// a box anyway, so the answer is the same as asking every loop. A probe that is not finite asks all.
 fn container_lists(loops: &[Loop], areas: &[f64]) -> Vec<Vec<usize>> {
     let probes: Vec<Vec2> = loops.iter().map(Loop::interior_probe).collect();
+    // The boxes by `x0`, and the largest `x1` among those up to each one.
+    let mut boxes: Vec<(Bounds, usize)> = loops.iter().enumerate().map(|(j, l)| (l.bounds(), j)).collect();
+    boxes.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+    let mut reach: Vec<f64> = Vec::new();
+    let mut most = f64::NEG_INFINITY;
+    for (b, _) in &boxes {
+        most = most.max(b.x1);
+        reach.push(most);
+    }
     let mut containers: Vec<Vec<usize>> = Vec::new();
     for (i, &q) in probes.iter().enumerate() {
         let ai = areas.get(i).copied().unwrap_or(0.0);
-        containers.push(
-            loops
-                .iter()
-                .enumerate()
-                .filter(|&(j, other)| j != i && areas.get(j).copied().unwrap_or(0.0) > ai && other.contains(q))
-                .map(|(j, _)| j)
-                .collect(),
-        );
+        let holds = |j: usize, other: &Loop| {
+            let larger = j != i && areas.get(j).copied().unwrap_or(0.0) > ai;
+            #[cfg(test)]
+            if larger {
+                CONTAINS_CALLS.with(|c| c.set(c.get() + 1));
+            }
+            larger && other.contains(q)
+        };
+        let mut found: Vec<usize> = Vec::new();
+        if q.x.is_finite() && q.y.is_finite() {
+            let end = boxes.partition_point(|(b, _)| b.x0 <= q.x);
+            for k in (0..end).rev() {
+                if reach.get(k).is_none_or(|&m| m < q.x) {
+                    break;
+                }
+                if let Some(&(b, j)) = boxes.get(k)
+                    && b.x1 >= q.x
+                    && b.y0 <= q.y
+                    && q.y <= b.y1
+                    && loops.get(j).is_some_and(|other| holds(j, other))
+                {
+                    found.push(j);
+                }
+            }
+            found.sort_unstable();
+        } else {
+            found = loops.iter().enumerate().filter(|&(j, other)| holds(j, other)).map(|(j, _)| j).collect();
+        }
+        containers.push(found);
     }
     containers
 }
