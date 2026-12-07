@@ -7927,12 +7927,14 @@ fn a_revolved_spline_patch_is_charted_as_a_revolution_with_its_profile_as_silhou
         // Exactly the profile turned onto the outline: its own control points, (0, 0), (r, h/3),
         // (r, 2h/3), (0, h), in the XZ plane on one side of the axis, over the whole profile.
         let exact = s.spline.as_ref().expect("an exact silhouette");
-        let mut pts: Vec<[f64; 3]> = exact
+        // In the spline's own order (a swap of two controls would change the curve), from its
+        // start at the bottom, with the profile's knots.
+        let pts: Vec<[f64; 3]> = exact
             .homogeneous
             .iter()
             .map(|q| [q[0] / q[3], q[1] / q[3], q[2] / q[3]])
             .collect();
-        pts.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        assert_eq!(exact.knots, [0., 0., 0., 0., 1., 1., 1., 1.], "{exact:?}");
         let want = [[0., 0.], [r, h / 3.], [r, 2. * h / 3.], [0., h]];
         assert_eq!(pts.len(), want.len(), "{pts:?}");
         let side = pts
@@ -8005,4 +8007,61 @@ fn a_long_revolved_spline_patch_is_no_huge_sphere() {
     };
     let sils = silhouettes(&def, &identity(0, [0.; 3]), &view, &opts).unwrap();
     assert_eq!(sils.len(), 2, "{sils:?}");
+}
+
+/// A net is one turn of its profile only if every row is turned the same way: a row
+/// reparameterised along its own circle (its weights times c^k, the same circle run at another
+/// speed) still passes as a circle about the axis, but blends with its neighbours at other angles,
+/// so the patch is no revolution between its rows (#27334 review). So is a row whose start is
+/// turned off the others' half-plane.
+#[test]
+fn a_net_with_one_row_turned_differently_is_no_revolution() {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let ring: Vec<(f64, f64, f64)> = (0..9)
+        .map(|k| {
+            let (stretch, w) = if k % 2 == 1 {
+                (std::f64::consts::SQRT_2, std::f64::consts::FRAC_1_SQRT_2)
+            } else {
+                (1., 1.)
+            };
+            let a = quarter * k as f64;
+            (stretch * det::cos(a), stretch * det::sin(a), w)
+        })
+        .collect();
+    let profile = [[0., 0.], [10., 10.], [10., 20.], [0., 30.]];
+    let rows = |change: &dyn Fn(usize, usize, [f64; 4]) -> [f64; 4]| -> Vec<Vec<[f64; 4]>> {
+        profile
+            .iter()
+            .enumerate()
+            .map(|(m, &[rho, z])| {
+                ring.iter()
+                    .enumerate()
+                    .map(|(k, &(cx, cy, w))| change(m, k, [cx * rho * w, cy * rho * w, z * w, w]))
+                    .collect()
+            })
+            .collect()
+    };
+    let (o, a) = (Vec3::new(0., 0., 0.), Vec3::new(0., 0., 1.));
+    let one_turn = |rows: &[Vec<[f64; 4]>]| surface::one_turn(rows, o, a, 1e-9 * 30., 1e-9);
+    assert!(one_turn(&rows(&|_, _, q| q)));
+    // Row 1 run at another speed round the same circle.
+    let faster = rows(&|m, k, q| {
+        let c = if m == 1 {
+            (0..k).fold(1., |c, _| c * 1.3)
+        } else {
+            1.
+        };
+        q.map(|x| x * c)
+    });
+    assert!(!one_turn(&faster));
+    // Row 2 started a little further round.
+    let (c, s) = (det::cos(0.1), det::sin(0.1));
+    let turned = rows(&|m, _, [x, y, z, w]| {
+        if m == 2 {
+            [x * c - y * s, x * s + y * c, z, w]
+        } else {
+            [x, y, z, w]
+        }
+    });
+    assert!(!one_turn(&turned));
 }

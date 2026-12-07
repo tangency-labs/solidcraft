@@ -1612,8 +1612,12 @@ pub fn silhouettes_on(
         // An exact spline on an exact surface, placed in the scene: the local placement, then
         // back from the body's centre.
         let spline = match track.c3() {
+            // Clamped, as `SilhouetteSpline::knots` promises; another stays the curve it is
+            // traced as.
             C3::Spline { knots, points, .. }
-                if track.acc == CurveAccuracy::Analytic && !(track.bound > 0.) =>
+                if track.acc == CurveAccuracy::Analytic
+                    && !(track.bound > 0.)
+                    && clamped(knots, points.len()) =>
             {
                 points
                     .iter()
@@ -4199,6 +4203,16 @@ fn slab(p: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<[f64; 2]> {
         }
     }
     (t1 >= t0.max(0.)).then_some([t0.max(0.), t1])
+}
+
+/// Whether `knots` for `count` control points are clamped: the first and the last degree + 1
+/// knots each equal.
+fn clamped(knots: &[f64], count: usize) -> bool {
+    let Some(order) = knots.len().checked_sub(count).filter(|order| *order >= 2) else {
+        return false;
+    };
+    let equal = |k: Option<&[f64]>| k.is_some_and(|k| k.iter().all(|x| Some(x) == k.first()));
+    equal(knots.get(..order)) && equal(knots.get(knots.len() - order..))
 }
 
 #[cfg(test)]

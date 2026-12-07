@@ -50,6 +50,9 @@ pub(crate) struct Rev {
     samples: Vec<[f64; 3]>,
     pub rmax: f64,
     hrange: [f64; 2],
+    /// A tighter box of the surface when it was charted from a spline patch: that patch's
+    /// control hull, which a part turn fills less than the turned profile's box does.
+    hull: Option<(Vec3, Vec3)>,
 }
 
 #[derive(Clone, Debug)]
@@ -357,7 +360,8 @@ impl S3 {
     }
 
     /// A box that contains the whole surface for certain: the control-point hull of a spline
-    /// (weights are positive), the turned profile's hull for a revolution; `None` for planes.
+    /// (weights are positive), the turned profile's hull for a revolution (the spline's hull for
+    /// one charted from a spline patch); `None` for planes.
     pub fn bound(&self) -> Option<(Vec3, Vec3)> {
         let hull = |pts: &mut dyn Iterator<Item = Vec3>| {
             pts.fold(None, |acc: Option<(Vec3, Vec3)>, p| {
@@ -367,6 +371,7 @@ impl S3 {
         match self {
             S3::Plane { .. } => None,
             S3::Nurbs(n) => hull(&mut n.s.homogeneous().iter().filter_map(project)),
+            S3::Rev(r) if r.hull.is_some() => r.hull,
             S3::Rev(r) => {
                 // Radial distance is convex, so its maximum over the profile's hull is at a vertex.
                 let pts: Vec<Vec3> = match &r.profile {
@@ -1050,6 +1055,7 @@ impl Rev {
             samples,
             rmax,
             hrange: [hlo, hhi],
+            hull: None,
         })
     }
 
@@ -1280,7 +1286,10 @@ impl Rev {
                 }
             }
         }
-        if da.abs() <= 1e-12 {
+        // Square to the axis to the rounding of the dot of two unit vectors (a few ulps), not
+        // merely nearly so: off square the r' (a.d) term moves the silhouette off the meridian
+        // by r r' (a.d) / |h'|, which grows without bound where the profile runs radially.
+        if da.abs() <= 4. * f64::EPSILON {
             // Square to the axis the silhouette is where the meridian plane faces d sideways:
             // h' (d1 cos θ + d2 sin θ) = r' (a.d) = 0 at θ = φ ± π/2 for every profile point.
             // A profile in one half-plane through the axis is then the silhouette turned there,
@@ -2045,6 +2054,12 @@ impl Nurbs {
             }) {
                 continue;
             }
+            // Every row the same turn of its start: one angular basis for the whole net, so the
+            // patch is the profile turned, between the grid points too (#27334 review).
+            let rows: Option<Vec<Vec<[f64; 4]>>> = (0..nm).map(&row).collect();
+            if !rows.is_some_and(|rows| one_turn(&rows, o, a, tol * size, tol)) {
+                continue;
+            }
             // The profile: the boundary at the start of the turn, exactly.
             let column: Option<Vec<[f64; 4]>> = (0..nm)
                 .map(|m| if k == 0 { at(0, m) } else { at(m, 0) })
@@ -2084,7 +2099,10 @@ impl Nurbs {
                     .is_some_and(|uv| rev.point(uv).dist(*p) <= tol * size)
             });
             if on {
-                return Some(rev);
+                return Some(Rev {
+                    hull: Some((lo, hi)),
+                    ..rev
+                });
             }
         }
         None
@@ -2273,4 +2291,63 @@ fn sphere_centre(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<Vec3> {
     }
     let x = (r1.cross(r2) * rhs[0] + r2.cross(r0) * rhs[1] + r0.cross(r1) * rhs[2]) / det;
     x.is_finite().then_some(x)
+}
+
+/// Whether `rows` (each a row of homogeneous control points `[x w, y w, z w, w]` across the turn,
+/// circles about the axis through `o` along `a`, or points on it) are one turn of their starts:
+/// every row's start in one half-plane through the axis, and each control point its start's
+/// point turned and scaled as the first circle row's is, at its height, with the weights in the
+/// same ratios. The net is then the profile's net times one circle's, so the surface is the
+/// profile turned exactly, not only where a grid samples it. Lengths to `len`, weights to `rel`.
+pub(super) fn one_turn(rows: &[Vec<[f64; 4]>], o: Vec3, a: Vec3, len: f64, rel: f64) -> bool {
+    let cart = |q: &[f64; 4]| {
+        let [.., w] = *q;
+        project(q).map(|p| (p - o, w))
+    };
+    let Some(starts) = rows
+        .iter()
+        .map(|r| r.first().and_then(cart))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    // The reference row: the first that is a circle, its start setting the half-plane.
+    let Some((reference, e1)) = rows.iter().zip(&starts).find_map(|(r, (v, _))| {
+        let radial = *v - a * v.dot(a);
+        (radial.len() > len)
+            .then(|| radial.normalized().map(|e| (r, e)))
+            .flatten()
+    }) else {
+        return false;
+    };
+    let b = a.cross(e1);
+    let local = |v: Vec3| (v.dot(e1), v.dot(b), v.dot(a));
+    let Some((rv, rw)) = reference.first().and_then(cart) else {
+        return false;
+    };
+    let r0 = local(rv).0;
+    // The circle's basis: each control point's place across and along e1 per unit radius, and
+    // its weight per the start's.
+    let Some(basis) = reference
+        .iter()
+        .map(|q| cart(q).map(|(v, w)| (local(v).0 / r0, local(v).1 / r0, w / rw)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    rows.iter().zip(&starts).all(|(r, (v0, w0))| {
+        let (x0, y0, h0) = local(*v0);
+        r.len() == basis.len()
+            && y0.abs() <= len
+            && x0 >= -len
+            && r.iter().zip(&basis).all(|(q, (bx, by, bw))| {
+                cart(q).is_some_and(|(v, w)| {
+                    let (x, y, h) = local(v);
+                    (x - x0 * bx).abs() <= len
+                        && (y - x0 * by).abs() <= len
+                        && (h - h0).abs() <= len
+                        && (w - w0 * bw).abs() <= rel * (w0 * bw).abs()
+                })
+            })
+    })
 }
