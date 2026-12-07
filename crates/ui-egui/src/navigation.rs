@@ -22,6 +22,10 @@ use crate::prefs::{OrbitAround, pivot_under};
 use crate::space_mouse::{BridgeMotion, Motion};
 use crate::viewport::{Hit, NavMode, axis_rect, nearest_quarter_turn, pick, pick_cached, projection};
 
+#[cfg(test)]
+#[path = "navigation_motion_tests.rs"]
+mod motion_tests;
+
 /// What a page's camera may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NavCaps {
@@ -784,7 +788,10 @@ pub(crate) fn step_key_hold(app: &mut SolveApp, ctx: &egui::Context) {
 pub(crate) fn camera_motion(app: &mut SolveApp, rect: Rect, mut params: serde_json::Value) {
     let rect = crate::render_workspace::camera_rect(app, rect);
     let stored_fov = app.cam.fov;
-    params["camera"] = json!(projection(app, rect).cam);
+    // The camera the view is drawn with. `projection(app, rect).cam` is this same camera, built
+    // by the same call; the rest of the projection (the scene's box over bodies, sketches and
+    // routes, and the matrices from it) was thrown away, at every frame of a drag.
+    params["camera"] = json!(crate::viewport::drawn_camera(app));
     params["viewport"] = json!([rect.width().max(1.0), rect.height().max(1.0)]);
     params["free_orbit"] = json!(app.preferences.free_orbit);
     let _ = app.run("view.navigate", params);
