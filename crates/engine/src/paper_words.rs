@@ -156,7 +156,8 @@ pub(crate) const PSEUDO_OPEN: char = '‹';
 pub(crate) const PSEUDO_CLOSE: char = '›';
 
 /// Catalogs for the engine's tests, which no host installs: English; French and German with the
-/// paper words and default names they read; Chinese and Traditional Chinese with a paper word;
+/// paper words and default names they read; Chinese with the words a zh-CN drawing printed in
+/// English in 0.57.0 (#19884) and Traditional Chinese with a paper word;
 /// Hebrew, right to left, with one name; and [`PSEUDO`] with every one of [`MESSAGES`] and the
 /// default names, made from them. One list, installed once per process, so tests running side by side agree; the system
 /// language is pinned to English first, as the app's own tests pin it.
@@ -188,7 +189,12 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.view_label.scale": "MASSSTAB", "ui.untitled": "Ohne Titel"}"#,
     );
     static HEBREW: Catalog = Catalog::new("he", "עברית", r#"{"ui.untitled": "ללא שם"}"#);
-    static CHINESE: Catalog = Catalog::new("zh", "中文", r#"{"drawing.paper.view_label.view": "视图"}"#);
+    static CHINESE: Catalog = Catalog::new(
+        "zh",
+        "中文",
+        r#"{"drawing.paper.view_label.view": "视图", "drawing.paper.view_label.scale": "比例", "drawing.paper.cell.scale": "比例",
+            "drawing.paper.template.part_note": "除非另有说明：线性 ±0.2 mm，角度 ±0.5°。去除锐边 0.2 mm。"}"#,
+    );
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", r#"{"drawing.paper.view_label.view": "視圖"}"#);
     static WRAPPED: OnceLock<Catalog> = OnceLock::new();
     static LOCALES: OnceLock<[&Catalog; 7]> = OnceLock::new();

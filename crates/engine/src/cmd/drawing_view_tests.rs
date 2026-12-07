@@ -4175,6 +4175,7 @@ fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
 /// Scale label and note: the three words the report found in English. None of them is left in English.
 #[test]
 fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
+    crate::paper_words::install_test_catalogs();
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "axis": "X"}));
     run(&mut s, "drawing.create", json!({"name": "W", "template": "iso-a3-part", "language": "zh-CN"}));
