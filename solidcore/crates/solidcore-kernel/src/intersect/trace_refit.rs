@@ -38,7 +38,8 @@
 //! boxes are the source's spans' control polygons' boxes grown by `g` (a hundredth of the
 //! member's UV extent) and cut to the surface's natural domain; `L` is the largest of their
 //! certified partial bounds ([`MoveBound::speed_over`] of [`MoveBound::of_refit`]: a B-spline
-//! surface or an offset of one, or a plane or an offset of one, whose partials are constant,
+//! surface or an offset of one, an offset sheet's net, or a plane or an offset of one, whose
+//! partials are constant,
 //! rounding included). The UV budget is the smaller of `g` and `budget / sqrt(L_u^2 + L_v^2)`.
 //! An offset that evaluates past its base's domain on the extension it holds (the shell's
 //! extended offsets, `OffsetSurface::with_extended_base_surface`) is bounded over a box running

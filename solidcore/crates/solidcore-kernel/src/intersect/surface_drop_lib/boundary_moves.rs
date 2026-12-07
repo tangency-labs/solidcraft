@@ -292,7 +292,8 @@ impl MoveBound {
         }
     }
 
-    /// The bound [`crate::intersect::trace_refit`] reads: [`MoveBound::of`], and also for a
+    /// The bound [`crate::intersect::trace_refit`] reads: [`MoveBound::of`]; for an offset
+    /// sheet's net, the net's own; and for a
     /// plane `O + u su X + v sv Y` (an offset of one is the plane moved along its constant
     /// normal, at the same parameters) its exact bound, `|S_u| = |su| |X|` and
     /// `|S_v| = |sv| |Y|` (rounded up) over every box: the partials are constant, and where
@@ -302,6 +303,21 @@ impl MoveBound {
     pub fn of_refit(k: &Kernel, surface: &Surface) -> Option<Self> {
         if let Some(bound) = Self::of(k, surface, 0.0) {
             return Some(bound);
+        }
+        // an offset sheet's net (`surface::offset_definition`): the surface evaluates its net,
+        // the definition `S + d n` is only kept beside it (for its certified bound), so the
+        // net's own bound holds for what a refit moves on it
+        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind())
+        {
+            return Nurbs::of(b).ok().map(|net| Self {
+                net,
+                offset: None,
+                budget: 0.0,
+                spent: Cell::new(0.0),
+                refused: Cell::new(false),
+                proved_span: Cell::new(false),
+                exact: None,
+            });
         }
         if surface.procedural_definition().is_some() {
             return None;
@@ -1366,6 +1382,34 @@ mod tests {
                 .expect("speed");
             assert!((3.0..3.0 + 1e-12).contains(&lu) && (0.5..0.5 + 1e-12).contains(&lv));
         }
+    }
+
+    /// An offset sheet's net (its definition `S + d n` kept beside it) has no bound for the
+    /// drop, but a refit reads the net's own: the surface evaluates the net.
+    #[test]
+    fn an_offset_sheet_net_has_its_net_bound_for_a_refit() {
+        use crate::surface::offset_definition::OffsetDefinition;
+        let k = Kernel::default();
+        let net = |z: f64| {
+            let pw = vec![
+                vec![CPoint::new(0.0, 0.0, z, 1.0), CPoint::new(0.0, 2.0, z, 1.0)],
+                vec![CPoint::new(4.0, 0.0, z, 1.0), CPoint::new(4.0, 2.0, z, 1.0)],
+            ];
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &[0., 0., 1., 1.], &[0., 0., 1., 1.])
+                .expect("net")
+        };
+        let mut sheet = Surface::from(net(0.5));
+        sheet.set_offset_definition(
+            OffsetDefinition::new(Surface::from(net(0.0)), 0.5, 1e-9).expect("definition"),
+        );
+        assert!(sheet.procedural_definition().is_some());
+        assert!(MoveBound::of(&k, &sheet, 1e-3).is_none());
+        let (lu, lv) = MoveBound::of_refit(&k, &sheet)
+            .expect("net bound")
+            .speed_over([0.0, 1.0], [0.0, 1.0])
+            .expect("speed");
+        assert!((4.0..4.0 + 1e-9).contains(&lu), "{lu}");
+        assert!((2.0..2.0 + 1e-9).contains(&lv), "{lv}");
     }
 
     /// A net carrying a procedural definition is evaluated exactly, not through its net:
