@@ -20813,7 +20813,10 @@ mod tests {
             assert!(mesh.triangles.len() > body.plan_mesh().unwrap().triangles.len() * 2);
             let scene = build_scene(&app).merged();
             if tess {
-                assert!(std::sync::Arc::ptr_eq(&scene.planned[0].plan, &plan), "faces drawn from the refined plan");
+                assert!(
+                    std::sync::Arc::ptr_eq(&scene.planned[0].plan, &(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>)),
+                    "faces drawn from the refined plan"
+                );
             } else {
                 assert_eq!(scene.tris.len(), mesh.triangles.len() * 3 * crate::gpu::TRI_SIZE, "faces built from the refined mesh");
                 assert!(scene.tris.len() > before.tris.len());
