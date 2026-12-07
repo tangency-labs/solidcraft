@@ -207,8 +207,10 @@ pub trait TopologyObjects<O> {
     /// (not upstream, #26689) Whether `error`, from the local solve of one object pair, is
     /// a preparation this adapter has recorded and makes before it runs the whole solve
     /// again: the traversal then goes on to the other pairs, so one attempt records every
-    /// preparation it reaches instead of only the first. `false` (the default) ends the
-    /// solve with the error, as upstream.
+    /// preparation it reaches instead of only the first. The solve may then return `Ok`
+    /// without the answers of the pairs that asked, so an adapter that says `true` must
+    /// discard that result and run the solve again. `false` (the default) ends the solve
+    /// with the error, as upstream.
     fn defers_preparation(&self, _error: &SolidError) -> bool {
         false
     }

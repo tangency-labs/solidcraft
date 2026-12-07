@@ -84,14 +84,16 @@
 //!   with a preparation request; the cache is built on the owner's B-rep
 //!   ([`IntersectorBrep::face_cache_target`]) and the solve runs again from its start.
 //!   A solve has no other effect, so the last attempt is the solve upstream runs with
-//!   the caches made where it asks for them. Not upstream (#26689): a request from the
-//!   local solve of one object pair does not end the attempt; the traversal goes on to
-//!   the other pairs and records their requests too
+//!   the caches made where it asks for them. Not upstream (#26689): a face-cache
+//!   request from the local solve of one object pair does not end the attempt; the
+//!   traversal goes on to the other pairs and records their requests too
 //!   ([`TopologyObjects::defers_preparation`]), and the caches of all of them are built
-//!   before the next attempt. One attempt per face ran the solve over every pair before
-//!   that face again, about as many attempts as the curve's box met faces: the loop
-//!   closures of a union of two 83-face coils ran their 8 edge/B-rep solves in 799
-//!   attempts.
+//!   before the next attempt (a UV trim request still ends it). One attempt per
+//!   request made 2n + 1 attempts for n faces that need a state and a tree: in a union
+//!   of two 83-face coils the loop closures' 8 coincidence tests took 799 attempts
+//!   together, and their 8 edge imprints 799 more. The caches are not built up front:
+//!   the solve's fast-drop face test decides which faces need a tree, and the solve
+//!   reads the B-reps shared.
 //! - **Pointer maps.** `m_pBToO` / `m_pOToB` (`SmMapPtrToPtr`, an
 //!   `std::unordered_map` keyed by address) are `BTreeMap`s over the handles.
 //!   `GetMappedBrepObjects` lists the map's values in upstream's *hash order*
@@ -4413,6 +4415,10 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized>
             }
             Some(Err(e)) => Err(e.clone()),
             None => {
+                // (not upstream, #26689) the attempt goes on past this request, so its
+                // later reads of the face's state ask for the tree too, as they would
+                // after a `GetTree` that built it
+                self.0.caches.tree_requested.borrow_mut().insert(face);
                 self.0.caches.pending.borrow_mut().push((face, true));
                 Err(SolidError::PreparationRequired {
                     operation: OP_FACE_CACHES,
@@ -4660,17 +4666,18 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized> Topo
 /// trim curves). The solve reads the B-reps shared, so a cache it asks for is built
 /// on the owner's B-rep between attempts and the solve runs again from its start; a
 /// solve has no other effect, so the last attempt is the solve with every cache it
-/// asks for. An attempt goes on past the requests of the local solves of the topology
-/// solver ([`TopologyObjects::defers_preparation`]), so the caches of all the faces it
-/// reached are built before the next one (not upstream, #26689; the module's
+/// asks for. An attempt goes on past the face-cache requests of the local solves of the
+/// topology solver ([`TopologyObjects::defers_preparation`]), so the caches of all the
+/// faces it reached are built before the next one (not upstream, #26689; the module's
 /// Deviations). Each face's cache is built once per call (the failure of a build is
 /// what the solve's later requests for it return, as upstream's solve sees the failing
 /// `smsurf_GetSurfaceCache` there).
 ///
 /// # Errors
 ///
-/// Those of `solve`; [`SolidError::InvalidInput`] when a solve asks again for a face
-/// whose cache it was given.
+/// Those of `solve` (a cancellation or an exhausted budget at once, even from an attempt
+/// that asked for caches); [`SolidError::InvalidInput`] when every request of an attempt
+/// names a face whose cache it was given.
 pub(crate) fn solve_with_face_caches<O, G, R>(
     k: &Kernel,
     geometry: &mut G,
@@ -4841,6 +4848,11 @@ where
             geometry: &*geometry,
             caches: &caches,
         });
+        // (not upstream, #26689) an attempt that went on past its cache requests may
+        // have stopped later; a stop is never retried
+        if let Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) = result {
+            return result;
+        }
         // (a request is answered even when the solve did not stop at it: upstream's
         // solve has the cache there)
         // a UV trim the classification needed is made on the face's B-rep, and the solve
@@ -4867,6 +4879,7 @@ where
             if made.contains_key(&face) {
                 continue;
             }
+            k.check_real_cancelled(OP_FACE_CACHES)?;
             progress = true;
             if get_tree {
                 if let Some(list) = built_with_tree.as_deref_mut() {

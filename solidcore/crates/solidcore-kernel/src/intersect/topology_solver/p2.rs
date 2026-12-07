@@ -28,6 +28,10 @@
 //!   (`segment_may_reach`), not only those its one box misses: a long oblique ray's box
 //!   spans the body and kept nearly every object for an exact solve. The answers are
 //!   the same; only solves that could find none are skipped.
+//! - (#26689) `LocalSolve` ends the solve at any error of a local solve. A preparation
+//!   the objects have recorded ([`TopologyObjects::defers_preparation`]) does not end it:
+//!   the traversal goes on to the other pairs, so the adapter learns every preparation
+//!   of one attempt, makes them all and runs the solve again, discarding this attempt.
 //! - Topology pointers are adapter handles. [`TopologyTrees`] borrows cache trees;
 //!   the default B-rep cache lookup uses the adapter's `BrepCache`. Shape topology keys
 //!   resolve to vertices, edge curves and face surfaces before tree traversal.
