@@ -3862,8 +3862,10 @@ pub struct Standing {
 
 /// Each view of `d`, the drawing open, in id order, as the provider last drew it, whichever sheet it
 /// is on, and the dimensions and notes shown as they last were. It reads the cache, caught up first
-/// ([`catch_up`]): nothing is drawn. A view that drew but didn't fit its sheet's scene is as the last
-/// assembly left it, while that is still its sheet's scene ([`Cache::assembled`]).
+/// ([`catch_up`]): no view is drawn, though a held drawing whose views came back from the design's
+/// file reads their dimensions once ([`read_filed_dimensions`]). A view that drew but didn't fit its
+/// sheet's scene is as the last assembly left it, while that is still its sheet's scene
+/// ([`Cache::assembled`]).
 pub fn standing(s: &mut Session, d: &Drawing) -> Standing {
     forget_closed(s);
     let state = s.world_state().ok();

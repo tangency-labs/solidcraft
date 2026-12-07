@@ -1475,6 +1475,9 @@ fn a_drawing_opened_from_its_file_draws_no_view_when_its_model_shows_the_same() 
     let opened = extract(&mut s, sheet).unwrap();
     assert!(opened.stale.is_empty(), "{:?}", opened.stale);
     assert_eq!(opened.stale_dimensions.len(), 1);
+    // The file's lines come back simplified to the paper chord they were drawn to, as drawn lines are.
+    let views = &s.drawing_scenes.views;
+    assert!(!views.is_empty() && views.values().all(|e| e.drawn.chord_mm == Some(view_chord_mm(&e.view))), "each view's chord");
     let after = settled(&mut s, sheet);
     assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0));
 }
