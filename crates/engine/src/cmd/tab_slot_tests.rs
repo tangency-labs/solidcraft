@@ -392,6 +392,21 @@ fn a_round_on_a_relieved_tab_plate_survives_a_length_change() {
     assert!((grown - 120.0 * 12.0 * 170.0).abs() < 1e-3, "{grown}");
 }
 
+/// A pasted Tab and Slot keeps its original's plate face history (#26957), so a pick on a face of
+/// a copied plate survives a rebuild just as one on the original does.
+#[test]
+fn a_pasted_tab_slot_keeps_its_plate_face_history() {
+    let mut s = fixture_f();
+    tab_slot(&mut s, json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let original = s.doc.features.iter().find(|f| f.name == "Joints").map(|f| f.plate_face_history);
+    assert_eq!(original, Some(true));
+    run(&mut s, "timeline.copy", json!({"features": ["Joints"]}));
+    let reply = run(&mut s, "timeline.paste", json!({}));
+    let pasted = reply["pasted"][0]["name"].as_str().unwrap_or_default().to_string();
+    let copy = s.doc.features.iter().find(|f| f.name == pasted).map(|f| f.plate_face_history);
+    assert_eq!(copy, Some(true), "{reply}");
+}
+
 /// A bit wider than a slot leaves that slot's tab out as `bit_too_wide` (Thin's slots are 3.2 mm
 /// across, the 4 mm bit fits Wall's 6.2 mm ones).
 #[test]

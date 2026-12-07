@@ -393,6 +393,10 @@ it by sampling the definition instead, and nothing they build is refused for wan
   its definition on a 33 × 33 grid was at most half the bound so stored.
 - **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
   for the proved lower bounds, and a candidate the readings take is not proved too.
+- **A variable round's skin between its stations** (`fillet_intersector.rs`, `skin_splits`, #15256):
+  a span its nine samples against the section's envelope pass is kept on them; the Bernstein bound
+  of the span against the interpolated ball family (`skin_bound::span_bound`, §7.6) is not proved.
+  Spans the samples fail are split as before.
 - **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
   again on the sheet (`sheet_bound`).
 - **A UV trim's raise of its edge's tolerance** (`trim_raise_distance`,

@@ -88,6 +88,9 @@ thread_local! {
     /// The annotations as last worked out, for the design and model state they were worked out
     /// from (by identity).
     static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
+    /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
+    /// right-click menu, which has a screen point but no projection.
+    static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
     /// Each plane's plane when it was last found: a plane that can't be worked out any more stays
     /// there, lost, instead of vanishing with its annotations.
     /// Keyed by the session (one open design, whatever edits replace its document) and plane id:
@@ -185,6 +188,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let t = Tokens::get();
+    // This tile's boxes replace what it drew before; the other tiles keep theirs.
+    let tile = painter.clip_rect();
+    DRAWN.with(|d| d.borrow_mut().retain(|(other, ..)| !other.intersects(tile)));
     // The one the GD&T tool edits gives way to the tool's own preview.
     let editing = crate::model_gdt::editing(app);
     for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
@@ -194,6 +200,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         let Some(rect) = screen_rect(p, proj) else { continue };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
+        DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(3.0).intersect(tile))));
         paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
@@ -236,6 +243,12 @@ pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<cad_values::Plane> {
 /// Where placed frame or datum `id`'s leader ends on the model now, when it has one.
 pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
     worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end)
+}
+
+/// The frame or datum whose box was drawn last under `at` (screen), the top one where boxes
+/// overlap: what a right-click there is about.
+pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
+    DRAWN.with(|d| d.borrow().iter().rev().find(|(tile, _, rect)| tile.contains(at) && rect.contains(at)).map(|(_, id, _)| *id))
 }
 
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
@@ -410,6 +423,8 @@ pub(crate) fn browser_rows(
                 icon: "plane",
                 label: &plane.name,
                 name: true,
+                // Annotate mode's plane, the one its tools put annotations on.
+                selected: app.session.annotation_plane_active() == Some(plane.id),
                 dim: plane.hidden || !folder_shown,
                 status: plane_lost(plane.id).then_some(crate::ui_kit::Status::Warning),
                 ..Default::default()
@@ -417,6 +432,13 @@ pub(crate) fn browser_rows(
         );
         if r.eye {
             let _ = app.run("annotation.plane.edit", serde_json::json!({"plane": plane.id, "set": {"hidden": !plane.hidden}}));
+        } else if r.double {
+            // A double-click annotates on the plane, as a double-click on a sketch edits it. Its
+            // first click folded the plane: it opens again as it was.
+            crate::model_gdt::annotate_on(app, plane.id);
+            if has_children {
+                toggle(app, &plane_key, true);
+            }
         } else if r.fold || (r.clicked && has_children) {
             toggle(app, &plane_key, true);
         }
@@ -433,7 +455,7 @@ pub(crate) fn browser_rows(
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
             let child_key = format!("annotation:{id}");
             let warn = lost(id);
-            node_row(
+            let r = node_row(
                 rows,
                 Spec { key: &child_key, ..Default::default() },
                 Row {
@@ -446,6 +468,10 @@ pub(crate) fn browser_rows(
                     ..Default::default()
                 },
             );
+            // A double-click opens it in its tool, in Annotate mode.
+            if r.double {
+                crate::model_gdt::edit(app, id);
+            }
         }
     }
     notes_rows(app, rows, &notes, depth + 1, folder_shown);

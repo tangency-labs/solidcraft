@@ -130,6 +130,9 @@ pub struct RepairReport {
     /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
     /// repaired within `gap`.
     pub gap_repaired: Option<crate::GapRepair>,
+    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
+    /// and `#14`) healed without raising tolerances.
+    pub cusp_healed: Option<crate::CurveCuspHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -148,6 +151,7 @@ impl RepairReport {
         self.reoriented
             || self.healed.is_some()
             || self.gap_repaired.is_some()
+            || self.cusp_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -245,6 +249,42 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             std::borrow::Cow::Owned(repaired)
         }
         None => std::borrow::Cow::Borrowed(body_step0),
+    };
+    let body_step0b: &Body = &body;
+
+    // 0c. A part SMLib takes whose check still fails: heal B-spline curve cusps (#13 and #14)
+    // without raising any edge, vertex, or face tolerance.
+    let still_failing = match (&report.gap_repaired, &report.healed) {
+        (Some(g), _) => g.check.is_some(),
+        (None, Some(h)) => h.check.is_some(),
+        (None, None) => true,
+    };
+    let cusp_healed = if opts.heal_first && body_step0b.smlib().is_ok() && still_failing {
+        let own = report.gap_repaired.as_ref().and_then(|g| g.check.as_ref()).or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()));
+        match crate::tolerance_heal::heal_curve_cusps_given_check(body_step0b, own) {
+            Ok(healed) => healed,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the curve cusp heal failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the curve cusp heal could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match cusp_healed {
+        Some((repaired, cusp_report)) => {
+            report.cusp_healed = Some(cusp_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0b),
     };
     let body: &Body = &body;
 
@@ -1520,5 +1560,220 @@ mod tests {
             let volume = measure(&fixed).unwrap().volume;
             assert!((6000.0..=6015.0).contains(&volume), "{volume}");
         }
+    }
+
+    #[test]
+    fn repair_heals_2d_uv_trim_cusp_and_3d_bspline_cusp_without_raising_tolerances() {
+        use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+
+        let box_with_2d_cusp = || -> Body {
+            let mut rec = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
+            rec.tolerance = 1e-4;
+            for v in &mut rec.vertices {
+                v.tolerance = 5e-3;
+            }
+            for e in &mut rec.edges {
+                e.tolerance = 5e-3;
+            }
+            let (ei, a, b, ivl) = rec
+                .edges
+                .iter()
+                .enumerate()
+                .find_map(|(i, e)| match e.curve {
+                    Curve::Line { start, end } if (start[0] - end[0]).abs() > 5.0 => Some((i as u32, start, end, e.interval)),
+                    _ => None,
+                })
+                .expect("x-aligned box edge");
+            let [t0, t1] = ivl;
+            let tk = |s: f64| t0 + s * (t1 - t0);
+            let target_face = rec.edges[ei as usize].uses[0].face as usize;
+            {
+                let vertices = &rec.vertices;
+                let edges = &rec.edges;
+                let face = &mut rec.faces[target_face];
+                if let Surface::Plane { origin, u_axis, v_axis } = face.surface {
+                    let project = |p: [f64; 3]| -> [f64; 2] {
+                        let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                        [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+                    };
+                    let (mut u0, mut u1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    let (mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for l in &face.loops {
+                        if let Loop::Edges { edges: loop_edges } = l {
+                            for oe in loop_edges {
+                                for vi in edges[oe.edge as usize].vertices {
+                                    let [u, v] = project(vertices[vi as usize].point);
+                                    u0 = u0.min(u);
+                                    u1 = u1.max(u);
+                                    v0 = v0.min(v);
+                                    v1 = v1.max(v);
+                                }
+                            }
+                        }
+                    }
+                    let pt_s = |u: f64, v: f64| -> [f64; 3] {
+                        [
+                            origin[0] + u * u_axis[0] + v * v_axis[0],
+                            origin[1] + u * u_axis[1] + v * v_axis[1],
+                            origin[2] + u * u_axis[2] + v * v_axis[2],
+                        ]
+                    };
+                    face.surface = Surface::Spline {
+                        u_knots: vec![u0, u0, u1, u1],
+                        v_knots: vec![v0, v0, v1, v1],
+                        points: vec![vec![pt_s(u0, v0), pt_s(u0, v1)], vec![pt_s(u1, v0), pt_s(u1, v1)]],
+                    };
+                    face.domain = [[u0, u1], [v0, v1]];
+                    let uv0 = project(a);
+                    let uv1 = project(b);
+                    let len = ((uv1[0] - uv0[0]).powi(2) + (uv1[1] - uv0[1]).powi(2)).sqrt();
+                    let nu = [-(uv1[1] - uv0[1]) / len, (uv1[0] - uv0[0]) / len];
+                    let lerp = |s: f64| [uv0[0] + s * (uv1[0] - uv0[0]), uv0[1] + s * (uv1[1] - uv0[1])];
+                    let spike = |s: f64, d: f64| {
+                        let p = lerp(s);
+                        [p[0] + d * nu[0], p[1] + d * nu[1]]
+                    };
+                    let knots = vec![
+                        tk(0.0),
+                        tk(0.0),
+                        tk(0.0),
+                        tk(0.0),
+                        tk(0.25),
+                        tk(0.4999),
+                        tk(0.49998),
+                        tk(0.5),
+                        tk(0.50002),
+                        tk(0.5001),
+                        tk(0.75),
+                        tk(1.0),
+                        tk(1.0),
+                        tk(1.0),
+                        tk(1.0),
+                    ];
+                    let pts = vec![
+                        lerp(0.0),
+                        lerp(0.08),
+                        lerp(0.20),
+                        lerp(0.35),
+                        spike(0.4999, 0.0),
+                        spike(0.5, 2e-3),
+                        spike(0.5001, 0.0),
+                        lerp(0.65),
+                        lerp(0.80),
+                        lerp(0.92),
+                        lerp(1.0),
+                    ];
+                    for l in &mut face.loops {
+                        if let Loop::Edges { edges: loop_edges } = l {
+                            for oe in loop_edges {
+                                if oe.edge == ei {
+                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Body::from_record(rec).unwrap()
+        };
+
+        let bad_2d = box_with_2d_cusp();
+        let before_2d = crate::validation::failing_check(&bad_2d).unwrap().expect("Test #13 fails before repair");
+        assert!(before_2d.tests.iter().any(|t| t.number == Some(13)), "{before_2d:?}");
+
+        // With `heal_first: false`, the cusp heal is skipped cleanly.
+        let skipped = repair(&bad_2d, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: false }).unwrap_err();
+        assert!(matches!(skipped, KernelError::Repair(RepairRefusal::CheckFails(_))), "{skipped:?}");
+
+        // With `heal_first: true`, #13 is healed with zero tolerance growth.
+        let (healed_2d, rep_2d) = repair(&bad_2d, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let ch = rep_2d.cusp_healed.as_ref().expect("cusp_healed populated");
+        assert!(ch.healed_trims >= 1, "{ch:?}");
+        assert_eq!(rep_2d.largest_edge_tolerance[0], rep_2d.largest_edge_tolerance[1]);
+        assert!(rep_2d.closed && rep_2d.modelling);
+        assert_eq!(crate::validation::failing_check(&healed_2d).unwrap(), None);
+
+        // 3D curve cusp (#14) healed cleanly through `repair`.
+        let mut rec_3d = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
+        rec_3d.tolerance = 1e-4;
+        for v in &mut rec_3d.vertices {
+            v.tolerance = 5e-3;
+        }
+        for e in &mut rec_3d.edges {
+            e.tolerance = 5e-3;
+        }
+        let (ei3, a3, b3, ivl3) = rec_3d
+            .edges
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| match e.curve {
+                Curve::Line { start, end } if (start[0] - end[0]).abs() > 5.0 => Some((i as u32, start, end, e.interval)),
+                _ => None,
+            })
+            .expect("x-aligned box edge");
+        let [t30, t31] = ivl3;
+        let tk3 = |s: f64| t30 + s * (t31 - t30);
+        let lerp3 = |t: f64| [a3[0] + t * (b3[0] - a3[0]), a3[1] + t * (b3[1] - a3[1]), a3[2] + t * (b3[2] - a3[2])];
+        let bump3 = |t: f64, dz: f64| {
+            let p = lerp3(t);
+            [p[0], p[1], p[2] + dz]
+        };
+        rec_3d.edges[ei3 as usize].curve = Curve::Spline {
+            knots: vec![
+                tk3(0.0),
+                tk3(0.0),
+                tk3(0.0),
+                tk3(0.0),
+                tk3(0.25),
+                tk3(0.4999),
+                tk3(0.49995),
+                tk3(0.5),
+                tk3(0.50005),
+                tk3(0.5001),
+                tk3(0.75),
+                tk3(1.0),
+                tk3(1.0),
+                tk3(1.0),
+                tk3(1.0),
+            ],
+            points: vec![
+                lerp3(0.0),
+                lerp3(0.08),
+                lerp3(0.20),
+                lerp3(0.35),
+                bump3(0.4999, 0.45e-3),
+                bump3(0.5, 1.5e-3),
+                bump3(0.5001, 0.45e-3),
+                lerp3(0.65),
+                lerp3(0.80),
+                lerp3(0.92),
+                lerp3(1.0),
+            ],
+        };
+        for face in &mut rec_3d.faces {
+            if let Surface::Plane { origin, u_axis, v_axis } = &face.surface {
+                let project = |p: [f64; 3]| -> [f64; 2] {
+                    let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                    [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+                };
+                for l in &mut face.loops {
+                    if let Loop::Edges { edges } = l {
+                        for oe in edges {
+                            if oe.edge == ei3 {
+                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let bad_3d = Body::from_record(rec_3d).unwrap();
+        let before_3d = crate::validation::failing_check(&bad_3d).unwrap().expect("Test #14 fails before repair");
+        assert!(before_3d.tests.iter().any(|t| t.number == Some(14)), "{before_3d:?}");
+        let (healed_3d, rep_3d) = repair(&bad_3d, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        assert!(rep_3d.cusp_healed.is_some(), "{rep_3d:?}");
+        assert_eq!(rep_3d.largest_edge_tolerance[0], rep_3d.largest_edge_tolerance[1]);
+        assert!(rep_3d.closed && rep_3d.modelling);
+        assert_eq!(crate::validation::failing_check(&healed_3d).unwrap(), None);
     }
 }

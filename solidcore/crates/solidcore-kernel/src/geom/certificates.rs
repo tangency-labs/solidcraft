@@ -87,6 +87,12 @@ pub enum Proof {
     /// of an offset sheet, run where the sheet is built, for its record, by the record's writer
     /// and by its reader on the same numbers, whatever text their records hold.
     OffsetNet = 3,
+    /// A UV trim's image on its surface bounded against its edge's curve (the trim-image gap of
+    /// `query::curve_surface_gap`, its outcome coded as the certificate's value): proved for the
+    /// trim's raise where the trim is made, by the body check, and by every operation that meets
+    /// the same pair. Was its own memo, of move pairs only, holding 4,096 pairs of at most 8,192
+    /// numbers each.
+    TrimImageGap = 4,
 }
 
 /// The kernel's store of answers (see the module documentation).
