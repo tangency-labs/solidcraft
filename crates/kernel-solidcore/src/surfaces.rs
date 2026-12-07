@@ -1765,6 +1765,13 @@ pub fn loft_section_closed(chain: &[Seg2]) -> bool {
     solidcore_ops::sweep::loft_section_closed(chain, 1e-6)
 }
 
+/// Whether a planar sketch chain spans a plane of its own (solidcore's
+/// `loft_section_spans_plane`): a section [`loft_sheet_square_ends`] can be square to.
+#[must_use]
+pub fn loft_section_spans_plane(chain: &[Seg2]) -> bool {
+    solidcore_ops::sweep::loft_section_spans_plane(chain)
+}
+
 /// An uncapped loft through two closed planar sketch sections with a single G1 end. The
 /// original segments are the position constraints and name the walls; `tangent_at` selects
 /// section 0 or 1, `crown` shapes that end, and `faced` sets the side of the sheet as in

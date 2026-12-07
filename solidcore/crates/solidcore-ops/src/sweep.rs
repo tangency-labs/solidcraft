@@ -1693,6 +1693,38 @@ pub fn loft_section_closed(chain: &[solidcore_record::Seg2], tol: f64) -> bool {
         })
 }
 
+/// Whether an ordered sketch chain spans a plane of its own: it has a segment that is not a line,
+/// or lines that do not all lie on one line (to `1e-9` of its size). A loft's square end
+/// ([`LoftEnd::Square`]) takes its section's plane from the section itself, so a straight
+/// section has none to be square to.
+#[must_use]
+pub fn loft_section_spans_plane(chain: &[solidcore_record::Seg2]) -> bool {
+    let mut points = Vec::with_capacity(chain.len() * 2);
+    for seg in chain {
+        match seg {
+            solidcore_record::Seg2::Line { a, b } => points.extend([*a, *b]),
+            _ => return true,
+        }
+    }
+    let Some(&p) = points.first() else {
+        return false;
+    };
+    let far = points.iter().copied().max_by(|u, v| {
+        (u.x - p.x)
+            .hypot(u.y - p.y)
+            .total_cmp(&(v.x - p.x).hypot(v.y - p.y))
+    });
+    let Some(q) = far else {
+        return false;
+    };
+    let (dx, dy) = (q.x - p.x, q.y - p.y);
+    let size = dx.hypot(dy);
+    size > 0.0
+        && points
+            .iter()
+            .any(|r| ((r.x - p.x) * dy - (r.y - p.y) * dx).abs() > 1e-9 * size * size)
+}
+
 /// A closed loft section for [`match_loft_sections`]: its sketch plane and its loop in the
 /// plane's coordinates, end to end.
 #[derive(Clone, Debug)]

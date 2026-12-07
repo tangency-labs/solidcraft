@@ -894,7 +894,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     secs.push((ss.plane, chain));
                     sketches.push(ss);
                 }
-                if secs.iter().all(|(_, chain)| spans_a_plane(chain)) {
+                if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
                     let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced =
@@ -1922,25 +1922,6 @@ fn loft_blend(
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())
-}
-
-/// Whether a planar sketch chain spans a plane of its own: it has a curve that is not a line, or
-/// lines that do not all lie on one line. A loft's square end takes its section's plane from the
-/// section itself (solidcore's `end_tangents_of`), so a straight section has none.
-fn spans_a_plane(chain: &[Seg2]) -> bool {
-    let mut points = Vec::with_capacity(chain.len() * 2);
-    for seg in chain {
-        match seg {
-            Seg2::Line { a, b } => points.extend([*a, *b]),
-            _ => return true,
-        }
-    }
-    let Some(&p) = points.first() else { return false };
-    let far = points.iter().copied().max_by(|u, v| (u.x - p.x).hypot(u.y - p.y).total_cmp(&(v.x - p.x).hypot(v.y - p.y)));
-    let Some(q) = far else { return false };
-    let (dx, dy) = (q.x - p.x, q.y - p.y);
-    let size = dx.hypot(dy);
-    size > 0.0 && points.iter().any(|r| ((r.x - p.x) * dy - (r.y - p.y) * dx).abs() > 1e-9 * size * size)
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
