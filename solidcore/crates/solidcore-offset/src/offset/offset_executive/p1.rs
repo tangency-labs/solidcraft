@@ -129,7 +129,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{OffsetGeometryCreation, SsiData};
 
-use crate::query::curve_surface_gap::{point_face_gap_bound, trim_image_gap_bound_within};
+use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -4735,8 +4735,16 @@ struct SeamRimPlan {
 
 /// A closed planar rim has one vertex at its chart cut. When the net replaces the implicit
 /// offset, that vertex belongs on the net's seam. The old 3D rim and seam curves may end beside
-/// the new chart cut. Keep the rim's curve where the existing tolerances cover its two ends,
-/// the nearby cap, and the change to the whole seam curve.
+/// the new chart cut. Keep the rim's curve where the existing tolerances cover its two ends
+/// and the nearby cap ([`rim_vertex_move_fits`]).
+///
+/// The seam itself needs no bound against its old curve: it bounds `f` alone (every use of it
+/// is on `f`), and its new curve is `f`'s own iso curve along the seam, so it lies on the only
+/// face it must lie on (as [`iso_between_vertices`]' curve does for a seam without moves). A
+/// bound against the old curve was asked here until T-5172: its bisection only had to show the
+/// gap under the edge's tolerance, and it gave up past it on a seam whose sampled gap was 3.6e-6
+/// of 2.6e-5 (a lofted wall shelled with its far end open), so the vertex stayed 3e-8 beside
+/// the net's seam and the check refused the shell (test 36, "Face Near missing Seam").
 fn closed_rims_on_seam(
     k: &Kernel,
     brep: &Brep,
@@ -4756,9 +4764,11 @@ fn closed_rims_on_seam(
     if first == last {
         return Ok(None);
     }
-    let Some(old_curve) = edge::curve(brep, e)? else {
+    // the seam bounds `f` alone: its new curve, `f`'s iso curve, then lies on every face it
+    // bounds
+    if edge::faces(brep, e, None)?.iter().any(|&g| g != f) {
         return Ok(None);
-    };
+    }
     let interval = edge::interval(brep, e)?;
     let mut trims = Vec::new();
     for u in edge::edgeuses(brep, e, None, None)? {
@@ -4801,7 +4811,6 @@ fn closed_rims_on_seam(
     }
     let mut uv_line = Curve::from(BSplineCurve::create_line_segment(2, a, b)?);
     uv_line.edit_parameterization(k, &interval)?;
-    let tolerance = edge::tolerance(brep, e)?;
     let mut moves = Vec::new();
     for (v, uv) in [(first, start_uv), (last, end_uv)] {
         let point = surface.evaluate_point(k, uv)?;
@@ -4823,23 +4832,6 @@ fn closed_rims_on_seam(
         moves.push((v, point));
     }
     if moves.is_empty() {
-        return Ok(None);
-    }
-    // Both trims of the seam are rebuilt from the iso curve, and the faces along the seam
-    // were built within the edge's tolerance of the old curve. Prove the new seam stays
-    // within that tolerance of the old one over the whole span (a proved bound at most
-    // `tolerance`, not the tightest one); the old parameterization can slip along it.
-    let span_gap = trim_image_gap_bound_within(
-        k,
-        surface,
-        old_curve,
-        &uv_line,
-        [interval.min(), interval.max()],
-        0.0,
-        [tolerance, tolerance],
-        None,
-    )?;
-    if !span_gap.is_some_and(|gap| gap <= tolerance) {
         return Ok(None);
     }
     Ok(Some(SeamRimPlan {
