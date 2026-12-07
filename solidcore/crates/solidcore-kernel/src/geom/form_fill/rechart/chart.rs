@@ -4,12 +4,12 @@
 use super::Tensor;
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve;
-use crate::eval::plan::basis::{local_basis_array, Side};
 use crate::eval::plan::uv::{Domain, Starts};
 use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::{Result, SolidError, Vec3};
+use cad_nurbs::basis::{local_basis_array, Side};
 
 const OP: &str = "geom::form_fill::rechart::chart";
 const MAX_POINTS: usize = 1 << 20;
@@ -377,11 +377,11 @@ impl Source {
     /// Validate before copying into the existing kernel evaluator.
     pub fn new(tensor: Tensor) -> Result<Self> {
         let count = validate(&tensor)?;
-        if tensor.controls.len() > crate::eval::MAX_EVAL_POINTS
+        if tensor.controls.len() > cad_nurbs::MAX_EVAL_POINTS
             || tensor
                 .knots
                 .iter()
-                .any(|k| k.len() > crate::eval::MAX_EVAL_KNOTS)
+                .any(|k| k.len() > cad_nurbs::MAX_EVAL_KNOTS)
         {
             return Err(error(NurbsFailure::Storage));
         }

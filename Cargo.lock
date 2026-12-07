@@ -759,6 +759,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+
+[[package]]
 name = "cad-refusals"
 version = "0.1.0"
 dependencies = [
@@ -6163,6 +6167,7 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-nurbs",
  "cad-refusals",
  "serde",
  "solidcore-failure",
