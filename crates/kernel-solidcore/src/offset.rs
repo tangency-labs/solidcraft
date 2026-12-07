@@ -4,7 +4,7 @@
 //! (`crate::offset_backend`).
 
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Frame, Loop, Surface};
+use solidcore_record::brep::{Brep, Frame, Surface};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -107,22 +107,8 @@ impl Surf {
     }
 }
 
-/// The record edges each face of `b` uses.
-pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
-    let mut out: Vec<u32> = b
-        .faces
-        .get(face)
-        .into_iter()
-        .flat_map(|f| &f.loops)
-        .flat_map(|l| match l {
-            Loop::Edges { edges } => edges.iter().map(|u| u.edge).collect(),
-            Loop::Vertex { .. } => Vec::new(),
-        })
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
+/// The record edges each face of `b` uses: kernel-api's, under the path its callers always used.
+pub use solidcraft_kernel_api::brep_values::face_edges;
 
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
 /// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.

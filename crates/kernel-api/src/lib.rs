@@ -36,6 +36,7 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod asked;
 pub mod assembly;
+pub mod brep_values;
 pub mod continuity;
 pub mod curves;
 pub mod developables;
