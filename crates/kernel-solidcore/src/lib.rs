@@ -572,7 +572,7 @@ pub use sew::SurfSpec;
 pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
-pub use solidcore_ops::MaterialSides;
+pub use solidcraft_kernel_api::body_values::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};

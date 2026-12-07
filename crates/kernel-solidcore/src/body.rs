@@ -2063,6 +2063,14 @@ impl Body {
         solidcore_record::Plane::from_normal(point, v3(normal.value)).map_or(SketchPlane::NotFlat, SketchPlane::Flat)
     }
 
+    /// Whether this kernel answers exact queries of the body ([`crate::backend`]'s probes): it
+    /// holds an exact form of it, not a mesh and not a record it refused. A body another kernel
+    /// holds is answered through that kernel instead. The application asks this, never for the
+    /// form itself.
+    pub fn takes_exact_queries(&self) -> bool {
+        self.ops_body().is_some()
+    }
+
     /// The record as solidcore-ops' body and the order of its entities, made on first use and
     /// kept for every later face ([`Body::release_kernel_form`] lets it go, and the next use
     /// makes it again). A refusal of the record is kept too, as `smlib`'s is: the same
@@ -4086,13 +4094,13 @@ impl Body {
     /// ([`solidcore_ops::Body::material_sides_at`]). Decided on exact B-rep classification and
     /// outward face normals (no display mesh); a mesh body's triangles are its exact shape and
     /// are probed via [`Self::classify_point`].
-    pub fn material_sides_at(&self, p: Vec3, normal: Vec3) -> Result<solidcore_ops::MaterialSides> {
+    pub fn material_sides_at(&self, p: Vec3, normal: Vec3) -> Result<crate::MaterialSides> {
         if !p.is_finite() || !normal.is_finite() {
-            return Ok(solidcore_ops::MaterialSides::default());
+            return Ok(crate::MaterialSides::default());
         }
         if self.is_mesh() {
             let Some(unit) = solidcore_ops::unit_direction([normal.x, normal.y, normal.z]) else {
-                return Ok(solidcore_ops::MaterialSides::default());
+                return Ok(crate::MaterialSides::default());
             };
             let step = (self.size() * 1e-5).max(self.record.tolerance * 4.0).max(1e-5);
             let in_dir = |s: f64| {
@@ -4100,13 +4108,13 @@ impl Body {
                     .map(|q| Vec3::new(q[0], q[1], q[2]))
                     .is_some_and(|q| matches!(self.classify_point(q), Ok(PointClass::Inside)))
             };
-            return Ok(solidcore_ops::MaterialSides { negative: in_dir(-step), positive: in_dir(step) });
+            return Ok(crate::MaterialSides { negative: in_dir(-step), positive: in_dir(step) });
         }
-        let Some(form) = self.ops_body() else { return Ok(solidcore_ops::MaterialSides::default()) };
+        let Some(form) = self.ops_body() else { return Ok(crate::MaterialSides::default()) };
         let (ops, order) = &*form;
         match ops.material_sides_at(order, [p.x, p.y, p.z], [normal.x, normal.y, normal.z]) {
-            Ok(sides) => Ok(sides),
-            Err(solidcore_ops::Error::Argument) => Ok(solidcore_ops::MaterialSides::default()),
+            Ok(sides) => Ok(crate::MaterialSides { negative: sides.negative, positive: sides.positive }),
+            Err(solidcore_ops::Error::Argument) => Ok(crate::MaterialSides::default()),
             Err(e) => Err(KernelError::Failed(format!("material sides: {e}"))),
         }
     }
