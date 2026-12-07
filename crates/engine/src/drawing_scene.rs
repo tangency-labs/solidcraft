@@ -670,7 +670,7 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
             let sessions = ViewSessions::new(s);
             let current = |id: u64, entry: &Entry| {
                 let Ok(view) = d.resolve_view(id) else { return false };
-                let view = DrawnView::new(s, view);
+                let view = DrawnView::of(s, d, view);
                 !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
             };
             source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
@@ -682,7 +682,7 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
 
 /// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
 fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>)> {
-    let view = DrawnView::new(s, d.resolve_view(id).ok()?);
+    let view = DrawnView::of(s, d, d.resolve_view(id).ok()?);
     // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
     if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
         let cache = &s.drawing_scenes;
@@ -1236,6 +1236,8 @@ struct Drawn {
     /// Used only if the view or its sheet exceeds [`MAX_RECORDS`] to simplify dense polyline runs
     /// to the same paper chord bound used for analytic conics.
     chord_mm: Option<f64>,
+    /// The fonts its group's text uses: a flat pattern view's bend notes'.
+    fonts: Vec<Font>,
 }
 
 impl Drawn {
@@ -1441,6 +1443,7 @@ fn draw(
         why: why.clone(),
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let styles = Styles::from(&view.view);
     let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
@@ -1562,6 +1565,7 @@ fn draw(
                 why: says,
                 hatches,
                 chord_mm: Some(request.chord_mm),
+                fonts: Vec::new(),
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
@@ -1732,12 +1736,22 @@ fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup) -> 
 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
-fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
+fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    let none =
-        |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new(), chord_mm: None };
+    let none = |status| Drawn {
+        group: None,
+        status,
+        stats: None,
+        boundary,
+        frame: None,
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+        fonts: Vec::new(),
+    };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
     }
@@ -1749,7 +1763,15 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         Ok(frame) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let group = crate::drawing_view::flat_group(&flat, &frame, id, view.line_group.value);
+    let mut group = crate::drawing_view::flat_group(&flat, &frame, id, view.line_group.value);
+    // Its bend notes, written along their bend lines as the flat DXF writes them.
+    let mut fonts = Vec::new();
+    if let Some(noted) = &view.bend_notes {
+        let lettering = PaperFonts::new(&noted.font, &noted.language, true);
+        let (items, used) = crate::drawing_view::bend_note_items(&flat, &frame, &noted.notes, &lettering);
+        group.items.extend(items);
+        fonts = used;
+    }
     if group.records() > MAX_RECORDS {
         return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
     }
@@ -1763,6 +1785,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         why: None,
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
+        fonts,
     }
 }
 
@@ -2882,7 +2905,7 @@ fn assemble<D: Borrow<Drawn>>(
                 }
                 None => group.as_ref(),
             };
-            match assembly.add(group, &[], centre, DrawnFor::View) {
+            match assembly.add(group, &drawn.fonts, centre, DrawnFor::View) {
                 Ok(bounds) => {
                     lines = Some(bounds);
                     if let Some(frame) = drawn.frame {
@@ -3052,7 +3075,7 @@ fn sheet_of(d: &Drawing, sheet: u64) -> Result<&Sheet> {
 /// ([`DrawnView`]: with what `s`'s design hides, for a view that shows only what the design shows)
 /// and with its centre.
 pub(crate) fn views_on(s: &Session, d: &Drawing, sheet: u64) -> Result<Vec<(u64, DrawnView, Vec2)>> {
-    Ok(resolved_on(d, sheet)?.into_iter().map(|(id, view, centre)| (id, DrawnView::new(s, view), centre)).collect())
+    Ok(resolved_on(d, sheet)?.into_iter().map(|(id, view, centre)| (id, DrawnView::of(s, d, view), centre)).collect())
 }
 
 /// The views on sheet `sheet` of `d`, in id order, each with its settings resolved and its centre.
