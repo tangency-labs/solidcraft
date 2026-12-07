@@ -1762,6 +1762,13 @@ pub struct Kernel {
     /// surface's NURB holds now (each is kept with the NURB's own cell, which an edit never
     /// changes in place while it is shared), so it changes no answer, only the work.
     pub station_nurbs: RefCell<crate::blend::fillet_section::station::NurbsMemo>,
+    /// Not upstream: the sphere span certificates the traces asked
+    /// ([`crate::intersect::surface_intersector::sphere_span::SpanImageMemo`]), each kept with
+    /// the NURB cell of the sphere's net and keyed by every bit of the spans and the
+    /// tolerance. A trace asks the same span many times; a hit is the answer the certificate
+    /// gives now, so it changes no answer, only the work.
+    pub sphere_span_memo:
+        RefCell<crate::intersect::surface_intersector::sphere_span::SpanImageMemo>,
     /// Not upstream: the arena-identity record map of the last stitch glue or split
     /// (`heal::stitch::p1`) and the B-rep value it was kept for (its progress tag, held
     /// weakly), kept only to reuse its allocation. An edit of another B-rep value starts
@@ -1988,6 +1995,7 @@ impl Kernel {
             blend_station_memo: RefCell::default(),
             // (a cache of the surfaces' own data: a copy starts empty)
             station_nurbs: RefCell::default(),
+            sphere_span_memo: RefCell::default(),
             arena_notify_records: (
                 std::sync::Weak::new(),
                 crate::topology::topology::NotifyRecords::new(),
@@ -2070,6 +2078,7 @@ impl Kernel {
                 crate::blend::fillet_section::definition::StationMemo::default(),
             ),
             station_nurbs: RefCell::default(),
+            sphere_span_memo: RefCell::default(),
             arena_notify_records: (
                 std::sync::Weak::new(),
                 crate::topology::topology::NotifyRecords::new(),

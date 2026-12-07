@@ -16,6 +16,7 @@
 //! | `net_box` (private)        | none     |
 //! | [`sphere_span_sweep`], [`sphere_bezier_sweep`], [`SpanSweep`] (#17110) | none |
 //! | [`fit_monotone_sweep`], [`SweepRefusal`] (#17110) | none |
+//! | [`sphere_span_image_memo`], [`SpanImageMemo`] | none |
 //!
 //! Deviations: the bisection of the span's parameter is bounded at [`MAX_DEPTH`] levels (at
 //! most `2^MAX_DEPTH − 1` bisections, so at most 511 piece bounds and 257 point values per
@@ -30,12 +31,14 @@
 //! (point intervals); the net is built from that frame, and a span the test decides by a
 //! margin below the frame's rounding is one passing within rounding of the axis (ARGUED).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{ders_basis, Nurbs};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_surface::p1::NurbCell;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The deepest bisection of a span's parameter [`sphere_span_image`] makes: at most
@@ -115,6 +118,69 @@ pub enum Refusal {
 #[must_use]
 pub fn sphere_span_image(surface: &Surface, uv: [Vec3; 4], xyz: [Vec3; 4], tol: f64) -> SpanImage {
     certify(surface, bezier(uv), bezier(xyz), tol)
+}
+
+/// The count of answers [`SpanImageMemo`] keeps: past it the memo starts again empty.
+const SPAN_IMAGE_MEMO: usize = 1 << 14;
+
+/// The bits of a [`sphere_span_image`] call's spans and tolerance, in argument order.
+type SpanBits = [u64; 25];
+
+/// Not upstream: the answers [`sphere_span_image_memo`] gave on a kernel
+/// (`Kernel::sphere_span_memo`), each kept with the NURB cell of the sphere's net and keyed
+/// by that cell's address and every bit of the spans and the tolerance. A trace asks the
+/// same span again and again (the fuzz seed 141 sphere cut asks each span about nine
+/// times), and the certificate is a pure function of the net's knots, degrees and
+/// homogeneous control points ([`Nurbs::of`], read from the NURB only), the spans and the
+/// tolerance. A cell's NURB is set once and never changed in place while the memo holds the
+/// cell (an edit detaches a shared cell first), and holding it keeps its address from naming
+/// another cell, so a hit is what [`sphere_span_image`] gives now.
+#[derive(Debug, Default)]
+pub struct SpanImageMemo {
+    kept: HashMap<(usize, SpanBits), (NurbCell, SpanImage)>,
+}
+
+/// Not upstream: [`sphere_span_image`], from `k`'s [`SpanImageMemo`] where the same spans
+/// and tolerance were certified on the same sphere net before. Any other surface, or a
+/// sphere whose net has no NURB, is answered by [`sphere_span_image`] directly.
+#[must_use]
+pub fn sphere_span_image_memo(
+    k: &Kernel,
+    surface: &Surface,
+    uv: [Vec3; 4],
+    xyz: [Vec3; 4],
+    tol: f64,
+) -> SpanImage {
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return SpanImage::NotASphere;
+    };
+    let slot = &sphere.base().base().nurb;
+    if slot.as_ref().is_none() {
+        return sphere_span_image(surface, uv, xyz, tol);
+    }
+    let cell = slot.cell();
+    let mut bits: SpanBits = [0; 25];
+    let values = uv
+        .iter()
+        .chain(&xyz)
+        .flat_map(|v| [v.x, v.y, v.z])
+        .chain([tol]);
+    for (slot, x) in bits.iter_mut().zip(values) {
+        *slot = x.to_bits();
+    }
+    let key = (Arc::as_ptr(&cell) as usize, bits);
+    if let Some((kept, answer)) = k.sphere_span_memo.borrow().kept.get(&key) {
+        if Arc::ptr_eq(kept, &cell) {
+            return *answer;
+        }
+    }
+    let answer = sphere_span_image(surface, uv, xyz, tol);
+    let mut memo = k.sphere_span_memo.borrow_mut();
+    if memo.kept.len() >= SPAN_IMAGE_MEMO {
+        memo.kept.clear();
+    }
+    memo.kept.insert(key, (cell, answer));
+    answer
 }
 
 /// Not upstream (#16669): [`sphere_span_image`] for spans given as cubic Bezier control
@@ -1249,6 +1315,49 @@ mod tests {
             let seen = sound(k, &s, uv, xyz, 1e-2);
             assert!(seen < 1e-2 / 4.0, "{a:?} {b:?}: sampled {seen}");
         }
+    }
+
+    /// The memo answers each span as the certificate does, keeps one answer per span and
+    /// net, and keeps a copy of the sphere (another net cell) apart.
+    #[test]
+    fn the_memo_answers_each_span_as_the_certificate_does() {
+        let k = &Kernel::default();
+        let s = ball(k);
+        let cases = [
+            (Point2::new(0.05, 0.3), Point2::new(0.1, 0.4), 1e-2),
+            (Point2::new(0.6, 0.97), Point2::new(0.62, 0.999), 1e-2),
+            (Point2::new(0.77, 0.15), Point2::new(0.73, 0.17), 1e-9),
+        ];
+        for _ in 0..2 {
+            for (a, b, tol) in cases {
+                let (uv, xyz) = spans(k, &s, a, b);
+                let direct = sphere_span_image(&s, uv, xyz, tol);
+                let memo = sphere_span_image_memo(k, &s, uv, xyz, tol);
+                assert_eq!(memo, direct, "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(k.sphere_span_memo.borrow().kept.len(), cases.len());
+        // a plane is not a sphere and is not kept
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let (uv, xyz) = spans(k, &s, Point2::new(0.05, 0.3), Point2::new(0.1, 0.4));
+        let answer = sphere_span_image_memo(k, &plane, uv, xyz, 1e-2);
+        assert_eq!(answer, SpanImage::NotASphere);
+        assert_eq!(k.sphere_span_memo.borrow().kept.len(), cases.len());
+        // another sphere with its own net: its own entries
+        let other = ball(k);
+        let (a, b, tol) = cases[0];
+        let (uv, xyz) = spans(k, &s, a, b);
+        let direct = sphere_span_image(&other, uv, xyz, tol);
+        assert_eq!(sphere_span_image_memo(k, &other, uv, xyz, tol), direct);
+        assert_eq!(k.sphere_span_memo.borrow().kept.len(), cases.len() + 1);
     }
 
     /// A span whose UV Hermite crosses the seam u = 0, so the evaluator clamps part of it to

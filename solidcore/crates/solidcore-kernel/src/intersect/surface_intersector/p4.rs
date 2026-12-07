@@ -1244,7 +1244,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let certified = |v: &V, from: TsectId| -> Result<bool> {
         let base = v.intersector();
         let (a, b) = (base.point(from)?, base.point(next)?);
-        Ok(base.span_images_certified(a, b, b.curve_parameter - a.curve_parameter))
+        Ok(base.span_images_certified(k, a, b, b.curve_parameter - a.curve_parameter))
     };
     let mut from = tsp;
     for _ in 0..MAX_APPROACH_POINTS {
@@ -3273,7 +3273,7 @@ mod tests {
                 let (a, b) = (si.point(w[0]).unwrap(), si.point(w[1]).unwrap());
                 let step = b.curve_parameter - a.curve_parameter;
                 assert!(
-                    si.span_images_certified(a, b, step),
+                    si.span_images_certified(k, a, b, step),
                     "an uncertified span from u = {} to u = {} was added",
                     a.uv_pos(SrfIndex::First).x,
                     b.uv_pos(SrfIndex::First).x,
