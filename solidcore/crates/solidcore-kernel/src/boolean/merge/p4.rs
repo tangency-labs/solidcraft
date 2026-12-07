@@ -1281,20 +1281,23 @@ fn far_from_hull(
     let (Ok(p), Some(hull)) = (a.evaluate_point(k, ia.mid()), b.piece_hull_points(ib)) else {
         return false;
     };
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for (q, err) in &hull {
-        for (i, c) in [q.x, q.y, q.z].into_iter().enumerate() {
-            if !(c.is_finite() && err.is_finite()) {
-                return false;
-            }
-            lo[i] = lo[i].min(c - err);
-            hi[i] = hi[i].max(c + err);
-        }
+    if hull
+        .iter()
+        .any(|(q, err)| !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && err.is_finite()))
+    {
+        return false;
     }
+    let coordinates: [fn(&Point3) -> f64; 3] = [|q| q.x, |q| q.y, |q| q.z];
     // written so that a NaN point or tolerance keeps the pair for the bound
-    [p.x, p.y, p.z].into_iter().enumerate().any(|(i, c)| {
+    coordinates.iter().any(|coordinate| {
+        let c = coordinate(&p);
+        let (lo, hi) = hull
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (q, err)| {
+                (lo.min(coordinate(q) - err), hi.max(coordinate(q) + err))
+            });
         let margin = 2.0 * tol + 1e-9 * (1.0 + c.abs());
-        c < lo[i] - margin || c > hi[i] + margin
+        c < lo - margin || c > hi + margin
     })
 }
 
