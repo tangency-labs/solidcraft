@@ -876,6 +876,10 @@ pub struct PlayPreview {
     pub design: Arc<Document>,
     pub world: Arc<solidcraft_doc::ModelState>,
     pub pending: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The step shown turns parts of a flexible subassembly, shown by their poses
+    /// (`Session::pending_poses`, set by the preview). The GPU moves only occurrences, so such a
+    /// step is drawn from the placed world, as the Motion Study dialog draws it.
+    pub poses: bool,
 }
 
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and

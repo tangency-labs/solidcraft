@@ -799,6 +799,25 @@ fn motion_play_preview_shows_a_step_without_changing_the_design() {
     assert!(s.play_preview.is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "applying a step ends the preview");
 }
 
+/// A part an exploded view shows apart keeps the view's shift in a previewed step, as it does in
+/// an applied one (#25873): B shown 50 mm up is previewed 50 mm up where the step puts it, not
+/// back on the rail, so applying the step moves nothing that was shown.
+#[test]
+fn motion_play_preview_keeps_an_exploded_views_shift() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let b = occ(&s, "B");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+    let shown = s.drag_moves().get(&b).copied().expect("B is shown moved");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform).unwrap();
+    assert!((shown[3][2] - design[3][2] - 50.0).abs() < 1e-9, "shown 50 mm over the design: {shown:?} vs {design:?}");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    let applied = s.pending_moves.get(&b).copied().expect("the applied step keeps B shown apart");
+    assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+}
+
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
 /// quotes, where it used to become a space; a quote or a line break no longer splits the row; and a
 /// name that a spreadsheet would run as a formula opens as text.

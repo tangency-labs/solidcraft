@@ -113,12 +113,16 @@ pub(crate) fn moved_bodies(app: &SolveApp) -> Vec<usize> {
 /// Follow the drag under way: whether this frame draws it by moving its bodies, and each
 /// carrier's move.
 pub(crate) fn follow(app: &mut SolveApp) {
-    // A `motion.play` preview of a design since changed shows nothing any more: let it go, so
-    // the next drag or study starts from the design.
+    // A `motion.play` preview of a design since changed, or over moves since changed (an exploded
+    // view shown, a free move), shows nothing any more: its frame and poses go, so they don't draw
+    // over the new moves, and the next drag or study starts from the design.
     let s = &mut app.session;
-    if let Some(shown) = s.play_preview.as_ref().filter(|p| !Arc::ptr_eq(&p.design, &s.doc)) {
+    if let Some(shown) = s.play_preview.as_ref().filter(|p| !Arc::ptr_eq(&p.design, &s.doc) || p.pending != s.pending_moves) {
         if s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &shown.design)) {
             s.drag_preview = None;
+        }
+        if shown.poses {
+            s.pending_poses = None;
         }
         s.play_preview = None;
     }
@@ -132,13 +136,16 @@ fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeM
     crate::joint_drag::began_on(app)
         .or_else(|| crate::joint_handles::began_on(app))
         .or_else(|| crate::dialogs_motion::began_on(app))
-        .or_else(|| play_preview(app).map(|p| (&p.design, &p.world, &p.pending)))
+        // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
+        .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
 }
 
-/// The steps `motion.play` previews, while one is shown on this design.
+/// The steps `motion.play` previews, while one is shown on this design over the moves it began on.
 fn play_preview(app: &SolveApp) -> Option<&solidcraft_engine::PlayPreview> {
     let s = &app.session;
-    s.play_preview.as_ref().filter(|p| Arc::ptr_eq(&p.design, &s.doc) && s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &p.design)))
+    s.play_preview.as_ref().filter(|p| {
+        Arc::ptr_eq(&p.design, &s.doc) && p.pending == s.pending_moves && s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &p.design))
+    })
 }
 
 /// A study is being played as a preview (`motion.play` with `preview`): nothing under the pointer
