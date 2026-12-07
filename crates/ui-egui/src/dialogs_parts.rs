@@ -113,6 +113,9 @@ pub struct Pt {
     pub hole: Option<f64>,
     /// Index into the family's materials (none: its first, the default).
     pub grade: Option<usize>,
+    /// The person chose the size (in the gallery's search or in the Size list), so a picked hole
+    /// does not size the part over their choice.
+    pub sized: bool,
 }
 
 /// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
@@ -132,6 +135,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         from_gallery: false,
         hole: None,
         grade: None,
+        sized: false,
     };
     if let Some(pick) = &app.parts_pick {
         pt.from_gallery = true;
@@ -141,6 +145,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             && let Some(f) = lib.get(index)
         {
             pt.family = index;
+            pt.sized = pick.size.is_some();
             pt.size = pick.size.as_ref().and_then(|size| f.sizes.iter().position(|(name, _)| name == size)).unwrap_or_else(|| default_size(f));
             pt.length = selected_length(f, pt.size, None);
             // The search may name a material (`m2 a2`): the dialog opens on it.
@@ -318,15 +323,17 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
     let resource = preview_resource(&recipe);
     let slot = egui::Id::unique("sc_part_picture");
     let previous = ctx.data(|d| d.get_temp::<String>(slot));
-    if previous.as_deref() == Some(resource.as_str()) {
+    // A picture already drawn for this resource is shown as it is: the gallery hands its card's
+    // over, so opening the dialog on that part draws nothing again. Its textures go with the
+    // gallery though, so the picture is only there while they are.
+    let drawn = ctx.data(|d| d.get_temp::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(egui::Id::unique(resource.as_str())).is_some());
+    if previous.as_deref() == Some(resource.as_str()) && drawn {
         return;
     }
     if let Some(previous) = previous {
         crate::tool_form::register_model_preview(ctx, &previous, None);
     }
-    // A picture already drawn for this resource is shown as it is: the gallery hands its card's
-    // over, so opening the dialog on that part draws nothing again.
-    if ctx.data(|d| d.get_temp::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(egui::Id::unique(resource.as_str())).is_some()) {
+    if drawn {
         ctx.data_mut(|d| d.insert_temp(slot, resource));
         return;
     }
@@ -350,11 +357,17 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     // It fires once, and then the hole is remembered: sizing again on every frame would keep
     // putting the Length back to the default, so a length picked here could never be kept.
     if k.hole.is_none()
+        && !k.sized
         && k.size == default_size(f)
         && let Some(hole) = inputs.first().and_then(|i| i.items.first()).and_then(|sel| hole_diameter(&app.session, sel))
         && let Some(size) = size_for_hole(f, hole)
     {
         k.hole = Some(hole);
+        // The length index belonged to the size the hole changes: the new size takes its own,
+        // unless a length was picked here, which stays.
+        if k.length == selected_length(f, k.size, None) {
+            k.length = None;
+        }
         k.size = size;
     }
     let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
@@ -439,11 +452,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         k.grade = None;
     } else if size != k.size && size < f.sizes.len() {
         k.size = size;
+        k.sized = true;
         k.length = selected_length(f, size, None);
     } else {
         k.length = selected_length(f, k.size, Some(length));
     }
-    if grade != k.grade.unwrap_or(0) && grade < materials.len() {
+    if next_family.is_none() && grade != k.grade.unwrap_or(0) && grade < materials.len() {
         k.grade = Some(grade);
     }
 }
@@ -714,6 +728,7 @@ mod tests {
             from_gallery: true,
             hole: None,
             grade: None,
+            sized: false,
         };
         assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("8.8"), "the list's first is the default");
         k.grade = Some(3);
@@ -763,6 +778,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             grade: None,
+            sized: false,
         };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
@@ -782,6 +798,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             grade: None,
+            sized: false,
         };
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
@@ -807,6 +824,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             grade: None,
+            sized: false,
         };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
@@ -866,6 +884,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             grade: None,
+            sized: false,
         };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }

@@ -2134,7 +2134,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     // and give the new producer that name before evaluating the rest of the timeline.
     // The component's name before the resize: it follows the size only while it is still the library default (#24143).
     let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
-    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| part_name(&part.family, &part.size, &old));
+    // A graded part carries its grade in its name, so the default it is compared with does too.
+    let grade = part_property(s, comp, "grade");
+    let named = |size: &str, sh: &Shape| match &grade {
+        Some(g) => format!("{} {g}", part_name(&part.family, size, sh)),
+        None => part_name(&part.family, size, sh),
+    };
+    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
     let follows = old_name.is_some() && old_name == old_default;
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
@@ -2168,7 +2174,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let default_name = part_name(&part.family, &size, &sh);
+    let default_name = named(&size, &sh);
     let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
     set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
     s.doc_mut()
@@ -3709,6 +3715,24 @@ mod tests {
         let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         run(s, "parts.insert", p)["component"].as_u64().unwrap()
+    }
+
+    /// A graded part is named with its grade (`SHCS M6x20 A2`), and that name follows the size the
+    /// same way an ungraded one does: the grade is part of the default name, not of what the person
+    /// chose.
+    #[test]
+    fn resize_renames_a_graded_part_too() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"grade": "A2"}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, before) = names_of(&s, comp);
+        assert!(old.ends_with("A2"), "the inserted name carries the grade: {old}");
+        assert_eq!(before, vec![format!("{old}:1"), format!("{old}:2")]);
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert!(new.ends_with("A2") && new.contains("M8"), "the resized name keeps the grade: {new}");
+        assert_eq!(names_of(&s, comp), (new.clone(), vec![format!("{new}:1"), format!("{new}:2")]));
     }
 
     /// #24143: a name the user chose survives Change Part Size, and the placements keep following it.

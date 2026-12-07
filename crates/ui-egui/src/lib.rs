@@ -3937,6 +3937,11 @@ impl SolveApp {
         // `parts.insert` keeps opening the dialog straight away, for a script, the control channel
         // and MCP, which pick the parameters themselves.
         if matches!(id, "parts.fastener" | "parts.library") && self.parts_pick.is_none() {
+            // A dialog that is already open would keep the gallery from opening at all: it closes
+            // first, as Esc would, and the gallery takes its place.
+            if self.dialog.is_some() {
+                dialogs::cancel(self);
+            }
             parts_gallery::open(self);
             return;
         }

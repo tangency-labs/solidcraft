@@ -183,24 +183,39 @@ fn in_system(family: &Family, system: usize) -> bool {
 /// of the family's sizes picks that size; every other word must be in its name, its standard or
 /// its id. Nothing in the query matches every family.
 fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
+    // An inch size is named in several words (`1/2-13 UNC`), so the longest run of the query's
+    // words that names one of the family's sizes is the size, and the words it used are done with.
+    let words: Vec<String> = query.split_whitespace().map(folded).filter(|word| !word.is_empty()).collect();
     let mut size = None;
-    for word in query.split_whitespace() {
-        let word = folded(word);
-        if word.is_empty() {
+    let mut used = vec![false; words.len()];
+    let mut run = words.len();
+    while run > 1 && size.is_none() {
+        for start in 0..=words.len() - run {
+            let joined = words[start..start + run].concat();
+            if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == joined) {
+                size = Some(name.clone());
+                used[start..start + run].iter_mut().for_each(|word| *word = true);
+                break;
+            }
+        }
+        run -= 1;
+    }
+    for (index, word) in words.iter().enumerate() {
+        if used[index] {
             continue;
         }
-        if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == word) {
+        if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == *word) {
             size = Some(name.clone());
             continue;
         }
         // A material the family comes in says what to make the part of, not whether the card is
         // the one asked for (`m2 a2` lists the M2 screws and opens on A2).
-        if family.materials.iter().any(|material| folded(material) == word) {
+        if family.materials.iter().any(|material| folded(material) == *word) {
             continue;
         }
         let text =
             format!("{} {} {} {}", folded(&family.id), folded(&family.name), folded(&dialogs_parts::family_name(family)), folded(&family.standard));
-        if !text.contains(&word) {
+        if !text.contains(word.as_str()) {
             return None;
         }
     }
@@ -278,9 +293,11 @@ fn cards_list(ui: &mut egui::Ui, gallery: &mut Gallery, words: &GridWords<'_>, a
             for (column, family) in families.iter().enumerate() {
                 let name = dialogs_parts::family_name(family);
                 let standard = pill_standard(&family.standard);
+                let sizes = size_range(family);
                 let face = ui_kit::PartFace::Part {
                     picture: pictures.get(row * columns + column).copied().flatten(),
                     badge: (!standard.is_empty()).then_some(standard),
+                    sizes: (!sizes.is_empty()).then_some(sizes.as_str()),
                 };
                 let card = ui_kit::PartCard { name: &name, face, size, width, selected: false, dragging: false, accent };
                 let response = crate::ui_kit::part_card(ui, card);
@@ -294,6 +311,16 @@ fn cards_list(ui: &mut egui::Ui, gallery: &mut Gallery, words: &GridWords<'_>, a
                 }
             }
         });
+    }
+}
+
+/// The sizes a family comes in, as one line for its card: the first and the last, or the one it
+/// has.
+fn size_range(family: &Family) -> String {
+    match (family.sizes.first(), family.sizes.last()) {
+        (Some((first, _)), Some((last, _))) if first != last => format!("{first} – {last}"),
+        (Some((only, _)), _) => only.clone(),
+        _ => String::new(),
     }
 }
 
@@ -468,6 +495,24 @@ mod tests {
         assert_eq!(match_material(screw, "M2 ISO 4762"), None, "no material named");
         assert_eq!(match_material(bearing, "a2"), None, "a bearing has none");
         assert_eq!(match_family(bearing, "608 a2"), None, "and A2 does not make a bearing match");
+    }
+
+    /// An inch size is named in two words (`1/2-13 UNC`), so the whole run of them is the size,
+    /// and the words it used are not then looked for in the family's text.
+    #[test]
+    fn the_search_names_a_multi_word_size() {
+        let lib = dialogs_parts::families(&json!({"families": [
+            {"family": "hex_nut_inch", "name": "Hex nut (inch)", "standard": "ASME B18.2.2", "system": "inch",
+             "sizes": [{"size": "1/4-20 UNC"}, {"size": "1/2-13 UNC"}], "lengths": null},
+            {"family": "hex_cap_screw_inch", "name": "Hex cap screw (inch)", "standard": "ASME B18.2.1", "system": "inch",
+             "sizes": [{"size": "1/2-13 UNC"}], "lengths": [25.4]}
+        ]}));
+        let (nut, screw) = (&lib[0], &lib[1]);
+        assert_eq!(match_family(nut, "1/2-13 UNC"), Some(Some("1/2-13 UNC".into())));
+        assert_eq!(match_family(screw, "1/2-13 UNC asme"), Some(Some("1/2-13 UNC".into())), "with the standard");
+        assert_eq!(match_family(nut, "1/2-13 UNC m2"), None, "a metric size is not in an inch nut");
+        assert_eq!(size_range(nut), "1/4-20 UNC – 1/2-13 UNC");
+        assert_eq!(size_range(&lib[1]), "1/2-13 UNC");
     }
 
     /// A search names the size to open on, and every word of it must be in the part it finds:
