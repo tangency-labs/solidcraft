@@ -290,8 +290,8 @@ impl Document {
         }
         let linked = before_doc.is_none();
         // The bodies of each state by the name they are looked up by (the first of a name, as a
-        // search in order finds it), made once for all the attachments.
-        let (old_bodies, new_bodies) = if doc.is_some() { (by_name(before), by_name(after)) } else { Default::default() };
+        // search in order finds it), made once for all the attachments, when the first one looks.
+        let (old_bodies, new_bodies) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
         let mut warnings = Vec::new();
         let mut flat_lost: Vec<String> = Vec::new();
         let mut renew = |target: &mut ConfigFaceTarget, label: &str| -> bool {
@@ -307,9 +307,9 @@ impl Document {
                     let what = if linked { "linked face" } else { "face" };
                     DocError::Unknown(format!("{what} `{}` on `{}` no longer exists", target.name, target.body))
                 };
-                let old = old_bodies.get(target.body.as_str()).copied().ok_or_else(missing)?;
+                let old = old_bodies.get_or_init(|| by_name(before)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                let new = new_bodies.get(target.body.as_str()).copied().ok_or_else(missing)?;
+                let new = new_bodies.get_or_init(|| by_name(after)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
                 let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);

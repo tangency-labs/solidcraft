@@ -367,12 +367,13 @@ fn same_result(update: &Update) -> (Counts, Counts, bool) {
     let (new_doc, new_notes, new) = run_batch(update);
     assert_eq!(old_doc.to_json(), new_doc.to_json(), "the design differs");
     assert_eq!(old_notes, new_notes, "the notes differ");
-    let (single, ..) = {
+    let (single, single_notes) = {
         let mut doc = update.doc.clone();
         let notes: Vec<_> = links_of(update).into_iter().map(|(id, before, after)| doc.rebind_linked_faces(id, before, after)).collect();
         (doc.to_json(), notes)
     };
     assert_eq!(single, old_doc.to_json(), "the one-source form differs");
+    assert_eq!(single_notes, old_notes, "the notes of the one-source form differ");
     (old, new, old_doc.to_json() != update.doc.to_json())
 }
 
@@ -397,6 +398,24 @@ fn a_source_without_an_imported_attachment_copies_nothing() {
     assert!(!renewed);
     assert_eq!((old.clones, new.clones), (1, 0));
     assert_eq!(new.body_maps, 0);
+}
+
+/// A changed source whose body is gone after the update: the attachment is not renewed and says
+/// so, with the same note as before.
+#[test]
+fn an_attachment_whose_body_is_gone_gives_the_same_warning() {
+    let design = design(4, &[0, 2], None);
+    let mut update = update(&design, &[2]);
+    update.changed[0].2 = Arc::new(ModelState::default());
+    let (old_notes, ..) = {
+        let (_, notes, counts) = run_legacy(&update);
+        (notes, counts)
+    };
+    assert!(old_notes.iter().flatten().any(|note| note.contains("no longer exists")), "{old_notes:?}");
+    let (old, new, renewed) = same_result(&update);
+    assert!(!renewed, "nothing is renewed when the body is gone");
+    assert_eq!(old.clones, 1);
+    assert!(old.linear_searches > 0 && new.linear_searches == 0, "{old:?} {new:?}");
 }
 
 /// Several sources changed, some with attachments and some without: one copy for all of them,
