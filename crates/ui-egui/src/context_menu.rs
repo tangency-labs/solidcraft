@@ -2579,7 +2579,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             (!ss.sketch.is_linked_curve(ci)
                 && ss.sketch.group_refusal(&c.id).is_none()
                 && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
-                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
+                && !ss.sketch.is_freeform_offset_output(&c.id)
                 && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
             .then(|| c.id.clone())
         })
