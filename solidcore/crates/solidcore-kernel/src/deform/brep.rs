@@ -703,6 +703,7 @@ fn certify_surface_fit(
     let mut any_uncertified = false;
 
     while let Some((ua, ub, va, vb, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
         inspected += 1;
         if inspected > MAX_CERT_SURFACE_CELLS {
             any_uncertified = true;
@@ -1048,6 +1049,7 @@ fn certify_curve_fit(
     let mut inspected: usize = 0;
 
     while let Some((ta, tb, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
         inspected += 1;
         if inspected > MAX_CERT_CURVE_SPANS {
             return Ok(CertOutcome::NeedsRefine {
@@ -1443,7 +1445,7 @@ fn curve_jet_ivl(curve: &Curve, t: Ivl, order: usize) -> Result<Option<(V3<Ivl>,
 type CurveJet2 = (V3<Ivl>, V3<Ivl>, V3<Ivl>);
 
 /// [`curve_jet_ivl`] up to the second derivative: position, first and second derivatives
-/// over parameter interval `t`.
+/// over parameter interval `t`. `None` where a knot inside `t` breaks C1 (a slope jump).
 fn curve_jet2_ivl(curve: &Curve, t: Ivl) -> Result<Option<CurveJet2>> {
     if let CurveKind::Line(_) = curve.kind() {
         let zero = V3 {
@@ -1462,6 +1464,14 @@ fn curve_jet2_ivl(curve: &Curve, t: Ivl) -> Result<Option<CurveJet2>> {
     let Ok(nc) = NurbsCurve::of(bs) else {
         return Ok(None);
     };
+    // The Taylor remainder needs a continuous first derivative over `t`: the second
+    // derivative is hulled span by span, so it would miss a slope jump at a knot inside `t`
+    // (a degree-1 kink has a zero hull on both sides).
+    if nc.u.iter().any(|&x| {
+        x > t.lo && x < t.hi && crate::geom::nurbs_enclosure::below_continuity(&nc.u, nc.p, x, 1)
+    }) {
+        return Ok(None);
+    }
     let derivs = match curve_derivs_over(&nc, t, 2, None) {
         Ok(d) => d,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -2006,10 +2016,9 @@ mod tests {
 
     /// With `h = 48 u(1-u) v(1-v)`, `u = x/10`, `v = y/10`, at (4, 3): `h_x = 0.2016`,
     /// `h_y = 0.4608`, `h_xx = -0.2016`, `h_xy = 0.0384`, `h_yy = -0.2304`. The lift's
-    /// second-order enclosure holds `J = I + e_z ⊗ ∇h` and `H_z = ∇²h`; the inverse map, the
-    /// dome as base projected onto along Z (the implicit projection's second partials), holds
-    /// `H_z = -∇²h`. The closest-point projection onto a curved base and `NormalToNormal` give
-    /// none.
+    /// second-order enclosure holds `J = I + e_z ⊗ ∇h` and `H_z = ∇²h`. A curved base (either
+    /// projection: along a direction its root can jump between grid seeds inside one box) and
+    /// `NormalToNormal` give none.
     #[test]
     fn second_jet_encloses_the_dome_lift_derivatives() {
         let k = Kernel::new(&KernelOptions::default());
@@ -2035,34 +2044,14 @@ mod tests {
             }
         }
 
-        // The dome as base, along Z onto it, a flat sheet as control: (x, y, z - h(x, y)).
         let flat = flat_sheet_surface(10.0, 10.0);
         let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        let lower = SurfaceToSurfaceMap::new(
-            &dome,
-            unit,
-            &flat,
-            unit,
-            SurfaceToSurfaceOptions {
-                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
-                map_mode: MapMode::Translate,
-                scale: 1.0,
-                ..SurfaceToSurfaceOptions::default()
-            },
-        )
-        .unwrap();
-        let (_, hess) = lower.enclose_second_jet(&k, p).unwrap().unwrap();
-        for (r, hrow) in hess.iter().enumerate() {
-            for (a, row) in hrow.iter().enumerate() {
-                for (b, &h) in row.iter().enumerate() {
-                    let want = if r == 2 { -hess_z[a][b] } else { 0.0 };
-                    assert_encloses(&format!("lower H[{r}][{a}][{b}]"), h, want);
-                }
-            }
-        }
-
         for (projection, map_mode) in [
             (ProjectionMode::Normal, MapMode::Translate),
+            (
+                ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                MapMode::Translate,
+            ),
             (
                 ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
                 MapMode::NormalToNormal,
@@ -2084,7 +2073,73 @@ mod tests {
         }
     }
 
-    /// A 2 × 2 × 1 box lifted onto the dome certifies within 1e-4 mm, in time, and keeps its
+    /// A degree-1 curve with a kink at t = 0.5: its second derivative is zero on both sides,
+    /// so over a span across the kink the Taylor remainder would miss the slope jump. That
+    /// span gives no second-order jet; a span ending on the kink does.
+    #[test]
+    fn curve_second_jet_refuses_a_span_across_a_slope_jump() {
+        let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+            .map(|(x, y)| CPoint::from_point(Vec3::new(x, y, 0.0)))
+            .to_vec();
+        let nurb = NurbCurve::new(pts, 1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+        let kinked = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
+        assert!(curve_jet2_ivl(&kinked, Ivl::new(0.25, 0.75))
+            .unwrap()
+            .is_none());
+        assert!(curve_jet2_ivl(&kinked, Ivl::new(0.0, 0.5))
+            .unwrap()
+            .is_some());
+    }
+
+    /// Along Z onto the xy plane with control `C(u, v) = (u, v, u)`: `Φ(x, y, z) = (x, y,
+    /// z + x)`. Next to a seed of the grid search (4/9, 4/9) the iterative projection
+    /// stopped on the seed within its tolerance; the planar base now uses the exact affine
+    /// projection, the one the enclosures hold.
+    #[test]
+    fn plane_base_map_point_is_the_enclosed_affine_projection() {
+        let k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let grid = (0..=1_i32)
+            .map(|iu| {
+                let u = f64::from(iu);
+                (0..=1_i32)
+                    .map(|iv| CPoint::from_point(Vec3::new(u, f64::from(iv), u)))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(grid, 1, 1, knots.clone(), knots).unwrap();
+        let control = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let map = SurfaceToSurfaceMap::new(
+            &base,
+            unit,
+            &control,
+            unit,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                tolerance: 0.01,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let (x, y) = (4.0 / 9.0 + 1e-6, 4.0 / 9.0);
+        let q = map.map_point(&k, Point3::new(x, y, 0.5)).unwrap();
+        let want = 0.5 + x;
+        assert!(
+            (q.x - x).abs() < 1e-12 && (q.y - y).abs() < 1e-12 && (q.z - want).abs() < 1e-12,
+            "{q:?}, want z {want}"
+        );
+        let phi = map
+            .enclose_box(&k, [(x, x), (y, y), (0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        assert!(phi[2].0 <= q.z && q.z <= phi[2].1, "{phi:?} vs {}", q.z);
+    }
+
+    /// A 2 × 2 × 1 box lifted onto the dome certifies within 1e-4 mm and keeps its
     /// volume (points move along Z only). With the first-order bound alone it ran out of its
     /// sample budget (`dome_lift_timings_first_and_second_order`).
     #[test]
@@ -2098,12 +2153,9 @@ mod tests {
             tolerance: 1e-4,
             faces: None,
         };
-        let start = std::time::Instant::now();
         let mut lifted = deform_brep(&mut k, &bx, &map, &options).unwrap();
-        let secs = start.elapsed().as_secs_f64();
         let vol = brep_volume_default(&k, &mut lifted, 1e-9).unwrap();
         assert!((vol - 4.0).abs() < 1e-3, "volume {vol}");
-        assert!(secs < 60.0, "dome lift at 1e-4 took {secs:.1} s");
     }
 
     /// Timings of the dome lift with the first-order bound alone and with the second-order

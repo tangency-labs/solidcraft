@@ -80,8 +80,10 @@ pub trait SpaceMap {
     }
 
     /// Certified outward-rounded enclosures `(J, H)` of `Φ`'s first and second partial
-    /// derivatives at every point of `p_box`, for a map that is twice continuously
-    /// differentiable on all of `p_box` (no clamping or kink inside it).
+    /// derivatives over `p_box`, for a map that is continuously differentiable on all of
+    /// `p_box` (no clamping or kink inside it) and twice differentiable piece by piece: `H`
+    /// encloses the second partials of every piece, which is all the integral form of the
+    /// Taylor remainder needs. `Φ` must be the map [`SpaceMap::map_point`] evaluates.
     ///
     /// The fit proofs use it for a second-order (Taylor) bound, whose overestimate shrinks
     /// with the cube of the cell size instead of the square. Returns `Ok(None)` (the default)

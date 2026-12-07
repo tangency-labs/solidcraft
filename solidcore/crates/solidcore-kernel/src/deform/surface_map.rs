@@ -151,19 +151,15 @@ struct BaseUvEnclosure {
 /// 3×3 interval matrix.
 type M3 = [[Ivl; 3]; 3];
 
-/// Base-domain UV projection `g(P) = (u, v)` over a 3D box `X` where it is twice
-/// continuously differentiable (nothing clamped), with its first and second partials.
-struct SmoothBaseUv {
+/// Base-domain UV projection `g(P) = (u, v)` over a 3D box `X` where it is affine (a
+/// planar base, nothing clamped): constant gradients, zero second partials.
+struct AffineBaseUv {
     u: Ivl,
     v: Ivl,
-    /// `∇u` over `X`.
+    /// `∇u` (constant).
     gu: V3<Ivl>,
-    /// `∇v` over `X`.
+    /// `∇v` (constant).
     gv: V3<Ivl>,
-    /// `∂²u / ∂x_j ∂x_k` over `X`.
-    hess_u: M3,
-    /// `∂²v / ∂x_j ∂x_k` over `X`.
-    hess_v: M3,
     /// The base surface's jet up to order 2 over `(u, v)`.
     jet: SurfaceJetIvl,
 }
@@ -975,92 +971,52 @@ impl<'a> SurfaceToSurfaceMap<'a> {
 }
 
 impl SurfaceToSurfaceMap<'_> {
-    /// The base projection over `x` with its second partials, where it is smooth: onto a
-    /// plane (either projection) with every raw parameter inside `base_domain`, so the
-    /// projection is affine; or along the direction onto a curved base through the certified
-    /// Newton enclosure, its second partials from the implicit function
-    /// `e_i · (B(g) - P) = 0`: `∂²g/∂x_j∂x_k = -M⁻¹ [e_i · D²B(∂g/∂x_j, ∂g/∂x_k)]`,
-    /// `M = [e_i · B_a]`. `None` for the closest-point projection onto a curved base (its
-    /// second partials need the base's third derivatives).
-    fn enclose_smooth_base_uv(&self, k: &Kernel, x: [Ivl; 3]) -> Result<Option<SmoothBaseUv>> {
-        let plane = if let SurfaceKind::Plane(pl) = self.base.kind() {
-            Some(pl)
-        } else {
-            None
+    /// The projection onto a planar base over `x` where it is affine: every raw parameter
+    /// inside `base_domain`, so nothing is clamped and its second partials are zero. It is
+    /// the projection [`SpaceMap::map_point`] evaluates (`project_plane`). `None` for a
+    /// curved base: there the projection can pick a different root inside one box (a tie
+    /// between grid seeds in `project_direction`), which no enclosure here rules out.
+    fn enclose_affine_base_uv(&self, k: &Kernel, x: [Ivl; 3]) -> Result<Option<AffineBaseUv>> {
+        let SurfaceKind::Plane(pl) = self.base.kind() else {
+            return Ok(None);
         };
-        let (u, v, gu, gv) = if let Some(pl) = plane {
-            let Some((u, v, gu, gv)) = self.plane_raw_projection(pl, x) else {
-                return Ok(None);
-            };
-            let d = &self.base_domain;
-            if !(u.lo >= d.u_min() && u.hi <= d.u_max() && v.lo >= d.v_min() && v.hi <= d.v_max()) {
-                return Ok(None);
-            }
-            (u, v, gu, gv)
-        } else {
-            if self.dir_frame.is_none() {
-                return Ok(None);
-            }
-            let Some(proj) = self.enclose_base_uv(k, x)? else {
-                return Ok(None);
-            };
-            if proj.rho_u != IZ || proj.rho_v != IZ {
-                return Ok(None);
-            }
-            (proj.u, proj.v, proj.gu, proj.gv)
+        let Some((u, v, gu, gv)) = self.plane_raw_projection(pl, x) else {
+            return Ok(None);
         };
+        let d = &self.base_domain;
+        if !(u.lo >= d.u_min() && u.hi <= d.u_max() && v.lo >= d.v_min() && v.hi <= d.v_max()) {
+            return Ok(None);
+        }
         let Some(jet) = self.base_jet(k, u, v, 2)? else {
             return Ok(None);
         };
-        let (hess_u, hess_v) = match (plane, self.dir_frame) {
-            (None, Some((e1, e2, _))) => {
-                let e1v = v3_vec(e1);
-                let e2v = v3_vec(e2);
-                let Some(inv) = invert_2x2_ivl([
-                    [v3_dot(jet.su, e1v), v3_dot(jet.sv, e1v)],
-                    [v3_dot(jet.su, e2v), v3_dot(jet.sv, e2v)],
-                ]) else {
-                    return Ok(None);
-                };
-                let uu = m3_outer(gu, gu);
-                let uv = m3_add(m3_outer(gu, gv), m3_outer(gv, gu));
-                let vv = m3_outer(gv, gv);
-                // q_i[j][k] = e_i · D²B(∂g/∂x_j, ∂g/∂x_k)
-                let q = |e: V3<Ivl>| {
-                    m3_add(
-                        m3_add(
-                            m3_scale(uu, v3_dot(jet.suu, e)),
-                            m3_scale(uv, v3_dot(jet.suv, e)),
-                        ),
-                        m3_scale(vv, v3_dot(jet.svv, e)),
-                    )
-                };
-                let q1 = q(e1v);
-                let q2 = q(e2v);
-                let minus = Ivl::from(-1.0);
-                (
-                    m3_scale(
-                        m3_add(m3_scale(q1, inv[0][0]), m3_scale(q2, inv[0][1])),
-                        minus,
-                    ),
-                    m3_scale(
-                        m3_add(m3_scale(q1, inv[1][0]), m3_scale(q2, inv[1][1])),
-                        minus,
-                    ),
-                )
-            }
-            (Some(_), _) => ([[IZ; 3]; 3], [[IZ; 3]; 3]),
-            (None, None) => return Ok(None),
+        Ok(Some(AffineBaseUv { u, v, gu, gv, jet }))
+    }
+
+    /// The exact projection of `p` onto a planar base: the raw affine parameters (the
+    /// formula [`SpaceMap::enclose_box`] and the jets enclose), clamped to
+    /// `base_domain`. Along a direction, a clamped hit must still lie within
+    /// `options.tolerance` of the line through `p`, as in `project_direction`.
+    fn project_plane(&self, k: &Kernel, pl: &Plane, p: Point3) -> Result<Point2> {
+        let x = [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)];
+        let Some((u, v, _, _)) = self.plane_raw_projection(pl, x) else {
+            return Err(SolidError::invalid_input(
+                OP_MAP,
+                "projection onto the base plane is singular",
+            ));
         };
-        Ok(Some(SmoothBaseUv {
-            u,
-            v,
-            gu,
-            gv,
-            hess_u,
-            hess_v,
-            jet,
-        }))
+        let uv = clamp_uv(Point2::new(u.mid(), v.mid()), &self.base_domain);
+        if let Some((e1, e2, _)) = self.dir_frame {
+            let r = self.base.evaluate_point(k, uv)? - p;
+            let residual = det::hypot(r.dot(e1), r.dot(e2));
+            if !residual.is_finite() || residual > self.options.tolerance {
+                return Err(SolidError::invalid_input(
+                    OP_MAP,
+                    "directional projection missed the base surface",
+                ));
+            }
+        }
+        Ok(uv)
     }
 }
 
@@ -1076,9 +1032,10 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
             return Ok(p);
         }
 
-        let uv_b = match self.dir_frame {
-            None => self.project_normal(k, p)?,
-            Some((e1, e2, _)) => self.project_direction(k, p, e1, e2)?,
+        let uv_b = match (self.base.kind(), self.dir_frame) {
+            (SurfaceKind::Plane(pl), _) => self.project_plane(k, pl, p)?,
+            (_, None) => self.project_normal(k, p)?,
+            (_, Some((e1, e2, _))) => self.project_direction(k, p, e1, e2)?,
         };
         let uv_c = self.map_uv(uv_b);
 
@@ -1321,9 +1278,11 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
 
     /// For [`MapMode::Translate`], `Φ(P) = P + s ψ(g(P))` with `ψ(g) = C(c(g)) - B(g)`, `c`
     /// the affine base-to-control UV map `A`: `J = I + s Σ_a ψ_a ⊗ ∇g_a` and
-    /// `H_r = s (Σ_ab ψ_ab,r ∇g_a ⊗ ∇g_b + Σ_a ψ_a,r ∇²g_a)`, where the base projection is
-    /// smooth (`enclose_smooth_base_uv`). `None` for [`MapMode::NormalToNormal`]
-    /// (its second partials need the control's third derivatives).
+    /// `H_r = s Σ_ab ψ_ab,r ∇g_a ⊗ ∇g_b`, where the base projection `g` is affine (a planar
+    /// base, `enclose_affine_base_uv`). `None` for a curved base and for
+    /// [`MapMode::NormalToNormal`] (its second partials need the control's third derivatives).
+    /// The control's second partials are enclosed piece by piece across its knot lines, where
+    /// it must be C1 (see the trait's contract).
     fn enclose_second_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<SecondJetEnclosure>> {
         let x = p_box.map(|(lo, hi)| Ivl::new(lo, hi));
         if !x.iter().all(|i| i.is_finite()) {
@@ -1337,7 +1296,7 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
         if self.options.map_mode != MapMode::Translate {
             return Ok(None);
         }
-        let Some(proj) = self.enclose_smooth_base_uv(k, x)? else {
+        let Some(proj) = self.enclose_affine_base_uv(k, x)? else {
             return Ok(None);
         };
         let Some((uc, vc, a)) = self.map_uv_ivl(proj.u, proj.v) else {
@@ -1384,18 +1343,17 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
         let uu = m3_outer(gu, gu);
         let uv = m3_add(m3_outer(gu, gv), m3_outer(gv, gu));
         let vv = m3_outer(gv, gv);
-        let hess_row = |cu: Ivl, cv: Ivl, cuu: Ivl, cuv: Ivl, cvv: Ivl| {
+        let hess_row = |cuu: Ivl, cuv: Ivl, cvv: Ivl| {
             let quad = m3_add(
                 m3_add(m3_scale(uu, cuu), m3_scale(uv, cuv)),
                 m3_scale(vv, cvv),
             );
-            let lin = m3_add(m3_scale(proj.hess_u, cu), m3_scale(proj.hess_v, cv));
-            m3_scale(m3_add(quad, lin), s)
+            m3_scale(quad, s)
         };
         let hess = [
-            hess_row(pu.x, pv.x, puu.x, puv.x, pvv.x),
-            hess_row(pu.y, pv.y, puu.y, puv.y, pvv.y),
-            hess_row(pu.z, pv.z, puu.z, puv.z, pvv.z),
+            hess_row(puu.x, puv.x, pvv.x),
+            hess_row(puu.y, puv.y, pvv.y),
+            hess_row(puu.z, puv.z, pvv.z),
         ];
         Ok(second_jet_pairs(jac, &hess))
     }
