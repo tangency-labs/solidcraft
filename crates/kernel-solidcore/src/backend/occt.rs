@@ -367,6 +367,10 @@ impl Modelling for Occt {
         body.offset_faces_nearest(&points, distance).map_err(failed)
     }
 
+    fn transform_face(&self, _body: &Shape, _at: Vec3, _translate: Vec3, _origin: Vec3, _axis: Vec3, _angle: f64) -> Result<Shape, BackendError> {
+        unsupported("a face moved or turned")
+    }
+
     fn draft(&self, body: &Shape, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Shape, BackendError> {
         let (x, y) = (neutral.x, neutral.y);
         let n = Vec3::new(x.y * y.z - x.z * y.y, x.z * y.x - x.x * y.z, x.x * y.y - x.y * y.x);
