@@ -37,6 +37,8 @@ pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 pub struct Body {
     held: Arc<dyn HeldBody>,
     numbered: Arc<OnceLock<Option<(Topology, Numbering)>>>,
+    /// The display colour an imported file gave it.
+    color: Option<[f32; 3]>,
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
@@ -70,7 +72,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()) }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -367,6 +369,258 @@ impl Body {
     /// Always, in the stub build.
     pub fn face_square_level(&self, _face_index: usize, _direction: Vec3, _origin: Vec3) -> Result<Option<SquareFaceLevel>> {
         refused("square face level")
+    }
+}
+
+/// The stub build's answers to the body queries the application asks by identity, topology and
+/// display, and its refusals of the ones that read geometry, under the solidcore build's names.
+impl Body {
+    /// Whether `other` is this very body: the same body its kernel holds.
+    #[must_use]
+    pub fn same(&self, other: &Body) -> bool {
+        Arc::ptr_eq(&self.held, &other.held)
+    }
+
+    /// Whether `other` is the very same shape, whatever its colour: the same held body.
+    #[must_use]
+    pub fn same_shape(&self, other: &Body) -> bool {
+        self.same(other)
+    }
+
+    /// Identity of the solid: clones of a body share it, as they share the body its kernel holds.
+    #[must_use]
+    pub fn solid_id(&self) -> usize {
+        Arc::as_ptr(&self.held).cast::<()>().addr()
+    }
+
+    /// Display colour from an imported file.
+    #[must_use]
+    pub fn color(&self) -> Option<[f32; 3]> {
+        self.color
+    }
+
+    /// The same body with a display colour (finite channels only, each clamped to 0..=1), as the
+    /// solidcore build keeps it.
+    #[must_use]
+    pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
+        self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        self
+    }
+
+    /// Its vertices, from the topology its kernel gives (none, counted, where it gives none).
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.topology().vertex_count()
+    }
+
+    /// How many bounded material regions (lumps) it has, from the topology its kernel gives.
+    #[must_use]
+    pub fn material_region_count(&self) -> usize {
+        self.topology().material_region_count()
+    }
+
+    /// Whether it is a closed mesh body: a body another kernel holds is never a mesh.
+    #[must_use]
+    pub fn is_closed_mesh(&self) -> bool {
+        false
+    }
+
+    /// Rough heap footprint for the evaluation cache: the stub keeps no record or kernel form of
+    /// its own, so none.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        0
+    }
+
+    /// Drop the kernel forms kept for it: the stub keeps none, so there is nothing to drop.
+    pub fn release_kernel_form(&self) {}
+
+    /// The faces the kernel built fast and has not proved: the stub built none.
+    #[must_use]
+    pub fn unchecked_faces(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Whether the forward ray from `origin` along `dir` meets its box: true where no box is
+    /// known, as in the solidcore build, so a cull never skips it.
+    #[must_use]
+    pub fn ray_meets_exact_bounds(&self, _origin: Vec3, _dir: Vec3) -> bool {
+        unanswered("Body::ray_meets_exact_bounds", true)
+    }
+
+    /// Whether every face is clear of the cylinder from `top` to `bottom`: not known without a
+    /// kernel, so not clear.
+    #[must_use]
+    pub fn faces_clear_of_cylinder(&self, _top: Vec3, _bottom: Vec3, _radius: f64, _margin: f64) -> bool {
+        unanswered("Body::faces_clear_of_cylinder", false)
+    }
+
+    /// Where each of `points` is (inside, outside or on it), as [`Body::classify_point`] says.
+    ///
+    /// # Errors
+    /// The first point [`Body::classify_point`] refuses.
+    pub fn classify_points(&self, points: &[Vec3]) -> Result<Vec<PointClass>> {
+        points.iter().map(|p| self.classify_point(*p)).collect()
+    }
+
+    /// The exact surface of face `face`: none in the stub build.
+    #[must_use]
+    pub fn face_exact(&self, _face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        unanswered("Body::face_exact", None)
+    }
+
+    /// The exact curve of edge `edge`: none in the stub build.
+    #[must_use]
+    pub fn edge_exact(&self, _edge: usize) -> Option<solidcraft_kernel_api::EdgeExact> {
+        unanswered("Body::edge_exact", None)
+    }
+
+    /// Edge `edge`'s tolerance: none in the stub build.
+    #[must_use]
+    pub fn edge_tolerance(&self, _edge: usize) -> Option<f64> {
+        unanswered("Body::edge_tolerance", None)
+    }
+
+    /// Vertex `vertex`'s tolerance: none in the stub build.
+    #[must_use]
+    pub fn vertex_tolerance(&self, _vertex: usize) -> Option<f64> {
+        unanswered("Body::vertex_tolerance", None)
+    }
+
+    /// Whether face `face`'s normal is its surface's own: none in the stub build.
+    #[must_use]
+    pub fn face_sense(&self, _face: usize) -> Option<bool> {
+        unanswered("Body::face_sense", None)
+    }
+
+    /// The face nearest `p` and how far: none in the stub build.
+    #[must_use]
+    pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
+        unanswered("Body::nearest_face", None)
+    }
+
+    /// The face within `tol` of `p`, with its distance: none in the stub build.
+    #[must_use]
+    pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
+        unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// The face within `tol` of `p`: none in the stub build.
+    #[must_use]
+    pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {
+        unanswered("Body::face_at", None)
+    }
+
+    /// The first face the ray from `origin` along `dir` hits: none in the stub build.
+    #[must_use]
+    pub fn raycast_face(&self, _origin: Vec3, _dir: Vec3) -> Option<(f64, usize)> {
+        unanswered("Body::raycast_face", None)
+    }
+
+    /// The volume within `tol`: none in the stub build.
+    #[must_use]
+    pub fn volume_at(&self, _tol: f64) -> Option<f64> {
+        unanswered("Body::volume_at", None)
+    }
+
+    /// The polylines of face `face`'s edges: none in the stub build.
+    #[must_use]
+    pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
+        unanswered("Body::face_edge_polylines", Vec::new())
+    }
+
+    /// Each edge's faces and points: none in the stub build.
+    #[must_use]
+    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
+        unanswered("Body::edge_faces_and_points", Vec::new())
+    }
+
+    /// The edge nearest `p` within `tol`, and how far along it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no edge.
+    pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
+        refused("the edge nearest a point")
+    }
+
+    /// The face at point `p`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
+        refused("the face at a point")
+    }
+
+    /// The face within `reach` of `p`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
+        refused("the face within reach of a point")
+    }
+
+    /// Its edges as polylines within `tol`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no edge.
+    pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        refused("the body's edge polylines")
+    }
+
+    /// Where the line through `through` along `direction` hits face `face_index`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn face_line_hit(&self, _face_index: usize, _through: Vec3, _direction: Vec3) -> Result<Option<Vec3>> {
+        refused("where a line hits a face")
+    }
+
+    /// The direction from edge `edge` into face `face`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn edge_inward(&self, _edge: usize, _face: usize) -> Result<[f64; 3]> {
+        refused("the direction from an edge into a face")
+    }
+
+    /// Whether it meets `other`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it intersects no bodies.
+    pub fn meets(&self, _other: &Body) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
+    /// Whether it meets each of `others`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it intersects no bodies.
+    pub fn meets_each(&self, _others: &[Body]) -> Result<Vec<bool>> {
+        refused("whether bodies meet")
+    }
+
+    /// Where the ray from `origin` along `dir` first meets it, and how far.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn ray_meeting(&self, _origin: Vec3, _dir: Vec3) -> Result<Option<(Vec3, f64)>> {
+        refused("where a ray meets the body")
+    }
+
+    /// Where `point` lies within face `face_index`'s outline.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn point_within_face_outline(&self, _face_index: usize, _point: Vec3, _tolerance: f64) -> Result<Option<Vec3>> {
+        refused("whether a point lies within a face's outline")
+    }
+
+    /// How far face `face` strays from its plane within `zone`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn face_plane_band(&self, _face: usize, _zone: f64) -> Result<Option<f64>> {
+        refused("a face's band about its plane")
     }
 }
 
