@@ -598,7 +598,7 @@ fn collapse_short_runs(
     if !(min_span > 0.0 && min_span.is_finite()) || members.len() != refit.curves.len() {
         return refit;
     }
-    let mut curves: Vec<(NlCurve, u64)> = Vec::new();
+    let mut curves: Family = Vec::new();
     for c in &refit.curves {
         let Some(x) = polynomial_form(c) else {
             return refit;
@@ -652,6 +652,9 @@ fn collapse_short_runs(
     }
 }
 
+/// A family's members as polynomial NLib curves with their dimensions.
+type Family = Vec<(NlCurve, u64)>;
+
 /// The first maximal run `[a, b]` of spans under `min_span` of the clamped knot vector
 /// `knots` starting at `from` or later, but for one that is the whole domain.
 fn short_run(knots: &[f64], min_span: f64, from: f64) -> Option<[f64; 2]> {
@@ -686,7 +689,7 @@ fn collapse_run(
     members: &[TraceMember<'_>],
     curves: &[(NlCurve, u64)],
     [a, b]: [f64; 2],
-) -> Option<(Vec<(NlCurve, u64)>, Vec<f64>)> {
+) -> Option<(Family, Vec<f64>)> {
     let (first, _) = curves.first()?;
     let p = first.degree();
     let kv = first.knots();
