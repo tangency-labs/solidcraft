@@ -1896,10 +1896,18 @@ impl<T: GnScalar> Dual<T> {
 
     #[inline]
     fn mul(self, b: Self) -> Self {
+        // the series' Cauchy sum term by term, an exactly zero product left out as there
+        let term = |sum: T, x: T, y: T| {
+            if T::product_is_exact_zero(x, y) {
+                sum
+            } else {
+                sum + x * y
+            }
+        };
         let z = T::of(0.0);
         Self {
-            c0: z + self.c0 * b.c0,
-            c1: (z + self.c0 * b.c1) + self.c1 * b.c0,
+            c0: term(z, self.c0, b.c0),
+            c1: term(term(z, self.c0, b.c1), self.c1, b.c0),
         }
     }
 
@@ -1915,7 +1923,11 @@ impl<T: GnScalar> Dual<T> {
         let z = T::of(0.0);
         let one = T::of(1.0);
         let z1 = self.c1 * (one / x0);
-        let pow1 = z + one * z1;
+        let pow1 = if T::product_is_exact_zero(one, z1) {
+            z
+        } else {
+            z + one * z1
+        };
         let sum1 = z + pow1 * T::of(-0.5);
         let inv_s = one / x0.sqrt();
         Ok(Self {
