@@ -414,7 +414,9 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
             let joint_at = if pairs { line[lying].at } else { line.first().and_then(|e| e.at) };
             let from_joint = joint_at.is_some_and(|q| meets_both(q, up_to::across_to(&planes[lying], &face), (body, index), (leg_face, lf)));
             if !(from_target || from_joint) {
-                return Err(Picks("the face the size goes up to does not reach the face the leg lies on where it is picked: pick it where it touches"));
+                return Err(Picks(
+                    "the face the size goes up to does not reach the face the leg lies on where it is picked: pick it where it touches",
+                ));
             }
             (lying, off[rising])
         } else {
