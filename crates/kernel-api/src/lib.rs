@@ -51,6 +51,7 @@ pub mod profiles;
 pub mod projection;
 pub mod query;
 pub mod regions;
+pub mod route;
 pub mod runtime;
 pub mod sections;
 pub mod sweep;

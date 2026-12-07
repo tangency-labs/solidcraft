@@ -22,17 +22,17 @@ pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<S
     solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
 }
 
-/// The active kernel's name ([`solidcraft_kernel_api::asked::active`]).
-pub(crate) fn active_backend() -> Option<solidcraft_kernel_api::BackendId> {
-    solidcraft_kernel_api::asked::active().map(|k| k.backend())
+/// The name of the kernel asked first for operation `op` ([`solidcraft_kernel_api::asked::active_for`]).
+pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::BackendId> {
+    solidcraft_kernel_api::asked::active_for(op).map(|k| k.backend())
 }
 
-/// The active kernel's answer to `ask`, `what` naming the operation, asked only where the
+/// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
 /// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
 /// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
 /// fallback is counted ([`fell_back`]).
 pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
-    let kernel = solidcraft_kernel_api::asked::active()?;
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
         Ok(Some(made)) => Some(made),
         Ok(None) => {

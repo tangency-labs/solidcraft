@@ -14,7 +14,8 @@
 use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
-pub use solidcraft_kernel_api::asked::{bypassed, fallbacks, register, with};
+pub use solidcraft_kernel_api::asked::{bypassed, fallbacks, register, route, with};
+use solidcraft_kernel_api::route::Route;
 
 /// The environment variable that names the kernel a run asks first, as for the loopback and
 /// Open CASCADE builds (`SOLIDCRAFT_KERNEL=probe`, say).
@@ -31,9 +32,43 @@ pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Ar
     compiled.iter().find(|k| k.backend().0 == name).cloned()
 }
 
+/// The environment variable that routes single operations to a kernel, winning over
+/// [`KERNEL_ENV`]: `SOLIDCRAFT_KERNEL_ROUTE=fillet=probe,boolean=solidcore` (`*` for every other
+/// operation; see [`solidcraft_kernel_api::route::Route`]).
+pub const ROUTE_ENV: &str = "SOLIDCRAFT_KERNEL_ROUTE";
+
+/// The route `kernel` (what [`KERNEL_ENV`] names) and `route` (what [`ROUTE_ENV`] says) ask for,
+/// over the shipped route (all solidcore), with the kernels of `compiled` it names, and a line
+/// for each thing it left out: a part of the route it cannot read, a kernel this binary does not
+/// have (its operations run on solidcore), a kernel the router handles itself ([`BUILT_IN`]).
+pub fn route_of(kernel: Option<&str>, route: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> (Route, Vec<Arc<dyn HeldKernel>>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut chosen = Route::first(kernel);
+    if let Some(text) = route {
+        let (over, ignored) = Route::parse(text);
+        notes.extend(ignored.into_iter().map(|i| format!("{ROUTE_ENV}: `{}` left out: {}", i.part, i.why)));
+        chosen = chosen.with(over);
+    }
+    let mut kernels = Vec::new();
+    for name in chosen.kernels() {
+        if BUILT_IN.contains(&name) {
+            continue;
+        }
+        match compiled.iter().find(|k| k.backend().0 == name) {
+            Some(k) => kernels.push(k.clone()),
+            None => {
+                let have: Vec<&str> = compiled.iter().map(|k| k.backend().0).collect();
+                notes.push(format!("this build has no kernel {name} (it has {have:?}); solidcore runs its operations"));
+            }
+        }
+    }
+    (chosen, kernels, notes)
+}
+
 /// The composition root's one call: of the kernels this binary is built with (`compiled`, none
-/// in the builds we ship), registers the one [`KERNEL_ENV`] names, and says which. A name this
-/// binary has no kernel for is logged and solidcore runs every operation.
+/// in the builds we ship), registers the ones the route ([`KERNEL_ENV`], [`ROUTE_ENV`]) names
+/// and asks each operation of its kernel, and says which kernel is asked first (else the first
+/// it routes any operation to). What it cannot use is logged and solidcore runs it.
 pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
     // The loopback's operations, asked first as a registered kernel's are, when a measurement
     // asks for them (`loopback::operations_on`).
@@ -44,22 +79,18 @@ pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
         register(Arc::new(LoopbackKernel));
         return Some(NAME);
     }
-    let name = std::env::var(KERNEL_ENV).ok();
-    match choose(name.as_deref(), &compiled) {
-        Some(kernel) => {
-            let chosen = kernel.backend().0;
-            log::info!("{KERNEL_ENV}={chosen}: the kernel {chosen} makes the bodies it takes; solidcore the rest");
-            register(kernel);
-            Some(chosen)
-        }
-        None => {
-            if let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty() && !BUILT_IN.contains(n)) {
-                let have: Vec<&str> = compiled.iter().map(|k| k.backend().0).collect();
-                log::warn!("{KERNEL_ENV}={name}: this build has no such kernel (it has {have:?}); solidcore runs every operation");
-            }
-            None
-        }
+    let (kernel, route) = (std::env::var(KERNEL_ENV).ok(), std::env::var(ROUTE_ENV).ok());
+    let (route, kernels, notes) = route_of(kernel.as_deref(), route.as_deref(), &compiled);
+    for note in &notes {
+        log::warn!("{note}");
     }
+    if kernels.is_empty() {
+        return None;
+    }
+    let first = route.first.as_deref().and_then(|f| kernels.iter().find(|k| k.backend().0 == f)).or(kernels.first()).map(|k| k.backend().0);
+    log::info!("kernel route: {}", route.words());
+    solidcraft_kernel_api::asked::install(kernels, route);
+    first
 }
 
 #[cfg(test)]
@@ -88,5 +119,24 @@ mod tests {
             assert_eq!(pick(none), None, "{none:?}");
         }
         assert!(choose(Some("probe"), &[]).is_none(), "a build with no kernels compiled in picks none");
+    }
+
+    /// The route reads both variables, the per-operation one winning; it registers only the
+    /// compiled kernels it names and says what it left out.
+    #[test]
+    fn the_route_registers_the_kernels_it_names_and_says_what_it_left_out() {
+        let compiled: Vec<Arc<dyn HeldKernel>> = vec![Arc::new(Named("probe")), Arc::new(Named("other"))];
+        let names = |k: &[Arc<dyn HeldKernel>]| k.iter().map(|k| k.backend().0).collect::<Vec<_>>();
+        let (route, kernels, notes) = route_of(Some("probe"), Some("boolean=solidcore,fillet=other"), &compiled);
+        assert_eq!((route.kernel_for("fillet"), route.kernel_for("boolean"), route.kernel_for("shell")), (Some("other"), None, Some("probe")));
+        assert_eq!(names(&kernels), ["other", "probe"]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let (route, kernels, notes) = route_of(None, Some("fillet=missing,filet=probe,shell=loopback"), &compiled);
+        assert!(kernels.is_empty());
+        assert_eq!(route.kernel_for("fillet"), Some("missing"), "the route says so; no kernel answers to it, so solidcore runs it");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("`filet=probe` left out: no such operation") && notes[1].contains("no kernel missing"), "{notes:?}");
+        let (route, kernels, _) = route_of(None, None, &compiled);
+        assert!(route.is_all_solidcore() && kernels.is_empty());
     }
 }
