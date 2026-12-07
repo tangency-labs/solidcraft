@@ -11193,6 +11193,7 @@ fn planar_sweep_path_sketch_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11235,6 +11236,7 @@ fn planar_sweep_of_sketch_path_entry_in_moved_component_recomputes_and_matches_f
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11277,6 +11279,7 @@ fn planar_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11501,6 +11504,7 @@ fn moving_unrelated_component_preserves_planar_sweep_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11542,6 +11546,7 @@ fn moving_parent_assembly_containing_both_components_preserves_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11579,6 +11584,7 @@ fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cac
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )

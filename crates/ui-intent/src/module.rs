@@ -57,6 +57,11 @@ pub trait Module<Cx> {
     /// Changes when the module's subject is replaced.
     fn instance(&self) -> InstanceEpoch;
     fn describe(&self, cx: &Cx) -> Node;
+    /// Content for a separately placed surface. A module may retain this snapshot
+    /// or limit it to the active page. Discovery always uses the full description.
+    fn placement(&self, cx: &Cx) -> std::sync::Arc<crate::Described> {
+        std::sync::Arc::new(crate::Described { module: self.id().clone(), role: self.role(), instance: self.instance(), root: self.describe(cx) })
+    }
     fn handle(&mut self, cx: &mut Cx, intent: Intent) -> Outcome;
 
     fn fill(&self, _cx: &Cx, _key: &str) -> Option<Node> {
