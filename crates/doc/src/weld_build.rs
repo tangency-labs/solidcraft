@@ -331,7 +331,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     let other = s.side == "other" && !closed;
     let mut built = fillet_side(s, parts, level, other, None)?;
     // all around a joint that is not closed: the bead on the standing part's other side as
-    // well, where it has one to take (its ends are not welded round yet)
+    // well, where it has one to take
     if s.all_around
         && !closed
         && far_side_is_free(s, parts)
@@ -340,7 +340,95 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
     }
+    // all around a round bar lying on a face: a bead across each of its ends as well, once a bar
+    // (both its sides are the joint between the same two faces)
+    if s.all_around
+        && !closed
+        && let Ok(line) = picked(s, "line", parts)
+    {
+        let size = fillet_size(s)?;
+        let mut seen = Vec::new();
+        for pick in fillet_joints(&line, parts).0 {
+            let Some((_, on)) = joint_faces(&pick, parts) else { continue };
+            let mut key = [(on[0].0, on[0].1), (on[1].0, on[1].1)];
+            key.sort_unstable();
+            if !seen.contains(&key) {
+                seen.push(key);
+                built.bodies.extend(bar_ends(&pick, parts, size, fillet_face(s)));
+            }
+        }
+    }
     Ok(built)
+}
+
+/// A bead across each end of a round bar lying on a flat face (a rod on a plate), for a fillet
+/// all around: in the corner between the bar's flat end and the face, square to the axis, as
+/// wide as the beads along its sides reach out (the leg on the face either way), so the three
+/// meet. Only at an end that is a flat face square to the axis, with the face running on under
+/// the bead; none for any other joint.
+fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<Body> {
+    let Some((pair, on)) = joint_faces(pick, parts) else { return Vec::new() };
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, origin, axis, radius) = match (surface(0), surface(1)) {
+        (Some(FaceSurface::Plane { .. }), Some(FaceSurface::Cylinder { origin, axis, radius })) => (0, origin, axis, radius),
+        (Some(FaceSurface::Cylinder { origin, axis, radius }), Some(FaceSurface::Plane { .. })) => (1, origin, axis, radius),
+        _ => return Vec::new(),
+    };
+    let (bar, plate) = (parts[on[1 - flat].0].1, parts[on[flat].0].1);
+    let n = on[flat].2;
+    let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
+    let height = dot(vsub(o, pair[flat]), n);
+    // the bar lies along the face, touching it
+    if dot(a, n).abs() >= 1e-6 || radius <= 1e-6 || (height - radius).abs() > TOUCH {
+        return Vec::new();
+    }
+    let foot = vsub(o, vscale(n, height));
+    let dip = match face {
+        FilletFace::Concave { depth } => depth,
+        _ => 0.0,
+    };
+    // a throat's legs at the end's right angle
+    let [on_flat, on_end] = match size {
+        FilletSize::Legs(legs) => [legs[flat], legs[1 - flat]],
+        FilletSize::Throat(t) => [(t + dip) * std::f64::consts::SQRT_2; 2],
+    };
+    // the bar's ends: as far as its round face reaches along the axis
+    let round = on[1 - flat].1 as u32;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (faces, points) in bar.edge_faces_and_points() {
+        if faces.contains(&round) {
+            for p in points {
+                let t = dot(vsub([p.x, p.y, p.z], foot), a);
+                (lo, hi) = (lo.min(t), hi.max(t));
+            }
+        }
+    }
+    let mut beads = Vec::new();
+    for (t, way) in [(lo, -1.0), (hi, 1.0)] {
+        if !t.is_finite() {
+            continue;
+        }
+        let root = vadd(foot, vscale(a, t));
+        let x = vscale(a, way);
+        // the end: a flat face square to the axis, up from the face under the leg on it
+        let up = vadd(root, vscale(n, on_end.min(radius)));
+        let end_is_flat = bar
+            .face_within(up.into(), TOUCH)
+            .ok()
+            .flatten()
+            .is_some_and(|f| bar.face_plane_normal(f).ok().flatten().is_some_and(|m| dot(m.value, x) > 1.0 - 1e-6));
+        let on_plate = |q: [f64; 3]| plate.face_within(q.into(), TOUCH).ok().flatten().is_some();
+        let reaches = [vscale(x, on_flat * 0.98), vadd(vscale(x, on_flat * 0.98), vscale(cross(n, a), on_flat))];
+        if !end_is_flat || !reaches.iter().all(|&d| on_plate(vadd(root, d))) {
+            continue;
+        }
+        let Some(region) = straight_section(Vec2::new(0.0, 0.0), [Vec2::new(on_flat, 0.0), Vec2::new(0.0, on_end)], face) else { continue };
+        let frame = Plane { origin: Vec3::from(root), x: Vec3::from(x), y: Vec3::from(n) };
+        if let Ok(bead) = extrude_planar_regions(&frame, &[region], -on_flat, on_flat) {
+            beads.push(bead);
+        }
+    }
+    beads
 }
 
 /// Whether a fillet all around its joints takes the corner behind the standing part as well:
@@ -650,6 +738,31 @@ fn around_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
     (out.len() > picks.len()).then_some(out)
 }
 
+/// A fillet's size: the one it is given by (`size_by_leg`: z, else a), the other one when only it
+/// is saved; unequal legs where both are given, or one and the other the equal-leg size (z, or a·√2).
+fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
+    let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
+    let equal = s.size.get("z").copied().or(s.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
+    Ok(match (s.size.get("z1").copied(), s.size.get("z2").copied(), equal) {
+        (Some(z1), Some(z2), _) => FilletSize::Legs([z1, z2]),
+        (Some(z1), None, Some(z2)) | (None, Some(z2), Some(z1)) => FilletSize::Legs([z1, z2]),
+        _ => {
+            let given = if s.size_by_leg { z.or(a) } else { a.or(z) };
+            given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
+        }
+    })
+}
+
+/// A fillet's face, its height `h` (else [`FACE_HEIGHT`]).
+fn fillet_face(s: &WeldSettings) -> FilletFace {
+    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
+    match s.face.as_str() {
+        "convex" => FilletFace::Convex { height: h },
+        "concave" => FilletFace::Concave { depth: h },
+        _ => FilletFace::Flat,
+    }
+}
+
 /// A fillet on one side; `around`: the joints all around ([`around_picks`]) in place of the picks,
 /// built as one bead so its corners wrap.
 fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool, around: Option<Vec<FilletPick>>) -> Result<BuiltWeld> {
@@ -698,24 +811,8 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance(parts[i].1, q) <= BELOW_REACH)));
     }
     let one_pick = picks.len() == 1;
-    // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
-    let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
-    // unequal legs: both given, or one given and the other the equal-leg size (z, or a·√2)
-    let equal = s.size.get("z").copied().or(s.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
-    let size = match (s.size.get("z1").copied(), s.size.get("z2").copied(), equal) {
-        (Some(z1), Some(z2), _) => FilletSize::Legs([z1, z2]),
-        (Some(z1), None, Some(z2)) | (None, Some(z2), Some(z1)) => FilletSize::Legs([z1, z2]),
-        _ => {
-            let given = if s.size_by_leg { z.or(a) } else { a.or(z) };
-            given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
-        }
-    };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
-        "convex" => FilletFace::Convex { height: h },
-        "concave" => FilletFace::Concave { depth: h },
-        _ => FilletFace::Flat,
-    };
+    let size = fillet_size(s)?;
+    let face = fillet_face(s);
     // a run closed round its joint (a ring round a stud, a rod or a tube) has no ends to shape
     let closed = picks.iter().all(|pick| closed_joint(pick, parts));
     let end = match s.ends.as_str() {
