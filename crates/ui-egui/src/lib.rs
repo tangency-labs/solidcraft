@@ -3846,6 +3846,9 @@ impl SolveApp {
         if interactive && (self.editing_state.is_some() || self.applying.is_some()) {
             dialogs::cancel(self);
         }
+        // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
+        // after an open editor is cancelled, so it puts its timeline back first.
+        model_gdt::enter_mode_for(self, id);
         let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());

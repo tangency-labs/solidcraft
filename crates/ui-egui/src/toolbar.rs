@@ -3660,6 +3660,21 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     continue;
                 }
+                // Two quick presses in Annotate mode finish it too, keeping what was done in it,
+                // with the same preference as a sketch.
+                if again
+                    && !repeat
+                    && app.tool.is_none()
+                    && app.dialog.is_none()
+                    && crate::workspace::focused_sketch(app).is_none()
+                    && app.session.annotating()
+                {
+                    app.last_escape = None;
+                    if let Err(why) = app.run("annotation.finish", json!({})) {
+                        app.set_status(why, true);
+                    }
+                    continue;
+                }
                 // A dialog that has accumulated places (Move/Copy's point to point "To"): the
                 // first Esc empties those lists and keeps the dialog open (#24375), so the
                 // places are cancellable instead of the press cancelling something older.
