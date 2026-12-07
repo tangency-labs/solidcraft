@@ -495,7 +495,9 @@ pub fn without_smooth_joints(orig: &Curve, tol: f64) -> Result<(Curve, f64)> {
     };
     let clamped = |end: Option<&[f64]>, at: f64| end.is_some_and(|e| e.iter().all(|k| *k == at));
     let last = orig.knots().len().checked_sub(p + 1);
-    if !(lo < hi)
+    if lo >= hi
+        || lo.is_nan()
+        || hi.is_nan()
         || !clamped(orig.knots().get(..=p), lo)
         || !clamped(last.and_then(|s| orig.knots().get(s..)), hi)
     {
