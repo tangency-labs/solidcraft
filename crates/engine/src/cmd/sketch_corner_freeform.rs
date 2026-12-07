@@ -177,7 +177,9 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
 pub(super) fn curved_corner(sk: &Sketch, p: &Value) -> bool {
     let Some((ca, cb, _)) = sides(sk, p) else { return false };
     let curved = |c: usize| {
-        sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }))
+        sk.curves
+            .get(c)
+            .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }))
     };
     let line = |c: usize| sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
     (curved(ca) || curved(cb)) && [ca, cb].into_iter().all(|c| curved(c) || line(c))
@@ -412,7 +414,10 @@ fn refuse_kept_corner(sk: &Sketch, q: usize, own: [usize; 2], cmd: &str) -> Resu
         })
     };
     match why {
-        Some(why) => Err(bad(cmd, format!("a corner with an arc, conic or spline side cannot stay as a virtual sharp corner, and this one would have to: {why}"))),
+        Some(why) => Err(bad(
+            cmd,
+            format!("a corner with an arc, conic or spline side cannot stay as a virtual sharp corner, and this one would have to: {why}"),
+        )),
         None => Ok(()),
     }
 }
