@@ -923,7 +923,7 @@ fn public_exact_face_and_edge_adapters_preserve_boundaries_and_parameters() {
         let ids: Vec<_> = (0..mesh.edges.len()).collect();
         let curves = crate::edge_geometry(&body, &ids).unwrap();
         for ((curve, polyline), source) in curves.iter().zip(&mesh.edges).zip(&body.record().edges) {
-            let exact = solidcraft_geom::brep::eval::CurveEval::new(source.parameters()).unwrap();
+            let exact = solidcraft_kernel_services::brep::eval::CurveEval::new(source.parameters()).unwrap();
             for fraction in [0.0, 0.21, 0.67, 1.0] {
                 let [a, b] = source.interval;
                 let parameter = a * (1.0 - fraction) + b * fraction;

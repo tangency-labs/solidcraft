@@ -1860,6 +1860,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         // The view, drawn next, reads the holes the panels left last pass, as egui's hit test does.
         self.shell.see_through = crate::ui_kit::see_through_cards(ui.ctx());
         self.publish_tab_accent(ui.ctx());

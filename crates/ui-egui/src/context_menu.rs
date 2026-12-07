@@ -94,8 +94,6 @@ pub enum Target {
     SelectionFilter,
     /// Selection mode: what a click on the model picks, the current one marked (#4255).
     SelectionMode,
-    /// Placing a radial dimension on a circle or arc: switch between radius and diameter.
-    DimensionPlacement,
     /// The mouse mappings (Preferences › Navigation), from the status bar (#7023).
     Navigation,
     /// An assembly joint.
@@ -186,6 +184,10 @@ pub enum Target {
     },
     /// A note's callout in the view (#1631).
     Note {
+        id: u64,
+    },
+    /// A frame's or datum's box on the model (RFC 0025).
+    Annotation {
         id: u64,
     },
 }
@@ -704,6 +706,11 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
+        Target::Annotation { id } => vec![
+            act("ui.editAnnotation", tr!("ui.model_gdt.edit"), "edit").with(json!({ "annotation": id })),
+            Item::sep(),
+            act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
+        ],
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
             act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
@@ -902,11 +909,6 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .map(|(filter, label)| choice(app, "select.filter", label, json!({"mode": filter}), &json!(mode)))
                 .collect()
         }
-        Target::DimensionPlacement => crate::dim_view::placing_radial(app)
-            .map(|diameter| {
-                vec![act("ui.togglePlacementDiameter", if diameter { "Switch to Radius" } else { "Switch to Diameter" }, "dimension").key("Tab")]
-            })
-            .unwrap_or_default(),
     };
     if !crate::render_workspace::active(app) {
         v.extend(crate::browser::folded_folder_items(app, target));
@@ -1245,6 +1247,14 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
+        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649).
+        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+            let label =
+                if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
+            v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
+            v.insert(1, Item::sep());
+        }
         v.extend(sketch_entity_items(app));
         v.push(Item::sep());
         v.push(cmd(app, "sketch.trim", "Trim"));
@@ -2578,7 +2588,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             (!ss.sketch.is_linked_curve(ci)
                 && ss.sketch.group_refusal(&c.id).is_none()
                 && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
-                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
+                && !ss.sketch.is_freeform_offset_output(&c.id)
                 && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
             .then(|| c.id.clone())
         })
@@ -2799,6 +2809,16 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.deleteNote" => {
             if let Some(note) = id_of(&p, "note") {
                 crate::model_notes::delete(app, note);
+            }
+        }
+        "ui.editAnnotation" => {
+            if let Some(id) = id_of(&p, "annotation") {
+                crate::model_gdt::edit(app, id);
+            }
+        }
+        "ui.deleteAnnotation" => {
+            if let Some(id) = id_of(&p, "annotation") {
+                crate::model_gdt::delete(app, id);
             }
         }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
@@ -3293,6 +3313,13 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         crate::model_notes::select(app, Some(id));
         return open_for(app, at, Target::Note { id });
     }
+    // So does a frame's or datum's box.
+    if app.session.active_sketch.is_none()
+        && app.dialog.is_none()
+        && let Some(id) = crate::model_annotations::drawn_at(at)
+    {
+        return open_for(app, at, Target::Annotation { id });
+    }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
@@ -3426,9 +3453,10 @@ fn radial_active(app: &SolveApp) -> bool {
     app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
 }
 
-/// Whether the right-click radius/diameter placement menu for `sketch.dimension` is open.
-pub(crate) fn dimension_placement_open(app: &SolveApp) -> bool {
-    app.viewport.context_menu.is_some() && matches!(app.menu.target, Target::DimensionPlacement)
+/// Whether the view's right-click menu is open while a dimension on a circle or arc is being
+/// placed: the dimension's value box stays open under it and leaves it the pointer and the keys.
+pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
+    app.viewport.context_menu.is_some() && app.menu.target == Target::Viewport && crate::dim_view::placing_radial(app).is_some()
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
@@ -3550,13 +3578,15 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::NamedViews
         | Target::ViewGizmo
         | Target::Quick => true,
-        Target::DimensionPlacement => crate::dim_view::placing_radial(app).is_some(),
         Target::Body { name } => crate::open_meshing::session_world(&app.session).body(name).is_some(),
         Target::Sketch { id } | Target::ReplaceSketchFile { sketch: id, .. } => {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
         }
         Target::SketchLink { sketch, link } => doc.sketch(*sketch).is_ok_and(|sk| sk.link(link).is_some()),
         Target::Note { id } => doc.notes.iter().any(|n| n.id == *id),
+        Target::Annotation { id } => {
+            doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
+        }
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
@@ -3572,7 +3602,13 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // The scope is the row it is under: the component's own, or one of its placements.
         Target::Group { id, scope } => doc.browser_groups.iter().any(|g| g.id == *id && crate::browser::scope_shows(app, scope, g.component)),
         Target::Folder { component: id, folder, scope } => {
-            component(*id) && ["bodies", "sketches", "construction"].contains(&folder.as_str()) && crate::browser::scope_shows(app, scope, *id)
+            // The Annotations folder (RFC 0025) is there while the component has an annotation plane.
+            // Notes alone show the root's (they are design-wide).
+            let annotations =
+                folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            component(*id)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations)
+                && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
         Target::Link { index } => *index < doc.assembly.links.len(),
@@ -5773,7 +5809,6 @@ mod workspace_menu_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     /// #26227: selecting a circle or arc with exactly one radial dimension offers Toggle Radius /
     /// Diameter in its context menu and via shortcut/command search; 0 or 2+ radial dimensions
     /// never guess.
@@ -5835,5 +5870,61 @@ mod workspace_menu_tests {
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_diameter"));
         h.app.start("sketch.toggle_diameter");
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+    }
+
+    #[test]
+    fn body_menu_keeps_repair_part_after_partial_repair_and_clears_when_fully_repaired() {
+        let step = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace(
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00000000000000000E1));",
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00080000000000000E1));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-partial-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_two_gaps.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let imported = h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let id = imported["feature"].as_u64().unwrap();
+        h.app.session.model.result(id).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check finishes");
+        h.app.session.model.settle_import_checks();
+
+        h.app.run("body.repair", json!({"body": "Bloco", "gap": "0.002 mm"})).unwrap();
+        h.frames(2);
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("partially repaired body");
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
+        assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        for in_browser in [true, false] {
+            let menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            assert!(menu.iter().any(|i| i.id == crate::refused_part::REPAIR), "partial repair should still offer Repair Part");
+        }
+
+        h.app.run("body.repair", json!({"body": "Bloco", "gap": "0.2 mm"})).unwrap();
+        h.frames(2);
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("fully repaired body");
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_none());
+        assert!(!crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        for in_browser in [true, false] {
+            let menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            assert!(menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "fully repaired body should not offer Repair Part");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

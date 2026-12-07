@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
+use crate::{Contact, EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
 /// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
 /// are none (solidcore-ops' own).
@@ -264,6 +264,16 @@ impl From<std::sync::Arc<Brep>> for RecordCell {
     }
 }
 
+/// What one SMLib integration of a body's record gives, kept in one slot so a clone shares both
+/// and a body with a slot of its own (made anew, or rigidly moved) has neither: `(volume, area,
+/// centroid)`, and the inertia tensor about the centroid at unit density (mm⁵, world axes, row by
+/// row). The tensor is empty when the values were seeded from a saved cache, which keeps none.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MassKept {
+    pub(crate) values: Option<(f64, f64, Vec3)>,
+    pub(crate) inertia: Option<[[f64; 3]; 3]>,
+}
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -292,9 +302,10 @@ pub struct Body {
     /// The last volume measured for this record and the tolerance it was measured at, shared by
     /// clones because they share the record.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
-    /// SMLib mass properties `(volume, area, centroid)` measured on first use and shared by clones
-    /// because they share the record; reset on rigid moves because the centroid moves.
-    pub(crate) mass: std::sync::Arc<std::sync::Mutex<Option<(f64, f64, Vec3)>>>,
+    /// SMLib mass properties measured on first use and shared by clones because they share the
+    /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
+    /// ([`MassKept`]).
+    pub(crate) mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
@@ -833,7 +844,7 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) {
+        if let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()) {
             let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
@@ -1175,7 +1186,7 @@ impl Body {
             outline: std::sync::Arc::default(),
             size,
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -1287,6 +1298,17 @@ impl Body {
     #[track_caller]
     pub fn record(&self) -> &Brep {
         self.record.arc()
+    }
+
+    /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
+    /// under the name every build has: a build with no record of its own (the stub kernel's)
+    /// refuses here, so a caller that can do without the record says so in one place.
+    ///
+    /// # Errors
+    /// None in this build.
+    #[track_caller]
+    pub fn try_record(&self) -> Result<&Brep> {
+        Ok(self.record())
     }
 
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
@@ -1442,7 +1464,7 @@ impl Body {
         }
         let record = self.record.arc();
         let e = record.edges.get(edge)?;
-        let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
@@ -2718,7 +2740,7 @@ impl Body {
             // exact bounds move.
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -2764,7 +2786,7 @@ impl Body {
             outline: std::sync::Arc::default(),
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
@@ -2994,12 +3016,12 @@ impl Body {
     /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
     #[doc(hidden)]
     pub fn has_cached_mass(&self) -> bool {
-        self.mass.lock().ok().is_some_and(|g| g.is_some())
+        self.mass.lock().ok().is_some_and(|g| g.values.is_some())
     }
 
     /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
     pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
-        self.mass.lock().ok().and_then(|g| *g)
+        self.mass.lock().ok().and_then(|g| g.values)
     }
 
     /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
@@ -3035,7 +3057,7 @@ impl Body {
             && centroid.is_finite()
         {
             let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.get_or_insert((volume, area, centroid));
+            slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
             {
@@ -3302,6 +3324,29 @@ impl Body {
             log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
         }
         Ok(plan)
+    }
+
+    /// The display plan a GPU viewport evaluates at `t` ([`solidcraft_kernel_api::DisplayPlan`]): solidcore's
+    /// plan ([`Body::mesh_plan_shared`], the same allocation), or the plan the kernel holding the
+    /// body gives ([`solidcraft_kernel_api::HeldBody::display_plan`]) when its faces are numbered
+    /// as its record's. `None` when there is none (a mesh body, a plan refused, a kernel that
+    /// gives none): the viewport draws the body's mesh.
+    pub fn display_plan(&self, t: &MeshTolerance) -> Option<std::sync::Arc<dyn solidcraft_kernel_api::DisplayPlan>> {
+        if self.held_body().is_none() {
+            return self.mesh_plan_shared(t).ok().map(|plan| plan as std::sync::Arc<dyn solidcraft_kernel_api::DisplayPlan>);
+        }
+        // A plan in the kernel's own face ids would light and pick the wrong faces: its mesh is
+        // drawn instead, which the router numbers.
+        if matches!(&self.record, RecordCell::Held(cell) if cell.numbering().is_some()) {
+            return None;
+        }
+        match self.held_answer(|h| h.display_plan(t.chord, t.angle))? {
+            Ok(plan) => Some(plan),
+            Err(e) => {
+                log::warn!("a held body gave no display plan: {e}");
+                None
+            }
+        }
     }
 
     /// The mesh of `plan`, a plan [`Body::mesh_plan`] made of this body: what [`Body::mesh`]
@@ -3643,13 +3688,13 @@ impl Body {
     /// bodies return `None`; drawing measurements must not measure a flattened image.
     ///
     /// The big nets (more than 4096 controls) of all `indices` share one budget
-    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
+    /// ([`solidcore_ops::spline_projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
-        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+        self.planar_edges_within(plane, indices, &mut { solidcore_ops::spline_projection::NET_WORK })
     }
 
     /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
-    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// reads its edges in several calls starts at [`solidcore_ops::spline_projection::NET_WORK`] and passes to
     /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
     /// share).
     pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
@@ -3672,7 +3717,7 @@ impl Body {
 
     /// Edge `edge` (canonical index) projected into `plane` exactly as sketch geometry: a
     /// cylinder's rim read along its axis ([`Body::cylinder_edge_projection`]), else the
-    /// router's projection of the edge's exact curve ([`crate::projection::projected_edge`]).
+    /// kernel's projection of the edge's exact curve ([`solidcraft_kernel_api::Projections::projected_edge`]).
     /// `Ok(None)` for a mesh body, and where the edge is not projected exactly. A body another
     /// kernel holds reads its record (counted) only for an edge its kernel does not give all of
     /// ([`Body::projection_record`]).
@@ -3682,13 +3727,13 @@ impl Body {
         edge: usize,
         limit: usize,
         max_coord: f64,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
         self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
     }
 
     /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
     /// `nets`, the budget a caller that reads many edges of one body starts at
-    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    /// [`solidcore_ops::spline_projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
     pub fn projected_edge_within(
         &self,
         plane: &solidcore_record::Plane,
@@ -3696,7 +3741,8 @@ impl Body {
         limit: usize,
         max_coord: f64,
         nets: &mut usize,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
+        use solidcraft_kernel_api::Projections as _;
         if self.is_mesh() {
             return Ok(None);
         }
@@ -3708,8 +3754,8 @@ impl Body {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
-            Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
+            Some(pieces) => crate::backend::Solidcore.classify_pieces(plane, &pieces, limit, max_coord).map(Some),
+            None => crate::backend::Solidcore.projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 
@@ -3776,7 +3822,7 @@ impl Body {
         faces: &[usize],
         tol: f64,
     ) -> Option<Vec<solidcore_record::Seg2>> {
-        use solidcraft_geom::brep::eval::CurveEval;
+        use solidcraft_kernel_services::brep::eval::CurveEval;
         const SAMPLES: u16 = 32;
         let e = record.edges.get(edge)?;
         let curve = CurveEval::new(e.parameters()).ok()?;
@@ -4423,6 +4469,20 @@ impl Body {
         body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
+    /// Every contact between this body and `other` within `reach`, this body as body 0
+    /// ([`solidcore_ops::edge_contacts::contacts`]): inside corners first (this body's edges on
+    /// `other`'s faces, then `other`'s on this body's), then flush edges, a corner found from an
+    /// edge of each given once. Both bodies are only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `reach` that is not finite and at least 0 or a `tol` that is
+    /// not finite and positive; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn contacts_with(&self, other: &Body, reach: f64, tol: f64) -> Result<Vec<Contact>> {
+        const WHAT: &str = "contacts";
+        let (a, b) = (self.exact_form(WHAT)?, other.exact_form(WHAT)?);
+        solidcore_ops::edge_contacts::contacts((&a.0, &a.1), (&b.0, &b.1), reach, tol).map_err(|e| ops_failure(WHAT, e))
+    }
+
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
     /// intervals), by the kernel's minimum-distance solve on the exact geometry
     /// ([`solidcore_ops::Body::closest_to_point`]). `None` where the solve finds no points.
@@ -4919,7 +4979,7 @@ pub struct EdgeCurve(EdgeCurveForm);
 #[derive(Debug)]
 enum EdgeCurveForm {
     /// The record's curve, evaluated here: edge `edge` of `record`.
-    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    Record { curve: solidcraft_kernel_services::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -5147,7 +5207,7 @@ fn crossed_segment_budget(edges: usize) -> usize {
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     if let Curve::Line { .. } = e.curve {
@@ -5183,7 +5243,7 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
-            if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
+            if let Ok(e) = solidcraft_kernel_services::brep::eval::CurveEval::new(c) {
                 let [t0, t1] = interval;
                 for i in 0..=16 {
                     if let Some(p) = e.point(t0 + (t1 - t0) * f64::from(i) / 16.0) {
@@ -5281,6 +5341,21 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
         })
         .collect();
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
+}
+
+/// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
+/// leaves open beside it, each in turn on what the ones before left
+/// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.
+/// `gap` and `air` are the contact's own, each stretch's `t` is along `run`. The bodies are only
+/// read.
+///
+/// # Errors
+/// As [`Body::open_stretches`].
+pub fn open_stretches_among(others: &[&Body], run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+    const WHAT: &str = "open stretches";
+    let forms = others.iter().filter(|b| !b.is_mesh()).map(|b| b.exact_form(WHAT)).collect::<Result<Vec<_>>>()?;
+    let bodies: Vec<&solidcore_ops::Body> = forms.iter().map(|form| &form.0).collect();
+    solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))
 }
 
 pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {

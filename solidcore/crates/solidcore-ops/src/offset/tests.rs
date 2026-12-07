@@ -6607,7 +6607,9 @@ mod drafts {
     /// for the draft, a B-spline on the plane's own parameters, and keeps its UV trims: the
     /// boss's rim was fitted again on it, a circle's fit within its tolerance but not within
     /// half of it, and the trim's proved distance bisected to its limit (0.5 s, against 20 ms
-    /// without the boss). The boss now adds no fitted trim's bisection to the draft.
+    /// without the boss). The boss now adds no fitted trim's bisection to the draft: the draft
+    /// beside it bisects no trim beyond those of the plain block's draft, whose proved bounds
+    /// the kernel's certificates keep (check-once), so it bisects none at all.
     #[test]
     fn a_boss_on_the_top_adds_no_trim_bisection_to_a_walls_draft() {
         all_fixes();
@@ -6629,12 +6631,50 @@ mod drafts {
         };
         let (plain, alone) = drafted(false);
         let (b, beside) = drafted(true);
-        assert_eq!(beside, alone);
+        // (the plain draft's bisections are proofs kept in the certificate store: the boss's
+        // draft reads those and bisects only trims the boss adds, of which there are none)
+        assert_eq!(beside, 0, "the plain draft bisected {alone}");
         let wedge = 80.0 * 64.0 * TAN_FIVE / 2.0;
         let v = 80.0 * 50.0 * 8.0 - wedge;
         assert!(rel(volume(&plain), v) < 1e-9, "{} {v}", volume(&plain));
         let v = v + PI * 81.0 * 5.0;
         assert!(rel(volume(&b), v) < 1e-9, "{} {v}", volume(&b));
+    }
+
+    /// #27396: a 60000 x 40000 x 25000 block with a hole r 5000 through it, its axis 50000.01
+    /// along x and 20000 along y from the block's corner; the wall x = 60000 drafted atan(0.2)
+    /// about the bottom, leaning in going up, so its top edge (x = 55000) ends 0.01 inside the
+    /// hole. With the block's corner at the origin and at (100000, -200000, 50000), the draft
+    /// builds one valid solid. A wedge of h^2 tan / 2 = 6.25e7 per unit of depth (2.5e12 in
+    /// all) comes off, and the sliver of it inside the hole (about 3e-3) is already gone. The
+    /// wall's top edge is split by the hole: 7 faces, 18 edges and 12 vertices (15 and 10 had
+    /// the wall missed the hole). 0.57.0 refused the draft at the far corner ("the offset is
+    /// refused at face 0: its offset's loops cross"), after kept faces stopped being extended
+    /// and searched for gaps (#27121); without #26670 the same construction is refused at both
+    /// corners.
+    #[test]
+    fn a_wall_drafted_a_hair_into_a_hole_builds_near_and_far_from_the_origin() {
+        all_fixes();
+        // atan 0.2, radians (the double nearest it; its tangent rounds to 0.2)
+        let atan_fifth = 0.197_395_559_849_880_78;
+        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
+        let tan = 0.2_f64;
+        let wedge = h * h * tan / 2.0 * w;
+        let want = l * w * h - PI * r * r * h - wedge;
+        for c in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
+            let block = make_box(c, [l, w, h]).unwrap();
+            let hole = make_cylinder([c[0] + 50000.01, c[1] + 20000.0, c[2]], r, h).unwrap();
+            let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let wall = side(&b, &o, 0, c[0] + l);
+            draft(&b, &o, &[wall], c, Z, Z, atan_fifth).unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{c:?}: {}", report.text);
+            assert_eq!(b.counts().unwrap(), [7, 18, 12], "{c:?}");
+            assert!(rel(volume(&b), want) < 1e-9, "{c:?}: {} {want}", volume(&b));
+        }
     }
 
     /// The front (y = 0) alone: a wedge of a h^2 tan(5 degrees) / 2 comes off; a negative angle

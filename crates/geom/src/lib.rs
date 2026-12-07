@@ -45,6 +45,7 @@ pub mod section;
 pub mod simplify;
 pub mod spline_space;
 pub mod stderr;
+pub mod step_text;
 pub mod subdivision;
 pub mod surface_texture;
 pub mod table;

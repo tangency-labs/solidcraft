@@ -751,12 +751,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-nurbs",
+ "cad-values",
+]
+
+[[package]]
 name = "cad-mesh"
 version = "0.1.0"
 dependencies = [
  "cad-values",
  "serde",
 ]
+
+[[package]]
+name = "cad-nurbs"
+version = "0.1.0"
 
 [[package]]
 name = "cad-values"
@@ -5762,9 +5774,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6156,6 +6168,8 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6175,6 +6189,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6673,11 +6688,11 @@ name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
  "cad-mesh",
+ "cad-nurbs",
  "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcore-tess",
  "solidcraft-kernel-services",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6778,6 +6793,7 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "serde",
  "serde_json",
@@ -6962,6 +6978,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
@@ -7152,7 +7169,6 @@ dependencies = [
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",

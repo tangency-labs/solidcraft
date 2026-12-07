@@ -156,16 +156,8 @@ impl FaceSet {
         p: Point3,
     ) -> Result<(f64, Option<Point3>)> {
         let (mut best, mut at) = (f64::INFINITY, None);
-        for ((&f, (lo, hi)), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
-            let mut bx = 0.0;
-            for (l, (h, x)) in [lo.x, lo.y, lo.z]
-                .into_iter()
-                .zip([hi.x, hi.y, hi.z].into_iter().zip([p.x, p.y, p.z]))
-            {
-                let out = (l - x).max((x - h).max(0.0));
-                bx += out * out;
-            }
-            if f64::sqrt(bx) >= best {
+        for ((&f, bx), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
+            if box_distance(bx, p) >= best {
                 continue;
             }
             let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
@@ -180,6 +172,63 @@ impl FaceSet {
         }
         Ok((best, at))
     }
+
+    /// Whether `nearest(p)` is finite and at least `h`, without solving for a face whose box
+    /// is `h` or farther from `p` (its distance is at least its box's, so it cannot be under
+    /// `h`): the faces whose boxes are nearer are solved nearest box first, and the first one
+    /// found under `h` ends it. Where none of them answers, `nearest` is asked in full (a far
+    /// face's answer decides whether any face answers). The same verdict as `nearest`'s.
+    fn clear_of(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+    ) -> Result<bool> {
+        let mut near: Vec<(f64, usize)> = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, bx)| (box_distance(bx, p), i))
+            .filter(|&(d, _)| d < h)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut answered = false;
+        for (_, i) in near {
+            let (Some(&f), Some(shape)) = (self.faces.get(i), self.shapes.get(i)) else {
+                continue;
+            };
+            let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) => c,
+                Err(e) if e.is_operation_failure() => continue,
+                Err(e) => return Err(e),
+            };
+            if c.distance.is_finite() {
+                if c.distance < h {
+                    return Ok(false);
+                }
+                answered = true;
+            }
+        }
+        if answered {
+            return Ok(true);
+        }
+        let (r, _) = self.nearest(k, live, p)?;
+        Ok(r.is_finite() && r >= h)
+    }
+}
+
+/// The distance from `p` to the box `(lo, hi)`: 0 inside it.
+fn box_distance((lo, hi): &(Point3, Point3), p: Point3) -> f64 {
+    let mut bx = 0.0;
+    for (l, (h, x)) in [lo.x, lo.y, lo.z]
+        .into_iter()
+        .zip([hi.x, hi.y, hi.z].into_iter().zip([p.x, p.y, p.z]))
+    {
+        let out = (l - x).max((x - h).max(0.0));
+        bx += out * out;
+    }
+    f64::sqrt(bx)
 }
 
 /// What [`shell_wall_room`] shows.
@@ -446,8 +495,11 @@ fn wall_room(
     };
     // First the direct step from each sample.
     for &(s, n) in &samples {
-        let (inside, c, _) = ball(s, n, m.step)?;
-        if !inside {
+        // (the ball's verdict alone: `clear_of` solves only the faces whose boxes are nearer
+        // than the step and stops at the first one under it, where most samples of a fluted
+        // or ribbed face end, T-5017's vase: 3.5 s of nearest-face solves)
+        let c = s + n * m.step;
+        if !all.clear_of(k, &objects, c, m.step * (1.0 - 1e-9))? {
             continue;
         }
         let d = walls.nearest(k, &objects, c)?.0;
