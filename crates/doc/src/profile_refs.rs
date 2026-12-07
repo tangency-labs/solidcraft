@@ -208,8 +208,7 @@ fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bo
 
 /// Whether curve `id` is an output of one of the sketch's free-form offsets.
 fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
-    sketch.freeform_offsets.iter().any(|offset| offset.output == id)
-        || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+    sketch.is_freeform_offset_output(id)
 }
 
 /// Whether curve `id` is an output of one of the sketch's offsets, free-form or analytic.
@@ -667,7 +666,7 @@ const SIDE_TOL: f64 = 1e-9;
 /// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
 /// a piece lies on no curve of the loop or on several.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     use solidcraft_kernel::planar;
     use solidcraft_sketch::CurveKind;
     enum Carrier {
@@ -1092,8 +1091,8 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use cad_values::{Plane, Vec2};
     use serde_json::json;
-    use solidcore_record::{Plane, Vec2};
     use solidcraft_sketch::{Sketch, find_profiles, solve};
 
     fn rounded_source(sketch: &mut Sketch, radius: f64) -> Vec<(String, bool)> {

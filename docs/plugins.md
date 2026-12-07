@@ -1458,6 +1458,13 @@ A panel with nothing to show until one of the plugin's commands runs can declare
 `show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
 keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
 
+A panel with little content, such as a button row over a short table, can declare the height it
+opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
+the bottom or in a side column. A height below one control row opens at one control row, and a
+height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
+Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
+Changing the height keeps the panel's remembered placement.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:

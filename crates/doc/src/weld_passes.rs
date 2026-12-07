@@ -24,7 +24,7 @@
 
 use std::f64::consts::{SQRT_2, TAU};
 
-use solidcore_record::{Plane, Vec3};
+use cad_values::{Plane, Vec3};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_matrix};

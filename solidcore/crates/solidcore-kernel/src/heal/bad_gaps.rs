@@ -863,7 +863,7 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
 /// twice its largest gap. All curves, trims, surfaces and points stay in place.
-pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
@@ -873,44 +873,47 @@ pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize
             continue;
         }
         k.check_cancelled(OP)?;
-        let Some(gap) = super::heal_data::p2::certified_edge_face_gap(k, b, e, limit / 100.0)?
+        // The edge/face gap is the costliest of the bounds by far (a bisection over the whole
+        // edge on each of its faces), and the edge is tightened only when every other bound
+        // proves too, to a width under `limit`: they are read first, and the gap only for an
+        // edge that passes them. An edge any of them refuses is as it was without the gap
+        // being read. Where one of them fails with an error the edge's own gap decides, as
+        // it did before them: none, the edge is left; a gap, the error stands.
+        let others = match other_needs(k, b, e, limit) {
+            Ok(others) => others,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(err) => {
+                if super::heal_data::p2::certified_edge_face_gap(k, b, e, limit / 100.0)?.is_none()
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let Some((needed, proved)) = others else {
+            continue;
+        };
+        // (the gap enters the width through a maximum with the others: a bound at most
+        // `needed` is not needed exactly)
+        let Some(gap) = super::heal_data::p2::certified_edge_face_gap_capped(
+            k,
+            b,
+            e,
+            limit / 100.0,
+            Some(needed),
+        )?
         else {
             continue;
         };
-        // A mated pair can store its common trim on either use.
-        let mut all_trimmed = true;
-        for &eu in &b.edge(e)?.edgeuses {
-            if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
-                all_trimmed = false;
+        let needed = needed.max(gap);
+        if needed < limit {
+            let faces = edge::faces(b, e, None)?;
+            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &[e], |b| {
+                edge::set_tolerance(b, e, needed, false, false)
+            })? {
+                ends.extend(proved);
+                tightened_edges += 1;
             }
-        }
-        if !all_trimmed {
-            continue;
-        }
-        let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
-            continue;
-        };
-        let mut needed = b.tolerance().max(gap).max(trim_gap);
-        for f in edge::faces(b, e, None)? {
-            needed = needed.max(b.face(f)?.tolerance);
-        }
-        let vertices = edge::vertices(b, e, None)?;
-        let mut proved = Vec::new();
-        for &v in vertices.iter().flatten() {
-            let gaps = VertexGaps::read(k, b, v)?;
-            if gaps.missing_curve {
-                continue;
-            }
-            if let Ok(bound) = gaps.bound(k, b, v)? {
-                // Both curve ends at this vertex lie within bound of its point.
-                needed = needed.max((Ivl::from(2.0) * Ivl::from(bound)).hi);
-                proved.push((v, bound));
-            }
-        }
-        if !vertices.is_empty() && proved.len() == vertices.len() && needed < limit {
-            edge::set_tolerance(b, e, needed, false, false)?;
-            ends.extend(proved);
-            tightened_edges += 1;
         }
     }
     let mut tightened_vertices = 0;
@@ -924,11 +927,63 @@ pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize
             needed = needed.max(b.edge(e)?.tolerance);
         }
         if needed < limit && trim_ends_within(k, b, v, needed)? {
-            vertex::set_tolerance(b, v, needed, false, false)?;
-            tightened_vertices += 1;
+            let edges = vertex::edges(b, v, None)?;
+            let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
+            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
+                vertex::set_tolerance(b, v, needed, false, false)?;
+                super::tolerance_defects::reset_vertex_gap_caches(b, v)
+            })? {
+                tightened_vertices += 1;
+            }
         }
     }
     Ok((tightened_edges, tightened_vertices))
+}
+
+/// The width an edge needs without its edge/face gap and the bounds at its vertices that
+/// prove it ([`other_needs`]).
+type OtherNeeds = (f64, Vec<(VertexId, f64)>);
+
+/// The width edge `e` needs for [`tighten_wide_tolerances`] but for its edge/face gap, and the
+/// bounds at its vertices that prove it, or `None` where the edge is not tightened whatever
+/// that gap is: an edge use without its trim, a trim whose gap is not enclosed, a vertex whose
+/// bound is not, or a width of `limit` or more.
+fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
+    // A mated pair can store its common trim on either use.
+    let mut all_trimmed = true;
+    for &eu in &b.edge(e)?.edgeuses {
+        if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+            all_trimmed = false;
+        }
+    }
+    if !all_trimmed {
+        return Ok(None);
+    }
+    let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
+        return Ok(None);
+    };
+    let mut needed = b.tolerance().max(trim_gap);
+    for f in edge::faces(b, e, None)? {
+        needed = needed.max(b.face(f)?.tolerance);
+    }
+    let vertices = edge::vertices(b, e, None)?;
+    let mut proved = Vec::new();
+    for &v in vertices.iter().flatten() {
+        let gaps = VertexGaps::read(k, b, v)?;
+        if gaps.missing_curve {
+            continue;
+        }
+        if let Ok(bound) = gaps.bound(k, b, v)? {
+            // Both curve ends at this vertex lie within bound of its point.
+            needed = needed.max((Ivl::from(2.0) * Ivl::from(bound)).hi);
+            proved.push((v, bound));
+        }
+    }
+    // (the gap only raises the width)
+    Ok(
+        (!vertices.is_empty() && proved.len() == vertices.len() && needed < limit)
+            .then_some((needed, proved)),
+    )
 }
 
 /// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `b` up to `max_gap` by:

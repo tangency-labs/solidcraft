@@ -48,7 +48,7 @@ fn a_cylinder_bends_round_its_axis_and_not_along_it() {
 #[test]
 fn a_cylinder_and_its_nurbs_form_have_one_jet() {
     let label = Surface::Cylinder { frame: frame(), radius: 4.0 };
-    let (form, _) = crate::brep::form::surface(&label, [[0.0, 2.0], [-1.0, 5.0]]).unwrap();
+    let (form, _) = solidcraft_kernel_services::brep::form::surface(&label, [[0.0, 2.0], [-1.0, 5.0]]).unwrap();
     let (a, b) = (SurfaceEval::new(&label).unwrap(), SurfaceEval::new(&form).unwrap());
     let p = a.point([0.9, 2.0]).unwrap();
     let uv = b.project(p, None, 1e-9).unwrap();

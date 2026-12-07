@@ -76,6 +76,7 @@ use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
 use solidcore_record::brep::{self, Curve, Loop, Shell};
 
+use crate::tolerance::ToleranceRules;
 use crate::{Result, TessError};
 
 /// The three of a triangle's corners (or sides) read from number `k` on, wrapping round.
@@ -3373,7 +3374,12 @@ fn plan_face(
                 // nodes alone, refined where the surface leaves them: patches and grid lines
                 // across it would only crowd it (the butterfly's cuts run lengthwise through a
                 // long strip, seeded the whole way). A strip curved across (a fillet narrower
-                // than a side) keeps the layouts that follow its curvature.
+                // than a side) keeps the layouts that follow its curvature, but not the
+                // patches: with no room for a point of its own a face is narrower than a side
+                // everywhere, and the butterfly's square and wings cut lengthwise through it,
+                // seeded at the spacing across (a thread's crest 0.7 mm wide and 600 mm long,
+                // over two turns: two wings of 106 000 nodes each, their Coons grids folded); it
+                // takes the trimmed grid, else Delaunay.
                 let face = Region {
                     s,
                     uvs: &uvs,
@@ -3385,9 +3391,8 @@ fn plan_face(
                     us: &us,
                     vs: &vs,
                 };
-                let strip = !planar
-                    && (us.len() <= 2 || vs.len() <= 2)
-                    && !cdt::has_room(bbox, step, &polys, speed);
+                let room = cdt::has_room(bbox, step, &polys, speed);
+                let strip = !planar && (us.len() <= 2 || vs.len() <= 2) && !room;
                 let trimmed = if seamed || strip {
                     None
                 } else if planar {
@@ -3397,7 +3402,7 @@ fn plan_face(
                         None
                     }
                 } else {
-                    plan_pieces(&face).or_else(|| {
+                    room.then(|| plan_pieces(&face)).flatten().or_else(|| {
                         let traces = motorcycle::traces(&uvs, &ranges, speed, 0.25 * h);
                         cutgrid::cut_grid(&uvs, &ranges, &us, &vs, &traces, speed)
                     })
