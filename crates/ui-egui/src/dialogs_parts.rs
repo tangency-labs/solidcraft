@@ -333,7 +333,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
 
     fn lib() -> Vec<Family> {
         families(&json!({"families": [
