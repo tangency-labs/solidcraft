@@ -1598,8 +1598,7 @@ pub fn sync_context(app: &mut crate::SolveApp) {
 
 /// The 3D Brush draws in the ink sketch it started, from the Annotate tab.
 fn brush_on_annotate(app: &crate::SolveApp) -> bool {
-    focused_sketch(app).is_some_and(|sketch| app.ink_sketches.get(&app.session.uid) == Some(&sketch))
-        && visible_tabs(app).contains(&"ANNOTATE")
+    focused_sketch(app).is_some_and(|sketch| app.ink_sketches.get(&app.session.uid) == Some(&sketch)) && visible_tabs(app).contains(&"ANNOTATE")
 }
 
 pub fn select_command_tab(app: &mut crate::SolveApp, id: &str) {
