@@ -1968,6 +1968,11 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Sweep each run of spans of one spline or ellipse (and of lines in one straight line)
+        /// as one wall, as Extrude's walls are. Designs saved before keep a wall per segment, so
+        /// their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// Hollow a body leaving walls of `thickness`, removing the faces at the given points.
     Shell {
