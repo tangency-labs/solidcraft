@@ -137,9 +137,7 @@ pub fn closed_curve<const N: usize>(
             })
             .collect();
         let mut out = Vec::new();
-        let mut power = 1.0;
         for k in 1..degree {
-            power *= step;
             let mut next = Vec::new();
             for (j, pair) in q.windows(2).enumerate() {
                 let i = from + j;
@@ -147,7 +145,8 @@ pub fn closed_curve<const N: usize>(
                 if width <= 0.0 {
                     return Err(invalid("closed interpolation knots do not advance"));
                 }
-                let f = (degree - k + 1) as f64 / width * power;
+                // `q` already carries step^(k - 1): one more step makes level k step^k
+                let f = (degree - k + 1) as f64 / width * step;
                 if let [lower, upper] = pair {
                     next.push(upper.iter().zip(lower).map(|(u, l)| f * (u - l)).collect());
                 }
