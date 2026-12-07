@@ -35,6 +35,7 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
@@ -64,7 +65,8 @@ pub mod threads;
 pub mod topology;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
-pub use curves::{CurveRefused, CurveSample, Curves};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};

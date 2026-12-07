@@ -556,7 +556,11 @@ fn crease_refused(holes: bool, r: f64) -> (f64, u64) {
     let b = plate_with_cut_round_top(holes);
     let before = b.volume(1e-12).unwrap();
     let counted = cancel::CancelToken::after_polls(u64::MAX);
-    let refused = cancel::within(&counted, || round_the_crease(&b, r));
+    // the kernel's refusal alone: the one blend of its estimate a refusal then builds is not
+    // the search this counts
+    let refused = cancel::within(&counted, || {
+        with_estimated_sizes(|| round_the_crease(&b, r))
+    });
     let size = match refused {
         Err(Error::TooLarge {
             size,

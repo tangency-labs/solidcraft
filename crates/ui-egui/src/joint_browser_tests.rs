@@ -1006,6 +1006,27 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
 }
 
+/// A double-click on an annotation plane's row enters Annotate mode on it, and its row reads
+/// selected while it is the mode's plane; a double-click on a datum's row opens it in its tool.
+#[test]
+fn a_double_click_on_an_annotation_plane_annotates_on_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap()["id"].as_u64();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "row:Front"}, "double": true})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.annotating());
+    assert_eq!(h.app.session.annotation_plane_active(), Some(plane));
+    assert_eq!(h.app.ui.tab, "ANNOTATE");
+    h.step(&json!({"click": {"handle": "row:[A]"}, "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::model_gdt::editing(&h.app), datum, "the datum opens in its tool");
+}
+
 /// RFC 0025 §5.2: the Annotations folder's menu shows or hides one kind of annotation at a time,
 /// one undo step each, and the view leaves out the kind it hides.
 #[test]
