@@ -9,11 +9,12 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{
-    offset_faces, offset_sheet, offset_solid, shell, thicken, thicken_closed, transform_face,
+    offset_faces, offset_sheet, offset_solid, shell, shell_with, thicken, thicken_closed,
+    transform_face,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
-use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
+use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
 fn all_fixes() {
@@ -5955,6 +5956,11 @@ fn an_inside_out_body_is_refused() {
     let o = order(&b);
     let before = b.to_smb(false).unwrap();
     assert_eq!(shell(&b, &o, &[], -15.0), Err(Error::Argument));
+    // the proved contract named: still refused (the plain contract takes orientation as given)
+    assert_eq!(
+        shell_with(&b, &o, &[], -15.0, Contract::Proved),
+        Err(Error::Argument)
+    );
     assert_eq!(offset_faces(&b, &o, &[0], -2.0), Err(Error::Argument));
     assert_eq!(b.to_smb(false).unwrap(), before);
 }
