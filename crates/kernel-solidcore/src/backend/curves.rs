@@ -118,10 +118,12 @@ impl Curves for Solidcore {
     }
 
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
-        let Curve::Spline { knots, points } = curve else {
-            return Err(CurveRefused("only a clamped, unweighted spline has joints to take out".into()));
+        let (knots, count) = match curve {
+            Curve::Spline { knots, points } => (knots, points.len()),
+            Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
+            _ => return Err(CurveRefused("only a clamped spline or rational spline has joints to take out".into())),
         };
-        let degree = knots.len().checked_sub(points.len() + 1).ok_or_else(|| CurveRefused("the spline's knots do not fit its points".into()))?;
+        let degree = knots.len().checked_sub(count + 1).ok_or_else(|| CurveRefused("the spline's knots do not fit its points".into()))?;
         let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
             return Err(CurveRefused("the spline has no knots".into()));
         };
@@ -135,20 +137,9 @@ impl Curves for Solidcore {
         {
             return Err(CurveRefused("only a clamped spline has joints to take out".into()));
         }
-        let mut out = curve.clone();
-        let mut spent = 0.0;
-        for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
-            for _ in 0..degree {
-                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
-                    Ok((next, bound)) => {
-                        out = next;
-                        spent += bound;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(out)
+        // Each removal certified on the stretch it can move, each span's moves summed
+        // (`curve_knots::without_smooth_joints`).
+        curve_knots::without_smooth_joints(curve, tolerance).map(|(out, _)| out).map_err(refused)
     }
 
     fn rebuild_within(
@@ -327,8 +318,9 @@ mod tests {
         (knots, points)
     }
 
-    /// A clamped spline loses the joint it does not need; a rational spline, an unclamped one, or
-    /// one whose knots do not fit its points is refused with a reason, never handed back as it was.
+    /// A clamped spline loses the joint it does not need, and so does a clamped rational spline
+    /// (its bound the kernel's rational one); an unclamped one, or one whose knots do not fit its
+    /// points, is refused with a reason, never handed back as it was.
     #[test]
     fn without_smooth_joints_takes_a_clamped_spline_and_refuses_the_rest() {
         let (knots, points) = two_spans();
@@ -338,14 +330,20 @@ mod tests {
             panic!("a spline")
         };
         assert_eq!(fewer.len(), 4, "every copy of the joint comes out of one polynomial: {fewer:?}");
-        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
-        let rational = Curve::RationalSpline { knots: knots.clone(), homogeneous };
+        // The same cubic as a rational spline, every weight 3 (each homogeneous point the point
+        // times 3): the same curve, and its joint comes out under the rational bound.
+        let homogeneous = points.iter().map(|p| [3.0 * p[0], 3.0 * p[1], 3.0 * p[2], 3.0]).collect();
+        let Curve::RationalSpline { homogeneous: fewer, .. } =
+            Solidcore.without_smooth_joints(&Curve::RationalSpline { knots: knots.clone(), homogeneous }, 1e-9).unwrap()
+        else {
+            panic!("a rational spline")
+        };
+        assert_eq!(fewer.len(), 4, "every copy of the rational curve's joint comes out: {fewer:?}");
         let mut unclamped = knots.clone();
         unclamped[0] = -1.0;
         unclamped[10] = 3.0;
         let short = knots[..6].to_vec();
         for (what, curve) in [
-            ("rational", rational),
             ("unclamped", Curve::Spline { knots: unclamped, points: points.clone() }),
             ("knots that do not fit", Curve::Spline { knots: short, points: points.clone() }),
         ] {

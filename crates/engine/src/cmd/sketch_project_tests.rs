@@ -1542,7 +1542,8 @@ fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
 
 /// A solid whose top is one wall over a whole spline (Extrude's, #11687) and a sketch spline
 /// crossing it: the intersection curve runs the whole way across, where 0.57.0 refused it ("projects
-/// to nothing": the imprint of that wall of several spans by the curve's sheet placed no edge).
+/// to nothing": the curve's sheet stops inside that wall, so its imprint cut no face, and an
+/// imprint that cut no face was taken for one that met nothing).
 #[test]
 fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
     let mut s = Session::default();
@@ -1997,6 +1998,95 @@ fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
     let c = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == r["links"][0]["curves"][0]).unwrap().clone();
     assert_eq!(c["type"], "spline", "{c}");
     assert_eq!(c["points"].as_array().unwrap().len(), 3);
+}
+
+/// Project to Surface along the normal of the curves' own sketch (#6994): a rectangle drawn on a
+/// front (XZ) plane, projected while a top (XY) sketch is open, lands on a vertical cylinder.
+/// Along the open sketch's normal (the default, kept) the lines run parallel to the cylinder's
+/// wall and meet nothing.
+#[test]
+fn project_to_surface_along_the_curves_sketch() {
+    fn on_surface_links(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("on_surface") {
+                    out.push(v.clone());
+                }
+                o.values().for_each(|x| on_surface_links(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| on_surface_links(x, out)),
+            _ => {}
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this rectangle is x -8..8, z 10..30, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let curves: Vec<Value> = ["l0", "l1", "l2", "l3"].iter().map(|c| json!({"sketch": src, "curve": c})).collect();
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
+    assert!(error.contains("`direction` must be sketch or curve"), "{error}");
+
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 4, "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    let near_y = (400.0f64 - 64.0).sqrt();
+    let sketch = s.active_sketch.unwrap();
+    let check = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 4);
+        for w in &sk.wires {
+            assert!(!w.exact.is_empty(), "{}", w.id);
+            for p in &w.pts {
+                assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0 && p.z > 10.0 - tol && p.z < 30.0 + tol, "{}: {p:?}", w.id);
+            }
+            for e in [*w.pts.first().unwrap(), *w.pts.last().unwrap()] {
+                assert!((e.x.abs() - 8.0).abs() < tol && (e.y - near_y).abs() < tol, "{}: {e:?}", w.id);
+                assert!((e.z - 10.0).abs() < tol || (e.z - 30.0).abs() < tol, "{}: {e:?}", w.id);
+            }
+            for c in &w.exact {
+                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                for k in 0..=32 {
+                    let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
+                    assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0, "{}: {p:?}", w.id);
+                }
+            }
+        }
+    };
+    check(&s);
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 4);
+    assert!(found.iter().all(|l| l["direction"] == "curve"), "{found:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened);
+
+    // The default saves no `direction`, as before.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20}));
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "l"}], "face": [0, 0, 20], "direction": "sketch"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].get("direction").is_none(), "{found:?}");
 }
 
 #[test]
@@ -5548,4 +5638,41 @@ fn intersection_curve_pieces_keep_no_joint_they_run_through_smoothly() {
         }
     }
     assert!(pieces > 0, "the intersection curve has spline pieces");
+}
+
+/// A fit spline projected onto a sphere comes from the kernel as rational pieces in Bézier form
+/// (every inner knot held as many times as the degree). Where a piece runs through a joint with
+/// one derivative a copy of its knot comes out, so no inner knot is held that many times and the
+/// piece holds fewer control points than its spans in Bézier form would, the same curve within
+/// rounding of the body's size (the rational bound, `curve_knots::remove_knot`).
+#[test]
+fn projected_curve_pieces_keep_no_joint_they_run_through_smoothly() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 30, "center": [20, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": 2, "curve": "s1"}], "face": [20, 0, 30]}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let (mut pieces, mut total) = (0, 0);
+    for w in &sk.wires {
+        for piece in &w.exact {
+            let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, homogeneous } = &piece.curve else { continue };
+            pieces += 1;
+            total += homogeneous.len();
+            let degree = knots.len() - homogeneous.len() - 1;
+            let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+            let mut inner: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            inner.dedup();
+            let spans = inner.len() + 1;
+            assert!(homogeneous.len() < degree * spans + 1 || spans == 1, "{} points over {spans} spans: Bézier form", homogeneous.len());
+            for t in inner {
+                let held = knots.iter().filter(|k| **k == t).count();
+                assert!(held < degree, "the joint at {t} is still held {held} times: {knots:?}");
+            }
+        }
+    }
+    assert!(pieces > 0, "the projected curve has rational pieces");
+    eprintln!("projected onto the sphere: {pieces} rational pieces, {total} control points");
 }

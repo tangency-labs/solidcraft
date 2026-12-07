@@ -140,7 +140,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                 // A design may carry an order the fill does not build yet: refused, not built lower.
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
-                    kernel::BuiltBy::built_by(g, kernel::Construction::Patch)?;
+                    kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,
@@ -693,7 +693,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
             Ok(())
         }
-        FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface } => {
+        FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface, whole_curves } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let (o, d) = revolve_axis(
                 Some(doc),
@@ -721,7 +721,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 (None, false) => (0.0, a),
             };
             let chains = sheet_chains(&ss, profiles.as_ref(), curves)?;
-            let body = if *faced {
+            let body = if *faced && *whole_curves {
+                let one = one_curve(&ss);
+                kernel::revolve_sheet_whole_curves(&ss.plane, &chains, o, d, start, sweep, &|s, t| one.joins(s, t))?
+            } else if *faced {
                 kernel::revolve_sheet(&ss.plane, &chains, o, d, start, sweep)?
             } else {
                 kernel::revolve_sheet_legacy_sides(&ss.plane, &chains, o, d, start, sweep)?
@@ -793,6 +796,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             rail_fit,
             spline_as_samples,
             stays_surface,
+            whole_curves,
         } => {
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
@@ -805,7 +809,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                let body = kernel::sweep_sheet_with(&ss.plane, &chains, &segs, &ctl)?;
+                let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
                 return Ok(());
@@ -832,6 +836,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     if *spline_as_samples {
                         kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
+                    } else if *whole_curves {
+                        let one = one_curve(ss);
+                        kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
                     } else {
                         kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
                     }
@@ -841,7 +848,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
                     let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    kernel::sweep_sheet_with(&ss.plane, &chains, &segs, &ctl)?
+                    sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?
                 }
             };
             let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1150,9 +1157,41 @@ pub(super) fn sheet_walls(ss: &SolvedSketch, chains: &[Vec<Seg2>], a: f64, b: f6
     if !whole_curves {
         return Ok(kernel::extrude_sheet(&ss.plane, chains, a, b)?);
     }
-    let curves = crate::config::ExactSketchCurves::new(ss);
-    let one_curve = |s: &Seg2, t: &Seg2| curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id));
-    Ok(kernel::extrude_sheet_whole_curves(&ss.plane, chains, a, b, &one_curve)?)
+    let one = one_curve(ss);
+    Ok(kernel::extrude_sheet_whole_curves(&ss.plane, chains, a, b, &|s, t| one.joins(s, t))?)
+}
+
+/// The walls of `chains` on `ss`'s plane swept along `path` with the sweep options `ctl`; with
+/// `whole_curves` each run of spans of one spline or ellipse is one wall, as [`sheet_walls`]
+/// extrudes it.
+fn sheet_swept(
+    ss: &SolvedSketch,
+    chains: &[Vec<Seg2>],
+    path: &[kernel::PathSeg],
+    ctl: &kernel::SweepControl,
+    whole_curves: bool,
+) -> Result<kernel::Body> {
+    if !whole_curves {
+        return Ok(kernel::sweep_sheet_with(&ss.plane, chains, path, ctl)?);
+    }
+    let one = one_curve(ss);
+    Ok(kernel::sweep_sheet_whole_curves(&ss.plane, chains, path, ctl, &|s, t| one.joins(s, t))?)
+}
+
+/// Which segments of `ss`'s profile are pieces of one curve: the Bezier spans of one spline or
+/// ellipse ([`OneCurve::joins`]).
+fn one_curve(ss: &SolvedSketch) -> OneCurve<'_> {
+    OneCurve(crate::config::ExactSketchCurves::new(ss))
+}
+
+/// The free-form curves of a sketch, to tell which of its profile's segments are spans of one.
+struct OneCurve<'a>(crate::config::ExactSketchCurves<'a>);
+
+impl OneCurve<'_> {
+    /// `s` and `t` are spans of the same spline or ellipse.
+    fn joins(&self, s: &Seg2, t: &Seg2) -> bool {
+        self.0.find_free_form(s).is_some_and(|id| self.0.find_free_form(t).is_some_and(|other| other == id))
+    }
 }
 
 /// A surface extrude that ends at the face, vertex or point at `to` (To Object), starting `start`

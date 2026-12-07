@@ -2073,6 +2073,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     }
     v.push(Item::sep());
     let mut own = vec![cmd(app, "component.create", "New Component").with(json!({ "parent": id }))];
+    if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
+        own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
+    }
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     }

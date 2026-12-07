@@ -1300,6 +1300,17 @@ impl Body {
         self.record.arc()
     }
 
+    /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
+    /// under the name every build has: a build with no record of its own (the stub kernel's)
+    /// refuses here, so a caller that can do without the record says so in one place.
+    ///
+    /// # Errors
+    /// None in this build.
+    #[track_caller]
+    pub fn try_record(&self) -> Result<&Brep> {
+        Ok(self.record())
+    }
+
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
     /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
@@ -3184,11 +3195,17 @@ impl Body {
         self.measured_volume()
     }
 
-    /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
-    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
-    /// record made for it.
+    /// Heap footprint, for the evaluation cache's byte budget. A kept body costs two things.
+    /// What is kept by face and by edge use outside the record (names, history, per-face caches)
+    /// is counted from the topology: 2048 bytes a face and 512 + 96 an edge use. The geometry is
+    /// counted by what the record holds ([`Brep::heap_bytes`]: its lists, knots, points and
+    /// pcurves), so a body with large spline faces (a modelled thread) costs what its splines
+    /// hold, and the cache's budget binds near where its memory does (#19629). A lazily moved
+    /// copy is counted by its source record, which it will match once made, and is not made for
+    /// this. A body another kernel holds is counted by the topology its kernel gives
+    /// ([`Body::topology`]) alone, with no record made for it.
     pub fn retained_bytes(&self) -> usize {
+        use crate::topology::BodyTopology;
         if let Some(m) = &self.mesh {
             return m
                 .positions
@@ -3198,7 +3215,11 @@ impl Body {
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
         let topology = self.topology();
-        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
+        let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
+        match topology {
+            BodyTopology::Record(record) => by_topology.saturating_add(record.heap_bytes()).saturating_add(std::mem::size_of::<Brep>()),
+            BodyTopology::Held(_) => by_topology,
+        }
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
