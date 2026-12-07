@@ -447,13 +447,7 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
 /// For a wall bounded by one seam and two whole circular rims, project the two
 /// circle centres onto the axis. The face domain is in NURBS parameters and may
 /// put its angular coordinate in V (an extruded washer's bore does).
-fn circular_rim_extent(
-    uses: &BTreeMap<usize, usize>,
-    edges: &[Edge],
-    point: Vec3,
-    axis: Vec3,
-    radius: f64,
-) -> Option<[f64; 2]> {
+fn circular_rim_extent(uses: &BTreeMap<usize, usize>, edges: &[Edge], point: Vec3, axis: Vec3, radius: f64) -> Option<[f64; 2]> {
     if uses.len() != 3 || uses.values().filter(|&&n| n == 2).count() != 1 {
         return None;
     }
