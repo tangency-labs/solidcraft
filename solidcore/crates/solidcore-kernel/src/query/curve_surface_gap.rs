@@ -1611,20 +1611,110 @@ struct Sides<'a> {
 
 /// The enclosure of the gap at one trim parameter.
 fn reparametrised_endpoint(sides: &Sides<'_>, s: &NetSurface, t: f64) -> Result<Option<f64>> {
-    let at = Ivl::from(t);
-    let Some(r) = psi_over(sides.psi, at, 0, sides.range)? else {
+    let Some(r) = psi_over(sides.psi, Ivl::from(t), 0, sides.range)? else {
         return Ok(None);
     };
     let Some(&r0) = r.first() else {
         return Ok(None);
     };
-    let c = curve_derivs_over(sides.curve, r0, 0, None)?;
-    let w = curve_derivs_over(sides.trim, at, 0, None)?;
+    gap_at(sides, s, r0, t)
+}
+
+/// The enclosure of the gap at the trim parameter `t`, the curve taken over `at`: the
+/// enclosure of `ψ(t)` ([`reparametrised_endpoint`]), or one parameter of the curve alone.
+fn gap_at(sides: &Sides<'_>, s: &NetSurface, at: Ivl, t: f64) -> Result<Option<f64>> {
+    let c = curve_derivs_over(sides.curve, at, 0, None)?;
+    let w = curve_derivs_over(sides.trim, Ivl::from(t), 0, None)?;
     let (Some(c0), Some(_)) = (c.first().copied(), w.first()) else {
         return Ok(None);
     };
     let surf = s.partials(&w, 0, 0)?.0.at(0, 0);
     Ok(norm_upper(minus(c0, surf)))
+}
+
+/// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
+/// over the last units in the last place before `y`, which are the span's that ends there
+/// and hold that span's limit at `y` (an interval that ends on a knot is the span it lies
+/// in, [`curve_derivs_over`]), to its point at `y`, the span's that starts there. `None`
+/// when it is not enclosed.
+fn jump_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    let before = y - (y.abs() * f64::EPSILON).max(f64::MIN_POSITIVE);
+    if !(before.is_finite() && before < y) {
+        return Ok(None);
+    }
+    let after = curve_derivs_over(cn, Ivl::from(y), 0, None)?;
+    let limit = curve_derivs_over(cn, Ivl::new(before, y), 0, None)?;
+    let (Some(&after), Some(&limit)) = (after.first(), limit.first()) else {
+        return Ok(None);
+    };
+    Ok(norm_upper(minus(after, limit)))
+}
+
+/// The end values and the first-order term of a piece `[a, b]` that `g` jumps in
+/// ([`piece_reparametrised`], which has the argument): `ends` and `term` are what the
+/// piece's two ends and its slope give, `r0` the range `ψ` sweeps over the piece and `p1`
+/// its derivative there. They come back as they are where `g` jumps once at most in the
+/// piece. For more, the gap at each jump whose parameter is known joins the end values,
+/// and the size of each jump of the curve that `ψ` crosses at a parameter nothing gives
+/// joins the term, once more than the times `ψ` may cross it. `None` when one of them is
+/// not enclosed.
+fn across_jumps(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    [a, b]: [f64; 2],
+    [r0, p1]: [Ivl; 2],
+    (mut ends, mut term): (f64, Ivl),
+    mut endpoint: impl FnMut(f64) -> Result<Option<f64>>,
+) -> Result<Option<(f64, Ivl)>> {
+    let identity = is_identity(sides.psi);
+    let of_trim: Vec<f64> = sides
+        .trim_jumps
+        .iter()
+        .copied()
+        .filter(|&x| a <= x && x <= b)
+        .collect();
+    let of_curve: Vec<f64> = sides
+        .curve_jumps
+        .iter()
+        .copied()
+        .filter(|&y| r0.lo <= y && y <= r0.hi)
+        .collect();
+    // (the times `ψ` may cross one parameter of the curve in the piece: once where it does
+    // not turn there, else as often as a polynomial of its degree may on each of its spans)
+    let crossings = if identity || p1.lo >= 0.0 || p1.hi <= 0.0 {
+        1
+    } else {
+        let knots = sides
+            .psi
+            .u
+            .chunk_by(|x, y| x == y)
+            .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
+            .count();
+        sides.psi.p.max(1).saturating_mul(knots + 1)
+    };
+    if of_trim.len() + crossings.saturating_mul(of_curve.len()) < 2 {
+        return Ok(Some((ends, term)));
+    }
+    for &x in of_trim.iter().filter(|&&x| a < x && x < b) {
+        let Some(g) = endpoint(x)? else {
+            return Ok(None);
+        };
+        ends = ends.max(g);
+    }
+    for &y in &of_curve {
+        if !identity {
+            let Some(size) = jump_size(sides.curve, y)? else {
+                return Ok(None);
+            };
+            term = term + Ivl::from(crossings as f64 + 1.0) * Ivl::from(size);
+        } else if y < b {
+            let Some(g) = gap_at(sides, s, Ivl::from(y), y)? else {
+                return Ok(None);
+            };
+            ends = ends.max(g);
+        }
+    }
+    Ok(Some((ends, term)))
 }
 
 /// A split adds one new endpoint. The original endpoints are also used by its children, and
@@ -1684,6 +1774,34 @@ fn cached_trim_endpoint(
 /// as it does inside it, for the trim and, under either `ψ`, for the curve, and the piece
 /// takes the first-order term, which holds for one such knot: each side of the jump is
 /// reached from the piece's end on that side, `|g(s)| <= |g(end)| + h sup |g'|`.
+///
+/// More than one jump in a piece leaves a stretch between two of them that neither end of
+/// the piece reaches: `g` is continuous along a stretch, with the slope enclosed, and not
+/// across a jump. (A trim that jumps away from its curve and back inside one piece has no
+/// gap at either end of it and no slope.) [`across_jumps`] counts the jumps in the piece,
+/// the trim's in it and the curve's in the range `ψ` sweeps, each of the curve's as often
+/// as `ψ` may cross it there: once under the identity and where `ψ'` keeps one sign over
+/// the piece, and else at most `ψ`'s degree times on each of its spans the piece meets.
+/// For two or more:
+///
+/// - A jump at a known parameter starts a stretch with the value `g` has at it, the far
+///   side's, so that value joins the end values and each stretch is reached from its own
+///   start, the piece's or such a jump: `|g(s)| <= |g(start)| + h sup |g'|`. The trim's
+///   jumps are at their knots, and `endpoint` there takes the trim at the knot itself.
+///   Under the identity the curve's are at theirs, and the curve is taken at the knot
+///   alone ([`gap_at`]): `endpoint`'s enclosure of `ψ` at it is a few units in the last
+///   place wide and may end on the knot, which is the span before the jump. A jump of the
+///   curve on the piece's end `b` starts no stretch of this piece but the next one's
+///   first (at the range's end the curve is the one before the jump, as `ψ`'s clamped
+///   enclosure has it). These are values of `g`, as the two ends' are.
+/// - Under a fitted `ψ` nothing gives the parameter where it crosses a jump of the curve.
+///   `g` changes there by the curve's jump ([`jump_size`]) and by nothing else, so from
+///   the last known start before `s` the bound above holds with the sizes of the curve's
+///   jumps crossed between the two added, each as often as `ψ` may cross it; and once
+///   more, for a start that `ψ` takes to such a knot exactly, where its enclosure may end
+///   on the knot and give the curve's point before the jump. That sum joins the term and
+///   not the end values: it is no value of `g`, and it holds the piece open until a cut
+///   parts the jumps, where the bound is the one of a single jump again.
 ///
 /// A fitted `ψ` has no such range: its control values are rounded, it takes a corner's
 /// parameter at no piece's end, and only its enclosure says what the piece sweeps. A corner
@@ -1746,7 +1864,12 @@ fn piece_reparametrised(
         let Some(m) = norm_upper(minus(cp, sw)) else {
             return Ok(None);
         };
-        return Ok(PieceBound::with(ends, h * Ivl::from(m), slack));
+        let first_order = (ends, h * Ivl::from(m));
+        let Some((ends, term)) = across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
+        else {
+            return Ok(None);
+        };
+        return Ok(PieceBound::with(ends, term, slack));
     }
     let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
     let term = second_term(s, &wd, cp, cpp, h, surf_centre)?;
@@ -9690,6 +9813,47 @@ mod tests {
         (bound, pieces)
     }
 
+    /// [`same_parameter_pieces`] through the reparametrisation `psi` in the identity's place.
+    fn reparametrised_pieces(
+        curve: &NurbsCurve,
+        trim: &NurbsCurve,
+        psi: &NurbsCurve,
+        net: &NetSurface,
+        range: [f64; 2],
+        floor: f64,
+    ) -> (f64, usize) {
+        let [lo, hi] = range;
+        let sides = Sides {
+            curve,
+            trim,
+            psi,
+            curve_kinks: kinks(curve, lo, hi),
+            trim_kinks: kinks(trim, lo, hi),
+            curve_jumps: jumps(curve, lo, hi),
+            trim_jumps: jumps(trim, lo, hi),
+            range,
+        };
+        let mut pieces = 0;
+        let bound = bisect(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [f64::NEG_INFINITY, f64::INFINITY],
+            None,
+            |a, b| {
+                pieces += 1;
+                piece_reparametrised(&sides, net, a, b, false, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            },
+        )
+        .unwrap()
+        .expect("the gap is enclosed");
+        (bound, pieces)
+    }
+
     /// tangency-labs/solidcraft#25065: a corner of the curve at a piece's end, at equal
     /// parameters, costs no piece. The polyline of `a_trim_with_a_corner_is_bounded` has its
     /// corner at `0.5`, the end of the sixteenth of the bisection's 32 first pieces. With
@@ -9836,6 +10000,177 @@ mod tests {
                 "pair {i}: {same:e} against {step:e}"
             );
         }
+    }
+
+    /// Two jumps inside one piece. Along one line of the plane the curve runs from `0.1` of
+    /// the face's width to `0.9` and the trim with it, at equal parameters, but for the
+    /// stretch between the parameters `0.51` and `0.52`, both inside the seventeenth of the
+    /// bisection's 32 first pieces. There the two are `step`, `0.192` of the width, apart:
+    /// the trim jumps away at `0.51` and back at `0.52`; or the curve does; or the trim
+    /// jumps away at `0.51` and the curve after it at `0.52`. The gap is nothing at both
+    /// ends of every piece and `step` all along the stretch, and it has no slope anywhere.
+    /// The stretch is reached from neither end of its piece, so the two end values and the
+    /// first-order term bound the piece by rounding. It is bounded from the gap at the jump
+    /// it starts on. The bound is `step`, within the closing fraction.
+    ///
+    /// At equal parameters both jumps' parameters are known: the gap at the first is among
+    /// the piece's end values and the piece closes as it stands, in 32 pieces. Through a
+    /// `ψ` that is not the identity by its structure (the cubic through `(0, 0)` and
+    /// `(1, 1)`), a jump of the trim is still at its own parameter (32 pieces), but a jump
+    /// of the curve is where `ψ` crosses it, which nothing gives: the piece carries the
+    /// sizes of the curve's jumps in its term, and stays open until a cut parts the two
+    /// jumps (34 pieces).
+    #[test]
+    fn a_stretch_between_two_jumps_in_one_piece_is_bounded_from_the_jump_it_starts_on() {
+        let t = Top::new();
+        let at = |x: f64| [x, 0.5];
+        let step = (t.point(at(0.7), 0.0) - t.point(at(0.508), 0.0)).length();
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let probes = [0.1, 0.5, 0.9].map(|x| Point2::new(t.uv(at(x)).x, t.uv(at(x)).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        // (the fractions of the width at the control points, and the knots)
+        let line: (&[f64], &[f64]) = (&[0.1, 0.9], &[0.0, 0.0, 1.0, 1.0]);
+        let away_and_back: (&[f64], &[f64]) = (
+            &[0.1, 0.508, 0.7, 0.708, 0.516, 0.9],
+            &[0.0, 0.0, 0.51, 0.51, 0.52, 0.52, 1.0, 1.0],
+        );
+        // (`0.192` of the width back from `0.51` on, and from `0.52` on)
+        let back_first: (&[f64], &[f64]) = (
+            &[0.1, 0.508, 0.316, 0.708],
+            &[0.0, 0.0, 0.51, 0.51, 1.0, 1.0],
+        );
+        let back_second: (&[f64], &[f64]) = (
+            &[0.1, 0.516, 0.324, 0.708],
+            &[0.0, 0.0, 0.52, 0.52, 1.0, 1.0],
+        );
+        let on_curve = |(xs, knots): (&[f64], &[f64])| {
+            let points: Vec<_> = xs.iter().map(|&x| t.point(at(x), 0.0)).collect();
+            Top::curve(&points, 1, knots.to_vec(), false)
+        };
+        let on_trim = |(xs, knots): (&[f64], &[f64])| {
+            let points: Vec<_> = xs.iter().map(|&x| t.uv(at(x))).collect();
+            Top::curve(&points, 1, knots.to_vec(), true)
+        };
+        // (the pair, and the pieces through `ψ`)
+        let pairs = [
+            (on_curve(line), on_trim(away_and_back), FIRST_PIECES),
+            (on_curve(away_and_back), on_trim(line), FIRST_PIECES + 2),
+            (on_curve(back_second), on_trim(back_first), FIRST_PIECES + 2),
+        ];
+        let psi = hermite_psi(&[(0.0, 0.0), (1.0, 1.0)], [0.0, 1.0]).unwrap();
+        assert!(!is_identity(&psi));
+        let mut wrong = Vec::new();
+        // (a bound of the bisection alone is to be `step` within the closing fraction, in the
+        // pieces given; the kernel's own, which adds what else it bounds, is to hold)
+        let mut check = |what: &str, g: f64, pieces: Option<[usize; 2]>| {
+            let close = pieces.is_none() || g <= step * (1.0 + 2.0 * CLOSE_RELATIVE);
+            let held = g >= step * (1.0 - 1.0e-12) && close;
+            if !held || pieces.is_some_and(|[got, expected]| got != expected) {
+                wrong.push(format!("{what}: {g:e} against {step:e}, pieces {pieces:?}"));
+            }
+        };
+        for (i, (curve, trim, through_psi)) in pairs.iter().enumerate() {
+            let (cn, wn) = (data(curve, false), data(trim, true));
+            let (cj, wj) = (jumps(&cn, 0.0, 1.0), jumps(&wn, 0.0, 1.0));
+            assert_eq!(cj.len() + wj.len(), 2, "pair {i}: two jumps");
+            assert!(
+                cj.iter().chain(&wj).all(|&x| 0.5 < x && x < 0.53125),
+                "pair {i}: both inside one first piece"
+            );
+            let (g, pieces) = same_parameter_pieces(&cn, &wn, &net, [0.0, 1.0], 1e-9);
+            check(
+                &format!("pair {i} at equal parameters"),
+                g,
+                Some([pieces, FIRST_PIECES]),
+            );
+            let (g, pieces) = reparametrised_pieces(&cn, &wn, &psi, &net, [0.0, 1.0], 1e-9);
+            check(
+                &format!("pair {i} through ψ"),
+                g,
+                Some([pieces, *through_psi]),
+            );
+            let same = trim_same_parameter_gap_bound_within(
+                &t.k,
+                &t.surface,
+                curve,
+                trim,
+                [0.0, 1.0],
+                1e-9,
+                [f64::NEG_INFINITY, f64::INFINITY],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            check(&format!("pair {i} from the kernel's bound"), same, None);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One jump of the curve crossed twice in one piece. `ψ` is one quadratic span that
+    /// rises to its largest value at `0.515`, inside the seventeenth of the bisection's 32
+    /// first pieces, and falls again. The curve runs along one line of the plane and steps
+    /// `0.05` of the face's width aside at a parameter just below that value, which `ψ`
+    /// crosses `1e-7` before its turn and again `1e-7` after it. The trim is the curve's
+    /// line as it is before the step, taken through `ψ`. So the gap is `step`, that `0.05`,
+    /// between the two crossings and nothing anywhere else, at every piece's end too, until
+    /// a piece is `1e-7` long; and its slope is nothing but the width of `ψ'`'s enclosure,
+    /// which falls with the piece and is under the floor from a piece `1.5e-5` long on. The
+    /// first-order term reaches the stretch between the crossings from neither end: it
+    /// bounded the gap by the floor. A `ψ` that may turn in a piece may cross a jump of the
+    /// curve there as often as its degree, and the piece carries the jump's size for each.
+    /// The bound is `step`, within the closing fraction.
+    #[test]
+    fn a_jump_of_the_curve_crossed_twice_in_one_piece_is_bounded_by_its_size() {
+        let t = Top::new();
+        let at = |x: f64| [x, 0.5];
+        // (the fraction of the width the curve is at, before its step, at the parameter `v`)
+        let on = |v: f64| 0.1 + 0.8 * v;
+        let values = [0.3, 0.9, 0.335];
+        let [c0, c1, c2] = values;
+        // (`ψ(s) = top - bend (s - turn)^2`)
+        let bend = 2.0 * c1 - c0 - c2;
+        let turn = (c1 - c0) / bend;
+        let top =
+            c0 * (1.0 - turn) * (1.0 - turn) + 2.0 * c1 * turn * (1.0 - turn) + c2 * turn * turn;
+        let apart = 1.0e-7;
+        let y = top - bend * apart * apart;
+        assert!(0.5 < turn - apart && turn + apart < 0.53125 && y < top);
+        let psi = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: values.iter().flat_map(|&c| [c, 0.0, 0.0, 1.0]).collect(),
+        };
+        let aside = 0.05;
+        let step = (t.point(at(on(y) + aside), 0.0) - t.point(at(on(y)), 0.0)).length();
+        let stepped = [on(0.0), on(y), on(y) + aside, on(1.0) + aside];
+        let curve = Top::curve(
+            &stepped.map(|x| t.point(at(x), 0.0)),
+            1,
+            vec![0.0, 0.0, y, y, 1.0, 1.0],
+            false,
+        );
+        let trim = Top::curve(
+            &values.map(|c| t.uv(at(on(c)))),
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            true,
+        );
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let (cn, wn) = (data(&curve, false), data(&trim, true));
+        assert_eq!(jumps(&cn, 0.0, 1.0), [y]);
+        assert!(jumps(&wn, 0.0, 1.0).is_empty());
+        let probes = [0.1, 0.5, 0.9].map(|x| Point2::new(t.uv(at(x)).x, t.uv(at(x)).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        let (g, _) = reparametrised_pieces(&cn, &wn, &psi, &net, [0.0, 1.0], 1e-9);
+        assert!(
+            g >= step * (1.0 - 1.0e-12) && g <= step * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "{g:e} against {step:e}"
+        );
     }
 
     /// A quarter circle on a cone with a trim along it: the cone is one rational quadratic
