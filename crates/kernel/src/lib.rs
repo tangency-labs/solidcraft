@@ -76,7 +76,6 @@ pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
-#[cfg(feature = "solidcore")]
 pub mod probe;
 pub mod profiles;
 #[cfg(feature = "solidcore")]
