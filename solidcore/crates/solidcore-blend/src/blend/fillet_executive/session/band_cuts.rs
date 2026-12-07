@@ -2236,6 +2236,7 @@ pub(crate) fn band_sections(
 /// edge does not double its distance between stations 1/32 of the edge apart past both
 /// neighbours, unless the faces' angle closes to near tangent there, where the band's
 /// section is no cut to judge anyway (its rails run together).
+const FOREIGN_REACH: f64 = 2.0;
 
 /// Not the fork's (T-4812): a section that takes all of the part between its rails, but whose
 /// ball centre lies more than [`FOREIGN_REACH`] times as far from the edge's point as the
