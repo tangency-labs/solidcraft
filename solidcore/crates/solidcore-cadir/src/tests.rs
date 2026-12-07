@@ -2058,3 +2058,35 @@ fn a_shell_named_many_times_is_walked_once_before_the_count() {
     let m = refused(&ir);
     assert!(m.starts_with("more than") && m.ends_with("shells"), "{m}");
 }
+
+/// A general body of two shells whose six faces all name one loop is refused for that loop, by
+/// the counts, and nothing walks it after them: the open-surface fallback, which walks each face's
+/// loops, would walk the one loop once a face. The refusal is the counts' own, unchanged.
+#[test]
+fn a_region_its_counts_refuse_is_not_read_again_without_faces() {
+    let mut ir = cube();
+    ir.geometry.bodies.first_mut().unwrap().kind = BodyKind::General;
+    // A second shell, so whether the region's shells close is asked.
+    let region = ir.geometry.regions.first().unwrap().id.clone();
+    let void: cadmpeg_ir::ids::ShellId = tid("shell", 1);
+    ir.geometry.shells.push(Shell::new(void.clone(), region));
+    ir.geometry.regions.first_mut().unwrap().push_shell(void);
+    let shared = ir
+        .geometry
+        .faces
+        .first()
+        .unwrap()
+        .loops
+        .stated()
+        .next()
+        .unwrap()
+        .clone();
+    for f in &mut ir.geometry.faces {
+        f.loops = FaceLoops::unspecified(vec![shared.clone()]);
+    }
+    let m = refused(&ir);
+    assert!(
+        m.starts_with("face ") && m.contains(&format!(": loop {shared} used more than once")),
+        "{m}"
+    );
+}

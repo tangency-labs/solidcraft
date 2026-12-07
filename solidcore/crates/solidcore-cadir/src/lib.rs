@@ -157,6 +157,17 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
             }
         };
         for (k, region) in model.regions_of(body.id.as_str()).iter().enumerate() {
+            // A region its counts refuse (too many shells, faces or loops, or a face or loop used
+            // twice) is refused whole, before anything walks it: the open-surface fallback walks
+            // it face by face, which is the work the counts bound.
+            if let Err(message) = model.shells_of(region).and_then(|s| model.preflight(s)) {
+                out.failures.push(Failure {
+                    body: id.clone(),
+                    region: k,
+                    message,
+                });
+                continue;
+            }
             let name = body.name.clone().unwrap_or_default();
             let none = HashSet::new();
             let read = model
