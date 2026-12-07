@@ -660,7 +660,7 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => !app.session.undo.is_empty(),
+            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
@@ -3190,7 +3190,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     ran.push(index);
                 }
             }
-            drop_shortcut_text(ctx, &ran);
+            drop_shortcut_events(ctx, &ran, &[]);
         }
         app.last_escape = None;
         app.viewport.key_hold = None;
@@ -3288,8 +3288,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
-    // The Browser search is a view filter, not a design editor. Undo and Redo
-    // must reach the design even while that field has the keyboard (#24744).
+    // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
+    // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
+    // design even while one of those fields has the keyboard (#24744, #26206).
     if !popup_owner
         && !inline_editor
         && !chat_owner
@@ -3300,7 +3301,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         && design_shown(app)
         && !crate::drawing_workspace::active(app)
         && !crate::render_workspace::active(app)
-        && crate::browser_search::field_focused(ctx)
+        && (crate::browser_search::field_focused(ctx) || crate::sketch_dims::unlocked_box_focused(app, ctx))
     {
         let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
         let mut handled = Vec::new();
@@ -3364,11 +3365,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // A quick chord can press and release all modifiers in one frame. Dispatch each key
     // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
     // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
-    // their own events so `drop_shortcut_text` indices stay aligned with `i.events`.
+    // their own events so `drop_shortcut_events` indices stay aligned with `i.events`.
     let keys: Vec<_> =
         ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let mut consumed = Vec::new();
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
@@ -3376,6 +3378,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
+        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+            ran.push(index);
+            consumed.push(index);
+            continue;
+        }
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
         }
@@ -3582,6 +3589,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
+                } else if crate::thickness_job::cancel(app) {
+                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                    // nothing in front takes the press; the bodies it measured stay coloured.
+                    app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
                 } else if app.session.has_selection() || app.session.active_sketch.is_none() {
@@ -3626,13 +3637,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
         app.last_escape = None;
     }
-    drop_shortcut_text(ctx, &ran);
+    drop_shortcut_events(ctx, &ran, &consumed);
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
 /// the command opens could take it later in the frame, as a window drawn after this one does.
 /// `ran` counts the frame's key presses from 0, in order.
-fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
+/// A consumed press likewise cannot trigger a second handler later in the frame (e.g. Enter
+/// bound to Undo must not also commit an Insert Point chain). Match the exact event index.
+fn drop_shortcut_events(ctx: &egui::Context, ran: &[usize], consumed: &[usize]) {
     if ran.is_empty() {
         return;
     }
@@ -3641,8 +3654,9 @@ fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
         events.retain(|event| match event {
             egui::Event::Key { pressed: true, .. } => {
                 typed_by_shortcut = ran.contains(&presses);
+                let keep = !consumed.contains(&presses);
                 presses += 1;
-                true
+                keep
             }
             egui::Event::Text(_) if typed_by_shortcut => {
                 typed_by_shortcut = false;

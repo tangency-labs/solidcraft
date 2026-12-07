@@ -2,6 +2,7 @@ use super::build_scene;
 use crate::{Services, SolveApp};
 use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_engine::geom::{Vec2Geom as _, Vec3Geom as _};
 use solidcraft_engine::{Session, doc, kernel};
 
 #[test]
@@ -1377,4 +1378,334 @@ fn a_failed_sketch_is_not_drawn_while_the_model_cannot_be_placed() {
     assert_eq!(sketch_lines_in(&h.app, t.sketch_lost), 0);
     h.app.session.pending_moves.remove(&part);
     assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "placed again");
+}
+
+/// Editing one sketch keeps the other sketch's line types recognisable, but faint, including
+/// construction lines, centre lines and standalone points in the same component (#26221).
+#[test]
+fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.show_grid = false;
+    app.set_origin_shown(false);
+    app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,0],[20,0]],"ids":["edge"],"infer":false})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,20],[20,20]],"ids":["axis"],"infer":false})).unwrap();
+    app.run("sketch.centerline", json!({"curves":["axis"]})).unwrap();
+    app.run("sketch.point", json!({"point":[5,25],"id":"reference_point"})).unwrap();
+    let reference = app.session.active_sketch.unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,40],[20,40]],"ids":["edge"],"infer":false})).unwrap();
+    let working = app.session.active_sketch.unwrap();
+    app.preferences.sketch_halo = false;
+    app.preferences.dimension_rim = false;
+    let original_dark = solidcraft_theme::is_dark();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let saved = serde_json::to_value(&app.session.doc).unwrap();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let t = solidcraft_theme::Tokens::get();
+        let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        assert!(rest.is_empty());
+        for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
+            let row: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+                })
+                .collect();
+            assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
+            assert!(
+                row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
+                "reference line at y={y} stays in its line-type colour, faded"
+            );
+        }
+        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        assert!(!active.is_empty(), "the working sketch is drawn on top");
+        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
+        assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
+        assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
+    }
+    solidcraft_theme::set_dark(original_dark);
+    app.run("sketch.finish", json!({})).unwrap();
+    let t = solidcraft_theme::Tokens::get();
+    assert_eq!(super::standalone_point_colour(&app, reference), super::c4(t.sketch), "finishing returns to the ordinary finished-sketch appearance");
+}
+
+fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
+    fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
+            egui::Shape::Circle(circle) => circle.center.distance(at) < 1.0 && circle.stroke.width == 1.5 && circle.stroke.color == colour,
+            _ => false,
+        }
+    }
+    shapes.iter().any(|shape| walk(&shape.shape, at, colour))
+}
+
+/// The Rectangle tool can hover another sketch's line, but its source is marked as a reference.
+/// The same line id in the working sketch retains ordinary hover feedback (#26221).
+#[test]
+fn rectangle_hover_distinguishes_an_external_sketch_without_projecting_it() {
+    use crate::scenario::Harness;
+    fn outline_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
+        fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
+                egui::Shape::LineSegment { points, stroke } => {
+                    stroke.width == 3.0 && stroke.color == colour && egui::Rect::from_two_pos(points[0], points[1]).expand(1.0).contains(at)
+                }
+                egui::Shape::Path(path) => {
+                    path.stroke.width == 3.0
+                        && path.stroke.color == egui::epaint::ColorMode::Solid(colour)
+                        && path.points.windows(2).any(|pair| egui::Rect::from_two_pos(pair[0], pair[1]).expand(1.0).contains(at))
+                }
+                _ => false,
+            }
+        }
+        shapes.iter().any(|shape| walk(&shape.shape, at, colour))
+    }
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    let reference = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[7,-4],"radius":10})).unwrap();
+    let working = h.app.session.active_sketch.unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+    for drawing in [false, true] {
+        if drawing {
+            h.app.start("sketch.rectangle.two_point");
+            h.frames(3);
+            assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
+        }
+        h.step(&json!({"move":{"world":[17,-4,0]}})).unwrap();
+        h.frames(2);
+        for (sketch, y, colour) in [
+            (reference, -10.0, solidcraft_theme::Tokens::get().sketch_projected),
+            (working, 10.0, solidcraft_theme::Tokens::get().hover_profile_edge),
+        ] {
+            let [x, screen_y] = h.at(&json!({"world":[7,y,0]})).unwrap();
+            h.step(&json!({"move":[x,screen_y]})).unwrap();
+            h.frames(2);
+            assert!(
+                matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::SketchCurve { sketch: owner, id, .. }) if *owner == sketch && id == "edge"),
+                "the actual hover names its source sketch: {:?}",
+                h.app.viewport.hover
+            );
+            assert!(
+                outline_at(&h.shapes, egui::pos2(x as f32, screen_y as f32), colour),
+                "the actual hovered source is outlined in its own feedback colour"
+            );
+            if sketch == reference {
+                let [cx, cy] = h.at(&json!({"handle":"woken_centre"})).unwrap();
+                assert!(
+                    ring_at(&h.shapes, egui::pos2(cx as f32, cy as f32), solidcraft_theme::Tokens::get().hover_profile_edge),
+                    "the working circle keeps its own centre colour over a reference line"
+                );
+            }
+            assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "hovering does not project or change either sketch");
+        }
+    }
+}
+/// Review captures use the real viewport renderer in a complete egui window, without creating
+/// a desktop window. The ordinary regression tests above require no GPU.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn evidence_inactive_sketch_and_rectangle_reference_feedback() {
+    let Some(dir) = std::env::var_os("SOLIDCRAFT_SCENARIO_SHOTS").map(std::path::PathBuf::from) else { return };
+    if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() {
+        return;
+    }
+    let dir = dir.join("inactive-sketch");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (width, height) in [(1280, 720), (640, 480)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-25,-15],"p1":[5,10]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-25,-2],[5,-2]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+        let reference = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[15,-15],"p1":[45,10]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[15,-2],[45,-2]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+        let working = h.app.session.active_sketch.unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        if width == 640 {
+            // Fold the Browser with its normal layout action, then pan both guides into
+            // the exposed canvas below its header and to the left of the sketch palette.
+            use solidcraft_engine::panels::{InstanceId, LayoutAction, Mutation};
+            let layout = h.app.panel_runtime().unwrap().layout().layout();
+            let section = layout.containing(&InstanceId::new("browser").unwrap()).unwrap().id.clone();
+            h.app
+                .dispatch_panel_layout(LayoutAction::Apply {
+                    expected_revision: None,
+                    mutations: vec![Mutation::Collapse { section, collapsed: true }],
+                })
+                .unwrap();
+            h.app.cam.distance = 180.0;
+            h.app.cam.target = Vec3::new(65.0, 12.0, 0.0);
+        } else {
+            h.app.cam.distance = 160.0;
+            h.app.cam.target = Vec3::new(10.0, 0.0, 0.0);
+        }
+        h.ctx = egui::Context::default();
+        crate::fonts::setup_bundled_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut gpu = crate::gpu::EguiFixture::new(&mut h.app, [width, height]).expect("review captures require the actual viewport renderer");
+        let paint = |gpu: &mut crate::gpu::EguiFixture, h: &mut crate::scenario::Harness, events| {
+            gpu.frame(&h.ctx, events, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+        };
+        for _ in 0..8 {
+            paint(&mut gpu, &mut h, vec![]);
+        }
+        let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+        for (state, target) in [
+            ("editing", None),
+            ("rectangle-reference", Some((reference, -3.0))),
+            ("rectangle-reference-snap", Some((reference, -10.0))),
+            ("rectangle-working", Some((working, 37.0))),
+        ] {
+            if let Some((sketch, x)) = target {
+                if h.app.tool.is_none() {
+                    h.app.start("sketch.rectangle.two_point");
+                    for _ in 0..4 {
+                        paint(&mut gpu, &mut h, vec![]);
+                    }
+                }
+                let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+                let pointer = projection.to_screen(Vec3::new(x, -2.0, 0.0)).unwrap();
+                assert!(
+                    projection.rect.contains(pointer) && !crate::shell::covered(&h.app, pointer),
+                    "{state}: the guide at {pointer:?} is on the exposed canvas"
+                );
+                paint(&mut gpu, &mut h, vec![egui::Event::PointerMoved(pointer)]);
+                if state == "rectangle-reference-snap" {
+                    assert!(
+                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(x,-2.0,0.0)) < 1e-9),
+                        "the capture follows the actual MID vertex: {:?}",
+                        h.app.viewport.hover
+                    );
+                    assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"));
+                } else {
+                    assert!(
+                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::SketchCurve { sketch: owner, id, .. }) if *owner == sketch && id == "guide"),
+                        "the capture shows the actual source hover: {:?}",
+                        h.app.viewport.hover
+                    );
+                }
+                assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
+            }
+            for _ in 0..4 {
+                paint(&mut gpu, &mut h, vec![]);
+            }
+            let pixels = paint(&mut gpu, &mut h, vec![]);
+            assert!(gpu.viewport_callbacks > 0, "the real viewport is drawn");
+            assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "the preview and capture do not edit the design");
+            let path = dir.join(format!("{state}-{width}x{height}.png"));
+            assert!(!path.exists(), "review captures use a fresh output directory");
+            image::RgbaImage::from_raw(width, height, pixels).unwrap().save(path).unwrap();
+        }
+    }
+}
+#[test]
+fn editing_a_sketch_keeps_the_other_component_fade_preference() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name":"A"})).unwrap();
+    let a = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point":[5,5]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component":0})).unwrap();
+    app.run("component.create", json!({"name":"B"})).unwrap();
+    let b = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point":[10,5]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let working = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let full = super::c4(solidcraft_theme::Tokens::get().sketch);
+    let faded = super::faded_colour(full);
+    for enabled in [false, true] {
+        crate::prefs::set(&mut app, &json!({"fade_other_component_sketches":enabled})).unwrap();
+        assert_eq!(
+            super::standalone_point_colour(&app, a),
+            if enabled { faded } else { full },
+            "A follows the explicit component preference during editing too"
+        );
+        assert_eq!(super::standalone_point_colour(&app, b), faded, "the other sketch in the working component is distinct");
+        assert_eq!(super::standalone_point_colour(&app, working), full, "the edited sketch stays lit");
+    }
+}
+
+/// The selected inference is a woken MID vertex, rather than an ordinary sketch-curve hover.
+/// Its reference cue follows that candidate even though the two hover paths are different.
+#[test]
+fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    let reference = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["edge"],"infer":false})).unwrap();
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    h.app.start("sketch.rectangle.two_point");
+    h.frames(3);
+    let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    assert!(
+        matches!(h.app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }) if *sketch == reference && id == "edge"),
+        "the actual reference curve woke its points"
+    );
+    let [x, y] = h.at(&json!({"world":[0,-10,0]})).unwrap();
+    h.step(&json!({"move":[x,y]})).unwrap();
+    h.frames(2);
+    assert!(
+        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(0.0,-10.0,0.0)) < 1e-9),
+        "the inference has a vertex hover, not an ordinary sketch curve: {:?}",
+        h.app.viewport.hover
+    );
+    assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"), "the actual selected inference is MID");
+    let actual = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+    assert!(actual.distance(kernel::api::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
+    let at = egui::pos2(x as f32, y as f32);
+    assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_projected), "the Rectangle cursor marks its actual external inference");
+    assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "waking and snapping do not project geometry");
+    crate::prefs::set(&mut h.app, &json!({"snap_points":false})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.woken.points.is_empty(), "the existing snap preference still disables the handles");
+    assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_accent), "the ordinary cursor returns with the snap disabled");
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    for tool in ["sketch.trim", "sketch.break"] {
+        h.app.start("sketch.rectangle.two_point");
+        h.frames(3);
+        h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"move":[x,y]})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_tools::reference_snap_at(actual), "Rectangle has picked the external midpoint");
+        h.app.start(tool);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} starts without Rectangle's inference");
+        h.frames(2);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
+    }
 }

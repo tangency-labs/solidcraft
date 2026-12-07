@@ -763,6 +763,56 @@ fn plane_along_a_path() {
 }
 
 #[test]
+fn along_path_with_chain_runs_around_a_rounded_rim() {
+    // A 40 × 30 × 20 box with its upright edges rounded (radius 5): its top rim is eight edges,
+    // four lines and four quarter circles, each continuing the next tangentially (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    let rim = json!({"edge": [20, 0, 20]});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": rim, "t": t, "chain": true, "name": name}));
+    }
+    run(&mut s, "construct.point.along_path", json!({"path": rim, "t": 0.5, "name": "Alone"}));
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The closed chain starts at an end of the picked edge and comes back to it.
+    assert!(near(start, end), "{start:?} {end:?}");
+    assert!(near(start, Vec3::new(5.0, 0.0, 20.0)) || near(start, Vec3::new(35.0, 0.0, 20.0)), "{start:?}");
+    // Halfway round (by length), the rim is at the point opposite through the box's middle.
+    assert!(near(half, Vec3::new(40.0 - start.x, 30.0, 20.0)), "{start:?} {half:?}");
+    // Without the chain, the picked edge alone is the path.
+    assert!(near(point(&s, "Alone"), Vec3::new(20.0, 0.0, 20.0)), "{:?}", point(&s, "Alone"));
+    // A plane along the chain there is square to the back edge.
+    run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": 0.5, "chain": true, "name": "Across"}));
+    let p = plane(&s, "Across");
+    assert!(parallel(p.normal(), Vec3::X) && on_plane(&p, half), "{p:?}");
+    // `chain` takes only true or false.
+    assert!(s.execute("construct.plane.along_path", &json!({"path": rim, "chain": "yes"})).is_err());
+}
+
+#[test]
+fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
+    // One upright edge of a 40 × 30 × 20 box rounded (radius 5): the rim's quarter circle runs on
+    // smoothly into the front edge (35 long) and the left edge (25 long), and both of those meet
+    // the next edges at a corner, so the chain is open (#26900). Picked on the quarter circle.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let arc = json!({"edge": [h, h, 20]});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": arc, "t": t, "chain": true, "name": name}));
+    }
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The ends are the chain's far ends, one each.
+    let (left, front) = (Vec3::new(0.0, 30.0, 20.0), Vec3::new(40.0, 0.0, 20.0));
+    assert!(near(start, left) && near(end, front) || near(start, front) && near(end, left), "{start:?} {end:?}");
+    // Halfway by length (60 + 2.5π long in all) is on the front edge, the same either way round.
+    let total = 60.0 + 2.5 * std::f64::consts::PI;
+    assert!(near(half, Vec3::new(40.0 - total / 2.0, 0.0, 20.0)), "{half:?}");
+}
+
+#[test]
 fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();

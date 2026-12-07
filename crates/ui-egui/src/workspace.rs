@@ -881,7 +881,13 @@ pub const SECTIONS: &[Section] = &[
         ids: &["parts.fastener", "parts.library", "parts.resize", "gear.insert", "parts.insert", "gear.edit", "pulley.insert", "generator.insert"],
     },
     Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
-    Section { tab: "INSPECT", panel: "MEASURE", promoted: 3, ids: &["inspect.measure", "inspect.center_of_mass", "component.properties"] },
+    // Notes (#1631) sit with Measure: both mark up the model where you point, for review.
+    Section {
+        tab: "INSPECT",
+        panel: "MEASURE",
+        promoted: 4,
+        ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
+    },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",
@@ -907,6 +913,7 @@ pub const SECTIONS: &[Section] = &[
             "inspect.curvature_map",
             "inspect.curvature_comb",
             "inspect.isocurve",
+            "inspect.control_net",
             "inspect.minimum_radius",
             "inspect.environment_map",
             "inspect.continuity",

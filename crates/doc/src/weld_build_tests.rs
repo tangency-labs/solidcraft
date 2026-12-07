@@ -364,3 +364,17 @@ fn a_plug_weld_from_its_hole_s_wall_alone_builds_from_its_record() {
     };
     same_moved(&build(false), &build(true), "plug from its wall");
 }
+
+#[test]
+fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nearest_its_rim() {
+    let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+    // the part below 1.5 mm under the hole; a part on the top face 0.5 mm beside the hole's rim
+    let below = block([-30.0, -30.0, -6.5], [30.0, 30.0, -1.5]);
+    let beside = block([10.5, -10.0, 8.0], [20.0, 10.0, 12.0]);
+    let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
+    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
+    let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
+    assert_eq!(built.bodies.len(), 1);
+    assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
+}
