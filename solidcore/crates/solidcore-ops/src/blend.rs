@@ -6080,18 +6080,42 @@ pub fn tangent_chain(
     passed_over: &[usize],
     angle: f64,
 ) -> Result<Chain> {
+    tangent_chain_with(
+        body,
+        order,
+        edges,
+        passed_over,
+        crate::tangent::ChainAngles::one(angle),
+    )
+}
+
+/// [`tangent_chain`] with its tolerances apart ([`crate::tangent::ChainAngles`]): edges join
+/// within `angles.join`, an edge is smooth (and its convexity decided) within `angles.smooth`,
+/// and with `angles.stop_where_creases_close` the chain does not run on past a vertex where the
+/// crease of two curved faces closes. SolidCraft's fillet picks walk with 2 degrees, half a
+/// degree and the stop.
+///
+/// # Errors
+/// As [`tangent_chain`], for either angle.
+pub fn tangent_chain_with(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    passed_over: &[usize],
+    angles: crate::tangent::ChainAngles,
+) -> Result<Chain> {
     let walk = crate::tangent::edge_walk;
     match order {
         Some(order) => {
             let (copy, mapped) = body.copy_with_order(order)?;
             with_body("tangent_chain", &copy, |k, b| {
-                walk(k, b, &mapped.edges, edges, passed_over, angle)
+                walk(k, b, &mapped.edges, edges, passed_over, angles)
             })?
         }
         None => measure_body("tangent_chain", body, |k, b| {
             // the copy keeps the order: an edge's index in it is its index in the body
             let list = b.edge_list().to_vec();
-            walk(k, b, &list, edges, passed_over, angle)
+            walk(k, b, &list, edges, passed_over, angles)
         })?,
     }
 }

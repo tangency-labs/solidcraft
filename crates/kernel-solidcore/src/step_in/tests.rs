@@ -1791,7 +1791,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 13, 9), "the block's topology as the file writes it");
     let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(!check.is_valid(), "the check fails it");
-    let summary = crate::validation::CheckFailure::of(&check).unwrap().to_string();
+    let summary = crate::validation::check_failure_of(&check).unwrap().to_string();
     let issue = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap_or_else(|| panic!("{:?}", imp.warnings));
     assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}"));
     assert!(imp.warnings.contains(&issue.detail), "{:?}", imp.warnings);
@@ -10146,6 +10146,76 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     let changed = super::with_import_store(store.clone(), || step_import_shared(&other)).unwrap();
     assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
     assert_ne!(import_fingerprint(&changed), checked);
+}
+
+/// Rewrite only the FILE_NAME time stamp of an exported STEP text, as a re-export from
+/// another tool does each run.
+fn restamp(text: &str, stamp: &str) -> String {
+    let start = text.find("FILE_NAME(").expect("the export carries FILE_NAME");
+    let bytes = text.as_bytes();
+    let mut quotes = Vec::new();
+    let mut i = start;
+    let mut in_string = false;
+    while quotes.len() < 4 && i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_string && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else if in_string {
+                    in_string = false;
+                    quotes.push(i);
+                } else {
+                    in_string = true;
+                    quotes.push(i);
+                }
+            }
+            b')' if !in_string => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    assert_eq!(quotes.len(), 4, "name and time stamp are plain strings: {quotes:?}");
+    let (ts_open, ts_close) = (quotes[2], quotes[3]);
+    let mut out = text.as_bytes().to_vec();
+    out.splice(ts_open + 1..ts_close, stamp.as_bytes().iter().copied());
+    String::from_utf8(out).unwrap()
+}
+
+/// The header timestamp of a rewritten STEP file is not part of what the file means, so a kept
+/// import is found again after a re-export even though the bytes differ.
+#[test]
+fn a_store_gives_back_the_import_across_a_header_timestamp_change() {
+    use std::sync::atomic::Ordering;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 5.0)).unwrap();
+    let text = step_export(&[&block], "stored").unwrap();
+    let first_text = restamp(&text, "2026-01-02T03:04:05");
+    let second_text = restamp(&text, "2027-05-06T07:08:09");
+    assert_ne!(first_text, second_text);
+
+    let store = Arc::new(MemoryStore::default());
+    let first = super::with_import_store(store.clone(), || step_import_shared(&first_text)).unwrap();
+    first.report.checks.wait();
+    store.wait_for(1);
+    drop(first);
+    super::forget_recent_step_imports();
+    let _again = super::with_import_store(store.clone(), || step_import_shared(&second_text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "a re-export with a new header timestamp is a cache hit");
+    assert_eq!(_again.time_stamp, "2027-05-06T07:08:09", "the hit reports the time stamp of the file it was read from");
+}
+
+/// The in-memory import cache serves the import from memory; it must still report the time
+/// stamp of the file the caller is reading, not the one that filled the cache.
+#[test]
+fn a_recent_import_reports_the_timestamp_of_the_file_being_read() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 5.0)).unwrap();
+    let text = step_export(&[&block], "recent").unwrap();
+    let first_text = restamp(&text, "2026-01-02T03:04:05");
+    let second_text = restamp(&text, "2027-05-06T07:08:09");
+    let first = step_import_shared(&first_text).unwrap();
+    first.report.checks.wait();
+    assert_eq!(first.time_stamp, "2026-01-02T03:04:05");
+    let second = step_import_shared(&second_text).unwrap();
+    assert_eq!(second.time_stamp, "2027-05-06T07:08:09", "a recent-cache hit reports the current file's time stamp");
 }
 
 /// A kept STEP import carries each body's exact mass properties and tight bounding box across
