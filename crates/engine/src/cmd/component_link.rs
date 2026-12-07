@@ -4963,6 +4963,35 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    // Phase 5: at most ONE final refresh, merged across face rebinds and batched tree syncs,
+    // before `inherit_properties` reads `s.model` for added or removed bodies (#27256).
+    let mut batch_tree_warnings: Vec<String> = Vec::new();
+    if rebind_modified_doc || any_tree_needs_refresh {
+        let failing_before_tree: Option<std::collections::BTreeSet<u64>> =
+            any_tree_needs_refresh.then(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect());
+        #[cfg(test)]
+        UPDATE_LINKS_REFRESHES.with(|n| n.set(n.get() + 1));
+        s.refresh();
+        if let Some(failing) = failing_before_tree {
+            let new_errors: Vec<_> =
+                s.model.results.iter().filter(|r| !failing.contains(&r.id)).filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+            if !new_errors.is_empty() {
+                if let [(slot, comp)] = tree_refreshed_slots.as_slice() {
+                    let top_name = s.doc.components.iter().find(|c| c.id == *comp).map(|c| c.name.clone()).unwrap_or_default();
+                    // A feature of this design that read the linked bodies and now fails says so here.
+                    for (r_name, e) in new_errors {
+                        link_warnings[*slot].push(format!("{top_name}: feature {r_name} now fails: {e}"));
+                    }
+                } else if !tree_refreshed_slots.is_empty() {
+                    for (r_name, e) in new_errors {
+                        batch_tree_warnings.push(format!("feature {r_name} now fails: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    let doc_after_refresh = if rebind_modified_doc || any_tree_needs_refresh { s.doc.clone() } else { doc_after_first_refresh };
+
     let (mut updated, mut unchanged): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for entry in post_entries {
         match entry {
@@ -4984,30 +5013,17 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    // Phase 5: at most ONE final refresh, merged across face rebinds and batched tree syncs.
-    if rebind_modified_doc || any_tree_needs_refresh {
-        let failing_before_tree: Option<std::collections::BTreeSet<u64>> =
-            any_tree_needs_refresh.then(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect());
-        #[cfg(test)]
-        UPDATE_LINKS_REFRESHES.with(|n| n.set(n.get() + 1));
-        s.refresh();
-        if let Some(failing) = failing_before_tree
-            && let Some(&(slot, comp)) = tree_refreshed_slots.first()
-        {
-            let top_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
-            // A feature of this design that read the linked bodies and now fails says so here.
-            for r in s.model.results.iter().filter(|r| !failing.contains(&r.id)) {
-                if let Some(e) = &r.error {
-                    link_warnings[slot].push(format!("{top_name}: feature {} now fails: {e}", r.name));
-                }
-            }
-        }
-    } else if !needs_first_refresh && !std::sync::Arc::ptr_eq(&doc_before_update, &s.doc) && *s.doc == *doc_before_update {
+    if !rebind_modified_doc
+        && !any_tree_needs_refresh
+        && !needs_first_refresh
+        && !std::sync::Arc::ptr_eq(&doc_before_update, &s.doc)
+        && *s.doc == *doc_before_update
+    {
         // Restore the original Arc when helper probes (`s.doc_mut()`) made no actual changes so
         // `Session::execute` does not record a spurious undo step or extra evaluation.
         s.doc = doc_before_update;
-    } else if !std::sync::Arc::ptr_eq(&doc_after_first_refresh, &s.doc)
-        || (!needs_first_refresh && !std::sync::Arc::ptr_eq(&doc_before_update, &s.doc))
+    } else if !std::sync::Arc::ptr_eq(&doc_after_refresh, &s.doc)
+        || (!rebind_modified_doc && !any_tree_needs_refresh && !needs_first_refresh && !std::sync::Arc::ptr_eq(&doc_before_update, &s.doc))
     {
         s.revision += 1;
     }
@@ -5019,6 +5035,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         link_warnings[slot].extend(tie_numbered_joint_warnings(s, &cname, &tie_before));
     }
     let mut warnings: Vec<String> = link_warnings.into_iter().flatten().collect();
+    warnings.extend(batch_tree_warnings);
     // A reference whose face or edge the design no longer has says so here, both for timeline
     // features that newly fail and for joints.
     if !updated.is_empty() {
