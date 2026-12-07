@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups only: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
@@ -699,11 +699,11 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
 }
 
 /// The kinds of annotation the Annotations folder's type filter hides one at a time.
-pub(crate) const ANNOTATION_KINDS: [&str; 3] = ["dimensions", "frames", "datums"];
+pub(crate) const ANNOTATION_KINDS: [&str; 4] = ["dimensions", "frames", "datums", "notes"];
 
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
 /// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
-/// and one kind in it: `c<id>/annotations/dimensions`, `/frames` or `/datums`.
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
     if crate::origins::folder_path(k).is_some() {
         return true;

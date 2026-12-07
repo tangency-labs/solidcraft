@@ -444,7 +444,7 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.folder_hidden("c0/annotations/frames"));
-    for key in ["c0/annotations/notes", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    for key in ["c0/annotations/welds", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }

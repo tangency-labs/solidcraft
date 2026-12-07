@@ -306,6 +306,13 @@ pub(crate) fn folder_key(component: u64) -> String {
 pub(crate) const DIMENSIONS: &str = "dimensions";
 pub(crate) const FRAMES: &str = "frames";
 pub(crate) const DATUMS: &str = "datums";
+pub(crate) const NOTES: &str = "notes";
+
+/// Whether the view draws notes: they are design-wide, so the root component's Annotations folder
+/// and its Notes eye show or hide them.
+pub(crate) fn notes_shown(app: &SolveApp) -> bool {
+    !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, NOTES))
+}
 
 /// The key the type filter hides kind `kind` of component `component`'s annotations by.
 pub(crate) fn kind_key(component: u64, kind: &str) -> String {
@@ -329,6 +336,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
         (DIMENSIONS, tr!("ui.annotations_show_dimensions"), tr!("ui.annotations_hide_dimensions")),
         (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
         (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
+        (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
     ]
     .into_iter()
     .map(|(kind, show, hide)| {
@@ -356,7 +364,10 @@ pub(crate) fn browser_rows(
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
-    if planes.is_empty() || app.tree.search.on() {
+    // Notes are design-wide: they sit in the root component's folder.
+    let notes: Vec<(u64, String, bool)> =
+        if component == 0 { app.session.doc.notes.iter().map(|n| (n.id, note_label(&n.text), n.hidden)).collect() } else { Vec::new() };
+    if (planes.is_empty() && notes.is_empty()) || app.tree.search.on() {
         return None;
     }
     let key = folder_key(component);
@@ -435,7 +446,74 @@ pub(crate) fn browser_rows(
             );
         }
     }
+    notes_rows(app, rows, &notes, depth + 1, folder_shown);
     menu
+}
+
+/// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden
+/// note comes back from its row; the group's eye shows or hides them all, as the folder menu's
+/// Notes item does. A click on a note's row selects it, as a click on its callout does.
+fn notes_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, folder_shown: bool) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    if notes.is_empty() {
+        return;
+    }
+    let key = kind_key(0, NOTES);
+    let open = is_open(app, &key, true);
+    let shown = !app.session.folder_hidden(&key);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(shown),
+            icon: "folder",
+            label: tr!("ui.annotations_notes"),
+            dim: !shown || !folder_shown,
+            ..Default::default()
+        },
+    );
+    if r.eye {
+        let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [key], "visible": !shown}));
+    } else if r.fold || r.clicked {
+        toggle(app, &key, true);
+    }
+    if !open {
+        return;
+    }
+    for (id, label, hidden) in notes {
+        let row_key = format!("note:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(!hidden),
+                icon: "drawing_note",
+                label,
+                name: true,
+                selected: app.viewport.notes.selected == Some(*id),
+                dim: *hidden || !shown || !folder_shown,
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("note.update", serde_json::json!({"note": id, "hidden": !hidden}));
+        } else if r.clicked {
+            crate::model_notes::select(app, Some(*id));
+        }
+    }
+}
+
+/// A note's row: its first line, cut short.
+fn note_label(text: &str) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    let mut label: String = first.chars().take(40).collect();
+    if first.chars().count() > 40 || text.trim().lines().count() > 1 {
+        label.push('…');
+    }
+    label
 }
 
 /// A frame's row: its characteristic's name, then its tolerance and datums as the frame reads

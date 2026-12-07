@@ -1043,6 +1043,29 @@ fn the_annotations_folder_menu_hides_one_kind_at_a_time() {
     assert!(!h.app.session.folder_hidden("c0/annotations/frames"));
 }
 
+/// RFC 0025 §5.2: notes sit in the root's Annotations folder, after the planes. A hidden note keeps
+/// its row, and its eye brings it back (no more undo to see it again); the Notes eye hides them all.
+#[test]
+fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr all edges\nafter cutting"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_some(), "a note alone shows the folder");
+    assert!(crate::scenario::handle_at("row:Notes").is_some());
+    assert!(crate::scenario::handle_at("row:Deburr all edges…").is_some(), "{:?}", crate::browser::drawn_rows());
+    h.app.run("note.update", json!({"note": note, "hidden": true})).unwrap();
+    h.frames(3);
+    click(&mut h, "eye:Deburr all edges…");
+    assert!(!h.app.session.doc.notes[0].hidden, "its row's eye shows it again");
+    assert!(crate::model_annotations::notes_shown(&h.app));
+    click(&mut h, "eye:Notes");
+    assert!(!crate::model_annotations::notes_shown(&h.app), "the Notes eye hides them all");
+    assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.
