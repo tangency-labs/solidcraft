@@ -58,7 +58,9 @@ solidcraft-doc = { path = "crates/doc", default-features = false }
 solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
 # FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
-solidcraft-cadmpeg = { path = "crates/cadmpeg" }
+# Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
+# it on, and the app roots turn that on, so the kernel stub build can leave it out.
+solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
 solidcraft-exchange = { path = "crates/exchange" }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
