@@ -203,6 +203,7 @@ pub use body::make_cone;
 pub use body::make_cylinder;
 pub use body::make_sphere;
 pub use body::make_torus;
+pub use body::make_wedge;
 pub use body::Body;
 pub use body::Contract;
 pub use body::TurnedOver;

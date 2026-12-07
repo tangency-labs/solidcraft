@@ -1,5 +1,5 @@
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 use solidcraft_engine::{Sel, geom::Loop2Geom};
 
@@ -1615,7 +1615,7 @@ fn the_overall_size_option_makes_the_dimension_the_parts_width() {
 #[test]
 fn the_overall_option_is_offered_only_for_an_edge_across_or_up_the_sheet() {
     use crate::drawing_workspace::dimension::overall_direction;
-    let at = |x, y| solidcore_record::Vec2::new(x, y);
+    let at = |x, y| cad_values::Vec2::new(x, y);
     assert_eq!(overall_direction(at(0.0, 0.0), at(10.0, 0.0)), Some("horizontal"));
     assert_eq!(overall_direction(at(10.0, 5.0), at(0.0, 5.0)), Some("horizontal"), "either way along");
     assert_eq!(overall_direction(at(3.0, 0.0), at(3.0, -7.0)), Some("vertical"));
@@ -2678,6 +2678,56 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     for v in &mesh.vertices {
         assert!(v.pos.x.abs() <= 400.0 + reach && v.pos.y.abs() <= 0.02 + reach, "{:?} lies off the loop", v.pos);
     }
+}
+
+/// The sheet's lines are tessellated once for where the sheet is on screen: the next frame paints
+/// the same meshes again, a zoom tessellates them anew, and what is painted is what stroking every
+/// mark each frame paints.
+#[test]
+fn a_sheets_lines_are_tessellated_once_until_it_moves() {
+    let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![stroke, fill] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let meshes = |shapes: &[egui::epaint::ClippedShape]| -> Vec<std::sync::Arc<egui::Mesh>> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+    };
+    let first = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    assert!(!first.is_empty(), "the marks are painted as meshes");
+    let second = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    assert_eq!(first.len(), second.len());
+    assert!(first.iter().zip(&second).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)), "the next frame paints the kept meshes");
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    let after_zoom = meshes(&run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures)));
+    assert!(after_zoom.iter().all(|a| first.iter().all(|b| !std::sync::Arc::ptr_eq(a, b))), "a zoom tessellates again");
+    // The kept meshes sample only the font atlas's white texel, never a disc prepared in it: those
+    // texture coordinates are fractions of the atlas's size, which text can grow later.
+    let kept_shapes = run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures));
+    let uvs: Vec<Pos2> = meshes(&kept_shapes).iter().flat_map(|mesh| mesh.vertices.iter().map(|v| v.uv)).collect();
+    assert!(!uvs.is_empty() && uvs.iter().all(|uv| *uv == egui::epaint::WHITE_UV), "kept meshes use no atlas discs");
+    // Stroked every frame, then tessellated the same way: the same vertices.
+    let vertices = |shapes: Vec<egui::epaint::ClippedShape>| -> Vec<[f32; 2]> {
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
+    };
+    let kept = vertices(kept_shapes);
+    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, None, false)));
+    assert!(!kept.is_empty());
+    assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
 
 /// A chain line whose dot is one line width long keeps its dots: under round caps the dot is a
