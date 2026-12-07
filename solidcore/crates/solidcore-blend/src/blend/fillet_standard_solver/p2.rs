@@ -2476,6 +2476,28 @@ impl FilletSolverOps for VariableRadiusFs {
         )
     }
 
+    /// The law's slope times the first rail's orientation at the law parameter
+    /// [`VariableRadiusFs::load_jacobian`] reads, the unknown it adds last: the first
+    /// offset's rate along it (that offset is `r(t)` times the orientation).
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        x: &[f64],
+        num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        let Some(column) = num_parameters.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(&t) = x.get(column) else {
+            return Ok(None);
+        };
+        let [_, slope, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        let [o0, _] = self.curve_based.solver.orientations;
+        Ok(Some((column, slope * o0)))
+    }
+
     /// `SmVariableRadiusFS::LoadInitialValues` ([`VariableRadiusFs::load_initial_values`]).
     ///
     /// Every upstream caller passes `*GetSurface(lRailIndex)` as `crSurface1`, so the
