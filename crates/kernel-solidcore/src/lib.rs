@@ -290,8 +290,9 @@ pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
 pub use body::placed_mesh;
+pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
-pub use body::{KernelFormMask, KernelForms};
+pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
@@ -518,7 +519,6 @@ pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
 pub use route::Which;
-pub use route::affine;
 pub use route::boolean;
 pub use route::box_solid;
 pub use route::chamfer;
@@ -527,9 +527,7 @@ pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::curves;
 pub use route::cylinder;
-pub use route::developables;
 pub use route::draft;
-pub use route::dxf;
 pub use route::extrude;
 pub use route::extrude_planar_regions;
 pub use route::extrude_tapered;
@@ -539,8 +537,8 @@ pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
 pub use route::fillet_setback;
-pub use route::hatch;
-pub use route::held_kernel;
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) use route::held_kernel;
 pub use route::loft;
 pub use route::loft_end_frames;
 pub use route::loft_regions;
@@ -554,20 +552,14 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
-pub use route::nets;
 pub use route::offset_faces;
-pub use route::planar;
 pub use route::points;
-pub use route::probe;
-pub use route::profiles;
 pub use route::projection;
 pub use route::query;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
-pub use route::runtime;
-pub use route::sections;
 pub use route::shell;
 pub use route::sphere;
 pub use route::step_brep_with_forms;
@@ -578,9 +570,7 @@ pub use route::sweep_helix_radial;
 pub use route::sweep_point_path_with;
 pub use route::sweep_with;
 pub use route::swept_volume;
-pub use route::tessellate;
 pub use route::thicken;
-pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
 pub use route::wedge;
@@ -622,7 +612,6 @@ pub use solidcraft_smlib::stop::Stop;
 /// same on every machine): for work that may go nowhere, stopped rather than left to run.
 pub use solidcraft_smlib::stop::within_polls;
 
-pub use route::runtime::stop_token;
 pub use solidcraft_smlib::trace as smlib_trace;
 /// Solidcore's own profiler, written as JSON Lines (feature `solidcore-profile`): the kernel's
 /// scopes and counted work of the calls this process made.
@@ -765,12 +754,14 @@ pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
+pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
+pub use surfaces::loft_sheet_square_ends;
 pub use surfaces::loft_sheet_with_rails;
 pub use surfaces::loft_sheet_with_rails_joined;
 pub use surfaces::loft_sheet_with_rails_legacy_sides;
@@ -838,6 +829,7 @@ pub use validation::validating;
 pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
 pub use validity::Validity;
+pub use validity::largest_gap;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
 pub use vertex_chamfer::chamfer_vertices;
@@ -967,7 +959,7 @@ impl Cause for solidcraft_smlib::CheckReport {}
 impl Cause for solidcraft_smlib::export::ExportError {}
 impl Cause for solidcore_record::brep::history::Failed {}
 impl Cause for solidcore_ops::pcurve::Error {}
-impl Cause for solidcraft_geom::brep::eval::Error {}
+impl Cause for solidcraft_kernel_services::brep::eval::Error {}
 impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
@@ -1187,6 +1179,49 @@ pub fn active_backend() -> &'static str {
         }
         "solidcore"
     }
+}
+
+/// Which kernels make this process's bodies, as a bug report, a crash report and the
+/// diagnostics record it (`docs/design/kernel-layer.md` §5, "Bug and crash reports record the
+/// kernel too"), the default route included: so triage knows which kernel made a body.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KernelRoute {
+    /// The route in words: "all solidcore" on the route every build we ship runs, else which
+    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
+    pub route: String,
+    /// Each kernel on the route by name, with its version (the app's, for solidcore and the
+    /// kernels the router builds in; the commit the report gives names their source).
+    pub versions: std::collections::BTreeMap<String, String>,
+}
+
+impl KernelRoute {
+    /// One line of a report's text: `Kernel: all solidcore (solidcore 0.57.0)`.
+    pub fn line(&self) -> String {
+        let versions: Vec<String> = self.versions.iter().map(|(name, version)| format!("{name} {version}")).collect();
+        format!("Kernel: {} ({})", self.route, versions.join(", "))
+    }
+}
+
+/// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
+/// composition root registered, if any.
+pub fn kernel_route() -> KernelRoute {
+    let built_in = env!("CARGO_PKG_VERSION").to_owned();
+    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
+    let backend = active_backend();
+    if backend != "solidcore" {
+        versions.insert(backend.to_owned(), built_in);
+    }
+    let route = match route::held_kernel::registered() {
+        Some((name, version)) => {
+            versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
+            format!("{} first, {backend} the rest", name.0)
+        }
+        None if backend == "solidcore" => "all solidcore".to_owned(),
+        // The loopback holds every body; Open CASCADE takes only the operations it supports.
+        None if backend == "loopback" => backend.to_owned(),
+        None => format!("{backend} first, solidcore the rest"),
+    };
+    KernelRoute { route, versions }
 }
 
 /// The backend whose persistent geometry caches can be trusted. An experimental

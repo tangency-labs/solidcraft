@@ -208,7 +208,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             out.component = mb.component;
             out.transferred = mb.transferred || mb.component != f.component;
             out.source_name = mb.source_name;
-            out.source_transform = mb.source_transform;
+            out.source_transform = mb.source_transform.clone();
             if let Some(slot) = st.bodies.get_mut(first) {
                 *slot = out;
             }
@@ -756,7 +756,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
                 out.component = mb.component;
                 out.transferred = mb.transferred || mb.component != f.component;
-                out.source_transform = mb.source_transform;
+                out.source_transform = mb.source_transform.clone();
                 st.bodies.push(out);
             }
             // Keep the unstitched pieces at the source body's slot so re-stitching them
@@ -849,7 +849,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -880,6 +880,30 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             let plain = planar && *continuity == [G0, G0];
+            // Ends above g0 through planar sketch sections are square to the sections' planes,
+            // exactly, as a solid loft's (#20545); designs saved before keep their sampled ends.
+            // A section that is one straight run has no plane of its own for solidcore's square
+            // end to take, so a loft with one keeps the ends it always had.
+            if planar && !plain && !*sampled_ends && rails.is_empty() {
+                let mut secs = Vec::with_capacity(sections.len());
+                let mut sketches = Vec::with_capacity(sections.len());
+                let mut joins = Vec::with_capacity(sections.len());
+                for sec in sections {
+                    let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+                    joins.push(section_joins(&ss, &chain));
+                    secs.push((ss.plane, chain));
+                    sketches.push(ss);
+                }
+                if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
+                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown)?;
+                    let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
+                    let traced =
+                        crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
+                    push_sheet(st, f, traced);
+                    stays_a_surface(st, *stays_surface);
+                    return Ok(());
+                }
+            }
             let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),

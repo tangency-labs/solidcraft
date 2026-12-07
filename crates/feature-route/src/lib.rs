@@ -1,6 +1,8 @@
 //! Measurements on the anchors of SolidCraft cable and hose routes. The engine places the
 //! anchors and checks against parts; this crate computes only on the placed points.
 
+pub mod shape;
+
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

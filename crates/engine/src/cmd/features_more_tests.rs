@@ -5641,7 +5641,7 @@ fn slotted_ball() -> Session {
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
     let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
-        let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -6942,6 +6942,20 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
         let e = s.execute("solid.loft", &neck_params(extra.clone())).unwrap_err().to_string();
         assert!(!e.is_empty(), "{extra}");
         assert_eq!(s.doc.to_json(), before, "{extra}: {e}");
+    }
+}
+
+/// A loft with an end above g0 (#20545) shows no angle or strength arrows at either end: they
+/// measure against the loft without a continuity, which it then is not, as Surface Loft's.
+#[test]
+fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
+    let s = square_and_circle();
+    let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
+    assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
+    for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
+        let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
+        assert_eq!(h.ends.len(), 2);
+        assert!(h.ends.iter().all(|e| e.angle_refused.is_some() && e.strength_refused.is_some()), "{continuity}: {:?}", h.ends);
     }
 }
 
