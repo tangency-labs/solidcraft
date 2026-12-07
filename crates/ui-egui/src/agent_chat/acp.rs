@@ -7,12 +7,12 @@
 //! reaches the design through SolidCraft's MCP server instead), and terminal login, so an agent
 //! that needs one describes a command for the user to run rather than asking for a key.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// One advertised value, with an optional human-readable group label.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConfigChoice {
     pub value: String,
     pub name: String,
@@ -20,8 +20,8 @@ pub struct ConfigChoice {
     pub group: Option<String>,
 }
 /// A supported ACP select option; identifiers and categories belong to the agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
@@ -1233,7 +1233,8 @@ mod tests {
 
     #[test]
     fn absolute_path_preserves_absolute_paths() {
-        let path = std::path::PathBuf::from("/tmp/solidcraft/control");
+        // `/tmp/...` has no drive letter, so Windows reads it as relative.
+        let path = std::env::temp_dir().join("solidcraft").join("control");
         assert_eq!(absolute_path(path.clone()), Some(path));
     }
 

@@ -12,8 +12,8 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::threads as kernel_threads;
@@ -2161,7 +2161,7 @@ mod tests {
 
     use crate::Session;
     use crate::params::vec3;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
@@ -2170,7 +2170,7 @@ mod tests {
         }
     }
 
-    fn bbox(s: &Session, prefix: &str) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+    fn bbox(s: &Session, prefix: &str) -> (cad_values::Vec3, cad_values::Vec3) {
         let st = s.world_state().unwrap();
         let comp = s.doc.components.iter().find(|c| c.name.starts_with(prefix)).map(|c| c.id).unwrap_or(0);
         let b = st
@@ -2761,7 +2761,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &solidcore_record::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -2920,8 +2920,8 @@ mod tests {
         assert_eq!(Some(joint.a.occurrence), washer["occurrence"].as_u64());
         // The seating face is X = 41.6: the 20 mm shank runs along -X and the 8 mm head along +X.
         let (lo, hi) = bbox(&s, "SHCS M8x20");
-        assert!(lo.dist(solidcore_record::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
-        assert!(hi.dist(solidcore_record::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+        assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
+        assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
@@ -3314,8 +3314,8 @@ mod tests {
                     assert!(s.model.state().threads.iter().any(|t| t.designation == "M8" && (t.pitch - 1.25).abs() < 1e-9), "{family} {units}");
                 }
                 if family == "dowel_pin" {
-                    assert!(b.0.dist(solidcore_record::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
-                    assert!(b.1.dist(solidcore_record::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
+                    assert!(b.0.dist(cad_values::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
+                    assert!(b.1.dist(cad_values::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
                 }
                 bounds.push(b);
             }
@@ -3853,6 +3853,40 @@ mod tests {
         let (length, r) = screw(false, 0.0);
         assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "{r}");
         assert!(warnings(&r).contains("through_bolt"), "{r}");
+    }
+
+    /// A hole a keyway interrupts, or one that breaks out of the plate's edge but keeps more than
+    /// half a turn of wall and 0.1 rad more, is a bore its fastener is sized through: 10 + 5.2 +
+    /// 2 = 17.2 mm, the 20 mm screw. A half hole on the edge is a notch, not a bore: no stack, and
+    /// the length stays the default with the reason.
+    #[test]
+    fn auto_length_sizes_through_a_keyway_hole_and_an_edge_breakout_but_not_a_notch() {
+        // Ø6.4 through a 40 x 30 x 10 plate at (x, 15); a keyway 2 wide along +y when asked.
+        let screw = |x: f64, keyway: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3.2, "height": 12, "base": [x, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+            );
+            if keyway {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [x - 1.0, 15, -1], "length": 2, "width": 5, "height": 12, "operation": "cut", "targets": ["Plate"]}),
+                );
+            }
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [x + 3.2, 15, 10], "auto_length": true, "through_bolt": true});
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        assert_eq!(screw(20.0, true).0, Some(20.0), "keyway");
+        // At x = 1.6 the edge cuts the wall where cos = -1/2: 240 degrees of wall are left.
+        assert_eq!(screw(1.6, false).0, Some(20.0), "edge breakout");
+        let (length, r) = screw(0.0, false);
+        assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "notch: {r}");
+        assert!(warnings(&r).contains("no hole stack"), "{r}");
     }
 
     /// #24091: a fastener placed on a hole (including a split two-half-cylinder bore) inside an

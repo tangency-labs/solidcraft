@@ -55,9 +55,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
@@ -85,6 +85,7 @@ pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
 pub mod image;
+pub mod length_format;
 pub mod line_maths;
 pub mod measure;
 mod newer;
@@ -111,6 +112,7 @@ use centre_line::CentreLine;
 use centre_mark::CentreMark;
 use dimension::Dimension;
 use image::{ImageFile, SheetImage};
+use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
@@ -170,6 +172,10 @@ pub struct Drawing {
     pub properties: Arc<Metadata>,
     #[serde(default)]
     pub units: Units,
+    /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
+    /// inch. Saved only when it isn't the decimal.
+    #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
+    pub length_format: LengthFormat,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -185,6 +191,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
+    /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
+    /// every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -260,11 +271,13 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "length_format",
     "projection",
     "updates",
     "language",
     "font",
     "line_group",
+    "tangent_edges",
     "view_letters",
     "sheets",
     "views",
@@ -509,11 +522,13 @@ impl Drawing {
             sources: Vec::new(),
             properties: Arc::default(),
             units: Units::default(),
+            length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -952,6 +967,7 @@ impl Drawing {
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
+        require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1251,6 +1267,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     units: Units,
     #[serde(default)]
+    length_format: LengthFormat,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1259,6 +1277,8 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default)]
+    tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
@@ -1316,11 +1336,13 @@ impl DrawingWire<'_> {
             sources: self.sources,
             properties: self.properties,
             units: self.units,
+            length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,

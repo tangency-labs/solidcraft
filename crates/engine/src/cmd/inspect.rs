@@ -4,8 +4,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
 use solidcraft_sketch::CurveKind;
 
@@ -460,7 +460,7 @@ fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::Un
 }
 
 /// A 2D position as the replies give it.
-fn at2(p: solidcore_record::Vec2) -> [f64; 2] {
+fn at2(p: cad_values::Vec2) -> [f64; 2] {
     [p.x, p.y]
 }
 
@@ -1088,13 +1088,17 @@ const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::De
 /// A command's prose documentation and, for converted commands, its schemas.
 fn describe(s: &mut Session, p: &Value) -> Result<Value> {
     let id = p.get("command").and_then(Value::as_str).ok_or_else(|| crate::params::bad("engine.describe", "`command` must be a command id"))?;
-    if let Some(entry) = crate::plugin::describe_entry(s, id)? {
+    if let Some(mut entry) = crate::plugin::describe_entry(s, id)? {
+        if let Some(fields) = entry.as_object_mut() {
+            fields.insert("state".into(), json!(super::state::CommandState::default()));
+        }
         return Ok(entry);
     }
     let spec = super::find_command(id).ok_or_else(|| crate::EngineError::UnknownCommand(id.to_string()))?;
     let reply = crate::schema::inspect::DescribeResult {
         id: spec.id.to_string(),
         label: spec.label.to_string(),
+        state: super::state::command_state(s, &super::state::StateOverlay::default(), spec.id),
         params: spec.params.to_string(),
         input: spec.contract.map(|c| c.input_schema().to_value()),
         output: spec.output.map(|f| f().to_value()),
@@ -1119,6 +1123,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),
                     enabled: !s.disabled_plugins.contains(package_id),
+                    state: Default::default(),
                     disabled_reason: s.disabled_plugins.contains(package_id).then(|| "plugin is disabled".into()),
                     planned: None,
                 });
@@ -1130,7 +1135,15 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    reply("model.threads", ModelThreads { threads: st.threads.iter().map(ModelThread::from).collect(), param_warnings: Vec::new() })
+    // Cosmetic and modelled threads, in timeline order: a modelled thread is the body's groove,
+    // not a cosmetic marking, and it is listed here too (#26387).
+    let mut threads: Vec<ModelThread> = st.threads.iter().map(ModelThread::from).collect();
+    threads.extend(st.modelled_threads.values().flatten().map(ModelThread::from));
+    // Timeline order is the feature's place in the design, not its id (a reordered feature keeps
+    // its id): a feature's own rows keep their order.
+    let order: std::collections::HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    threads.sort_by_key(|t| order.get(&t.feature).copied().unwrap_or(usize::MAX));
+    reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1199,7 +1212,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
     // Faces: a point on each, on the named body or the nearest one, or a face's name (#22984).
-    let mut faces: Vec<(String, solidcore_record::Vec3)> = Vec::new();
+    let mut faces: Vec<(String, cad_values::Vec3)> = Vec::new();
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
@@ -1231,7 +1244,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
     // Persistent names of the picked faces.
-    let st_names: Vec<(String, solidcore_record::Vec3, Option<String>)> = faces
+    let st_names: Vec<(String, cad_values::Vec3, Option<String>)> = faces
         .iter()
         .map(|(b, pt)| {
             let n = st.body(b).and_then(|mb| {
@@ -1408,9 +1421,9 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     Ok(look)
 }
 
-fn dist_to(b: &solidcraft_doc::ModelBody, p: solidcore_record::Vec3) -> f64 {
+fn dist_to(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> f64 {
     let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-    let c = solidcore_record::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
+    let c = cad_values::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
     c.dist(p)
 }
 

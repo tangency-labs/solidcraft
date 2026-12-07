@@ -57,7 +57,7 @@ pub const LIST: &str = "xtask/app-geometry.txt";
 /// The crates that are apps or sit between an app and the kernel: the document, the engine, the
 /// UI, file formats, and SolidCraft's own kernel and geometry layers, whose geometry moves into
 /// solidcore.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel", "crates/geom"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel-solidcore", "crates/geom"];
 
 /// The geometry operation `call` is, if it is one.
 fn geometry_use(call: &Call) -> Option<&'static str> {
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn listed_sites_pass_and_counts_are_per_crate() {
         let ok = grade(LISTED, &found(&BOTH), Some(&base(&BOTH))).unwrap();
-        assert!(ok.contains("doc 1, engine 0, ui-egui 1, io 0, kernel 0, geom 0"), "{ok}");
+        assert!(ok.contains("doc 1, engine 0, ui-egui 1, io 0, kernel-solidcore 0, geom 0"), "{ok}");
     }
 
     #[test]
