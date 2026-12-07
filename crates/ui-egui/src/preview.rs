@@ -305,8 +305,8 @@ pub struct PreviewState {
     /// The running job is a joint pose (see [`motion_key`]): once obsolete, it gets
     /// [`STALE_MOTION_MS`].
     running_motion: bool,
-    /// The running job is a loft whose connectors or end arrows stream (see [`shapes_loft`]):
-    /// once obsolete, it gets [`STALE_MOTION_MS`] as a joint pose does.
+    /// The running job is a loft (see [`shapes_loft`]), its own body or the tool it joins, cuts
+    /// or intersects with: once obsolete, it gets [`STALE_MOTION_MS`] as a joint pose does.
     running_loft: bool,
     /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
     polled: Option<u64>,
@@ -739,7 +739,11 @@ impl PreviewState {
         self.polled = Some(key);
         if self.shown_key != Some(key) {
             self.sketches.clear();
-            self.error = None;
+            // A refusal answers only the inputs it came for, and it is no longer shown: a return
+            // to them computes them again, so it neither shows nothing nor reads as built.
+            if self.error.take().is_some() {
+                self.shown_key = None;
+            }
             self.warning = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -797,7 +801,9 @@ impl PreviewState {
         let other_setup = !self.running_tool && stream_key.is_some() && self.running_stream_key.is_some() && self.running_stream_key != stream_key;
         // A joint pose for a value the slider has left, still running after `STALE_MOTION_MS`:
         // stop it and start the latest value (#14264).
-        let stale_motion = (self.running_motion || self.running_loft) && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
+        // A loft counts with or without a stream: one that joins, cuts or intersects previews
+        // its tool alone, whose inputs have no setup.
+        let stale_motion = ((self.running_motion && stream_key.is_some()) || self.running_loft) && now - self.started >= STALE_MOTION_MS;
         // A size typed on within one setup (a radius "1" on the way to "10"): its result would
         // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
         // (a button held), each finished result still shows while the next computes.
@@ -1114,7 +1120,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.started = now;
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
-        pv.running_loft = stream_key.is_some() && shapes_loft(&cmds);
+        pv.running_loft = shapes_loft(&cmds);
         let mut straight = std::mem::take(&mut app.preview.straight);
         let mut job = if joined.is_none() { straight.compute(app, &cmds, colors) } else { None };
         app.preview.straight = straight;
@@ -2967,6 +2973,12 @@ mod tests {
         pv.poll_at(2, Some(42), 1000.0 + STALE_MOTION_MS);
         assert!(pv.running.is_none() && progress.is_cancelled(), "past it the loft is left behind");
         assert!(!pv.running_loft);
+        // A loft that joins or cuts previews its tool, whose inputs do not stream: the same.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        (pv.running_motion, pv.running_loft, pv.running_stream_key, pv.running_tool) = (false, true, None, true);
+        pv.poll_at(2, None, 1000.0 + STALE_MOTION_MS);
+        assert!(pv.running.is_none() && progress.is_cancelled(), "a loft's tool is left behind too");
 
         // Other streamed previews (a fillet radius) keep waiting for their running job.
         let mut pv = PreviewState::default();
@@ -3010,6 +3022,21 @@ mod tests {
         let (_tx, progress) = start(&mut pv);
         pv.poll_at(2, Some(43), 1000.0);
         assert!(pv.running.is_none() && progress.is_cancelled());
+    }
+
+    /// A refusal cleared because the inputs moved on is not their answer when they come back
+    /// (#28187): the preview computes them again, so a loft handle dropped back on a refused
+    /// value is not taken as built, and the refusal shows again.
+    #[test]
+    fn a_return_to_refused_inputs_computes_them_again() {
+        let mut pv = PreviewState::default();
+        pv.poll_at(1, Some(42), 0.0);
+        pv.apply(1, Err("refused".into()));
+        assert_eq!(pv.answer(), Some(Err("refused")));
+        pv.poll_at(2, Some(42), 0.0);
+        pv.poll_at(1, Some(42), 0.0);
+        assert_eq!(pv.answer(), None, "not built, and not refused until computed again");
+        assert_ne!(pv.shown_key, Some(1), "the refused inputs are computed again");
     }
 
     /// A plugin preview for inputs since changed is cancelled at once (#22297): its result would
