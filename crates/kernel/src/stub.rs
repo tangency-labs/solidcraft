@@ -4,6 +4,9 @@
 //! kernel makes (a spline) is [`Never`], and the runtime's cancel token works as a kernel's does,
 //! since work outside the kernel (a sketch solve) stops with it.
 
+/// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
+pub mod body;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
