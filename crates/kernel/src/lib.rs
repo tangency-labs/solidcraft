@@ -122,6 +122,7 @@ pub mod profiles;
 pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
+pub mod rigor;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
@@ -148,6 +149,7 @@ pub mod tessellate;
 pub mod threads;
 
 pub use continuity::{Builds, built_by, continuity_levels};
+pub use rigor::with_rigor;
 pub use runtime::stop_token;
 /// Progress and cancellation for long kernel work, kernel-api's in every build: the same watch the
 /// solidcore adapter's work checks.

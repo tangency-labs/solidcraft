@@ -71,6 +71,7 @@ pub mod projection;
 pub mod query;
 pub mod refusals;
 pub mod regions;
+pub mod rigor;
 pub mod route;
 pub mod runtime;
 pub mod sections;
