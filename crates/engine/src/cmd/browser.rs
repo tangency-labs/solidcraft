@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups only: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
@@ -698,17 +698,25 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
     }
 }
 
+/// The kinds of annotation the Annotations folder's type filter hides one at a time.
+pub(crate) const ANNOTATION_KINDS: [&str; 3] = ["dimensions", "frames", "datums"];
+
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
-/// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`.
+/// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames` or `/datums`.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
     if crate::origins::folder_path(k).is_some() {
         return true;
     }
-    let Some((scope, last)) = k.rsplit_once('/') else { return false };
-    // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed.
-    if last == "annotations" && scope.strip_prefix('c').is_some_and(|id| id.parse::<u64>().is_ok()) {
-        return k.len() <= 2048;
+    // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;
+    // its type filter hides one kind of annotation at a time.
+    let mut parts = k.split('/');
+    let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
+    if component && parts.next() == Some("annotations") {
+        let kind = parts.next();
+        return parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
     }
+    let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
         scope == "c0" || scope.strip_prefix("o:").is_some_and(|ids| ids.split('/').count() <= 64 && ids.split('/').all(|i| i.parse::<u64>().is_ok()));
     let last_ok = FOLDERS.contains(&last)

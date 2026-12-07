@@ -433,3 +433,18 @@ fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_ce
     assert!((spacing["measured"].as_f64().unwrap() - 25.0).abs() < 1e-6, "{spacing}");
     assert_eq!(spacing["driven"], true);
 }
+
+/// RFC 0025 §5.2: the Annotations folder's type filter hides one kind at a time by its own key, one
+/// undo step each; a kind the folder doesn't have, or a deeper key, is refused.
+#[test]
+fn the_annotations_type_filter_hides_one_kind_by_its_key() {
+    let mut s = Session::new();
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/frames"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/frames"));
+    assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.folder_hidden("c0/annotations/frames"));
+    for key in ["c0/annotations/notes", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+        refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
+    }
+}

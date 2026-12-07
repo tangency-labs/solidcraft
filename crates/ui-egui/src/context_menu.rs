@@ -3572,7 +3572,11 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // The scope is the row it is under: the component's own, or one of its placements.
         Target::Group { id, scope } => doc.browser_groups.iter().any(|g| g.id == *id && crate::browser::scope_shows(app, scope, g.component)),
         Target::Folder { component: id, folder, scope } => {
-            component(*id) && ["bodies", "sketches", "construction"].contains(&folder.as_str()) && crate::browser::scope_shows(app, scope, *id)
+            // The Annotations folder (RFC 0025) is there while the component has an annotation plane.
+            let annotations = folder == "annotations" && doc.annotations.planes.iter().any(|p| p.component == *id);
+            component(*id)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations)
+                && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
         Target::Link { index } => *index < doc.assembly.links.len(),
