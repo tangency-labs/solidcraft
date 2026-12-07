@@ -109,7 +109,7 @@ fn rounds_it_does_not_cover_are_left_to_the_sessions() {
 /// The record of the convex polyhedron with corners `points` and faces `faces`, each a cycle
 /// of corners counter-clockwise about its outward normal: each face on its plane with the
 /// outward normal as the natural one, each edge a line used by its two faces.
-pub(super) fn polyhedron_record(points: &[[f64; 3]], faces: &[Vec<usize>]) -> r::Brep {
+fn polyhedron_record(points: &[[f64; 3]], faces: &[Vec<usize>]) -> r::Brep {
     let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
     let cross = |p: [f64; 3], q: [f64; 3]| {
@@ -220,7 +220,7 @@ pub(super) fn polyhedron_record(points: &[[f64; 3]], faces: &[Vec<usize>]) -> r:
 }
 
 /// The octahedron `|x| + |y| + |z| <= a`: its six corners on the axes and its eight faces.
-pub(super) fn octahedron_record(a: f64) -> r::Brep {
+fn octahedron_record(a: f64) -> r::Brep {
     // corners 0..6: +x, -x, +y, -y, +z, -z
     let points: Vec<[f64; 3]> = (0..6)
         .map(|i| {
