@@ -1157,7 +1157,7 @@ fn round_two_fixes_wording_and_new_circles_on_edit() {
 #[allow(clippy::unreachable)]
 fn points_on_lines_win_over_the_line_in_picking() {
     use crate::viewport::Hit;
-    use solidcore_record::{Vec2, Vec3};
+    use cad_values::{Vec2, Vec3};
     let mut app = app();
     let s = app.session.execute("sketch.create", &json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
     app.session.execute("sketch.line", &json!({"points": [[0, 0], [0, 40]], "ids": ["s"]})).unwrap();

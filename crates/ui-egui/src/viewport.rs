@@ -14151,7 +14151,7 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .doc
         .notes
         .iter()
-        .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::notes_shown(app))
+        .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);

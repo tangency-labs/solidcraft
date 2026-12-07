@@ -1131,7 +1131,7 @@ fn source_of(app: &SolveApp, sel: &Sel) -> Option<Sel> {
 pub(crate) fn locate(app: &SolveApp, sel: &Sel) -> Option<Value> {
     let src = source_of(app, sel);
     let x = src.as_ref().unwrap_or(sel);
-    let v = |p: solidcore_record::Vec3| json!([p.x, p.y, p.z]);
+    let v = |p: cad_values::Vec3| json!([p.x, p.y, p.z]);
     match x {
         Sel::SketchCurve { id, sketch } => {
             let sk = sketch.or(app.session.active_sketch).or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(x), None))?;
@@ -1159,7 +1159,7 @@ pub(crate) fn thing_of(app: &SolveApp, sel: &Sel) -> Option<gi::Thing> {
     use solidcraft_gear::items::Thing;
     let src = source_of(app, sel);
     let sel = src.as_ref().unwrap_or(sel);
-    let v = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
+    let v = |p: cad_values::Vec3| [p.x, p.y, p.z];
     let in_sketch = |sketch: u64, id: &str, curve: bool| -> Option<Thing> {
         let st = crate::open_meshing::session_world(&app.session);
         let ss = st.sketch(sketch)?;
@@ -2586,7 +2586,7 @@ fn contacts_of(r: &Value) -> Vec<[[f64; 3]; 2]> {
 /// link from gear to gear with its ratio (in its block's colour; a hovered Links row lit, the
 /// suggested ones dashed), each block's shafts, and the active gear's side-A arrows.
 pub fn overlay(painter: &egui::Painter, proj: &crate::viewport::Proj, k: &Gear) {
-    let to = |p: &[f64; 3]| proj.to_screen(solidcore_record::Vec3::new(p[0], p[1], p[2]));
+    let to = |p: &[f64; 3]| proj.to_screen(cad_values::Vec3::new(p[0], p[1], p[2]));
     // The gears lit: the hovered card's, or both of a hovered link's.
     let hovered = k.link_hovered;
     let lit_item = |i: usize| k.card_hovered == Some(i) || hovered.is_some_and(|l| l.0 == i || l.2 == i);

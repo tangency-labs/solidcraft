@@ -164,18 +164,20 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
             }
         }
         let (record, order) = body.to_record().unwrap();
-        let patches: Vec<_> = record
+        let tori: Vec<bool> = record
             .faces
             .iter()
-            .map(|face| {
-                matches!(
-                    face.surface,
-                    Surface::Spline { .. } | Surface::RationalSpline { .. }
-                )
-            })
+            .map(|face| matches!(face.surface, Surface::Blend { .. } | Surface::Torus { .. }))
             .collect();
-        // Each of four three-round corners has three outer and three inner fill patches.
-        assert_eq!(patches.iter().filter(|&&is_patch| is_patch).count(), 4 * 6);
+        // Each of the four three-round corners is one exact analytic ring torus (major R - r = 1.5,
+        // minor r = 0.5, stored as `SurfaceKind::SurfaceOfRevolution` / `Surface::Blend` in the
+        // record) joining the vertical R2 cylinder to the R0.5 bottom rounds — zero B-spline
+        // setback patches.
+        assert_eq!(tori.iter().filter(|&&is_torus| is_torus).count(), 4);
+        assert!(record.faces.iter().all(|face| !matches!(
+            face.surface,
+            Surface::Spline { .. } | Surface::RationalSpline { .. }
+        )));
         let seams: Vec<_> = record
             .edges
             .iter()
@@ -183,18 +185,13 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
             .filter_map(|(index, edge)| {
                 edge.uses
                     .iter()
-                    .any(|u| patches[u.face as usize])
+                    .any(|u| tori[u.face as usize])
                     .then_some(index)
             })
             .collect();
-        // Nine seams are between patches. Nine meet the rounds or the three support planes.
-        assert_eq!(seams.len(), 4 * 18);
-        let vertices: std::collections::BTreeSet<_> = seams
-            .iter()
-            .flat_map(|&edge| record.edges[edge].vertices)
-            .collect();
-        // Each set of six patches is a disk, so V = E - F + 1.
-        assert_eq!(vertices.len(), 4 * (18 - 6 + 1));
+        // Each quarter-torus corner patch has four boundary seams (bottom plane, vertical cylinder,
+        // and the two adjacent bottom-edge rounds).
+        assert_eq!(seams.len(), 4 * 4);
         let report = body
             .continuity_report(
                 &order,
@@ -218,7 +215,22 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
                 "{seam:?}"
             );
         }
-        body.volume(1e-10).unwrap()
+        // Closed-form Pappus volume for four R = 2 uprights and four r = 0.5 bottom rounds on the
+        // 50 x 50 x 15 box:
+        //   V = 50*50*15 - 4*15*R^2*(1 - pi/4) - 4*(50 - 2*R)*r^2*(1 - pi/4)
+        //       - 2*pi*(R*r^2*(1 - pi/4) - r^3*(5/6 - pi/4)).
+        let (big_r, small_r) = (2.0_f64, 0.5_f64);
+        let spandrel = 1.0 - 0.25 * PI;
+        let expected = 50.0 * 50.0 * 15.0
+            - 4.0 * 15.0 * big_r * big_r * spandrel
+            - 4.0 * (50.0 - 2.0 * big_r) * small_r * small_r * spandrel
+            - 2.0
+                * PI
+                * (big_r * small_r * small_r * spandrel
+                    - small_r.powi(3) * (5.0 / 6.0 - 0.25 * PI));
+        let got = body.volume(1e-10).unwrap();
+        assert!(rel(got, expected) < 1e-9, "{got} vs {expected}");
+        got
     };
     let forward = round(&picks);
     let mut reversed = picks;
@@ -3210,10 +3222,11 @@ fn a_variable_round_runs_from_the_end_nearest_a_point() {
 
 /// A cubic radius law that falls steeply along a straight edge (T-5031's shape: a 20 mm box's
 /// top edge, the law's control radii 15.5, 4.2, 2.5, 2.5, 4.4 with a knot at the middle)
-/// builds one valid body. The round's skin is held to the tolerance against its balls over
-/// every span (#15256), in rounds that add stations; the round took 14 to 22 s. Its volume
-/// lies between the constant rounds' of the law's least and largest control radii (the law
-/// stays inside its control radii, and a round of a larger radius cuts more away).
+/// builds one valid body, with "Certify geometry" on and off. The round's skin is held to the
+/// tolerance against its balls over every span (#15256), in rounds that add stations; the
+/// round took 14 to 22 s. Its volume lies between the constant rounds' of the law's least and
+/// largest control radii (the law stays inside its control radii, and a round of a larger
+/// radius cuts more away).
 #[test]
 fn a_steep_spline_law_round_on_a_box_edge_builds() {
     all_fixes();
@@ -3221,24 +3234,29 @@ fn a_steep_spline_law_round_on_a_box_edge_builds() {
     let (at, start) = ([20.0, 10.0, 20.0], [20.0, 0.0, 20.0]);
     let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
     let radii = [15.5, 4.2, 2.5, 2.5, 4.4];
-    let b = cube();
-    let e = edge_at(&b, at);
-    let t = std::time::Instant::now();
-    fillet_variable_from(&b, e, start, 3, &knots, &radii).unwrap();
-    eprintln!(
-        "T-5031 shape: round {:.0} ms",
-        t.elapsed().as_secs_f64() * 1e3
-    );
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     // the cut of a constant round of r on the 20 long edge: 20 r^2 (1 - pi / 4)
     let cut = |r: f64| 20.0 * r * r * (1.0 - PI / 4.0);
-    let v = volume(&b);
-    assert!(
-        8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
-        "{v} not between {} and {}",
-        8000.0 - cut(15.5),
-        8000.0 - cut(2.5)
-    );
+    for certify in [true, false] {
+        let b = cube();
+        let e = edge_at(&b, at);
+        let t = std::time::Instant::now();
+        solidcore_ops::session::certifying(certify, || {
+            fillet_variable_from(&b, e, start, 3, &knots, &radii)
+        })
+        .unwrap();
+        eprintln!(
+            "T-5031 shape, certify {certify}: round {:.0} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{certify}");
+        let v = volume(&b);
+        assert!(
+            8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
+            "certify {certify}: {v} not between {} and {}",
+            8000.0 - cut(15.5),
+            8000.0 - cut(2.5)
+        );
+    }
 }
 
 /// A variable round of a closed edge, a cylinder's top or bottom rim: a smooth law from 2 at
@@ -5074,6 +5092,7 @@ fn a_distance_angle_chamfer_on_a_curved_tip_names_its_distance_edge_and_limiting
             at: Some(at),
             face: Some(face),
             why: Some(RoomReason::BandsOverlap),
+            ..
         } = e
         else {
             panic!("{e:?}");
@@ -10462,9 +10481,19 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         assert_eq!(*case, named);
         match r {
             Err(Error::TooLarge {
-                size, kind, why, ..
+                size,
+                kind,
+                why,
+                builds,
+                ..
             }) if reason.is_some() => {
-                assert!((size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                // the kernel's 2.99 (the full round less its margin), built at; with the
+                // setback 2.99 does not build at its corner, so no size is named (0)
+                if *case == "plate setback" {
+                    assert!(!*builds && *size == 0.0, "{case}: {r:?}");
+                } else {
+                    assert!(*builds && (size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                }
                 assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
             }
             Err(Error::NoRoom) if reason.is_none() => {}
@@ -17844,4 +17873,230 @@ fn a_round_ending_where_a_ball_runs_on_smoothly_past_its_side_edge_ends_on_the_b
         }
     }
     assert_eq!(ends, 1, "the round's end edge on the ball");
+}
+
+/// Same-convexity valence-3 corners between planes with an equal-radius pair `r` on a shared
+/// planar face and a distinct-radius perpendicular edge `R != r` build in two passes:
+///
+/// 1. `R > r`: exact analytic ring torus (major radius `R - r`, minor radius `r`) matching
+///    the closed-form Pappus volume to `< 1e-9` relative error across acute (`30°`, `45°`,
+///    `60°`, `75°`), right (`90°`), and obtuse (`120°`, `150°`) convex wedges — `[10, 22, 14]`,
+///    zero B-spline setback splices.
+/// 2. `R < r`: exact rational biquadratic `TightCorner` patch across acute (`30°`, `45°`,
+///    `60°`, `75°`), right (`90°`), and obtuse (`120°`) convex wedges — including small ratios
+///    like `R = 0.5, r = 2.0` on `30°/45°/60°` where `overflow_first` previously split the
+///    `TightCorner` bridge from its flanks — `[10, 21, 13]`, strictly monotonic volume.
+/// 3. All-concave 90° pocket corners (`R < r` and `R > r`) and a 6-sided notched block mixing
+///    convex (`45°`, `90°`) and concave (`45°`) valence-3 corners in one call all build valid
+///    manifold solids (`CheckLevel::All`).
+#[test]
+fn same_convexity_valence3_unequal_radii_exact_corners() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let (l, h, r) = (40.0_f64, 10.0_f64, 2.0_f64);
+
+    let make_right_kite = |wedge_deg: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l * ct, -l * st, 0.0],
+            [l / ct, 0.0, 0.0],
+            [l * ct, l * st, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    // Exact Pappus volume for a convex wedge (2*theta) with vertical round R >= r and two
+    // square-ended top legs of length l rounded at r:
+    //   V = H l^2 tan(theta) - H R^2 (cot(theta) - alpha/2)
+    //       - 2 (l - R cot(theta)) r^2 (1 - pi/4)
+    //       - alpha (R r^2 (1 - pi/4) - r^3 (5/6 - pi/4)),  alpha = pi - 2*theta.
+    let exact_convex_torus_vol = |wedge_deg: f64, big_r: f64| -> f64 {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let alpha = PI - 2.0 * theta;
+        let cot = theta.cos() / theta.sin();
+        let v0 = h * l * l * theta.tan();
+        let dv_vert = h * big_r * big_r * (cot - 0.5 * alpha);
+        let dv_legs = 2.0 * (l - big_r * cot) * r * r * (1.0 - 0.25 * PI);
+        let dv_torus =
+            alpha * (big_r * r * r * (1.0 - 0.25 * PI) - r.powi(3) * (5.0 / 6.0 - 0.25 * PI));
+        v0 - dv_vert - dv_legs - dv_torus
+    };
+
+    // 1 & 2. Full convex angle sweep (acute, right, obtuse) across R < r, R == r, and R > r.
+    for &deg in &[30.0_f64, 45.0, 60.0, 75.0, 90.0, 120.0, 150.0] {
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let mut prev_vol = f64::INFINITY;
+        for &big_r in &[0.5_f64, 1.0, 2.0, 3.0, 4.0] {
+            let b = make_right_kite(deg);
+            let edges = [
+                edge_at(&b, [0.5 * l * ct, -0.5 * l * st, h]),
+                edge_at(&b, [0.5 * l * ct, 0.5 * l * st, h]),
+                edge_at(&b, [0.0, 0.0, 0.5 * h]),
+            ];
+            blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &[r, r, big_r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("convex deg={deg} R={big_r}: {e:?}"));
+            let rep = b.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "convex deg={deg} R={big_r}: {rep}");
+            assert!(b.is_manifold_solid().unwrap());
+            let want_counts = if big_r > r {
+                [10, 22, 14]
+            } else {
+                [10, 21, 13]
+            };
+            assert_eq!(
+                b.counts().unwrap(),
+                want_counts,
+                "convex deg={deg} R={big_r}: counts"
+            );
+            let v = b.volume(1e-10).unwrap();
+            assert!(
+                v < prev_vol,
+                "convex deg={deg} R={big_r}: {v} not strictly < {prev_vol}"
+            );
+            prev_vol = v;
+            if big_r > r {
+                let want = exact_convex_torus_vol(deg, big_r);
+                assert!(
+                    rel(v, want) < 1e-9,
+                    "convex deg={deg} R={big_r}: vol {v:.9} vs {want:.9}"
+                );
+                let (_, brep) = kernel_copy(&b);
+                let torus_count = brep
+                    .face_list()
+                    .iter()
+                    .filter(|&&f| {
+                        matches!(
+                            solidcore::topology::face::p2::surface(&brep, f)
+                                .unwrap()
+                                .map(solidcore::surface::surface::Surface::kind),
+                            Some(SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_))
+                        )
+                    })
+                    .count();
+                assert_eq!(torus_count, 1, "convex deg={deg} R={big_r}: exact torus");
+            }
+            // Record round-trip must stay valid.
+            let (rec, _) = b.to_record().unwrap();
+            let (rt, _) = Body::from_record(&rec, true).unwrap();
+            assert!(rt.check(CheckLevel::All).unwrap().is_valid());
+        }
+    }
+
+    // 3. All-concave 90° pocket corner (R < r and R > r).
+    for &big_r in &[1.0_f64, 3.0] {
+        let outer = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 20.0]).unwrap();
+        let cavity = make_box([10.0, 10.0, 8.0], [30.0, 30.0, 20.0]).unwrap();
+        let b = boolean(outer, cavity, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = [
+            edge_at(&b, [25.0, 10.0, 8.0]),
+            edge_at(&b, [10.0, 25.0, 8.0]),
+            edge_at(&b, [10.0, 10.0, 14.0]),
+        ];
+        blend_with(
+            &b,
+            Blend::Round,
+            &edges,
+            &[r, r, big_r],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("concave 90deg R={big_r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!(b.is_manifold_solid().unwrap());
+        let want_counts = if big_r > r {
+            [15, 34, 22]
+        } else {
+            [15, 33, 21]
+        };
+        assert_eq!(b.counts().unwrap(), want_counts);
+    }
+
+    // 4. Six-sided notched block combining 45° convex (Corner A), 45° concave (Corner B),
+    //    90° convex R > r (Corner C), and 90° convex R == r (Corner D) on one top rim.
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [0.0, -40.0, 0.0],
+        [15.0, -25.0, 0.0],
+        [15.0, -40.0, 0.0],
+        [30.0, -40.0, 0.0],
+        [30.0, 0.0, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    for &(r_a, r_b, r_c, want_faces) in &[
+        (3.0_f64, 3.0_f64, 3.0_f64, 21usize),
+        (1.0, 3.0, 3.0, 21),
+        (1.0, 3.0, 1.0, 21),
+    ] {
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let edges = [
+            edge_at(&b, [0.0, -20.0, 10.0]),
+            edge_at(&b, [7.5, -32.5, 10.0]),
+            edge_at(&b, [15.0, -32.5, 10.0]),
+            edge_at(&b, [22.5, -40.0, 10.0]),
+            edge_at(&b, [30.0, -20.0, 10.0]),
+            edge_at(&b, [15.0, -40.0, 5.0]),
+            edge_at(&b, [30.0, -40.0, 5.0]),
+            edge_at(&b, [0.0, -40.0, 5.0]),
+            edge_at(&b, [15.0, -25.0, 5.0]),
+        ];
+        let radii = [2.0, 2.0, 2.0, 2.0, 2.0, r_c, 2.0, r_a, r_b];
+        blend_with(
+            &b,
+            Blend::Round,
+            &edges,
+            &radii,
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("notched A={r_a} B={r_b} C={r_c}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!(b.is_manifold_solid().unwrap());
+        assert_eq!(b.counts().unwrap()[0], want_faces);
+    }
 }

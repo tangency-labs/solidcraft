@@ -2,8 +2,8 @@
 //! keep-out cut from a housing in the same step. The planner here stands in for the app's
 //! (`gear.create`'s reading): `params.set` names the set.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_gear::plan::{Kind, Plan, Spec};
 use solidcraft_kernel::measure;
 use solidcraft_sketch::Sketch;

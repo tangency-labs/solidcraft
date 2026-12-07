@@ -136,8 +136,21 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     }
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
-    // A decal sits where the face was picked.
-    let at = p.get("at").or_else(|| p.get("plane").and_then(|v| v.get("face"))).and_then(crate::params::vec3).map(|q| pl.to_local(q));
+    // A decal (or canvas on a picked face) sits where the face was picked; `plane.face` stays in
+    // world coordinates for face capture, whereas `at` is already in the active component's frame.
+    let at = p
+        .get("at")
+        .and_then(crate::params::vec3)
+        .or_else(|| {
+            let world = p.get("plane").and_then(|v| v.get("face")).and_then(crate::params::vec3)?;
+            let frame = s.active_component_frame();
+            if solidcraft_doc::is_identity(&frame) {
+                Some(world)
+            } else {
+                solidcraft_doc::mat_inverse(&frame).map(|inv| solidcraft_doc::apply_point(&inv, world))
+            }
+        })
+        .map(|q| pl.to_local(q));
     let center = p.get("center").and_then(vec2).or(at).unwrap_or(Vec2::ZERO);
     let width = num(p, "width").unwrap_or(100.0);
     if !(width > 1e-6 && width < 1e7) {

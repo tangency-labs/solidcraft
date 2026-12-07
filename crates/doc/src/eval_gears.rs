@@ -20,8 +20,8 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_gear::geom::{Outline, Region, Seg};
 use solidcraft_gear::plan::{Body as Planned, Frame, Op, Plan, Step, solid};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};

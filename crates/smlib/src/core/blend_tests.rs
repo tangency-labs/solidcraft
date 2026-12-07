@@ -345,16 +345,47 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
     let bar = Shape::Box([14.0, 0.0, 0.0], [14.0, 6.0, 10.0]);
     let uprights = [[14.0, 0.0, 5.0], [28.0, 0.0, 5.0], [14.0, 6.0, 5.0], [28.0, 6.0, 5.0]];
     for r in [3.001, 3.5] {
+        let start = std::time::Instant::now();
         let e = timed("fit_199", move || blend(&bar.core(), Blend::Round, &uprights, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+        eprintln!("bar uprights r {r} refused in {:?}", start.elapsed());
         let Error::TooLarge { size, kind, at: Some(at), .. } = e else { panic!("{r}: {e:?}") };
         assert!((size - 3.0).abs() < 1e-9 && kind == crate::FitKind::Radius, "{r}: {size} {kind:?}");
         assert!(uprights.iter().any(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 1e-9)), "{r}: {at:?}");
     }
     let rib = Shape::Box([0.0; 3], [40.0, 4.0, 20.0]);
     let top = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
+    let start = std::time::Instant::now();
     let e = timed("fit_1080", move || blend(&rib.core(), Blend::Chamfer, &top, &[3.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+    eprintln!("rib chamfer d 3 refused in {:?}", start.elapsed());
     let Error::TooLarge { size, kind, at: Some(_), .. } = e else { panic!("{e:?}") };
     assert!((size - 2.0).abs() < 1e-12 && kind == crate::FitKind::Distance, "{size} {kind:?}");
+}
+
+/// A round refused as too large names a size it was built at, and that size builds: issue1557's
+/// block (25 x 25 x 10, its bottom edges rounded 2) with an upright edge rounded 85.355339. The
+/// kernel's estimate, 24.99 (the 25 mm face less its fit margin), builds here, so it is the size
+/// named, now as one solidcore built. The time of the refusal with the sizes tried is printed
+/// beside the time of the kernel's estimate alone.
+#[test]
+fn a_refused_round_names_a_size_that_builds() {
+    let block = Shape::Box([0.0; 3], [25.0, 25.0, 10.0]).core();
+    let bottom = [[12.5, 0.0, 0.0], [25.0, 12.5, 0.0], [12.5, 25.0, 0.0], [0.0, 12.5, 0.0]];
+    let rounded = blend(&block, Blend::Round, &bottom, &[2.0], TOL, &[], &[], Corners::Filled).unwrap();
+    let edge = [[25.0, 0.0, 6.0]];
+    let refuse = |r: f64| blend(&rounded, Blend::Round, &edge, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
+    let start = std::time::Instant::now();
+    let estimated = solidcore_ops::with_estimated_sizes(|| refuse(85.355339));
+    let alone = start.elapsed();
+    let start = std::time::Instant::now();
+    let e = refuse(85.355339);
+    let sized = start.elapsed();
+    eprintln!("issue1557 refusal: estimate alone {alone:?} ({estimated}); sizes tried {sized:?} ({e})");
+    let Error::TooLarge { size: estimate, builds: false, .. } = estimated else { panic!("{estimated:?}") };
+    let Error::TooLarge { size, kind: crate::FitKind::Radius, builds: true, .. } = e else { panic!("{e:?}") };
+    assert!(size == estimate && (size - 24.99).abs() < 1e-9, "{size} {estimate}");
+    let start = std::time::Instant::now();
+    blend(&rounded, Blend::Round, &edge, &[size], TOL, &[], &[], Corners::Filled).unwrap();
+    eprintln!("issue1557: the named size alone builds in {:?}", start.elapsed());
 }
 
 /// A blend too large reaches SolidCraft's error with ops' reason as ops gives it
