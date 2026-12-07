@@ -11267,3 +11267,51 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn visible_models_switches_active_session_on_restore_and_settings_sync() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    let model_option = |current: &str| acp::ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: String::new(),
+        category: "model".into(),
+        current_value: current.into(),
+        options: vec![
+            acp::ConfigChoice { value: "carbon".into(), name: "Carbon".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "hydrogen".into(), name: "Hydrogen".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "neon".into(), name: "Neon".into(), description: String::new(), group: None },
+        ],
+    };
+
+    // Restricting visible models to `neon` before connect switches away from the default `carbon`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    script.report(Event::ConfigOptions(vec![model_option("carbon")]));
+    script.report(Event::Ready);
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: model=neon"), "expected auto-switch to allowed model: {:?}", script.calls());
+
+    // Confirm the switch to `neon` and broaden visible models while keeping `neon` allowed -> stays on `neon`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("neon")]) });
+    poll(&mut app, &ctx);
+    let calls_before = script.calls().len();
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["carbon".into(), "neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "already-allowed active model must not switch");
+
+    // Switching visible models away from `neon` does not interrupt an active turn (`Busy`),
+    // then applies once `Ready`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["hydrogen".into()]);
+    app.agent_chat.state = Some(State::Busy);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "must not switch mid-turn while Busy");
+
+    app.agent_chat.state = Some(State::Ready);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert!(
+        script.calls().iter().skip(calls_before).any(|c| c == "set_config_option: model=hydrogen"),
+        "expected immediate switch to first allowed model when Ready: {:?}",
+        script.calls()
+    );
+}

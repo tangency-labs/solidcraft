@@ -824,25 +824,43 @@ impl AgentChat {
 
     /// The providers the models come from, with how many each, when there are two or more.
     pub fn model_providers(&self) -> Vec<(String, usize)> {
-        providers_of(&self.models)
+        self.model_providers_filtered(&[])
+    }
+
+    /// [`AgentChat::model_providers`] restricted to `allowed` when non-empty.
+    pub fn model_providers_filtered(&self, allowed: &[String]) -> Vec<(String, usize)> {
+        let models = filter_visible_models(&self.models, allowed);
+        providers_of(&models)
     }
 
     /// The provider whose models the picker opens on: the chosen one, else the current model's, else the first.
     pub fn shown_provider(&self) -> Option<String> {
-        let providers = self.model_providers();
+        self.shown_provider_filtered(&[])
+    }
+
+    /// [`AgentChat::shown_provider`] restricted to `allowed` when non-empty.
+    pub fn shown_provider_filtered(&self, allowed: &[String]) -> Option<String> {
+        let models = filter_visible_models(&self.models, allowed);
+        let providers = providers_of(&models);
         if let Some(p) = &self.model_provider
             && providers.iter().any(|(n, _)| n == p)
         {
             return Some(p.clone());
         }
-        let current = self.models.iter().find(|m| m.id == self.model).map(provider_of);
+        let current = models.iter().find(|m| m.id == self.model).map(provider_of);
         current.filter(|p| providers.iter().any(|(n, _)| n == p)).or_else(|| providers.first().map(|(n, _)| n.clone()))
     }
 
     /// Every model with its label, provider group and tip, as the picker lists them.
     pub fn grouped_models(&self) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
-        let rows = model_rows(&self.models);
-        self.models.iter().cloned().zip(rows).map(|(m, (label, group, tip))| (m, label, group, tip)).collect()
+        self.grouped_models_filtered(&[])
+    }
+
+    /// [`AgentChat::grouped_models`] restricted to `allowed` when non-empty.
+    pub fn grouped_models_filtered(&self, allowed: &[String]) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
+        let models = filter_visible_models(&self.models, allowed);
+        let rows = model_rows(&models);
+        models.into_iter().zip(rows).map(|(m, (label, group, tip))| (m, label, group, tip)).collect()
     }
 
     /// The running agent takes a model typed in rather than picked from its list.
@@ -4713,8 +4731,86 @@ pub fn set_model(app: &mut SolveApp, model: &str) {
     set_model_on(&mut app.agent_chat, &mut app.preferences, model);
 }
 
-fn is_model_option(option: &acp::ConfigOption) -> bool {
+pub(crate) fn is_model_option(option: &acp::ConfigOption) -> bool {
     option.category == "model" || option.id == "model"
+}
+
+/// Configured visible-model allowlist for `agent_id` (empty means show every model).
+pub(crate) fn visible_models_for<'a>(preferences: &'a crate::prefs::Prefs, agent_id: &str) -> &'a [String] {
+    preferences.agent_visible_models.get(agent_id).map_or(&[], Vec::as_slice)
+}
+
+/// Filter `models` to `allowed` when non-empty, appending synthetic entries for any custom allowlist
+/// IDs not returned by the agent.
+pub(crate) fn filter_visible_models(models: &[acp::ModelInfo], allowed: &[String]) -> Vec<acp::ModelInfo> {
+    if allowed.is_empty() {
+        return models.to_vec();
+    }
+    let mut out: Vec<acp::ModelInfo> = models.iter().filter(|m| allowed.iter().any(|id| id == &m.id)).cloned().collect();
+    for id in allowed {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.iter().any(|m| m.id == trimmed) {
+            out.push(acp::ModelInfo { id: trimmed.to_owned(), name: trimmed.to_owned(), description: String::new() });
+        }
+    }
+    out
+}
+
+/// Filter ACP `choices` to `allowed` when non-empty, appending synthetic choices for any custom
+/// allowlist IDs not listed by the agent.
+pub(crate) fn filter_visible_config_choices(choices: &[acp::ConfigChoice], allowed: &[String]) -> Vec<acp::ConfigChoice> {
+    if allowed.is_empty() {
+        return choices.to_vec();
+    }
+    let mut out: Vec<acp::ConfigChoice> = choices.iter().filter(|c| allowed.iter().any(|id| id == &c.value)).cloned().collect();
+    for id in allowed {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.iter().any(|c| c.value == trimmed) {
+            out.push(acp::ConfigChoice { value: trimmed.to_owned(), name: trimmed.to_owned(), description: String::new(), group: None });
+        }
+    }
+    out
+}
+
+fn first_allowed_model(chat: &AgentChat, allowed: &[String]) -> Option<String> {
+    allowed.iter().map(|id| id.trim()).find(|id| !id.is_empty() && chat.models.iter().any(|m| m.id == *id)).map(str::to_owned).or_else(|| {
+        chat.custom_models_accepted()
+            .then(|| allowed.iter().map(|id| id.trim()).find(|id| !id.is_empty() && model_id_valid(id)).map(str::to_owned))
+            .flatten()
+    })
+}
+
+fn select_model_or_custom_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
+    if chat.models.iter().any(|m| m.id == model) {
+        set_model_on(chat, preferences, model);
+        return;
+    }
+    if !model_id_valid(model) || !chat.custom_models_accepted() {
+        return;
+    }
+    if let Some(id) = chat.config_options.as_ref().and_then(|opts| opts.iter().find(|o| is_model_option(o)).map(|o| o.id.clone())) {
+        if set_config_option_checked_on(chat, &id, model, false) {
+            chat.typed_model = Some(model.to_string());
+        }
+        return;
+    }
+    send_model_on(chat, preferences, model);
+}
+
+/// Switch a running idle session whose active model is outside `agent_visible_models` onto the first
+/// allowed model so changing Preferences takes effect immediately in the Assistant header.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn sync_visible_model_selection(app: &mut SolveApp, agent_id: &str) {
+    if !app.agent_chat.state().running() || app.agent_chat.running_id != agent_id || app.agent_chat.state() == State::Busy {
+        return;
+    }
+    let allowed = visible_models_for(&app.preferences, agent_id).to_vec();
+    if allowed.is_empty() || allowed.iter().any(|id| id.trim() == app.agent_chat.model) {
+        return;
+    }
+    if let Some(next) = first_allowed_model(&app.agent_chat, &allowed) {
+        select_model_or_custom_on(&mut app.agent_chat, &mut app.preferences, &next);
+    }
 }
 
 fn set_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
@@ -4991,9 +5087,21 @@ fn apply_saved_model(app: &mut SolveApp) {
 }
 
 fn apply_saved_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs) {
-    let Some(saved) = preferences.agent_models.get(&chat.running_id).cloned() else { return };
-    if saved != chat.model && chat.models.iter().any(|m| m.id == saved) {
-        set_model_on(chat, preferences, &saved);
+    let allowed = visible_models_for(preferences, &chat.running_id).to_vec();
+    if let Some(saved) = preferences.agent_models.get(&chat.running_id).cloned()
+        && (allowed.is_empty() || allowed.iter().any(|id| id.trim() == saved))
+        && (chat.models.iter().any(|m| m.id == saved) || (!allowed.is_empty() && chat.custom_models_accepted() && model_id_valid(&saved)))
+    {
+        if saved != chat.model {
+            select_model_or_custom_on(chat, preferences, &saved);
+        }
+        return;
+    }
+    if !allowed.is_empty()
+        && !allowed.iter().any(|id| id.trim() == chat.model)
+        && let Some(next) = first_allowed_model(chat, &allowed)
+    {
+        select_model_or_custom_on(chat, preferences, &next);
     }
 }
 
@@ -5080,7 +5188,8 @@ fn provider_of(m: &acp::ModelInfo) -> String {
 /// The providers of the agent's models in the order the agent lists them, each with how many
 /// models it serves. Empty when the models come from fewer than two providers: one list is enough.
 pub fn model_providers(app: &SolveApp) -> Vec<(String, usize)> {
-    app.agent_chat.model_providers()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.model_providers_filtered(allowed)
 }
 
 /// [`AgentChat::model_providers`] of a model list.
@@ -5102,21 +5211,26 @@ fn providers_of(models: &[acp::ModelInfo]) -> Vec<(String, usize)> {
 /// The provider whose models the header lists: the one picked while the agent still offers it,
 /// else the current model's, else the first. `None` when there is no provider picker.
 pub fn shown_provider(app: &SolveApp) -> Option<String> {
-    app.agent_chat.shown_provider()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.shown_provider_filtered(allowed)
 }
 
 /// The models the header's model picker lists, each with the name it shows: with a provider picker,
 /// the shown provider's models without the provider in front; otherwise every model as it is named.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn listed_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String)> {
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    let models = filter_visible_models(&app.agent_chat.models, allowed);
     let Some(provider) = shown_provider(app) else {
-        return app.agent_chat.models.iter().map(|m| (m.clone(), m.name.clone())).collect();
+        return models.into_iter().map(|m| (m.clone(), m.name)).collect();
     };
-    app.agent_chat
-        .models
-        .iter()
+    models
+        .into_iter()
         .filter(|m| provider_of(m) == provider)
-        .map(|m| (m.clone(), model_provider(m).map_or_else(|| m.name.clone(), |(_, n)| n)))
+        .map(|m| {
+            let label = model_provider(&m).map_or_else(|| m.name.clone(), |(_, n)| n);
+            (m, label)
+        })
         .collect()
 }
 
@@ -5124,7 +5238,8 @@ pub fn listed_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String)> {
 /// ([`model_rows`]).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn grouped_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
-    app.agent_chat.grouped_models()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.grouped_models_filtered(allowed)
 }
 
 /// The provider whose group the header's model picker opens first (the control channel's
