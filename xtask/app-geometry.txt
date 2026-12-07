@@ -865,7 +865,6 @@ crates/kernel-solidcore/src/blend.rs:Section::opens_at normalized
 crates/kernel-solidcore/src/blend.rs:Section::parallel cross,normalized
 crates/kernel-solidcore/src/blend.rs:Section::through_circle dot,normalized
 crates/kernel-solidcore/src/blend.rs:Section::through_point dot
-crates/kernel-solidcore/src/blend.rs:chain_of dot
 crates/kernel-solidcore/src/blend.rs:concave_round_centre dot
 crates/kernel-solidcore/src/blend.rs:convex_at cross,dot
 crates/kernel-solidcore/src/blend.rs:curve_derivative cross,dot,normalized

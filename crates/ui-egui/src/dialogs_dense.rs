@@ -119,6 +119,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
         Kind::Note(_) => Some(crate::model_notes::ADD),
+        Kind::ModelGdt(k) => Some(k.command()),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -1667,7 +1668,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
-        let enter = render(host, fields);
+        let mut enter = render(host, fields);
+        if matches!(d.kind, Kind::Pipe { .. }) {
+            enter |= crate::dialogs_new_component::name_row(d, host);
+        }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
             && let Some(grown) = &app.preview.grown
@@ -1854,8 +1858,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     render(host, [Field::toggle(&format!("cell_{key:?}"), label, on).target(&format!("dialog:Cell {}", i + 1))]);
                 }
             }
-            render(host, [Field::choice("bf_op", "Operation", operation, &OP_LABELS)]);
+            crate::op_auto::component_op_row(host, "bf_op", operation, &mut d.op_auto);
             extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
@@ -2103,6 +2108,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
+            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
@@ -2113,6 +2121,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
+        Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),

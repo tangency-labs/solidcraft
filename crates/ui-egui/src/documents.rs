@@ -2524,14 +2524,9 @@ pub(crate) fn same_path(a: &str, b: &str) -> bool {
         {
             return a == b;
         }
-        // A deleted file can still select its live editing session. Path equality also
-        // accepts redundant separators and `.` without guessing how symlinks resolve `..`.
-        if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
-            return a == b;
-        }
     }
-    // Browser VFS keys are exact strings, independent of the host's path conventions.
-    false
+    // A deleted file can still select its live editing session.
+    solidcraft_engine::io::vfs::same_path_text(a, b)
 }
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
