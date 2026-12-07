@@ -3682,7 +3682,7 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
 fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
-    use solidcraft_geom::bspline::{HPoint, insert_knot, segment};
+    use solidcraft_geom::bspline::{HPoint, insert_to_multiplicity, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
         solidcraft_kernel::api::record::brep::Curve2::Spline { knots, points } => {
@@ -3694,14 +3694,10 @@ fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work:
     };
     let degree = knots.len().checked_sub(control.len() + 1)?;
     *work = work.checked_sub(control.len().checked_mul(knots.len())?.checked_mul(degree + 1)?)?;
-    let (mut k, mut c) = segment(degree, knots, &control, t0, t1).ok()?;
+    let (k, c) = segment(degree, knots, &control, t0, t1).ok()?;
     let mut interior: Vec<f64> = k.iter().copied().filter(|t| *t > t0 && *t < t1).collect();
     interior.dedup();
-    for t in interior {
-        while k.iter().filter(|q| **q == t).count() < degree {
-            (k, c) = insert_knot(degree, &k, &c, t).ok()?;
-        }
-    }
+    let (k, c) = insert_to_multiplicity(degree, &k, &c, &interior, degree).ok()?;
     let mut spans = Vec::new();
     for i in degree..c.len() {
         let (a, b) = (*k.get(i)?, *k.get(i + 1)?);
