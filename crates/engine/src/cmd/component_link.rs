@@ -1551,6 +1551,88 @@ struct LinkReadKey {
     step_mode: StepImportMode,
 }
 
+/// Bounded LRU negative cache of linked designs that deterministically failed evaluation (a
+/// failing feature or failing link-parameter override). Keyed by exact file path, file byte
+/// SHA-256, configuration, validation mode, tolerance-heal preference, and rigor policy, and only
+/// populated for designs with no links of their own (`doc.links.is_empty()`), so any file edit or
+/// nested link fix invalidates immediately (#27285).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FailedDesignKey {
+    file: PathBuf,
+    bytes_sha256: String,
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    heals: bool,
+    follow_designs: bool,
+}
+
+#[derive(Clone)]
+enum FailedDesignReason {
+    FeatureFailed(String),
+    LinkParametersFailed(String),
+}
+
+impl FailedDesignReason {
+    fn to_error(&self, shown: &str) -> EngineError {
+        match self {
+            FailedDesignReason::FeatureFailed(e) => {
+                EngineError::Other(format!("{shown}: the design has a feature that fails ({e}); fix it before linking it"))
+            }
+            FailedDesignReason::LinkParametersFailed(e) => {
+                EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {e}"))
+            }
+        }
+    }
+}
+
+static FAILED_DESIGN_READS: Mutex<Vec<(FailedDesignKey, FailedDesignReason)>> = Mutex::new(Vec::new());
+const FAILED_DESIGN_READS_SIZE: usize = 64;
+
+fn failed_design_key(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+) -> Option<FailedDesignKey> {
+    let file = source.file()?;
+    Some(FailedDesignKey {
+        file: absolute(file),
+        bytes_sha256: DesignLink::file_digest(bytes),
+        configuration,
+        validation,
+        heals: solidcraft_kernel::heals_tolerance_defects(),
+        follow_designs: solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast,
+    })
+}
+
+fn lookup_failed_design_read(key: &FailedDesignKey) -> Option<FailedDesignReason> {
+    let mut cache = FAILED_DESIGN_READS.lock().ok()?;
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let reason = entry.1.clone();
+    cache.push(entry);
+    Some(reason)
+}
+
+fn remember_failed_design_read(key: FailedDesignKey, reason: FailedDesignReason) {
+    let Ok(mut cache) = FAILED_DESIGN_READS.lock() else { return };
+    cache.retain(|(k, _)| k != &key);
+    if cache.len() >= FAILED_DESIGN_READS_SIZE {
+        cache.remove(0);
+    }
+    cache.push((key, reason));
+}
+
+#[cfg(test)]
+static FAILED_DESIGN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn clear_failed_design_reads() {
+    if let Ok(mut cache) = FAILED_DESIGN_READS.lock() {
+        cache.clear();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SelectedConfiguration {
     /// The source's configuration row, when the link selects one.
@@ -1588,6 +1670,10 @@ struct LinkRead {
 thread_local! {
     /// Linked designs read and evaluated on this thread, for tests.
     static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Linked designs that fast-failed from a current saved model cache before evaluation, for tests.
+    static FAST_FAILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Linked designs that hit `FAILED_DESIGN_READS` before parsing/evaluation, for tests.
+    static FAILED_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Of those, the ones whose evaluation came from the local store, for tests.
     static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Linked STEP files parsed on this thread, for tests.
@@ -2470,6 +2556,68 @@ fn parse_design_bytes(source: &Source, bytes: &[u8]) -> Result<(Document, Option
     }
 }
 
+/// First saved feature error in `saved` when `saved` is a current model cache matching `doc`,
+/// `validation`, and the active tolerance-heal preference (#27285). Returns `None` if any check
+/// disagrees or if the first errored feature did not save its exact error string (for example a
+/// kernel panic or repair refusal), so the caller falls back to full evaluation.
+fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, validation: solidcraft_kernel::Validation) -> Option<String> {
+    if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
+        && saved.records.get("round_member_records").and_then(Value::as_u64) != Some(1)
+    {
+        return None;
+    }
+    let saved_validation = saved.records.get("validation").and_then(Value::as_str).and_then(solidcraft_kernel::Validation::parse)?;
+    if saved_validation != validation {
+        return None;
+    }
+    let saved_heal = saved.records.get("tolerance_heal").and_then(Value::as_bool).unwrap_or(true);
+    if saved_heal != solidcraft_kernel::heals_tolerance_defects() {
+        return None;
+    }
+    if saved.records.get("states").and_then(Value::as_array).is_none() || saved.records.get("named_faces").and_then(Value::as_array).is_none() {
+        return None;
+    }
+    let features = saved.records.get("features").and_then(Value::as_array)?;
+    if features.len() != doc.features.len() {
+        return None;
+    }
+    let marker = doc.marker.unwrap_or(usize::MAX);
+    // Features whose cached fingerprint depends on compile-time Cargo flags (`mesh-convert`)
+    // decline the fast path so a cache written without the feature falls back to full adoption.
+    if doc.features.iter().enumerate().any(|(i, f)| !f.suppressed && i < marker && matches!(f.kind, FeatureKind::MeshConvert { .. })) {
+        return None;
+    }
+    let mut first_error: Option<String> = None;
+    for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
+        if r.get("id").and_then(Value::as_u64) != Some(f.id) {
+            return None;
+        }
+        let skipped = r.get("skipped").and_then(Value::as_bool)?;
+        let expected_skipped = f.suppressed || i >= marker;
+        if skipped != expected_skipped {
+            return None;
+        }
+        let errored = match r.get("errored") {
+            None => false,
+            Some(v) => v.as_bool()?,
+        };
+        if !errored {
+            if r.get("error").is_some() {
+                return None;
+            }
+            continue;
+        }
+        if skipped {
+            return None;
+        }
+        if first_error.is_none() {
+            let error = r.get("error").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            first_error = Some(error.to_owned());
+        }
+    }
+    first_error
+}
+
 fn evaluate_parsed_design(
     source: &Source,
     bytes: &[u8],
@@ -2480,9 +2628,8 @@ fn evaluate_parsed_design(
     structure: bool,
     joints: bool,
     reuse: bool,
+    failed_key: Option<FailedDesignKey>,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
-    #[cfg(test)]
-    EVALUATED.with(|n| n.set(n.get() + 1));
     let shown = source.shown();
     if let Some(selected) = configuration
         && let Some(row) = selected.row
@@ -2490,11 +2637,34 @@ fn evaluate_parsed_design(
     {
         return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
     }
+    let has_own_links = !doc.links.is_empty();
+    let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
+    // Fast-fail before adopting states or evaluating features when this build's current saved
+    // model cache already records a non-suppressed feature failure for the exact same settings
+    // (only for leaf designs with no links of their own, so fixing a nested link takes effect).
+    if configuration.is_none()
+        && !has_own_links
+        && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
+        && let Some(saved_ref) = saved.as_ref()
+        && let Some(err) = saved_errored_feature(&doc, saved_ref, validation)
+    {
+        #[cfg(test)]
+        FAST_FAILED.with(|n| n.set(n.get() + 1));
+        let reason = FailedDesignReason::FeatureFailed(err);
+        if let Some(key) = failed_key
+            && !has_own_links
+            && !is_cancelled()
+        {
+            remember_failed_design_read(key, reason.clone());
+        }
+        return Err(reason.to_error(&shown));
+    }
+    #[cfg(test)]
+    EVALUATED.with(|n| n.set(n.get() + 1));
     // The evaluation cache serializes the repaired document, so retain the notes from
     // the source bytes before adopting its cached document.
     let mut load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
     let file = source.file();
-    let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
     let store = if reuse && saved.is_none() && configuration.is_none() && doc.links.is_empty() {
         file.and_then(|f| linked_evaluation(f, bytes))
     } else {
@@ -2540,12 +2710,35 @@ fn evaluate_parsed_design(
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
             *part.doc_mut() = next;
             part.refresh();
-            if let Some(failed) = part.model.results.iter().find_map(|r| r.error.clone()) {
-                return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+            if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
+                && let Some(e) = failed.error.clone()
+            {
+                let reason = FailedDesignReason::LinkParametersFailed(e);
+                if let Some(key) = failed_key
+                    && !has_own_links
+                    && !is_cancelled()
+                    && !failed.internal
+                {
+                    remember_failed_design_read(key, reason.clone());
+                }
+                return Err(reason.to_error(&shown));
             }
         }
     }
     settle_pending_import_checks(&mut part);
+    if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
+        && let Some(e) = failed.error.clone()
+    {
+        let reason = FailedDesignReason::FeatureFailed(e);
+        if let Some(key) = failed_key
+            && !has_own_links
+            && !is_cancelled()
+            && !failed.internal
+        {
+            remember_failed_design_read(key, reason.clone());
+        }
+        return Err(reason.to_error(&shown));
+    }
     let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
@@ -2586,6 +2779,15 @@ fn design_bodies_reusing(
     joints: bool,
     reuse: bool,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+    let failed_key = failed_design_key(source, bytes, configuration, validation);
+    if let Some(key) = failed_key.as_ref()
+        && !is_cancelled()
+        && let Some(reason) = lookup_failed_design_read(key)
+    {
+        #[cfg(test)]
+        FAILED_CACHE_HITS.with(|n| n.set(n.get() + 1));
+        return Err(reason.to_error(&source.shown()));
+    }
     let (doc, saved) = match parse_design_bytes(source, bytes) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -2594,7 +2796,7 @@ fn design_bodies_reusing(
             return Err(e);
         }
     };
-    evaluate_parsed_design(source, bytes, doc, saved, configuration, validation, structure, joints, reuse)
+    evaluate_parsed_design(source, bytes, doc, saved, configuration, validation, structure, joints, reuse, failed_key)
 }
 
 /// The canvases and decals of `part`, the design saved as `shown`, each where the design shows
@@ -10869,6 +11071,347 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Build a synthetic part with valid solid bodies and one pocket-dependent fillet; suppressing
+    /// `Pocket` breaks `Round` while `Block` and `Extra` remain valid so `file.save` keeps a
+    /// current model cache with `Round`'s exact saved error.
+    fn save_part_with_optional_error(path: &Path, extra_height: f64, broken: bool, cache: bool) -> Option<String> {
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"}));
+        run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"}));
+        run(&mut part, "solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"}));
+        run(
+            &mut part,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": extra_height, "corner": [40, 0, 0], "operation": "new", "name": "Extra"}),
+        );
+        if broken {
+            run(&mut part, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        }
+        let err = part.model.results.iter().find_map(|r| r.error.clone());
+        assert_eq!(err.is_some(), broken, "expected broken={broken}, got {err:?}");
+        run(&mut part, "file.save", json!({"path": path, "cache": cache}));
+        err
+    }
+
+    #[test]
+    fn errored_linked_design_fast_fails_from_current_cache_in_update_links_and_link_mode() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("solidcraft-fast-fail-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("part.sc");
+
+        save_part_with_optional_error(&part_path, 10.0, false, true);
+        let mut top = Session::default();
+        let inserted = run(&mut top, "component.insert_design", json!({"path": &part_path, "name": "Part", "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+
+        // Save the linked design with valid bodies + 1 errored feature and a current model cache.
+        let feature_err = save_part_with_optional_error(&part_path, 10.0, true, true).expect("broken feature error");
+        let saved_bytes = std::fs::read(&part_path).unwrap();
+        assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&saved_bytes)).unwrap().has_model_cache());
+        let expected_suffix = format!("the design has a feature that fails ({feature_err}); fix it before linking it");
+
+        let reset = || {
+            EVALUATED.with(|n| n.replace(0));
+            FAST_FAILED.with(|n| n.replace(0));
+            FAILED_CACHE_HITS.with(|n| n.replace(0));
+        };
+
+        // 1. `component.update_links` fast-fails directly from the current saved model cache.
+        clear_failed_design_reads();
+        reset();
+        let update_err = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(update_err.contains(&expected_suffix), "{update_err}");
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 1, "expected saved-cache fast-fail");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0, "must not open/evaluate errored cached design");
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
+
+        // 2. `component.link_mode` also fast-fails from the current saved model cache when cold.
+        clear_failed_design_reads();
+        reset();
+        let mode_err = top.execute("component.link_mode", &json!({"component": comp, "structure": true})).unwrap_err().to_string();
+        assert!(mode_err.contains(&expected_suffix), "{mode_err}");
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 1);
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
+
+        // 3. Suppressing the failing feature (`Round`) and re-saving must not trigger fast-fail.
+        {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": &part_path}));
+            run(&mut part, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
+            assert!(part.model.results.iter().all(|r| r.error.is_none()));
+            run(&mut part, "file.save", json!({"path": &part_path, "cache": true}));
+        }
+        reset();
+        let updated = run(&mut top, "component.update_links", json!({"component": comp}));
+        assert_eq!(updated["updated"], json!(["Part"]), "{updated}");
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_design_cache_does_not_keep_stale_failure_after_nested_link_is_fixed() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-link-failed-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let b_path = dir.join("b.sc");
+        let a_path = dir.join("a.sc");
+
+        save_part_with_optional_error(&b_path, 10.0, false, true);
+        let mut a_session = Session::default();
+        run(&mut a_session, "component.insert_design", json!({"path": &b_path, "name": "B", "structure": false}));
+        run(&mut a_session, "file.save", json!({"path": &a_path, "linked_bodies": false}));
+        let a_bytes_before = std::fs::read(&a_path).unwrap();
+
+        clear_failed_design_reads();
+        let mut top = Session::default();
+        let inserted = run(&mut top, "component.insert_design", json!({"path": &a_path, "name": "A", "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+
+        // Break B while leaving A's bytes untouched: A's read/update fails.
+        save_part_with_optional_error(&b_path, 10.0, true, true).expect("broken B error");
+        let err = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(!err.is_empty());
+
+        // Fix B while leaving A's bytes unchanged: A must NOT keep a cached failure and must succeed.
+        save_part_with_optional_error(&b_path, 12.0, false, true);
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_bytes_before, "A's own file bytes stayed unchanged");
+        let updated = run(&mut top, "component.update_links", json!({"component": comp}));
+        assert_eq!(updated["updated"], json!(["A"]), "{updated}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_update_links_and_link_mode_hit_error_cache_and_invalidate_on_fix() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("solidcraft-error-cache-invalidation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("part.sc");
+
+        save_part_with_optional_error(&part_path, 10.0, false, true);
+        let mut top = Session::default();
+        let inserted = run(&mut top, "component.insert_design", json!({"path": &part_path, "name": "Part", "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+
+        // Save the broken design WITHOUT a model cache so the first read must evaluate in full.
+        let feature_err = save_part_with_optional_error(&part_path, 10.0, true, false).expect("broken feature error");
+        let expected_suffix = format!("the design has a feature that fails ({feature_err}); fix it before linking it");
+
+        let reset = || {
+            EVALUATED.with(|n| n.replace(0));
+            FAST_FAILED.with(|n| n.replace(0));
+            FAILED_CACHE_HITS.with(|n| n.replace(0));
+        };
+
+        // First `update_links`: full evaluation fails and populates `FAILED_DESIGN_READS`.
+        clear_failed_design_reads();
+        reset();
+        let err1 = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(err1.contains(&expected_suffix), "{err1}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
+
+        // Second `update_links` on unchanged errored file hits `FAILED_DESIGN_READS` with 0 evals.
+        reset();
+        let err2 = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert_eq!(err2, err1);
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 1);
+
+        // `link_mode` on the same unchanged errored file also hits `FAILED_DESIGN_READS`.
+        reset();
+        let mode_err = top.execute("component.link_mode", &json!({"component": comp, "structure": true})).unwrap_err().to_string();
+        assert!(mode_err.contains(&expected_suffix), "{mode_err}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 0);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 1);
+
+        // Fixing and resaving the `.sc` changes its SHA-256, invalidating the error cache.
+        save_part_with_optional_error(&part_path, 25.0, false, true);
+        reset();
+        let updated = run(&mut top, "component.update_links", json!({"component": comp}));
+        assert_eq!(updated["updated"], json!(["Part"]), "{updated}");
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+
+        // Nested-link safety: a sub-assembly saved with `linked_bodies: false` must never be cached
+        // in `FAILED_DESIGN_READS`, so fixing its nested leaf on disk immediately succeeds.
+        let leaf_path = dir.join("leaf.sc");
+        let sub_path = dir.join("sub.sc");
+        save_part_with_optional_error(&leaf_path, 10.0, false, true);
+        {
+            let mut sub = Session::default();
+            run(&mut sub, "component.insert_design", json!({"path": &leaf_path, "name": "Leaf"}));
+            run(&mut sub, "file.save", json!({"path": &sub_path, "linked_bodies": false}));
+        }
+        let mut parent = Session::default();
+        let sub_comp = run(&mut parent, "component.insert_design", json!({"path": &sub_path, "name": "Sub"}))["component"].as_u64().unwrap();
+        // Break the nested leaf without touching `sub.sc`.
+        save_part_with_optional_error(&leaf_path, 10.0, true, false);
+        reset();
+        let nested_err = parent.execute("component.update_links", &json!({"component": sub_comp})).unwrap_err().to_string();
+        assert!(nested_err.contains("the design has a feature that fails"), "{nested_err}");
+        // Fix the nested leaf on disk without modifying `sub.sc` at all: must succeed cleanly.
+        save_part_with_optional_error(&leaf_path, 25.0, false, true);
+        let nested_ok = run(&mut parent, "component.update_links", json!({"component": sub_comp}));
+        assert_eq!(nested_ok["updated"], json!(["Sub"]), "{nested_ok}");
+        assert!(nested_ok["failed"].as_array().is_some_and(Vec::is_empty), "{nested_ok}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_errored_feature_declines_fast_path_for_mesh_convert() {
+        let validation = solidcraft_kernel::Validation::default();
+        let validation_str = validation.id();
+        let mut doc = Document::new("MeshConvertPart");
+        let mc_id = doc
+            .add_feature(
+                FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false },
+                None,
+            )
+            .unwrap();
+        let active_saved = solidcraft_doc::SavedModel {
+            records: json!({
+                "validation": validation_str,
+                "tolerance_heal": solidcraft_kernel::heals_tolerance_defects(),
+                "states": [],
+                "named_faces": [],
+                "features": [{
+                    "id": mc_id,
+                    "skipped": false,
+                    "errored": true,
+                    "error": "Convert Mesh is not available in this build",
+                }],
+            }),
+            bodies: Vec::new(),
+        };
+        assert_eq!(
+            saved_errored_feature(&doc, &active_saved, validation),
+            None,
+            "active MeshConvert must decline fast-fail so Cargo-feature differences fall back to Model::adopt",
+        );
+
+        // Suppressed MeshConvert must not prevent an unrelated errored feature from fast-failing.
+        doc.feature_mut(mc_id).unwrap().suppressed = true;
+        let mut other_session = Session::default();
+        run(&mut other_session, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
+        let box_feat = other_session.doc.features.last().cloned().unwrap();
+        let other_id = doc.add_feature(box_feat.kind, None).unwrap();
+        let suppressed_saved = solidcraft_doc::SavedModel {
+            records: json!({
+                "validation": validation_str,
+                "tolerance_heal": solidcraft_kernel::heals_tolerance_defects(),
+                "states": [],
+                "named_faces": [],
+                "features": [
+                    {"id": mc_id, "skipped": true, "errored": false},
+                    {"id": other_id, "skipped": false, "errored": true, "error": "cannot build feature"},
+                ],
+            }),
+            bodies: Vec::new(),
+        };
+        assert_eq!(saved_errored_feature(&doc, &suppressed_saved, validation).as_deref(), Some("cannot build feature"));
+    }
+
+    /// `--release` A+B benchmark comparing cold full evaluation of a multi-feature errored linked
+    /// `.sc` design against (B1) saved-cache fast-fail and (B2) repeated negative-cache hits.
+    #[test]
+    #[ignore]
+    fn bench_errored_linked_design_fast_fail_ab() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("solidcraft-bench-errored-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cached_path = dir.join("multi_cached.sc");
+        let uncached_path = dir.join("multi_uncached.sc");
+
+        // Build a synthetic multi-feature part with 20 valid features + 1 failing fillet.
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 120, "width": 40, "height": 20, "name": "Base"}));
+        for k in 0..8 {
+            let x = 8.0 + f64::from(k) * 14.0;
+            run(
+                &mut part,
+                "solid.box",
+                json!({"length": 6, "width": 6, "height": 6, "corner": [x, 17, 14], "operation": "cut", "name": format!("Slot{k}")}),
+            );
+            run(&mut part, "solid.fillet", json!({"edges": [[x + 3.0, 23.0, 14.0]], "radius": 0.8, "name": format!("SlotRound{k}")}));
+        }
+        run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"}));
+        run(&mut part, "solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "FailRound"}));
+        run(&mut part, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        let feature_err = part.model.results.iter().find_map(|r| r.error.clone()).expect("FailRound must error");
+        run(&mut part, "file.save", json!({"path": &cached_path, "cache": true}));
+        run(&mut part, "file.save_as", json!({"path": &uncached_path, "cache": false}));
+
+        let cached_bytes = std::fs::read(&cached_path).unwrap();
+        let uncached_bytes = std::fs::read(&uncached_path).unwrap();
+        let validation = solidcraft_kernel::Validation::default();
+        let iters = 10usize;
+
+        // A: cold full evaluation (no saved model cache, no negative cache hit).
+        let mut cold_err = String::new();
+        let t_cold = std::time::Instant::now();
+        for _ in 0..iters {
+            clear_failed_design_reads();
+            let err = design_bodies(&Source::File(uncached_path.clone()), &uncached_bytes, None, validation, false, false)
+                .err()
+                .expect("uncached design must fail")
+                .to_string();
+            cold_err = err;
+        }
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // B1: fast-fail directly from current saved model cache (negative cache cleared each iter).
+        let mut fast_fail_err = String::new();
+        let t_fast_fail = std::time::Instant::now();
+        for _ in 0..iters {
+            clear_failed_design_reads();
+            let err = design_bodies(&Source::File(cached_path.clone()), &cached_bytes, None, validation, false, false)
+                .err()
+                .expect("cached design must fast-fail")
+                .to_string();
+            fast_fail_err = err;
+        }
+        let fast_fail_ms = t_fast_fail.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // B2: repeated negative-cache hit (warm `FAILED_DESIGN_READS`).
+        let mut cached_hit_err = String::new();
+        let t_cache_hit = std::time::Instant::now();
+        for _ in 0..iters {
+            let err = design_bodies(&Source::File(cached_path.clone()), &cached_bytes, None, validation, false, false)
+                .err()
+                .expect("negative-cache design must fail")
+                .to_string();
+            cached_hit_err = err;
+        }
+        let cache_hit_ms = t_cache_hit.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let expected_suffix = format!("the design has a feature that fails ({feature_err}); fix it before linking it");
+        assert!(cold_err.ends_with(&expected_suffix), "{cold_err}");
+        assert!(fast_fail_err.ends_with(&expected_suffix), "{fast_fail_err}");
+        assert_eq!(cached_hit_err, fast_fail_err);
+
+        println!(
+            "bench_errored_linked_design_fast_fail_ab (iters={iters}): cold={cold_ms:.3} ms, fast_fail={fast_fail_ms:.3} ms ({:.1}x), cache_hit={cache_hit_ms:.4} ms ({:.0}x)",
+            cold_ms / fast_fail_ms.max(1e-6),
+            cold_ms / cache_hit_ms.max(1e-6),
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
         // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
@@ -11326,7 +11869,6 @@ mod tests {
         let after_ms = after_times[rounds / 2];
         let speedup = before_ms / after_ms.max(1e-9);
         eprintln!("bench_update_links_single_pass_zip_ab: before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x");
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
