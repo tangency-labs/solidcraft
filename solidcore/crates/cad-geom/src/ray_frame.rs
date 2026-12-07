@@ -99,7 +99,10 @@ mod tests {
         assert_eq!(frame.hit(triangle), Some(4.0));
         let beside = triangle.map(|[x, y, z]| [x + 2.0, y, z]);
         assert_eq!(frame.hit(beside), None);
-        assert_eq!(frame.nearest([None, Some(beside), Some(triangle)].into_iter()), Some((4.0, 2)));
+        assert_eq!(
+            frame.nearest([None, Some(beside), Some(triangle)].into_iter()),
+            Some((4.0, 2))
+        );
     }
 
     #[test]
