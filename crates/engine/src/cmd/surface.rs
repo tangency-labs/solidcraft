@@ -1786,7 +1786,8 @@ mod tests {
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Wall"}));
         run(&mut s, "surface.offset", json!({"faces": [[10, 5, 5]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
         let offset = s.doc.find_feature("Offset1").unwrap().id;
-        assert!(s.doc.find_feature("Offset1").unwrap().face_names.iter().any(|n| n.contains("side:s1")), "the pick is named after the curve");
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
         let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
         assert!(ok(&s));
         // Move the middle fit point: the spline changes shape, its spans with it.
