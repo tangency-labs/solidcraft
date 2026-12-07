@@ -1036,6 +1036,32 @@ fn a_newer_drawing_loads_its_saved_drafting_profile() {
 }
 
 #[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile::default();
+    profile.id = "shop_rules".into();
+    profile.number.trailing_zeros = false;
+    profile.trailing_zeros_outside_mm = true;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
 fn newer_drawing_list_elements_are_reported_and_restored() {
     use table::{Kind, Place, SheetTable};
 

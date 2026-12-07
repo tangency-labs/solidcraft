@@ -579,8 +579,7 @@ impl Drawing {
     pub fn dimension_number_format(&self, units: &str) -> NumberFormat {
         let profile = self.drafting_profile();
         let mut number = profile.number;
-        if profile.id == "asme_y14_5" && unit_scale(units).1 != "mm" {
-            // Y14.5-2018 1.6.1 applies to millimetre dimensions.
+        if profile.trailing_zeros_outside_mm && unit_scale(units).1 != "mm" {
             number.trailing_zeros = true;
         }
         number

@@ -29,6 +29,9 @@ pub struct DraftingProfile {
     /// The standard and edition it follows, or empty for a house profile.
     pub edition: String,
     pub number: NumberFormat,
+    /// Length units other than millimetres keep trailing zeros even when `number` drops them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trailing_zeros_outside_mm: bool,
     /// The decimals a new length, angle or tolerance gets (a dimension may set its own).
     pub length_decimals: u8,
     pub angle_decimals: u8,
@@ -56,6 +59,7 @@ impl DraftingProfile {
             name: name.into(),
             edition: edition.into(),
             number,
+            trailing_zeros_outside_mm: false,
             length_decimals: 2,
             angle_decimals: 2,
             tolerance_decimals: 2,
@@ -83,7 +87,10 @@ impl DraftingProfile {
                     NumberFormat { marker: DecimalMarker::Comma, ..point },
                     Repeat::Times,
                 ),
-                DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X),
+                DraftingProfile {
+                    trailing_zeros_outside_mm: true,
+                    ..DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X)
+                },
             ]
         });
         &PROFILES
