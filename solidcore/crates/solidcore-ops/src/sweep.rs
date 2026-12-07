@@ -1699,30 +1699,9 @@ pub fn loft_section_closed(chain: &[solidcore_record::Seg2], tol: f64) -> bool {
 /// section has none to be square to.
 #[must_use]
 pub fn loft_section_spans_plane(chain: &[solidcore_record::Seg2]) -> bool {
-    let mut points = Vec::with_capacity(chain.len() * 2);
-    for seg in chain {
-        match seg {
-            solidcore_record::Seg2::Line { a, b } => points.extend([*a, *b]),
-            _ => return true,
-        }
-    }
-    let Some(&p) = points.first() else {
-        return false;
-    };
-    let far = points.iter().copied().max_by(|u, v| {
-        (u.x - p.x)
-            .hypot(u.y - p.y)
-            .total_cmp(&(v.x - p.x).hypot(v.y - p.y))
-    });
-    let Some(q) = far else {
-        return false;
-    };
-    let (dx, dy) = (q.x - p.x, q.y - p.y);
-    let size = dx.hypot(dy);
-    size > 0.0
-        && points
-            .iter()
-            .any(|r| ((r.x - p.x) * dy - (r.y - p.y) * dx).abs() > 1e-9 * size * size)
+    use solidcore::sweep::loft_sections::section_spans_plane;
+    let segs: Vec<_> = chain.iter().map(convert::seg2).collect();
+    section_spans_plane(&segs)
 }
 
 /// A closed loft section for [`match_loft_sections`]: its sketch plane and its loop in the
