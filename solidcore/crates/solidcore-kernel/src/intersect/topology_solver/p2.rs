@@ -143,7 +143,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                     // the solve again, which discards this attempt's answers
                     // (`TopologyObjects::defers_preparation`)
                     Err(e) if !self.objects.defers_preparation(&e) => return Err(e),
-                    Ok(_) | Err(_) => {}
+                    Ok(()) | Err(_) => {}
                 }
             }
         }
