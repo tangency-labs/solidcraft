@@ -15115,7 +15115,7 @@ mod awaiting_selection_tests {
             "Select the mirror line",
             "select the corner to cut first",
             "select the corners to round first",
-            "select corner points, or the two lines of one corner",
+            "select corner points, or the lines that meet at the corners",
         ] {
             assert!(awaiting_selection(guidance), "{guidance}");
         }
