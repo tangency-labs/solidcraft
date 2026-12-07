@@ -346,7 +346,7 @@ or on its member or plate, keeps it and marks its row until the pointer is on an
 a member stands for its whole row, a tube between two points too. The row's ✕, or Ctrl+click in the
 view (Shift+click too, unless Preferences make Shift only add), takes it out. Ctrl also hides the
 preview, so a Ctrl+click lands on what the member or plate covers: the sketch line or the end face.
-A curved or continuous path lights only through its first curve's row. Like every list of picked
+A curved path lights only through its first curve's row, and a continuous path through none. Like every list of picked
 items, these show ten rows before they scroll.
 
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal

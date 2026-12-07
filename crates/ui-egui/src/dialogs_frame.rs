@@ -319,14 +319,17 @@ pub(crate) fn hovered_members(app: &SolveApp) -> Vec<&str> {
     app.preview.members.iter().filter(|(m, ..)| member_root(m) == id).map(|(_, b, _)| b.as_str()).collect()
 }
 
-/// The Path pick whose row has the member `body`: the row lit when the pointer is on it. None
-/// while the preview computes, as for [`hovered_members`].
-pub(crate) fn row_of_body(app: &SolveApp, body: &str) -> Option<Sel> {
+/// The Path row that has the member `body`, by its place in the list ([`path_rows`]), with the
+/// row's first pick: the row lit when the pointer is on it, and the one a click there takes out
+/// (two pairs may start at one point). None while the preview computes, as for
+/// [`hovered_members`].
+pub(crate) fn row_of_body(app: &SolveApp, body: &str) -> Option<(usize, Sel)> {
     let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy)?;
     let (id, ..) = app.preview.members.iter().find(|(_, b, _)| b == body)?;
     let items = crate::selection::items(&d.inputs, 0);
-    let row = path_entries(items).into_iter().find(|r| row_member(&app.preview.centrelines, items, *r) == Some(member_root(id)))?;
-    items.get(row.first()).cloned()
+    let rows = path_entries(items);
+    let at = rows.iter().position(|r| row_member(&app.preview.centrelines, items, *r) == Some(member_root(id)))?;
+    Some((at, items.get(rows.get(at)?.first())?.clone()))
 }
 
 /// The centrelines shown and picked: the open Frame Member dialog's, while its preview is up to

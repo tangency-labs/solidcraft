@@ -8117,7 +8117,9 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, name)| name.to_string())
     });
-    let row = under.as_deref().and_then(|b| crate::dialogs_frame::row_of_body(app, b).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
+    let row = under
+        .as_deref()
+        .and_then(|b| crate::dialogs_frame::row_of_body(app, b).map(|(_, sel)| sel).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
     let body = under.filter(|_| row.is_some());
     let mut changed = app.viewport.hover_preview_body != body;
     app.viewport.hover_preview_body = body;
@@ -8150,20 +8152,23 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
 /// A click on a member or plate in the view whose row is lit (`Dialog::view_hover`) stands for
 /// the whole row, a tube between two points too; it is never a pick of the row's item. While
 /// that list's input is the active one a plain click marks the row (`mark_picked_row`), and a
-/// toggle click (Ctrl, or Shift by default) takes the row out as its ✕ does; with another input
-/// active it does nothing. False when no row is lit.
+/// toggle click (Ctrl, or Shift by default) takes the row out as its ✕ does. False when no row is
+/// lit, or another input is active (the click goes on to say what that input takes).
 fn body_row_click(app: &mut SolveApp, toggle: bool) -> bool {
+    // The Path row by its place: two pairs may start at the same point (Endplate Connector's rows
+    // go by their item).
+    let frame_row = app.viewport.hover_preview_body.as_deref().and_then(|b| crate::dialogs_frame::row_of_body(app, b)).map(|(row, _)| row);
     let Some(d) = app.dialog.as_mut() else { return false };
     let Some((input, item)) = d.view_hover.clone() else { return false };
+    // Another input active: the click is no pick of it, and that input says so.
     if d.active != input {
-        return true;
+        return false;
     }
     if toggle {
-        let items = crate::selection::items(&d.inputs, input);
         let row = if matches!(d.kind, crate::dialogs::Kind::Frame(_)) {
-            crate::dialogs_frame::path_entries(items).iter().position(|r| items.get(r.first()) == Some(&item))
+            frame_row
         } else {
-            items.iter().position(|x| *x == item)
+            crate::selection::items(&d.inputs, input).iter().position(|x| *x == item)
         };
         if let Some(row) = row {
             d.drag_undo.picked();

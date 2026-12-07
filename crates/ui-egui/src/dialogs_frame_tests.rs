@@ -3816,18 +3816,22 @@ fn a_click_on_a_picked_member_marks_its_row_and_ctrl_click_takes_it_out() {
     assert_eq!(path(d), &items[..13], "Ctrl+click takes it out");
 }
 
-/// A tube between two points across the box's top, its Frame Member open for editing and seen
-/// from straight above; its Path's two points, and a point over the tube's body off its centreline
-/// (a click there is on the body, not on the centreline Remove Tube picks).
-fn pair_tube() -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
+/// The box's top diagonal from (0, 0) to (600, 400), as a pair.
+fn diagonal_pair() -> Value {
+    json!({"a": vertex(0., 0., 400.), "b": vertex(600., 400., 400.)})
+}
+
+/// Tubes between the points of `pairs` on the box's top, their Frame Member open for editing and
+/// seen from straight above; its Path's points, and a point over the [`diagonal_pair`] tube's body
+/// off its centreline (a click there is on the body, not on the centreline Remove Tube picks).
+fn pair_tubes(pairs: Value) -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
     let mut h = tall_harness();
-    let pair = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 400., 400.)});
     for (id, p) in [
         ("sketch.create", json!({"plane": "XY", "name": "Base"})),
         ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
         ("sketch.finish", json!({})),
         ("solid.extrude", json!({"distance": 400, "name": "Box", "body_name": "Box"})),
-        ("frame.member", json!({"profile": tube(), "pairs": [pair]})),
+        ("frame.member", json!({"profile": tube(), "pairs": pairs})),
     ] {
         h.app.run(id, p).unwrap();
     }
@@ -3845,7 +3849,6 @@ fn pair_tube() -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
     h.app.edit_feature(f);
     h.frames_after_preview(30);
     let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
-    assert_eq!(items.len(), 2, "{items:?}");
     assert!(h.app.preview.members.iter().any(|(id, ..)| id == "pair1"), "{:?}", h.app.preview.members);
     // 12 mm across the diagonal from its middle.
     (h, items, Vec3::new(300.0 - 6.66, 200.0 + 9.98, 400.0))
@@ -3856,7 +3859,8 @@ fn pair_tube() -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
 /// Overrides active the click offers it nothing.
 #[test]
 fn a_click_on_a_pair_tube_marks_its_row_and_shift_click_takes_it_out() {
-    let (mut h, items, at) = pair_tube();
+    let (mut h, items, at) = pair_tubes(json!([diagonal_pair()]));
+    assert_eq!(items.len(), 2, "{items:?}");
     let click = |h: &mut crate::scenario::Harness, chord: Option<&str>| {
         let mut step = json!({"click": {"world": [at.x, at.y, at.z]}});
         if let Some(key) = chord {
@@ -3878,4 +3882,18 @@ fn a_click_on_a_pair_tube_marks_its_row_and_shift_click_takes_it_out() {
     assert!(crate::scenario::rect_of("dialog:lit:Path:0").is_some(), "and lit");
     click(&mut h, Some("shift"));
     assert!(path(h.app.dialog.as_ref().unwrap()).is_empty(), "Shift+click takes the tube's row out");
+}
+
+/// Two tubes from one point, the second along the box's top diagonal: Shift+click on the second's
+/// body takes out its own row, not the first, which starts at the same point.
+#[test]
+fn shift_click_on_the_second_of_two_tubes_from_one_point_takes_out_that_tube() {
+    let edge = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 0., 400.)});
+    let (mut h, items, at) = pair_tubes(json!([edge, diagonal_pair()]));
+    assert_eq!(items, [corner(0., 0., 400.), corner(600., 0., 400.), corner(0., 0., 400.), corner(600., 400., 400.)]);
+    h.step(&json!({"move": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}, "shift": true})).unwrap();
+    h.frames(3);
+    assert_eq!(path(h.app.dialog.as_ref().unwrap()), &items[..2], "the first tube stays");
 }
