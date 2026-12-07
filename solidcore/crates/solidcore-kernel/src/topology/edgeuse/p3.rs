@@ -6488,11 +6488,11 @@ mod tests {
         let mut knots = Vec::new();
         for i in 0..=30_u32 {
             let degrees = 10.0 - f64::from(i);
-            let (s, c) = degrees.to_radians().sin_cos();
+            let (s, c) = det::sin_cos(degrees.to_radians());
             points.push(Point3::new(5.0 * c, 5.0 * s, 1.0 - 0.03 * f64::from(i)));
             knots.push(f64::from(i));
         }
-        let (s, c) = (-20.0_f64).to_radians().sin_cos();
+        let (s, c) = det::sin_cos((-20.0_f64).to_radians());
         points.push(Point3::new(5.0 * c, 5.0 * s, -0.025));
         knots.push(36.0);
         let mut multiplicities = vec![1; knots.len()];
