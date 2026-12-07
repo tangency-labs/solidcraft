@@ -1115,10 +1115,6 @@ pub fn spline_face_entry_rise(
             }
             let mut visited = 0usize;
             while let Some(patch) = stack.pop() {
-                visited += 1;
-                if visited > MAX_PATCHES {
-                    break;
-                }
                 let Some((min_x, max_x, min_y, max_y, max_h)) = patch_bounds_in_hole(&patch.net, ft, x, y, n_v) else {
                     continue;
                 };
@@ -1141,6 +1137,12 @@ pub fn spline_face_entry_rise(
                 };
                 if cx * cx + cy * cy > r_sq {
                     continue;
+                }
+                // Only patches that survive the rejections above count against the cap, so a face with
+                // thousands of spans that are cheap to reject still reaches the hole's patches.
+                visited += 1;
+                if visited > MAX_PATCHES {
+                    break;
                 }
                 let um = 0.5 * (patch.ua + patch.ub);
                 let vm = 0.5 * (patch.vc + patch.vd);
@@ -1277,6 +1279,10 @@ pub fn entry_lump_reentry(body: &mut dyn BodyProbe, origin: [f64; 3], normal: [f
     }
     min_reentry
 }
+
+#[cfg(test)]
+#[path = "entry_rise_visited_tests.rs"]
+mod visited_tests;
 
 #[cfg(test)]
 mod tests {
