@@ -2084,9 +2084,17 @@ fn a_region_its_counts_refuse_is_not_read_again_without_faces() {
     for f in &mut ir.geometry.faces {
         f.loops = FaceLoops::unspecified(vec![shared.clone()]);
     }
+    LOOP_WALKS.with(|n| n.set(0));
     let m = refused(&ir);
     assert!(
         m.starts_with("face ") && m.contains(&format!(": loop {shared} used more than once")),
         "{m}"
+    );
+    // The fallback asks whether the general body's shells close, which walks their loops; the
+    // counts' refusal comes first, so nothing does.
+    assert_eq!(
+        LOOP_WALKS.with(|n| n.get()),
+        0,
+        "a refused region's loops were walked"
     );
 }

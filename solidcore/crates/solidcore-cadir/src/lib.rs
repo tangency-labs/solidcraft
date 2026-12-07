@@ -215,6 +215,13 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a shell's loops were walked to collect its edges ([`Model::edges_of`]), so
+    /// a test can see that a region is not walked.
+    static LOOP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The model's arenas by id.
 struct Model<'a> {
     regions: HashMap<&'a str, &'a cadmpeg_ir::topology::Region>,
@@ -542,6 +549,8 @@ impl<'a> Model<'a> {
     /// faces a model may have and the loops a face may have (a face listing a loop over and over
     /// is not walked over and over). `None` when a use is missing.
     fn edges_of(&self, shell: &'a Shell) -> Option<Vec<&'a str>> {
+        #[cfg(test)]
+        LOOP_WALKS.with(|n| n.set(n.get() + 1));
         self.faces_of(shell)
             .iter()
             .take(MAX_FACES)
