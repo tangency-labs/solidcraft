@@ -290,7 +290,9 @@ fn arc_after_arc_each_is_tangent_to_the_one_before() {
     assert!(arc_leaves_along(&sk, &first, cad_values::Vec2::new(1.0, 0.0)), "the first leaves the line running +X");
     assert!(arc_leaves_along(&sk, &second, cad_values::Vec2::new(0.0, 1.0)), "the second leaves running +Y, as the first ran there");
     assert!(tangent_between(&sk, 1, 2), "tangent to the arc before it: {:?}", sk.constraints);
-    assert_eq!(sk.resolve_point(&format!("{first}.end")), sk.resolve_point(&format!("{second}.start")), "on the first arc's own end");
+    let CurveKind::Arc { a, b, .. } = sk.curves[2].kind else { panic!("not an arc") };
+    let drawn_start = if sk.curves[2].reversed { b } else { a };
+    assert_eq!(sk.resolve_point(&format!("{first}.end")), Some(drawn_start), "on the first arc's own end");
     assert_eq!(tool(&h), Some("sketch.line"));
 }
 

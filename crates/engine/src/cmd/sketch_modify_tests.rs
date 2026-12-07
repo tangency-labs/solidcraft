@@ -6674,7 +6674,11 @@ fn a_tangent_arc_from_an_arcs_end_carries_on_the_way_the_arc_ran() {
     assert!(sk.center(i1).unwrap().dist(Vec2::new(10.0, 10.0)) < 1e-6, "{:?}", sk.center(i1));
     assert!(sk.center(i2).unwrap().dist(Vec2::new(30.0, 10.0)) < 1e-6, "{:?}", sk.center(i2));
     assert!(close(sk.radius(i2).unwrap(), 10.0));
-    assert_eq!(sk.resolve_point(&format!("{second}.start")), sk.resolve_point(&format!("{first}.end")), "on the first arc's own end");
+    // As drawn, it starts on the first arc's own end. (Looked up by the stored ends: drawn clockwise,
+    // the arc stores its ends the other way round and its new point carries the stored start's name.)
+    let CurveKind::Arc { a, b, .. } = sk.curves[i2].kind else { panic!("not an arc") };
+    let drawn_start = if sk.curves[i2].reversed { b } else { a };
+    assert_eq!(Some(drawn_start), sk.resolve_point(&format!("{first}.end")), "on the first arc's own end");
     let li = sk.curve_index(&line).unwrap();
     let tangent = |a: usize, b: usize| sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Tangent { a: x, b: y } if (x, y) == (a, b)));
     assert!(tangent(li, i1) && tangent(i1, i2), "{:?}", sk.constraints);
