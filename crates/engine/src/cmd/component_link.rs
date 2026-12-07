@@ -10872,15 +10872,16 @@ mod tests {
         run(&mut source, "sketch.finish", json!({}));
         run(&mut source, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"}));
 
-        {
-            let sk = source.doc_mut().sketch_mut(sk_id).expect("sketch");
+        super::super::sketch_store::update(&mut source, sk_id, |_, _, sk| {
             assert!(!sk.links.is_empty(), "projected edge creates sketch link");
             for l in &mut sk.links {
                 l.vertex_name = None;
                 l.edge_name = None;
                 l.name_dropped = true;
             }
-        }
+            Ok(())
+        })
+        .expect("sketch");
         source.refresh();
 
         let thinned_bytes = thinned_sc_bytes(&source);
@@ -10897,8 +10898,8 @@ mod tests {
         assert_eq!(fast_repairs, full_repairs);
         assert!(!fast_part.model.has_unkept());
         assert!(fast_part.design_token_is_current());
-        let full_links = &full_part.doc.sketch(sk_id).unwrap().links;
-        let fast_links = &fast_part.doc.sketch(sk_id).unwrap().links;
+        let full_links = &super::super::sketch_store::read(&full_part.doc, sk_id).unwrap().links;
+        let fast_links = &super::super::sketch_store::read(&fast_part.doc, sk_id).unwrap().links;
         assert_eq!(fast_links, full_links);
         assert!(fast_links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
     }
