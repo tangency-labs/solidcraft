@@ -2709,6 +2709,106 @@ fn a_thin_rim_moves_in() {
     );
 }
 
+/// #27064's plate, 60 x 40 x 5, with its four holes of diameter 5, on one kernel: each hole cut
+/// and then its wall moved 0.0175 into the material, as a modelled thread sizes its hole before
+/// it cuts the groove. A face move copies every face of the body back from its working copy
+/// (`move_faces` of the local operation), and the merge proves each trim it carries onto a copied
+/// edge at equal parameters (`copy_uv_trim_curves_of_other_face`). The kernel keeps those bounds
+/// by the pair's exact data, so a move bisects only the trims it meets for the first time: the
+/// walls and rims of its own hole, and none of the holes before it, whose trims come back bit for
+/// bit as the move before carried them. Each bound adds the residual of the trim's surface net
+/// against its surface, and for a hole's cylinder that residual is a sweep of its own
+/// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
+/// So the last hole's move bisects as many trims at equal parameters, and encloses as many
+/// cylinder nets, as the second's. The bounds kept change no result: with the kernel's memos
+/// off, the plate's record is the same.
+#[test]
+fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    let centres = [[15.0, 10.0], [45.0, 10.0], [15.0, 30.0], [45.0, 30.0]];
+    // (the plate's record after every hole is cut and moved, and the bisections at equal
+    // parameters and cylinder nets enclosed of each hole's move)
+    let holes = |memoize: bool| {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            memoize_curve_caches: memoize,
+            ..Kernel::default()
+        };
+        let mut held = |b: Body| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        };
+        let tools: Vec<_> = centres
+            .iter()
+            .map(|&[x, y]| held(make_cylinder([x, y, -1.0], 2.5, 7.0).unwrap()))
+            .collect();
+        let mut plate = held(make_box([0.0; 3], [60.0, 40.0, 5.0]).unwrap());
+        let mut bisections = Vec::new();
+        let mut residuals = Vec::new();
+        for (tool, [x, y]) in tools.into_iter().zip(centres) {
+            plate = solidcore::boolean::api_brep::boolean_difference(&mut k, plate, tool).unwrap();
+            // (the hole's wall: the one face within the hole's square across)
+            let walls: Vec<_> = plate
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    let e = face_bounding_box(&k, &plate, f, true).unwrap();
+                    (e.min.x - (x - 2.5)).abs() < 1e-6
+                        && (e.max.x - (x + 2.5)).abs() < 1e-6
+                        && (e.min.y - (y - 2.5)).abs() < 1e-6
+                        && (e.max.y - (y + 2.5)).abs() < 1e-6
+                })
+                .collect();
+            assert_eq!(walls.len(), 1, "the wall of the hole at ({x}, {y})");
+            k.work_counters.reset();
+            let mut exec = OffsetFacesExecutive::new();
+            exec.offset_faces(&mut k, &mut plate, &walls, -0.0175)
+                .unwrap_or_else(|e| panic!("{e:?}: {}", exec.reason()));
+            bisections.push(k.work_counters.same_parameter_bisections());
+            residuals.push(k.work_counters.cone_net_residuals());
+        }
+        let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut plate).unwrap();
+        (record, bisections, residuals)
+    };
+    let (record, bisections, residuals) = holes(true);
+    assert!(
+        bisections.first().is_some_and(|&n| n > 0),
+        "the first move bisects the trims it carries: {bisections:?}"
+    );
+    assert_eq!(
+        bisections.last(),
+        bisections.get(1),
+        "bisections at equal parameters per move, hole by hole: {bisections:?}"
+    );
+    assert!(
+        residuals.first().is_some_and(|&n| n > 0),
+        "the first move encloses the cylinder nets of the trims it carries: {residuals:?}"
+    );
+    assert_eq!(
+        residuals.last(),
+        residuals.get(1),
+        "cylinder nets enclosed per move, hole by hole: {residuals:?}"
+    );
+    let (unkept, _, _) = holes(false);
+    assert!(record == unkept, "the plate with and without kept bounds");
+
+    // one solid of the plate's volume less the four holes, each 2.5175 in radius through 5
+    let (plate, _) = Body::from_record(&record, false).unwrap();
+    let expected = 60.0 * 40.0 * 5.0 - 4.0 * PI * 2.5175 * 2.5175 * 5.0;
+    let slack = plate.tolerance().unwrap() * 4.0 * 2.0 * PI * 2.5175 * 5.0;
+    let measured = volume(&plate);
+    assert!(
+        (measured - expected).abs() <= slack + 1e-9 * expected,
+        "{measured} vs {expected} within {slack}"
+    );
+    assert!(plate.is_manifold_solid().unwrap());
+    let report = plate.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+}
+
 #[test]
 fn the_top_moves_out() {
     all_fixes();
@@ -5316,6 +5416,85 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(cut.check(crate::CheckLevel::All).unwrap().is_valid());
     let (uncut, split) = (largest_edge_tolerance(&whole), largest_edge_tolerance(&cut));
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
+}
+
+/// #27907: [`dome`] cut by the plane x = 0 and then by the plane z = 10, thickened 1, 2, 3.2
+/// and 5 inwards (the report's four-section sheet failed at 2, 3.2 and 5; this dome at 1).
+/// The two planes do not meet on the dome (x = 0 crosses it at its top and bottom, z = 10 at
+/// its two sides), so with the seam they leave five faces, and each thickens to its own
+/// four-sided shell piece: twenty faces, one closed solid that SMLib's full check takes. It is
+/// the uncut dome's wall: the cuts lie in the dome's one surface and move no point of it, so
+/// the two solids differ only by where their edges lie within their tolerances, and their
+/// volumes by no more than the largest edge tolerance times the wall's area. The side walls
+/// of two neighbouring pieces are tangent along the ruling they share, which the merge finds
+/// as a boundary of both; at one end of one such ruling the curvatures gave no direction, and
+/// that refusal failed the thicken with a bare status.
+#[test]
+fn a_closed_loft_cut_by_two_planes_thickens_as_the_uncut_one() {
+    all_fixes();
+    let whole = dome();
+    let once = cut_dome(&whole);
+    let z10 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 10.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-300.0, 300.0], [-10.0, 250.0]],
+    };
+    let (cut, _) = crate::split::split_faces(&once, &order(&once), &[0, 1, 2], &[z10])
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.counts().unwrap()[0], 5);
+    let area = whole.area(1e-8).unwrap();
+    for wall in [1.0, 2.0, 3.2, 5.0] {
+        let (whole, cut) = (whole.copy().unwrap(), cut.copy().unwrap());
+        thicken(&whole, -wall, false).unwrap();
+        thicken(&cut, -wall, false).unwrap();
+        assert_eq!(cut.counts().unwrap()[0], 20, "wall {wall}");
+        assert!(cut.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = cut.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "the cut dome, wall {wall}: {}",
+            report.text
+        );
+        let (uncut, parts) = (volume(&whole), volume(&cut));
+        let tolerance = largest_edge_tolerance(&whole).max(largest_edge_tolerance(&cut));
+        let bound = tolerance * area;
+        assert!(
+            (parts - uncut).abs() <= bound,
+            "wall {wall}: {parts} vs {uncut}, bound {bound}"
+        );
+    }
+}
+
+/// #27907's own sheet, as SolidCraft hands it to the thicken: the loft through the report's
+/// three sections (y = -2, 66 and 240, each a closed spline of 40 control points), cut by the
+/// planes x = 0 and z = 10 into five faces. Thickened 3.2 inwards it is one closed solid of
+/// twenty faces (sixteen in SolidCraft, which counts the seam's pieces together) that SMLib's
+/// full check takes; it failed with the status 1001. Its volume is the uncut sheet's wall's,
+/// 769465.5, as the report gives it from the sheet that is not cut (the cuts lie in the one
+/// surface and move no point of it); 3 and 3.3 inwards built before and keep their volumes,
+/// 722070.5 and 793128.3. Each within 0.05, half the last digit the report gives.
+#[test]
+fn the_reports_cut_cover_thickens_at_3_2_as_at_3_and_3_3() {
+    all_fixes();
+    let sheet = include_bytes!("../../tests/data/issue_27907_cut_cover_sheet_from_the_app.smb");
+    for (wall, expected) in [(3.2, 769_465.5), (3.0, 722_070.5), (3.3, 793_128.3)] {
+        let cover = Body::from_smb(sheet.to_vec(), false).unwrap();
+        assert_eq!(cover.counts().unwrap()[0], 5);
+        thicken(&cover, -wall, false).unwrap();
+        assert_eq!(cover.counts().unwrap()[0], 20, "wall {wall}");
+        assert!(cover.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = cover.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        let v = volume(&cover);
+        assert!(
+            (v - expected).abs() < 0.05,
+            "wall {wall}: {v} vs {expected}"
+        );
+    }
 }
 
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with

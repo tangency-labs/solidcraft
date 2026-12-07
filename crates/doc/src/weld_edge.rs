@@ -744,8 +744,9 @@ pub fn edge_weld_on_shaped(
 /// straight run; as [`edge_weld_on`] otherwise.
 ///
 /// # Errors
-/// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's) or a joint
-/// naming a part other than the two given; those of [`edge_weld_on`] otherwise.
+/// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's), a joint
+/// round a bend, or a joint naming a part other than the two given; those of [`edge_weld_on`]
+/// otherwise.
 pub fn edge_weld_found(parts: [&Body; 2], joint: &FoundJoint, face: Option<EdgeFace>, settings: &WeldSettings, level: Level) -> Result<Edge> {
     let asked = EdgeAsked { face, ..EdgeAsked::default() };
     edge_weld_found_as(parts, joint, &asked, settings, level)?.pop().ok_or(EdgeRefusal::Invalid("an edge weld on no side"))
@@ -759,12 +760,17 @@ pub fn edge_weld_found(parts: [&Body; 2], joint: &FoundJoint, face: Option<EdgeF
 /// [`edge_weld_on_shaped`] does, its path the joint's run laid onto the first plate's far end.
 ///
 /// # Errors
-/// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's) or a joint
-/// naming a part other than the two given; [`EdgeRefusal::NoOtherSide`] where a plate has no flat
+/// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's), a joint
+/// round a bend, or a joint naming a part other than the two given; [`EdgeRefusal::NoOtherSide`]
+/// where a plate has no flat
 /// far end; those of [`edge_weld_on_shaped`] otherwise.
 pub fn edge_weld_found_as(parts: [&Body; 2], joint: &FoundJoint, asked: &EdgeAsked, settings: &WeldSettings, level: Level) -> Result<Vec<Edge>> {
     if joint.kind != JointKind::Flush {
         return Err(EdgeRefusal::Invalid("an edge weld needs a flush joint: the plates' ends side by side"));
+    }
+    // The path below is the run's straight chord: round a bend it would cut inside the seam.
+    if joint.arc.is_some() {
+        return Err(EdgeRefusal::Invalid("an edge weld follows a straight run, and this joint goes round a bend"));
     }
     let [a, b] = joint.faces;
     let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
