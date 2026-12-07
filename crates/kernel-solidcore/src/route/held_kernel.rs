@@ -149,6 +149,8 @@ mod tests {
             assert_eq!(Construction::Match.offered(), [Continuity::G1]);
             assert_eq!(Construction::Fillet.offered(), [Continuity::G1], "a fillet's G2 round is solidcore's");
             assert_eq!(Construction::Extend.offered(), [Continuity::G1]);
+            assert_eq!(Construction::LoftEnds.offered(), [Continuity::G0, Continuity::G1], "a loft's G2/G3 ends are solidcore's");
+            assert!(Continuity::G3.built_by(Construction::LoftEnds).is_ok(), "solidcore builds it");
             assert!(Continuity::G1.built_by(Construction::Bridge).is_ok());
             assert!(Continuity::G3.built_by(Construction::Bridge).is_ok(), "solidcore builds it");
             assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());
