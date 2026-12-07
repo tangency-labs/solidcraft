@@ -652,25 +652,50 @@ mod tests {
         Region2 { outer, holes }
     }
 
+    /// `regions` extruded in the router's order (crates/kernel's modelling.rs): Open CASCADE when
+    /// chosen, else solidcore.
+    fn extruded(pl: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> crate::Result<Vec<Body>> {
+        crate::route::foreign::extrude(pl, regions, start, end, sides)
+            .unwrap_or_else(|| crate::backend::Solidcore.extrude(pl, regions, start, end, sides))
+    }
+
+    /// `regions` turned in the router's order (crates/kernel's modelling.rs): Open CASCADE when
+    /// chosen, else solidcore. `origin`, `dir`: the axis in plane coordinates.
+    fn revolved(
+        pl: &Plane,
+        regions: &[Region2],
+        origin: solidcore_record::Vec2,
+        dir: solidcore_record::Vec2,
+        angle: f64,
+        whole: bool,
+        sides: RevolveSides<'_>,
+    ) -> crate::Result<Vec<Body>> {
+        let axis = solidcraft_kernel_api::Axis2 { origin, dir };
+        crate::route::foreign::revolve(pl, regions, axis, angle, whole, sides)
+            .unwrap_or_else(|| crate::backend::Solidcore.revolve(pl, regions, axis, angle, whole, sides))
+    }
+
     #[test]
     fn extrusions_match_solidcore_with_the_same_names() {
         use solidcore_record::{Loop2, Seg2, Vec2};
         use std::f64::consts::PI;
         let pl = Plane::XY;
         let rect = region(poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]), vec![]);
-        parity("a rectangle", Some(60.0), || crate::route::extrude(&pl, std::slice::from_ref(&rect), 0.0, 5.0));
-        parity("a rectangle, downward", Some(36.0), || crate::route::extrude(&pl, std::slice::from_ref(&rect), 1.0, -2.0));
+        parity("a rectangle", Some(60.0), || extruded(&pl, std::slice::from_ref(&rect), 0.0, 5.0, ExtrudeSides::AsDrawn));
+        parity("a rectangle, downward", Some(36.0), || extruded(&pl, std::slice::from_ref(&rect), 1.0, -2.0, ExtrudeSides::AsDrawn));
         let holed = region(poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)]);
-        parity("a plate with a hole", Some((100.0 - 4.0 * PI) * 3.0), || crate::route::extrude(&pl, std::slice::from_ref(&holed), -1.0, 2.0));
+        parity("a plate with a hole", Some((100.0 - 4.0 * PI) * 3.0), || {
+            extruded(&pl, std::slice::from_ref(&holed), -1.0, 2.0, ExtrudeSides::AsDrawn)
+        });
         let disc = region(Loop2::circle(Vec2::new(1.0, 2.0), 3.0), vec![]);
-        parity("a disc", Some(9.0 * PI * 4.0), || crate::route::extrude(&pl, std::slice::from_ref(&disc), 0.0, 4.0));
+        parity("a disc", Some(9.0 * PI * 4.0), || extruded(&pl, std::slice::from_ref(&disc), 0.0, 4.0, ExtrudeSides::AsDrawn));
         let two = [rect.clone(), region(poly(&[(10.0, 0.0), (12.0, 0.0), (12.0, 2.0), (10.0, 2.0)]), vec![])];
-        parity("two regions", Some(12.0 * 2.0 + 4.0 * 2.0), || crate::route::extrude(&pl, &two, 0.0, 2.0));
+        parity("two regions", Some(12.0 * 2.0 + 4.0 * 2.0), || extruded(&pl, &two, 0.0, 2.0, ExtrudeSides::AsDrawn));
         // A side drawn in two pieces: whole sides make it one face, on both kernels.
         let split = region(poly(&[(0.0, 0.0), (2.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]), vec![]);
         let one: &dyn Fn(&Seg2, &Seg2) -> bool = &|_, _| true;
-        parity("a side in two pieces, whole", Some(60.0), || crate::route::extrude_whole_sides(&pl, std::slice::from_ref(&split), 0.0, 5.0, one));
-        parity("a side in two pieces, as drawn", Some(60.0), || crate::route::extrude(&pl, std::slice::from_ref(&split), 0.0, 5.0));
+        parity("a side in two pieces, whole", Some(60.0), || extruded(&pl, std::slice::from_ref(&split), 0.0, 5.0, ExtrudeSides::Whole(one)));
+        parity("a side in two pieces, as drawn", Some(60.0), || extruded(&pl, std::slice::from_ref(&split), 0.0, 5.0, ExtrudeSides::AsDrawn));
         // A free-form side in two cubic spans of one curve, and a slanted plane.
         let (a, b, c) = (Vec2::new(4.0, 0.0), Vec2::new(5.0, 1.5), Vec2::new(4.0, 3.0));
         let wavy = region(
@@ -686,8 +711,8 @@ mod tests {
             vec![],
         );
         let tilted = Plane { origin: Vec3::new(1.0, 2.0, 3.0), x: Vec3::new(0.6, 0.8, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
-        parity("spline spans, whole", None, || crate::route::extrude_whole_sides(&tilted, std::slice::from_ref(&wavy), 0.0, 2.5, one));
-        parity("spline spans, as drawn", None, || crate::route::extrude(&tilted, std::slice::from_ref(&wavy), 0.0, 2.5));
+        parity("spline spans, whole", None, || extruded(&tilted, std::slice::from_ref(&wavy), 0.0, 2.5, ExtrudeSides::Whole(one)));
+        parity("spline spans, as drawn", None, || extruded(&tilted, std::slice::from_ref(&wavy), 0.0, 2.5, ExtrudeSides::AsDrawn));
     }
 
     #[test]
@@ -698,14 +723,16 @@ mod tests {
         let y = Vec2::new(0.0, 1.0);
         // A rectangle 2..4 off the axis, 3 high: a tube by Pappus, 2π · 3 · 6.
         let rect = region(poly(&[(2.0, 0.0), (4.0, 0.0), (4.0, 3.0), (2.0, 3.0)]), vec![]);
-        parity("a full tube", Some(TAU * 3.0 * 6.0), || crate::route::revolve_whole(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, TAU));
+        parity("a full tube", Some(TAU * 3.0 * 6.0), || revolved(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, TAU, true, RevolveSides::AsDrawn));
         parity("three quarters of a tube", Some(0.75 * TAU * 3.0 * 6.0), || {
-            crate::route::revolve(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, 1.5 * PI)
+            revolved(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, 1.5 * PI, false, RevolveSides::AsDrawn)
         });
         // A rectangle against the axis: a cylinder.
         let on = region(poly(&[(0.0, 0.0), (2.0, 0.0), (2.0, 5.0), (0.0, 5.0)]), vec![]);
-        parity("a cylinder", Some(PI * 4.0 * 5.0), || crate::route::revolve_whole(&pl, std::slice::from_ref(&on), Vec2::ZERO, y, TAU));
-        parity("a quarter cylinder", Some(PI * 5.0), || crate::route::revolve(&pl, std::slice::from_ref(&on), Vec2::ZERO, y, PI / 2.0));
+        parity("a cylinder", Some(PI * 4.0 * 5.0), || revolved(&pl, std::slice::from_ref(&on), Vec2::ZERO, y, TAU, true, RevolveSides::AsDrawn));
+        parity("a quarter cylinder", Some(PI * 5.0), || {
+            revolved(&pl, std::slice::from_ref(&on), Vec2::ZERO, y, PI / 2.0, false, RevolveSides::AsDrawn)
+        });
     }
 
     #[test]
@@ -717,17 +744,17 @@ mod tests {
         // x 2..4, z 0..3 turned 1 radian: area 6 about a centroid at radius 3 (Pappus).
         let rect = region(poly(&[(2.0, 0.0), (4.0, 0.0), (4.0, 3.0), (2.0, 3.0)]), vec![]);
         parity("a rectangle, nothing to join", Some(18.0), || {
-            crate::route::revolve_joining_arcs(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, 1.0)
+            revolved(&pl, std::slice::from_ref(&rect), Vec2::ZERO, y, 1.0, false, RevolveSides::JoinArcs)
         });
         // A disc of r 1 at radius 6 drawn as two half circles, joined into one: a ring torus,
         // 2π · 6 · π.
         let half = |start: f64| Seg2::Arc { center: Vec2::new(6.0, 0.0), radius: 1.0, start, sweep: PI };
         let disc = region(Loop2 { segs: vec![half(0.0), half(PI)] }, vec![]);
         parity("two half circles joined", Some(12.0 * PI * PI), || {
-            crate::route::revolve_joining_arcs(&pl, std::slice::from_ref(&disc), Vec2::ZERO, y, TAU)
+            revolved(&pl, std::slice::from_ref(&disc), Vec2::ZERO, y, TAU, false, RevolveSides::JoinArcs)
         });
         parity("two half circles joined, a quarter turn", Some(3.0 * PI * PI), || {
-            crate::route::revolve_joining_arcs(&pl, std::slice::from_ref(&disc), Vec2::ZERO, y, PI / 2.0)
+            revolved(&pl, std::slice::from_ref(&disc), Vec2::ZERO, y, PI / 2.0, false, RevolveSides::JoinArcs)
         });
     }
 

@@ -134,6 +134,74 @@ pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
     }
 }
 
+/// `regions` on `plane` extruded from `start` to `end` by Open CASCADE, one body per region,
+/// each named as solidcore names its own extrusion: `None` when it stays on solidcore (another
+/// kernel chosen, or Open CASCADE's faces don't name as solidcore's do, logged).
+pub fn extrude(
+    plane: &solidcore_record::Plane,
+    regions: &[solidcore_record::Region2],
+    start: f64,
+    end: f64,
+    sides: solidcraft_kernel_api::ExtrudeSides<'_>,
+) -> Option<Result<Vec<Body>>> {
+    use solidcraft_kernel_api::{ExtrudeSides, Modelling};
+    run_each(
+        &crate::backend::Occt,
+        OpKind::Extrude,
+        |k| k.extrude(plane, regions, start, end, sides),
+        |bodies| {
+            let one_curve = match sides {
+                ExtrudeSides::AsDrawn => None,
+                ExtrudeSides::Whole(f) => Some(f),
+            };
+            let mut bodies = bodies.into_iter();
+            crate::build::extrusion_plans(plane, regions, start, end, one_curve, |x| {
+                let body = bodies.next().ok_or_else(|| KernelError::Failed("fewer solids than regions".into()))?;
+                crate::smlib_sweeps::name_extrusion(body, plane, &x.pieces, Some(x.region), x.from, x.distance)
+            })
+        },
+    )
+}
+
+/// `regions` on `plane` turned by `angle` about `axis` by Open CASCADE (`whole`: the whole
+/// revolution's form at a full turn), one body per region, each named as solidcore names its own
+/// revolution: `None` when it stays on solidcore (another kernel chosen, or Open CASCADE's faces
+/// don't name as solidcore's do, logged).
+pub fn revolve(
+    plane: &solidcore_record::Plane,
+    regions: &[solidcore_record::Region2],
+    axis: solidcraft_kernel_api::Axis2,
+    angle: f64,
+    whole: bool,
+    sides: solidcraft_kernel_api::RevolveSides<'_>,
+) -> Option<Result<Vec<Body>>> {
+    use solidcraft_kernel_api::{Modelling, RevolveSides};
+    run_each(
+        &crate::backend::Occt,
+        OpKind::Revolve,
+        |k| k.revolve(plane, regions, axis, angle, whole, sides),
+        |bodies| {
+            let one_curve = match sides {
+                RevolveSides::JoinFreeForm(f) => Some(f),
+                _ => None,
+            };
+            let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve)?;
+            if plans.len() != bodies.len() {
+                return Err(KernelError::Failed("not one solid per region".into()));
+            }
+            plans
+                .iter()
+                .zip(bodies)
+                .map(|(x, body)| {
+                    let (_, o, k, turn) = crate::smlib_sweeps::revolution_curves(plane, &x.pieces, x.origin, x.axis, x.angle)?;
+                    let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+                    crate::smlib_sweeps::name_revolution(body, plane, &x.pieces, v(o), v(k), turn)
+                })
+                .collect()
+        },
+    )
+}
+
 /// `run` on `backend`, with `operands` taken there as their records and the result brought back
 /// as a body: `None` when the operation stays on solidcore (another kernel chosen, an operation
 /// or an operand the backend doesn't take), else the backend's answer. `Ok(None)` is an empty

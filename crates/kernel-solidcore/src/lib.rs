@@ -35,6 +35,12 @@ pub mod build;
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};
+/// solidcore's extrusions and revolutions, made by solidcore: the router's (`crates/kernel`) ask
+/// a registered kernel first.
+pub use build::{
+    extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
+};
+pub use prism::extrude_planar_regions;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -537,11 +543,6 @@ pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::draft;
-pub use route::extrude;
-pub use route::extrude_planar_regions;
-pub use route::extrude_tapered;
-pub use route::extrude_tapered_between;
-pub use route::extrude_whole_sides;
 pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
@@ -562,10 +563,6 @@ pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
-pub use route::revolve;
-pub use route::revolve_joining_arcs;
-pub use route::revolve_whole;
-pub use route::revolve_whole_sides;
 pub use route::shell;
 pub use route::sweep;
 pub use route::sweep_helix;

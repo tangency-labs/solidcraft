@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
-use solidcraft_kernel_api::{HeldBody, Primitive};
+use solidcore_record::{Plane, Region2, Vec3};
+use solidcraft_kernel_api::{ExtrudeSides, HeldBody, Primitive};
 
 use crate::Result;
 use crate::body::Body;
@@ -20,6 +20,63 @@ pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+}
+
+/// Several bodies the registered kernel made from no operands (the bodies of a revolution, one
+/// per region), each adopted as [`made_from_nothing`].
+///
+/// # Errors
+/// A body's history does not check.
+pub fn made_each_from_nothing(made: Vec<Arc<dyn HeldBody>>) -> Result<Vec<Body>> {
+    made.into_iter().map(made_from_nothing).collect()
+}
+
+/// Another kernel's extrusion of `regions` on `plane` from `start` to `end` (one body per region,
+/// in their order), adopted: each body as [`made_from_nothing`], with the construction sources
+/// solidcore gives its own extrusion's faces, read from the history the kernel gave
+/// ([`crate::smlib_sweeps::extrusion_sources`]). A body with no history, or bodies that are not
+/// one per region, keep none (logged): sources are never guessed.
+///
+/// # Errors
+/// A body's history does not check.
+pub fn extrusion(
+    plane: &Plane,
+    regions: &[Region2],
+    start: f64,
+    end: f64,
+    sides: ExtrudeSides<'_>,
+    made: Vec<Arc<dyn HeldBody>>,
+) -> Result<Vec<Body>> {
+    let bodies = made_each_from_nothing(made)?;
+    let one_curve = match sides {
+        ExtrudeSides::AsDrawn => None,
+        ExtrudeSides::Whole(f) => Some(f),
+    };
+    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+        Ok(plans) if plans.len() == bodies.len() => plans,
+        Ok(plans) => {
+            log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
+            return Ok(bodies);
+        }
+        Err(e) => {
+            log::warn!("extrude: the registered kernel's profiles do not plan ({e}); its bodies have no construction sources");
+            return Ok(bodies);
+        }
+    };
+    Ok(bodies
+        .into_iter()
+        .zip(plans)
+        .map(|(body, x)| {
+            let Some(history) = body.history() else { return body };
+            match crate::smlib_sweeps::extrusion_sources(history, plane, &x.pieces, x.region, x.from, x.distance) {
+                Ok(sources) => body.with_face_sources(Some(Arc::new(sources))),
+                Err(e) => {
+                    log::warn!("extrude: the registered kernel's faces have no construction sources ({e})");
+                    body
+                }
+            }
+        })
+        .collect())
 }
 
 /// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and

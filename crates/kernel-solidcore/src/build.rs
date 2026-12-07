@@ -1011,6 +1011,12 @@ fn with_start(s: &Seg2, x: Vec2) -> Seg2 {
 /// Points a free curve is sampled at by [`meet`].
 const MEET_SAMPLES: usize = 48;
 
+/// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
+/// `taper` (radians), sharp corners closed as `corner` says: [`extrude_tapered_between`] from 0.
+pub fn extrude_tapered(plane: &Plane, region: &Region2, length: f64, dir_sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
+    extrude_tapered_between(plane, region, 0.0, length, 0.0, dir_sign, taper, corner)
+}
+
 /// One region extruded with a taper angle (radians; positive grows the profile), its sharp
 /// corners closed by `corner` ([`crate::draft_corners`] says what each rule gives at each corner),
 /// from `from` to `to` along `dir_sign` × the plane normal, the region

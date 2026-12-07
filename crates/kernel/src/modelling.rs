@@ -3,10 +3,13 @@
 //! the router asks a registered kernel first ([`crate::held_kernel`]) and has the adapter adopt
 //! what it made (`solidcraft_kernel_solidcore::adopt`), else runs the kernel [`which`] names.
 //!
-//! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`], [`wedge`].
+//! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`], [`wedge`]. Extrusions:
+//! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
+//! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
+//! [`revolve_joining_arcs`], [`revolve_whole_sides`].
 
-use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::{Modelling, OpKind, Primitive};
+use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{Axis2, DraftCorner, ExtrudeSides, Modelling, OpKind, Primitive, RevolveSides, Taper};
 
 use crate::{Body, Result, Which, which};
 use solidcraft_kernel_solidcore::adopt;
@@ -67,6 +70,149 @@ fn primitive(p: &Primitive) -> Result<Body> {
     }
     match which(op) {
         Which::Solidcore => Solidcore.primitive(p),
+    }
+}
+
+/// `regions` on `plane`, extruded from `start` to `end` along the plane's normal: one body per
+/// region that stays apart.
+///
+/// # Errors
+/// The kernel's refusal (a profile that does not close, a zero distance).
+pub fn extrude(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<Vec<Body>> {
+    extruded(plane, regions, start, end, ExtrudeSides::AsDrawn)
+}
+
+/// [`extrude`] with each run of profile lines that continue one another in a straight line swept
+/// into one side face, and each run of free-form segments that `one_curve` says are pieces of one
+/// curve swept as that curve into one wall ([`ExtrudeSides::Whole`]). For the Extrude feature;
+/// other builders keep a face per segment.
+///
+/// # Errors
+/// As [`extrude`].
+pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Result<Vec<Body>> {
+    extruded(plane, regions, start, end, ExtrudeSides::Whole(one_curve))
+}
+
+/// An extrusion made by the registered kernel the route asks first for it and adopted with the
+/// construction sources solidcore gives its own, else by the kernel [`which`] names.
+fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
+    let op = OpKind::Extrude;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.extrude(plane, regions, start, end, sides)) {
+        return made.and_then(|made| adopt::extrusion(plane, regions, start, end, sides, made));
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::extrude(plane, regions, start, end, sides) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
+    }
+}
+
+/// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to `end`
+/// along its normal, as one body.
+///
+/// # Errors
+/// As [`extrude`].
+pub fn extrude_planar_regions(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<Body> {
+    let op = OpKind::Extrude;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.extrude_material(plane, regions, start, end)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.extrude_material(plane, regions, start, end),
+    }
+}
+
+/// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
+/// `taper` (radians), sharp corners closed as `corner` says.
+///
+/// # Errors
+/// As [`extrude_tapered_between`].
+pub fn extrude_tapered(plane: &Plane, region: &Region2, length: f64, dir_sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
+    extrude_tapered_between(plane, region, 0.0, length, 0.0, dir_sign, taper, corner)
+}
+
+/// [`extrude_tapered`] from `from` to `to`, the region being the section at 0, standing straight
+/// for `foot` above `from` before the sides slope ([`Taper`]).
+///
+/// # Errors
+/// The kernel's refusal (a zero distance, a foot out of range, a taper that closes the profile).
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_tapered_between(
+    plane: &Plane,
+    region: &Region2,
+    from: f64,
+    to: f64,
+    foot: f64,
+    dir_sign: f64,
+    taper: f64,
+    corner: DraftCorner,
+) -> Result<Body> {
+    let taper = Taper { from, to, foot, dir_sign, angle: taper, corner };
+    let op = OpKind::Extrude;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.extrude_tapered(plane, region, &taper)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.extrude_tapered(plane, region, &taper),
+    }
+}
+
+/// `regions` on `plane`, turned by `angle` (radians) about the axis through `axis_origin` along
+/// `axis_dir` (plane coordinates).
+///
+/// # Errors
+/// The kernel's refusal (a profile crossing the axis, a zero angle).
+pub fn revolve(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::AsDrawn)
+}
+
+/// [`revolve`], as the whole revolution's form where the angle is a full turn.
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_whole(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, true, RevolveSides::AsDrawn)
+}
+
+/// [`revolve`] with contiguous pieces of the same circle joined before turning each profile.
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_joining_arcs(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinArcs)
+}
+
+/// [`revolve`] with each run of free-form segments that `one_curve` says are pieces of one curve
+/// turned as that curve into one face ([`RevolveSides::JoinFreeForm`]).
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_whole_sides(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinFreeForm(one_curve))
+}
+
+/// A revolution made by the registered kernel the route asks first for it and adopted, else by
+/// the kernel [`which`] names.
+fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: bool, sides: RevolveSides<'_>) -> Result<Vec<Body>> {
+    let op = OpKind::Revolve;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.revolve(plane, regions, axis, angle, whole, sides)) {
+        return made.and_then(adopt::made_each_from_nothing);
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::revolve(plane, regions, axis, angle, whole, sides) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.revolve(plane, regions, axis, angle, whole, sides),
     }
 }
 
@@ -144,5 +290,183 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+    }
+
+    /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the
+    /// same records as solidcore's builders.
+    #[test]
+    fn routed_extrusions_and_revolutions_are_solidcores() {
+        use solidcraft_kernel_api::record::Loop2;
+        let records = |b: Vec<Body>| b.iter().map(|b| b.record().clone()).collect::<Vec<_>>();
+        let poly = |pts: &[(f64, f64)]| Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>());
+        // A side drawn in two pieces, so whole sides join them; set off from the y axis to turn.
+        let r = Region2 { outer: poly(&[(2.0, 0.0), (4.0, 0.0), (6.0, 0.0), (6.0, 3.0), (2.0, 3.0)]), holes: vec![] };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(5.0, 8.0), 2.0), holes: vec![] };
+        let pl = Plane::XY;
+        let one: &dyn Fn(&Seg2, &Seg2) -> bool = &|_, _| true;
+        let regions = [r.clone()];
+        let sc = Solidcore;
+        assert_eq!(records(extrude(&pl, &regions, 0.0, 5.0).unwrap()), records(sc.extrude(&pl, &regions, 0.0, 5.0, ExtrudeSides::AsDrawn).unwrap()));
+        assert_eq!(
+            records(extrude_whole_sides(&pl, &regions, -1.0, 5.0, one).unwrap()),
+            records(sc.extrude(&pl, &regions, -1.0, 5.0, ExtrudeSides::Whole(one)).unwrap())
+        );
+        let both = [r.clone(), disc.clone()];
+        assert_eq!(extrude_planar_regions(&pl, &both, 0.0, 2.0).unwrap().record(), sc.extrude_material(&pl, &both, 0.0, 2.0).unwrap().record());
+        let corner = DraftCorner::Round;
+        let taper = |from, to, foot, dir_sign, angle| Taper { from, to, foot, dir_sign, angle, corner };
+        assert_eq!(
+            extrude_tapered(&pl, &r, 4.0, 1.0, 0.1, corner).unwrap().record(),
+            sc.extrude_tapered(&pl, &r, &taper(0.0, 4.0, 0.0, 1.0, 0.1)).unwrap().record()
+        );
+        assert_eq!(
+            extrude_tapered_between(&pl, &disc, -1.0, 4.0, 1.0, -1.0, -0.2, corner).unwrap().record(),
+            sc.extrude_tapered(&pl, &disc, &taper(-1.0, 4.0, 1.0, -1.0, -0.2)).unwrap().record()
+        );
+        let (o, d, a) = (Vec2::ZERO, Vec2::new(0.0, 1.0), 1.5);
+        let axis = Axis2 { origin: o, dir: d };
+        let tau = std::f64::consts::TAU;
+        assert_eq!(
+            records(revolve(&pl, &regions, o, d, a).unwrap()),
+            records(sc.revolve(&pl, &regions, axis, a, false, RevolveSides::AsDrawn).unwrap())
+        );
+        assert_eq!(
+            records(revolve_whole(&pl, &regions, o, d, tau).unwrap()),
+            records(sc.revolve(&pl, &regions, axis, tau, true, RevolveSides::AsDrawn).unwrap())
+        );
+        assert_eq!(
+            records(revolve_joining_arcs(&pl, &regions, o, d, a).unwrap()),
+            records(sc.revolve(&pl, &regions, axis, a, false, RevolveSides::JoinArcs).unwrap())
+        );
+        assert_eq!(
+            records(revolve_whole_sides(&pl, &regions, o, d, a, one).unwrap()),
+            records(sc.revolve(&pl, &regions, axis, a, false, RevolveSides::JoinFreeForm(one)).unwrap())
+        );
+    }
+
+    /// A registered kernel extrudes the profiles it takes (the probe: rectangles square to the
+    /// axes) into bodies it holds, asking no record; a profile it does not take is extruded by
+    /// solidcore, every region of it.
+    #[test]
+    fn a_registered_kernel_extrudes_the_profiles_it_takes() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let rect =
+            |pts: &[(f64, f64)]| Region2 { outer: Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()), holes: Vec::new() };
+        let a = rect(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]);
+        let b = rect(&[(10.0, 0.0), (12.0, 0.0), (12.0, 5.0), (10.0, 5.0)]);
+        let tri = rect(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]);
+        let (boxes, others) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            (extrude(&plane, &[a, b], 1.0, 6.0).unwrap(), extrude(&plane, &[tri], 0.0, 1.0).unwrap())
+        });
+        let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+        assert_eq!(boxes.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", crate::record_reads().sites);
+        // The plane's normal is x; its sketch x is world y, its sketch y world z.
+        let bounds: Vec<_> = boxes.iter().map(|x| x.outline_bounds()).map(|b| (b.min, b.max)).collect();
+        assert_eq!(bounds, [(Vec3::new(1.0, 0.0, 2.0), Vec3::new(6.0, 4.0, 5.0)), (Vec3::new(1.0, 10.0, 2.0), Vec3::new(6.0, 12.0, 7.0))]);
+        assert!(others.iter().all(|x| probe(x).is_none()), "a triangle is solidcore's");
+        assert_eq!(others.iter().map(Body::face_count).collect::<Vec<_>>(), [5]);
+    }
+
+    /// With the loopback registered, an extrusion of two regions apart (two bodies), the merged
+    /// material of two overlapping ones and a tapered extrusion are made by it and held by it,
+    /// with the faces and the history solidcore gives the same operation.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_extrudes() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let plane = Plane::XY;
+        let square = |x: f64, y: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + 4.0, y), Vec2::new(x + 4.0, y + 4.0), Vec2::new(x, y + 4.0)]),
+            holes: Vec::new(),
+        };
+        let apart = [square(0.0, 0.0), square(10.0, 0.0)];
+        let overlapping = [square(0.0, 0.0), square(2.0, 2.0)];
+        let make = || {
+            (
+                extrude(&plane, &apart, 0.0, 5.0).unwrap(),
+                extrude_planar_regions(&plane, &overlapping, 0.0, 5.0).unwrap(),
+                extrude_tapered(&plane, &apart[0], 5.0, 1.0, 0.1, solidcraft_kernel_api::DraftCorner::default()).unwrap(),
+            )
+        };
+        let (want_apart, want_material, want_tapered) = make();
+        let (got_apart, got_material, got_tapered) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        assert_eq!((got_apart.len(), want_apart.len()), (2, 2), "one body per region apart");
+        let pairs = got_apart.iter().zip(&want_apart).map(|(g, w)| ("extrude", g, w));
+        for (what, got, want) in pairs.chain([("extrude_material", &got_material, &want_material), ("extrude_tapered", &got_tapered, &want_tapered)])
+        {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.exact_bounds().unwrap(), want.exact_bounds().unwrap(), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// With the loopback registered, its extrusions carry the construction sources solidcore
+    /// gives its own (each wall's drawn segment, a line's wall plane, each cap's region), read
+    /// from the history it gives: a square with a round hole, a circle, and sides of collinear
+    /// lines swept whole.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernels_extrusions_carry_construction_sources() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 3.0), ..Plane::XY };
+        let holed = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
+            holes: vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)],
+        };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(30.0, 0.0), 3.0), holes: Vec::new() };
+        // A bottom side drawn as two lines in a row.
+        let split_side = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(50.0, 0.0), Vec2::new(53.0, 0.0), Vec2::new(56.0, 0.0), Vec2::new(56.0, 4.0), Vec2::new(50.0, 4.0)]),
+            holes: Vec::new(),
+        };
+        let regions = [holed, disc, split_side];
+        let make = || (extrude(&plane, &regions, 0.0, 5.0).unwrap(), extrude_whole_sides(&plane, &regions[2..], -1.0, 4.0, &|_, _| false).unwrap());
+        let (want, want_whole) = make();
+        let (got, got_whole) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        assert_eq!(got.len(), 3);
+        for (what, got, want) in got.iter().zip(&want).map(|(g, w)| ("extrude", g, w)).chain([("extrude whole sides", &got_whole[0], &want_whole[0])])
+        {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert!(want.face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "{what}: solidcore names every face");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+        }
+    }
+
+    /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
+    /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
+    /// gives the same operation.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_revolves() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let plane = Plane::XZ;
+        let profile = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(2.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 3.0), Vec2::new(2.0, 3.0)]),
+            holes: Vec::new(),
+        };
+        let (o, d) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0));
+        let make = || {
+            vec![
+                ("quarter", revolve(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::FRAC_PI_2).unwrap()),
+                ("whole", revolve_whole(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::TAU).unwrap()),
+                ("joining arcs", revolve_joining_arcs(&plane, std::slice::from_ref(&profile), o, d, 1.0).unwrap()),
+            ]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+                assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+            }
+        }
     }
 }

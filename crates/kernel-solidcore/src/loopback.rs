@@ -1547,76 +1547,6 @@ mod tests {
         }
     }
 
-    /// With the loopback registered, an extrusion of two regions apart (two bodies), the merged
-    /// material of two overlapping ones and a tapered extrusion are made by it and held by it,
-    /// with the faces and the history solidcore gives the same operation.
-    #[test]
-    fn a_registered_kernel_extrudes() {
-        use solidcore_record::{Loop2, Plane, Region2, Vec2};
-        use solidcraft_geom::prelude::*;
-        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
-        let square = |x: f64, y: f64| Region2 {
-            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + 4.0, y), Vec2::new(x + 4.0, y + 4.0), Vec2::new(x, y + 4.0)]),
-            holes: Vec::new(),
-        };
-        let apart = [square(0.0, 0.0), square(10.0, 0.0)];
-        let overlapping = [square(0.0, 0.0), square(2.0, 2.0)];
-        let make = || {
-            (
-                crate::extrude(&plane, &apart, 0.0, 5.0).unwrap(),
-                crate::extrude_planar_regions(&plane, &overlapping, 0.0, 5.0).unwrap(),
-                crate::extrude_tapered(&plane, &apart[0], 5.0, 1.0, 0.1, solidcraft_kernel_api::DraftCorner::default()).unwrap(),
-            )
-        };
-        let (want_apart, want_material, want_tapered) = make();
-        let (got_apart, got_material, got_tapered) = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
-        assert_eq!((got_apart.len(), want_apart.len()), (2, 2), "one body per region apart");
-        let pairs = got_apart.iter().zip(&want_apart).map(|(g, w)| ("extrude", g, w));
-        for (what, got, want) in pairs.chain([("extrude_material", &got_material, &want_material), ("extrude_tapered", &got_tapered, &want_tapered)])
-        {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.exact_bounds().unwrap(), want.exact_bounds().unwrap(), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-    }
-
-    /// With the loopback registered, its extrusions carry the construction sources solidcore
-    /// gives its own (each wall's drawn segment, a line's wall plane, each cap's region), read
-    /// from the history it gives: a square with a round hole, a circle, and sides of collinear
-    /// lines swept whole.
-    #[test]
-    fn a_registered_kernels_extrusions_carry_construction_sources() {
-        use solidcore_record::{Loop2, Plane, Region2, Vec2};
-        let plane = Plane { origin: Vec3::new(0.0, 0.0, 3.0), ..Plane::XY };
-        let holed = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
-            holes: vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)],
-        };
-        let disc = Region2 { outer: Loop2::circle(Vec2::new(30.0, 0.0), 3.0), holes: Vec::new() };
-        // A bottom side drawn as two lines in a row.
-        let split_side = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(50.0, 0.0), Vec2::new(53.0, 0.0), Vec2::new(56.0, 0.0), Vec2::new(56.0, 4.0), Vec2::new(50.0, 4.0)]),
-            holes: Vec::new(),
-        };
-        let regions = [holed, disc, split_side];
-        let make = || {
-            (
-                crate::extrude(&plane, &regions, 0.0, 5.0).unwrap(),
-                crate::extrude_whole_sides(&plane, &regions[2..], -1.0, 4.0, &|_, _| false).unwrap(),
-            )
-        };
-        let (want, want_whole) = make();
-        let (got, got_whole) = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
-        assert_eq!(got.len(), 3);
-        for (what, got, want) in got.iter().zip(&want).map(|(g, w)| ("extrude", g, w)).chain([("extrude whole sides", &got_whole[0], &want_whole[0])])
-        {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert!(want.face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "{what}: solidcore names every face");
-            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
-        }
-    }
-
     /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
     /// from the operands as the model holds them (the loopback runs them on its own forms, which
     /// know nothing the model set after): the planar roles of certified boxes through a join and
@@ -1660,37 +1590,6 @@ mod tests {
         }
         assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
         assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
-    }
-
-    /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
-    /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
-    /// gives the same operation.
-    #[test]
-    fn a_registered_kernel_revolves() {
-        use solidcore_record::{Loop2, Plane, Region2, Vec2};
-        let plane = Plane::XZ;
-        let profile = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(2.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 3.0), Vec2::new(2.0, 3.0)]),
-            holes: Vec::new(),
-        };
-        let (o, d) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0));
-        let make = || {
-            vec![
-                ("quarter", crate::revolve(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::FRAC_PI_2).unwrap()),
-                ("whole", crate::revolve_whole(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::TAU).unwrap()),
-                ("joining arcs", crate::revolve_joining_arcs(&plane, std::slice::from_ref(&profile), o, d, 1.0).unwrap()),
-            ]
-        };
-        let want = make();
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
-        for ((what, got), (_, want)) in got.iter().zip(&want) {
-            assert_eq!(got.len(), want.len(), "{what}");
-            for (got, want) in got.iter().zip(want) {
-                assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-                assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-            }
-        }
     }
 
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
