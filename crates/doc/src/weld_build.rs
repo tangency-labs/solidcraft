@@ -490,7 +490,7 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
         let body = match slot_groove(&slot, depth)? {
             Some(body) => body,
-            None => slot_cap(&slot, parts[plate].1, None, true, corner_of(s))?,
+            None => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
         };
         return Ok(BuiltWeld { bodies: vec![body], notices: passes_not_shown() });
     }
@@ -945,26 +945,25 @@ fn corner_of(s: &WeldSettings) -> EdgeCorner {
 
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let what = "an edge weld from the saved weld joins two plates: faces of both in `area`";
-    // a flush tab in a slot: a cap round it on top
-    let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
-    if let Some((slot, plate)) = slot_of(parts, &tops) {
-        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), s.face == "flat", corner_of(s))?;
-        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
-    }
-    let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
-    // `h` the face's height at its highest, `c` its bulge (convex) or dip (concave) from its toes.
-    // Convex: no `c` rises from nothing at the toes, no `h` opens at a quarter of the stack (Q169).
-    // Concave: no `c` keeps the flush mark in the middle, no `h` stands `c` (else 1 mm) above it.
+    // `h` and `c` together: `h` the face's height at its highest, `c` its bulge (convex) or dip
+    // (concave) from its toes. `h` alone keeps its older meaning: a convex face's height, a concave
+    // face's dip below its toes with the flush mark in its middle; `c` alone is the same. Neither:
+    // a convex cap at a quarter of its width (Q169), a concave dip of 1 mm.
     let (h, c) = (s.size.get("h").copied(), s.size.get("c").copied());
-    let mark = crate::weld_edge::FLUSH_MARK;
     let face = match (s.face.as_str(), h, c) {
         ("flat", ..) => Some(EdgeFace::Flush),
         ("concave", Some(height), Some(c)) => Some(EdgeFace::Crowned { height, crown: -c }),
-        ("concave", Some(height), None) => Some(EdgeFace::Crowned { height, crown: -(height - mark).max(0.0) }),
-        ("concave", None, c) => Some(EdgeFace::Concave { depth: c.unwrap_or(FACE_HEIGHT) }),
+        ("concave", h, c) => Some(EdgeFace::Concave { depth: h.or(c).unwrap_or(FACE_HEIGHT) }),
         (_, Some(height), Some(crown)) => Some(EdgeFace::Crowned { height, crown }),
         (_, h, c) => h.or(c).map(|height| EdgeFace::Convex { height }),
     };
+    // a flush tab in a slot: a cap round it on top, with the face asked
+    let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
+    if let Some((slot, plate)) = slot_of(parts, &tops) {
+        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), face, corner_of(s))?;
+        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
+    }
+    let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
     let end = match s.ends.as_str() {
         "tapered" => EdgeEnd::Taper,
         "rounded" => EdgeEnd::Round,

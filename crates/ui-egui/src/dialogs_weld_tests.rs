@@ -218,7 +218,12 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
         app.run("weld.create", p).unwrap();
         assert_eq!(app.session.doc.welds.len(), 1);
     }
+    // Wrap corners round, set on an edge weld, is not sent for a butt weld (its toggle is hidden)
+    dialog.panel.pick_type(WeldType::Edge);
+    dialog.panel.wrap_corners = true;
+    assert_eq!(params(&dialog).unwrap()["wrap_corners"], true);
     dialog.panel.pick_type(WeldType::Butt);
+    assert_eq!(params(&dialog).unwrap()["wrap_corners"], false);
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;

@@ -513,6 +513,8 @@ fn a_crowned_face_takes_its_height_and_its_bulge_or_dip_apart() {
     close(v(EdgeFace::Crowned { height: 1.2, crown: -1.0 }), v(EdgeFace::Concave { depth: 1.0 }), 1e-9, "the concave face");
     // flat-topped with no crown
     close(v(EdgeFace::Crowned { height: 0.5, crown: 0.0 }), 6.0 * 0.5 * 30.0, 1e-9, "flat top");
+    // flat-topped below the flush mark: refused
+    assert!(matches!(edge_weld(&straight([-3.0, 3.0], EdgeFace::Crowned { height: 0.1, crown: 0.0 })), Err(EdgeRefusal::Invalid(_))));
     // a bulge past the height, a dip past the mark: refused with what fits
     for (face, fits) in [(EdgeFace::Crowned { height: 1.0, crown: 1.5 }, 1.0), (EdgeFace::Crowned { height: 1.0, crown: -0.9 }, 0.8)] {
         match edge_weld(&straight([-3.0, 3.0], face)) {
@@ -553,6 +555,20 @@ fn a_width_asked_narrows_the_cap_on_the_joint_or_spans_the_stack_with_a_notice()
         Err(EdgeRefusal::NarrowerThanGap { gap, .. }) => close(gap, 0.3, 1e-6, "the gap"),
         other => panic!("{other:?}"),
     }
+    // the joint moving from x 3 to x 5 along the path, the plates 0 to 8: a narrowed cap would
+    // leave it, refused; the whole stack still builds
+    let prism = |corners: [[f64; 2]; 4]| {
+        let ring: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| [x, y, -15.0]).collect();
+        profiles::extrude_curves(&closed(&ring), [0.0, 0.0, 1.0], 15.0, true).unwrap()
+    };
+    let (d, e) = (prism([[0.0, 0.0], [3.0, 0.0], [5.0, 30.0], [0.0, 30.0]]), prism([[3.0, 0.0], [8.0, 0.0], [8.0, 30.0], [5.0, 30.0]]));
+    let plates = [EdgePlate { body: &d, end: end(&d, 1.0, 15.0) }, EdgePlate { body: &e, end: end(&e, 7.0, 15.0) }];
+    let asked = |width: Option<f64>| EdgeAsked { width, ..EdgeAsked::default() };
+    match edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &path, &asked(Some(2.0)), &WeldSettings::default(), Level::C) {
+        Err(EdgeRefusal::JointMoves { by, piece: 0, .. }) => close(by, 2.0, 1e-6, "the joint moves"),
+        other => panic!("{other:?}"),
+    }
+    assert!(edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &path, &asked(None), &WeldSettings::default(), Level::C).is_ok());
 }
 
 #[test]

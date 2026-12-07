@@ -138,6 +138,27 @@ fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
 }
 
 #[test]
+fn an_edge_weld_round_a_flush_tab_takes_its_face_from_its_record() {
+    // a 20 × 6 tab flush in a slot 0.3 wider all round; its top and the plate's picked
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 0.0]);
+    let (t, p) = ([0.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+    let area = vec![face("tab", face_at(&tab, UP, t), t), face("plate", face_at(&plate, UP, p), p)];
+    let cap = |sizes: &[(&str, f64)]| {
+        let s = saved("edge", sizes, vec![("area", area.clone())], |s| s.face = "convex".into());
+        let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+        assert_eq!(bodies.len(), 1);
+        bodies[0].volume_at(1e-9).unwrap()
+    };
+    // `c` read: sides 1 high rising 1 more stand over the cap rising 2 from nothing at its toes
+    let (crowned, convex) = (cap(&[("w", 6.3), ("h", 2.0), ("c", 1.0)]), cap(&[("w", 6.3), ("h", 2.0)]));
+    assert!(crowned > convex + 1.0, "{crowned} against {convex}");
+}
+
+#[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
         let [left, right] = placed([block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])], there);
@@ -375,9 +396,10 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
         &parts,
     );
     assert_eq!(both.len(), 2, "one weld on each side");
-    // concave `h` 0.5: the toes 0.5 high, dipping to the 0.2 mark in the middle
-    let want = 6.0 * 0.5 * 30.0 - segment(0.3);
-    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.5), (-15.5, -15.0)]) {
+    // concave `h` 0.5 with no `c`: a 0.5 dip below toes 0.7 high, the 0.2 mark in the middle (as
+    // before `c`)
+    let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
+    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
         let bb = body.exact_bounds().unwrap();
         assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
         assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));

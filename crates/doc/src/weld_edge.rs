@@ -110,6 +110,12 @@ pub enum EdgeRefusal {
     /// The cap was asked `width` wide: no wider than the gap `gap` between the plates it joins.
     #[error("an edge weld {width} wide does not reach across the {gap} gap between the plates: make it wider")]
     NarrowerThanGap { width: f64, gap: f64 },
+    /// The cap was asked narrower than the stack, and the joint it lies on moves `by` across it
+    /// along piece `piece` of the path: a straight cap would leave the joint.
+    #[error(
+        "an edge weld narrowed to {width} would leave the joint, which moves {by} across the plates along piece {piece} of the path: span the stack or weld each stretch apart"
+    )]
+    JointMoves { width: f64, by: f64, piece: usize },
     /// A tapered or rounded end needs `needs` of straight path at that end; the path has `has`.
     #[error("a tapered or rounded end needs {needs} of straight path at that end, and has {has}: square that end or lengthen the weld")]
     EndTooShort { needs: f64, has: f64 },
@@ -504,6 +510,8 @@ fn cap_shape(face: EdgeFace) -> Result<(f64, Shape)> {
                     return Err(EdgeRefusal::CrownTooLarge { crown: -crown, fits });
                 }
                 Ok((height, Shape::Concave { dip: -crown }))
+            } else if height < FLUSH_MARK - 1e-9 {
+                bad("an edge weld face lower than the flush mark")
             } else {
                 Ok((height, Shape::Mark))
             }
@@ -785,7 +793,9 @@ pub fn edge_weld_on_shaped(
 ///
 /// # Errors
 /// Those of [`edge_weld_on_shaped`]; [`EdgeRefusal::NarrowerThanGap`] for a width that does not
-/// reach across the gap at the joint; [`EdgeRefusal::Invalid`] for a width that is not a size.
+/// reach across the gap at the joint; [`EdgeRefusal::JointMoves`] where a narrowed cap would leave
+/// a joint that moves across the plates along a piece of the path; [`EdgeRefusal::Invalid`] for a
+/// width that is not a size.
 pub fn edge_weld_on_as(
     plates: &[EdgePlate],
     start: [f64; 3],
@@ -967,6 +977,18 @@ pub fn edge_weld_on_as(
 
     // the stations run start, end of piece 0, start of piece 1, its end, …: piece i starts at 2 i
     let across: Vec<[f64; 2]> = (0..laid.len()).map(|i| caps[2 * i]).collect();
+    // each piece's cap is the one at its start: a narrowed cap must lie the same at its end, or it
+    // would leave the joint there
+    if let Some(w) = width {
+        for (piece, ends) in caps.chunks(2).enumerate() {
+            if let [a, b] = ends {
+                let by = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+                if by > silent(Deviation::Drift) {
+                    return Err(EdgeRefusal::JointMoves { width: w, by, piece });
+                }
+            }
+        }
+    }
     let mut drift = 0.0_f64;
     for pair in reads_across.windows(2) {
         drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());
