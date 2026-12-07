@@ -163,6 +163,75 @@ impl Noted {
     }
 }
 
+/// The solids held by the states an evaluation starts from (the model's results and those
+/// rolled behind the marker), kept from one evaluation to the next: a state already counted is
+/// not read again, so letting go of a superseded body's forms costs the states that changed,
+/// not every body of every state (#27041).
+///
+/// It costs 8 bytes per body per counted state (each state's solid ids), plus one count per
+/// distinct solid. The ids of a state are shared, so cloning a [`Model`] copies a handle per
+/// state, not its ids.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeldSolids {
+    /// The states counted, by address, with the solids each added to `counts`. Held weakly,
+    /// which keeps a state's address its own while it is counted.
+    states: HashMap<usize, (Weak<ModelState>, Arc<[usize]>)>,
+    /// How many counted states hold each solid ([`kernel::Body::solid_id`]).
+    counts: HashMap<usize, usize>,
+}
+
+impl HeldSolids {
+    /// Counts exactly the solids of `states` (a state listed twice counts once), reading the
+    /// bodies only of the states not counted already.
+    pub(super) fn sync<'a>(&mut self, states: impl IntoIterator<Item = &'a Arc<ModelState>>) {
+        let now: HashMap<usize, &Arc<ModelState>> = states.into_iter().map(|s| (Arc::as_ptr(s) as usize, s)).collect();
+        let counts = &mut self.counts;
+        self.states.retain(|addr, (_, ids)| {
+            let kept = now.contains_key(addr);
+            if !kept {
+                for id in ids.iter() {
+                    if let Entry::Occupied(mut n) = counts.entry(*id) {
+                        *n.get_mut() -= 1;
+                        if *n.get() == 0 {
+                            n.remove();
+                        }
+                    }
+                }
+            }
+            kept
+        });
+        for (addr, state) in now {
+            if let Entry::Vacant(slot) = self.states.entry(addr) {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.held_states_read += 1);
+                let ids: Arc<[usize]> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                for &id in ids.iter() {
+                    *counts.entry(id).or_default() += 1;
+                }
+                slot.insert((Arc::downgrade(state), ids));
+            }
+        }
+    }
+
+    /// A counted state holds solid `id`.
+    pub(super) fn holds(&self, id: usize) -> bool {
+        self.counts.contains_key(&id)
+    }
+}
+
+#[cfg(test)]
+impl Model {
+    /// The live states [`HeldSolids`] holds weakly, by address, and those of them the cache's
+    /// noted states ([`Noted`]) do not hold weakly too.
+    pub(super) fn held_states_not_noted(&self) -> (usize, Vec<usize>) {
+        let live: Vec<(usize, &Weak<ModelState>)> =
+            self.held_solids.states.iter().filter(|(_, (w, _))| w.strong_count() > 0).map(|(&addr, (w, _))| (addr, w)).collect();
+        let Ok(cache) = self.cache.lock() else { return (live.len(), live.iter().map(|(addr, _)| *addr).collect()) };
+        let missing = live.iter().filter(|(addr, w)| !cache.noted.states.get(addr).is_some_and(|n| n.ptr_eq(w))).map(|(addr, _)| *addr).collect();
+        (live.len(), missing)
+    }
+}
+
 impl Model {
     /// Every state this model holds: after every feature, and of the features the history marker
     /// hides ([`Model::rolled_results`]).

@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod assembly;
+mod cadir;
 mod decode;
 mod export_build;
 mod export_physics;
