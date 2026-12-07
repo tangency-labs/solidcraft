@@ -899,7 +899,11 @@ fn collapse_run(
         // place of the largest coordinate)
         let scale = rp
             .iter()
-            .map(|q| q.x.abs().max(q.y.abs()).max(if *dim == 2 { 0.0 } else { q.z.abs() }))
+            .map(|q| {
+                q.x.abs()
+                    .max(q.y.abs())
+                    .max(if *dim == 2 { 0.0 } else { q.z.abs() })
+            })
             .fold(0.0_f64, f64::max);
         let e = up(run_size + up(speed * len) + 64.0 * f64::EPSILON * scale);
         // the collapsed member
@@ -908,12 +912,13 @@ fn collapse_run(
             pts.extend_from_slice(rp.get(jb + 1..)?);
             let scale = (far - a) / (far - b);
             let mut knots: Vec<f64> = rk.iter().copied().filter(|&q| q <= a).collect();
-            knots.extend(
-                rk.iter()
-                    .copied()
-                    .filter(|&q| q > b)
-                    .map(|q| if q >= far { q } else { a + (q - b) * scale }),
-            );
+            knots.extend(rk.iter().copied().filter(|&q| q > b).map(|q| {
+                if q >= far {
+                    q
+                } else {
+                    a + (q - b) * scale
+                }
+            }));
             (pts, knots)
         } else {
             let mut pts = rp.get(..ja)?.to_vec();
@@ -1114,7 +1119,10 @@ fn uv_budget(
             .zip(&pts)
             .map(|(a, b)| det::hypot(a.x - b.x, a.y - b.y))
             .fold(0.0_f64, f64::max);
-        Some((NlCurve::new(pts, c.degree(), c.knots().to_vec())?, up(delta)))
+        Some((
+            NlCurve::new(pts, c.degree(), c.knots().to_vec())?,
+            up(delta),
+        ))
     } else {
         return Ok(Err(TraceSkip::OffDomain { member }));
     };

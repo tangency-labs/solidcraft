@@ -774,13 +774,31 @@ fn a_run_of_spans_under_the_floor_is_collapsed_into_one_joint_within_its_bound()
     }
     assert!(out.bounds.iter().all(|b| *b <= budget), "{:?}", out.bounds);
     let mut samples: Vec<f64> = (0..=4000).map(|i| f64::from(i) / 4000.0).collect();
-    samples.extend([1e-7, 3e-6, 5e-5, 1e-3, 0.5, 0.5 + 1e-8, 0.5 + 2e-8, 1.0 - 4e-5, 1.0 - 1e-6]);
+    samples.extend([
+        1e-7,
+        3e-6,
+        5e-5,
+        1e-3,
+        0.5,
+        0.5 + 1e-8,
+        0.5 + 2e-8,
+        1.0 - 4e-5,
+        1.0 - 1e-6,
+    ]);
     for t in samples {
         let gap = (at(&f3, t) - at(&s3, t)).length();
-        assert!(gap <= out.bounds[0], "3D at {t}: {gap:e} > {:e}", out.bounds[0]);
+        assert!(
+            gap <= out.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            out.bounds[0]
+        );
         let (a, b) = (at(&f2, t), at(&s2, t));
         let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
-        assert!(gap <= out.bounds[1], "UV image at {t}: {gap:e} > {:e}", out.bounds[1]);
+        assert!(
+            gap <= out.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            out.bounds[1]
+        );
     }
     // a budget under the runs' image sizes: nothing collapsed
     let kept = collapse_short_runs(&k, &members, refit, 1e-9, floor);
@@ -821,7 +839,11 @@ fn runs_under_the_floor_in_one_piece_are_collapsed_over_parameters_that_do_not_m
             after: before,
         };
         let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
-        (collapse_short_runs(&k, &members, refit, budget, floor), c3, c2)
+        (
+            collapse_short_runs(&k, &members, refit, budget, floor),
+            c3,
+            c2,
+        )
     };
     let (one, _, _) = collapsed(&[0.505, 0.505 + 2e-8, 0.52]);
     let (two, _, _) = collapsed(&[0.515, 0.515 + 2e-8, 0.52]);
@@ -835,22 +857,37 @@ fn runs_under_the_floor_in_one_piece_are_collapsed_over_parameters_that_do_not_m
     for m in 0..2 {
         let (a, b, ab) = (one.bounds[m], two.bounds[m], both.bounds[m]);
         assert!(a > 0.0 && b > 0.0, "{a:e} {b:e}");
-        assert!(ab <= a.max(b) * (1.0 + 1e-9), "member {m}: {ab:e} past {a:e}, {b:e}");
+        assert!(
+            ab <= a.max(b) * (1.0 + 1e-9),
+            "member {m}: {ab:e} past {a:e}, {b:e}"
+        );
     }
-    let (f3, f2, s3, s2) = (
-        nl(&both.curves[0]),
-        nl(&both.curves[1]),
-        nl(&c3),
-        nl(&c2),
-    );
-    let mut samples: Vec<f64> = (0..=4000).map(|i| 0.49 + 0.04 * f64::from(i) / 4000.0).collect();
-    samples.extend([0.505, 0.505 + 1e-8, 0.505 + 2e-8, 0.515, 0.515 + 1e-8, 0.515 + 2e-8]);
+    let (f3, f2, s3, s2) = (nl(&both.curves[0]), nl(&both.curves[1]), nl(&c3), nl(&c2));
+    let mut samples: Vec<f64> = (0..=4000)
+        .map(|i| 0.49 + 0.04 * f64::from(i) / 4000.0)
+        .collect();
+    samples.extend([
+        0.505,
+        0.505 + 1e-8,
+        0.505 + 2e-8,
+        0.515,
+        0.515 + 1e-8,
+        0.515 + 2e-8,
+    ]);
     for t in samples {
         let gap = (at(&f3, t) - at(&s3, t)).length();
-        assert!(gap <= both.bounds[0], "3D at {t}: {gap:e} > {:e}", both.bounds[0]);
+        assert!(
+            gap <= both.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            both.bounds[0]
+        );
         let (a, b) = (at(&f2, t), at(&s2, t));
         let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
-        assert!(gap <= both.bounds[1], "UV image at {t}: {gap:e} > {:e}", both.bounds[1]);
+        assert!(
+            gap <= both.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            both.bounds[1]
+        );
     }
 }
 
@@ -866,7 +903,9 @@ fn a_trace_is_collapsed_as_it_is_within_its_bound() {
     let (s3, s2) = (nl(&c3), nl(&c2));
     let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
     let (floor, budget) = (1e-3, 1e-2);
-    let out = collapse_trace(&k, &members, budget, floor).unwrap().unwrap();
+    let out = collapse_trace(&k, &members, budget, floor)
+        .unwrap()
+        .unwrap();
     let (f3, f2) = (nl(&out.curves[0]), nl(&out.curves[1]));
     assert!(out.after < s3.cpts().len());
     let mut breaks = f3.knots().to_vec();
@@ -889,20 +928,33 @@ fn a_trace_is_collapsed_as_it_is_within_its_bound() {
     samples.extend([1e-7, 3e-6, 5e-5, 1e-3, 1.0 - 4e-5, 1.0 - 1e-6]);
     for t in samples {
         let gap = (at(&f3, t) - at(&s3, t)).length();
-        assert!(gap <= out.bounds[0], "3D at {t}: {gap:e} > {:e}", out.bounds[0]);
+        assert!(
+            gap <= out.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            out.bounds[0]
+        );
         let (a, b) = (at(&f2, t), at(&s2, t));
         let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
-        assert!(gap <= out.bounds[1], "UV image at {t}: {gap:e} > {:e}", out.bounds[1]);
+        assert!(
+            gap <= out.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            out.bounds[1]
+        );
     }
     // nothing under a floor below the shortest span
-    assert!(collapse_trace(&k, &members, budget, 1e-8).unwrap().is_none());
+    assert!(collapse_trace(&k, &members, budget, 1e-8)
+        .unwrap()
+        .is_none());
 }
 
 /// The path `(0.6 + (0.4 + 1e-7) t, 0.3 + 0.4 t + 0.05 sin 3t)`: it ends `1e-7` past the
 /// saddle's `u = 1`.
 fn a_rounding_past(t: f64) -> ([f64; 2], [f64; 2]) {
     (
-        [0.6 + (0.4 + 1e-7) * t, 0.3 + 0.4 * t + 0.05 * det::sin(3.0 * t)],
+        [
+            0.6 + (0.4 + 1e-7) * t,
+            0.3 + 0.4 * t + 0.05 * det::sin(3.0 * t),
+        ],
         [0.4 + 1e-7, 0.4 + 0.15 * det::cos(3.0 * t)],
     )
 }
@@ -921,8 +973,7 @@ fn a_trace_a_rounding_past_a_clamping_offset_is_clamped_and_charged() {
     assert!(!off.allow_extension());
     let s = Surface::from(off);
     let (ts, _, c2) = trace_of(a_rounding_past);
-    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3)
-        .unwrap()
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3).unwrap()
     {
         Ok(fit) => fit,
         Err(why) => panic!("left as it is: {why:?}"),
