@@ -460,6 +460,26 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
 }
 
 impl Sketch {
+    /// Whether curve `id` is made by a free-form offset: a linked one, or a chain offset (a
+    /// trimmed offset, or the compact offset of one open spline or conic). Its points are the
+    /// offset's, which a rebuild from the source puts back, so it is not edited on its own.
+    pub fn is_freeform_offset_output(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.output == id) || self.freeform_chain_offsets.iter().any(|o| o.outputs.iter().any(|out| out == id))
+    }
+
+    /// Whether curve `id` is the source of a linked free-form offset, which keeps one node role
+    /// per source piece and so refuses a source edit that adds or removes pieces. A chain
+    /// offset's source is not one of these: its offset is fitted again from whatever the
+    /// source has become.
+    pub fn is_linked_freeform_offset_source(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.source == id)
+    }
+
+    /// Whether the sketch holds a free-form offset of either kind, which a solve rebuilds.
+    pub fn has_freeform_offsets(&self) -> bool {
+        !self.freeform_offsets.is_empty() || !self.freeform_chain_offsets.is_empty()
+    }
+
     /// Validate persisted association roles without solving or certifying geometry.
     pub fn validate_freeform_offsets(&self) -> Result<()> {
         if self.freeform_offsets.is_empty() {
