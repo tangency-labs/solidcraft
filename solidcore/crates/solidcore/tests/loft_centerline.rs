@@ -411,7 +411,8 @@ fn a_rail_through_the_circles_middles_is_told_from_guide_rails() {
     let quarter: Vec<Point3> = (0..=64)
         .map(|i| {
             let t = FRAC_PI_2 * f64::from(i) / 64.0;
-            Point3::new(20.0 - 20.0 * t.cos(), 0.0, 20.0 * t.sin())
+            let (s, c) = det::sin_cos(t);
+            Point3::new(20.0 - 20.0 * c, 0.0, 20.0 * s)
         })
         .collect();
     let back: Vec<Point3> = quarter.iter().rev().copied().collect();
