@@ -16,9 +16,9 @@ use solidcore_ops::network::{
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::continuity_order::{BuiltBy, Construction, Continuity};
@@ -842,7 +842,7 @@ mod tests {
     use super::*;
     use crate::patch_region;
     use solidcore_record::{Loop2, Region2};
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }

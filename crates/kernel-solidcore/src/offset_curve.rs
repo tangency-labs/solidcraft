@@ -23,7 +23,7 @@
 use solidcore_ops::curve::OffsetSide;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_geom::brep::eval::CurveEval;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;

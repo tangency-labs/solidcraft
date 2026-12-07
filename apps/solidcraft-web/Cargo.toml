@@ -18,7 +18,7 @@ path = "src/main.rs"
 path = "src/compute_protocol.rs"
 
 [features]
-default = ["profile", "usage-stats", "mesh-convert"]
+default = ["profile", "usage-stats", "mesh-convert", "cadir"]
 # Anonymous usage statistics (docs/privacy.md). A build without it has no counting, no notice,
 # no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
@@ -29,6 +29,9 @@ profile = ["solidcraft-engine/profile"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
 # mesh-fit port is not done); left out of the kernel stub build.
 mesh-convert = ["solidcraft-engine/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir"]
 
 [dependencies]
 solidcraft-engine = { workspace = true }
