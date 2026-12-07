@@ -1912,7 +1912,7 @@ impl Body {
 
     /// [`Body::with_history`], given the operands' face and edge counts.
     pub(crate) fn with_history_counts(mut self, history: crate::history::History, operands: &[(usize, usize)]) -> Result<Self> {
-        history.check_counts((self.face_count(), self.edge_count()), operands)?;
+        history.check_counts((self.face_count(), self.edge_count()), operands).map_err(crate::history::history_failed)?;
         self.history = Some(std::sync::Arc::new(history));
         self.rounds = None;
         Ok(self)
@@ -1962,7 +1962,9 @@ impl Body {
             return Err(bad("an edge the body before them does not have, or a radius no fillet takes"));
         }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
-        history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
+        history
+            .check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])
+            .map_err(crate::history::history_failed)?;
         Ok(self.with_rounds(before, edges, turn))
     }
 
@@ -2893,12 +2895,12 @@ impl Body {
             return Ok(b);
         }
         let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
-            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
         } else {
             let fast = self.unchecked_faces();
             let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
-                .map_err(|e| KernelError::smlib("SMLib bounds", e))?;
-            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+                .map_err(|e| crate::smlib_error("SMLib bounds", e))?;
+            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
         };
         let b = Aabb3 { min: v3(lo), max: v3(hi) };
         *src_slot = Some(b);
@@ -3064,12 +3066,12 @@ impl Body {
             match lazy.motion().transform_aabb(src_bb) {
                 Some(moved_bb) => moved_bb,
                 None => {
-                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
                     Aabb3 { min: v3(lo), max: v3(hi) }
                 }
             }
         } else {
-            let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+            let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
         };
         *slot = Some(b);
@@ -3225,7 +3227,7 @@ impl Body {
             return Err(KernelError::Invalid("a mesh body has no native charts for display guides".into()));
         }
         let mut result =
-            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(KernelError::from))?;
+            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(crate::tess_error))?;
         result.mesh = self.flagged(result.mesh)?;
         Ok(result)
     }
@@ -3247,7 +3249,7 @@ impl Body {
             return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t))?.transformed(m));
         }
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(KernelError::from))?;
+        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
         // it is reported, never silent.
         for f in &stats.lenient {
@@ -3297,7 +3299,7 @@ impl Body {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
-            let (plan, stats) = guard("export mesh", || solidcore_tess::mesh(&self.record, spec, self.size(), None).map_err(KernelError::from))?;
+            let (plan, stats) = guard("export mesh", || solidcore_tess::mesh(&self.record, spec, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
@@ -3915,7 +3917,7 @@ impl Body {
                 solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
             });
         }
-        let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| KernelError::smlib("SMLib point classification", e))?;
+        let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         Ok(point_class(class))
     }
 
@@ -4497,8 +4499,8 @@ impl Body {
             return points.iter().map(|&p| self.classify_point(p)).collect();
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let classes = self.smlib()?.classify_points(&at).map_err(|e| KernelError::smlib("SMLib point classification", e))?;
-        classes.into_iter().map(|c| c.map(point_class).map_err(|e| KernelError::smlib("SMLib point classification", e))).collect()
+        let classes = self.smlib()?.classify_points(&at).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
+        classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
     /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box

@@ -1162,7 +1162,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
     // been verified. The common skin must have no descendant in the union.
     let mut history = join_history.clone();
     for (side, half_history) in histories.into_iter().enumerate().rev() {
-        history.substitute(side, half_history)?;
+        history.substitute(side, half_history).map_err(crate::history::history_failed)?;
     }
     history.check(&joined, &[body, body])?;
     let mut skins = BTreeSet::new();
@@ -1183,7 +1183,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
     // The document needs the side-aware history to distinguish the paired faces
     // by origin even when they share the same source face and neighboring names.
     let mut normalized = history.clone();
-    normalized.renumber(&[Some(0), Some(0)], 1)?;
+    normalized.renumber(&[Some(0), Some(0)], 1).map_err(crate::history::history_failed)?;
     Ok((joined.with_history(normalized, &[body])?, history))
 }
 
@@ -2683,7 +2683,7 @@ mod imp {
     use super::*;
 
     fn sm(what: &'static str) -> impl Fn(solidcraft_smlib::Error) -> KernelError {
-        move |e| KernelError::smlib(format!("SMLib {what}"), e)
+        move |e| crate::smlib_error(format!("SMLib {what}"), e)
     }
 
     pub(super) fn refuse(what: &str) -> KernelError {
