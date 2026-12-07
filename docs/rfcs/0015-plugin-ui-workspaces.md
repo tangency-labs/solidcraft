@@ -762,3 +762,58 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 5: view overlays
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-12-07 |
+| Implements | `shaders@0.3` |
+
+Grows the plugin API: one new shader kind (`overlay`), three new values in `sc` (`pointer`,
+`clicks`, `reduced_motion`) and one new preference (`overlay_shader`). It needs the owner's yes, as
+every addition does.
+
+A background (amendment 1) is drawn behind everything, so a plugin character there is covered by
+the model, the grid and the floating bars. It can't see where the pointer is, and it can't react
+when someone clicks it. The plugin that asks for this has a cartoon cat that naps along the bottom
+of the view, chases the pointer now and then, and walks off when it is clicked. That needs a few
+small pictures drawn over the model, the pointer's position, and one click target. Like amendments
+1 and 3, this is additive: nothing that loads today changes, and a host without `shaders@0.3`
+refuses it with the existing message.
+
+### The contract
+
+A shader of kind `overlay` writes two functions:
+
+```wgsl
+fn place(i: u32) -> ScSprite          // where sprite i is this frame
+fn overlay(px: ScSpritePixel) -> vec4<f32>   // its colour, inside that box only
+```
+
+```json
+"capabilities": ["shaders@0.3"],
+"shaders": [
+  {"id": "cat", "name": "Cat", "kind": "overlay", "source": "cat.wgsl", "animated": true,
+   "sprites": 2, "state": {"width": 8, "height": 1}}
+]
+```
+
+| | |
+|---|---|
+| Sprites | Up to 4 per shader (`sprites`). `place(i)` returns a box (left, top, width, height in points, each side at most 256), whether it shows, and whether it takes clicks. The host runs `place` once per sprite per frame, as it runs a tint, and then `overlay` only for pixels inside the boxes that show. Nothing is drawn outside them. |
+| Where it draws | Over the model and the grid. Under everything the host draws above the view: gizmos, dimensions, selection highlights, panels, bars, menus, dialogs, tooltips and the pointer. Never in renders, exported pictures or prints. |
+| Pointer | `sc.pointer`: the pointer's position in the view in pixels, or (-1, -1) when it is outside the view or the window is not in front. Read-only. Only `overlay` and `background` shaders get it, and only while one of them is switched on. Nothing else about the pointer or the keys is passed. |
+| One click target | At most one sprite per shader takes clicks. A plain left click inside that box, while no tool or command is running, goes to the sprite instead of the model: the host adds 1 to `sc.clicks` and picks nothing. Drags, other buttons, modifier keys and clicks while a tool runs pass through to the view as before. The box is read back a frame late, as a tint's answers are. |
+| Memory | The `state` grid from `shaders@0.2` works the same way here, so a sprite can remember where it is, and `sc.clicks` lets the state step react to a click. |
+| Reduced motion | `sc.reduced_motion` is 1 when the operating system asks for reduced motion, else 0. Every shader kind gets it. The host does not freeze the shader for it: the shader reads the flag and stops moving, and a plugin can then drop its separate still version. |
+| Turning it on | One overlay at a time, with a switch under its plugin's card in Preferences › Plugins (`overlay_shader`, `"<plugin>/<shader>"`, empty by default). A plugin never turns itself on. Turning the plugin off or removing it stops the overlay at once. |
+| Fallback and limits | The same checks, per-pixel budget, device-loss handling and status line as amendment 1. `place` is budgeted the same way. |
+| Not in 0.3 | Text, sprites that take keys, more than one click target, the pointer outside the view, sound, and the web build (plugins are desktop only today). |
+
+Why a shader again, and not data: a cat that walks, naps and turns is pixels by nature, as a
+background is. The guards are the same as amendment 1's, plus three of its own. It draws only
+inside four small boxes and under all host UI, so it can't pass as host UI or hide a dialog. It
+takes at most one plain click and gives everything else back. And it learns only where the
+pointer is in the view, never keys, text or design data.
