@@ -168,8 +168,9 @@ fn a_complex_length_factor_is_read_from_its_measure_record() {
 }
 
 /// A density per cubic length unit whose size the file does not state (a context-dependent unit,
-/// or a conversion to one) is not read, rather than taken per cubic millimetre (#25169 review,
-/// raised by CodeRabbit): the material keeps its name and has no density.
+/// a conversion to one, or a length unit whose `SI_UNIT` names another base such as the radian) is
+/// not read, rather than taken per cubic millimetre (#25169 review, raised by CodeRabbit): the
+/// material keeps its name and has no density.
 #[test]
 fn a_density_per_a_length_of_unknown_size_is_not_read() {
     let per = |length: &str| {
@@ -182,7 +183,8 @@ fn a_density_per_a_length_of_unknown_size_is_not_read() {
     let converted = per("#71=( CONTEXT_DEPENDENT_UNIT('block') LENGTH_UNIT() NAMED_UNIT(#69) );\n\
                          #72=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.),#71);\n\
                          #70=( CONVERSION_BASED_UNIT('two blocks',#72) LENGTH_UNIT() NAMED_UNIT(#69) );\n");
-    for units in [context_dependent, converted] {
+    let radian = per("#70=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n");
+    for units in [context_dependent, converted, radian] {
         let ex = part(&(material(100, "#12", "Steel", "Steel", "1.", "#60") + &units));
         assert_eq!(read(&ex), vec![Stated { target: Target::Definition(12), name: Some("Steel".into()), density: None }], "{units}");
     }
