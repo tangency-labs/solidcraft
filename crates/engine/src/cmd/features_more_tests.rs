@@ -677,8 +677,10 @@ fn a_rib_along_a_spline_follows_it_exactly() {
     // long sides are the spline, each one face.
     let mut floating = setup();
     run(&mut floating, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "depth": 2}));
+    // The box's 6 faces and the wall's: two spline faces, two ends, two sides (the wall is
+    // kept with the box as a separate piece of the same body).
     let counts = faces(&floating);
-    assert!(counts.contains(&6), "two spline faces, two ends, two sides: {counts:?}");
+    assert_eq!(counts.iter().sum::<usize>(), 6 + 6, "{counts:?}");
     // 2 thick, 2 deep, about the spline's length (over 30) long.
     let v = volume(&mut floating) - 40.0 * 20.0 * 10.0;
     assert!(v > 4.0 * 30.0 && v < 4.0 * 40.0, "{v}");
