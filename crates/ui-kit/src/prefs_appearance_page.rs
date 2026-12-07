@@ -130,6 +130,8 @@ pub trait AppearanceHost {
         // their colours in every mode.
         crate::prefs_appearance_figures::colour_vision_sample(ui, &Tokens::get_in(mode));
     }
+    /// Additional sections drawn by the host after the shared Appearance controls.
+    fn extra_sections(&mut self, _ui: &mut Ui) {}
 }
 
 /// Restore Defaults for the Appearance page's shared settings. A host with rows of its own on the
@@ -156,6 +158,7 @@ pub fn appearance_page<H: AppearanceHost>(ui: &mut Ui, host: &mut H) {
         view(host, ui, &t);
         scale(&mut s, host, ui);
         colour_vision(&mut s, host, ui, &t);
+        host.extra_sections(ui);
     });
     if s != before {
         let mut now = host.appearance();

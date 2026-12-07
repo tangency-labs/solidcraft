@@ -124,6 +124,16 @@ impl AppearanceHost for SolveApp {
         // their colours in every mode.
         super::figures::colour_vision_sample(ui, &solidcraft_theme::Tokens::get_in(mode));
     }
+    fn extra_sections(&mut self, ui: &mut egui::Ui) {
+        ui_kit::settings_section(ui, "command_hints", tr!(self, "prefs.illustrated_command_hints"), |ui| {
+            let check = setting::illustrated_command_hints(self, ui).backing_on_hover_text(tr!(self, "prefs.illustrated_command_hints_note"));
+            crate::scenario::publish_target("prefs:illustrated_command_hints", check.rect);
+            ui_kit::text(ui, tr!(self, "prefs.illustrated_command_hints_note"), ui_kit::Text::Hint("illustrated_command_hints"));
+            let check = setting::animate_command_hints(self, ui).backing_on_hover_text(tr!(self, "prefs.animate_command_hints_note"));
+            crate::scenario::publish_target("prefs:animate_command_hints", check.rect);
+            ui_kit::text(ui, tr!(self, "prefs.animate_command_hints_note"), ui_kit::Text::Hint("animate_command_hints"));
+        });
+    }
 }
 
 /// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,

@@ -1265,6 +1265,93 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
     TabsOut { actions, search }
 }
 
+/// True once the pointer has rested on this row long enough for its tip. egui's shared tooltip
+/// grace time lets every row after the first show its tip the moment the pointer reaches it;
+/// timing each row's own hover restarts the delay for each newly hovered row instead (#10481).
+fn tip_ready(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let ctx = ui.ctx();
+    let key = resp.id.with("sc_dropdown_tip");
+    if !resp.hovered() {
+        ctx.data_mut(|d| d.remove::<(f64, u64)>(key));
+        return false;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let now = ctx.input(|i| i.time);
+    let (mut began, seen) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, 0));
+    // A menu that closed and opened again under the pointer starts the delay afresh.
+    if seen + 1 < pass {
+        began = now;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, (began, pass)));
+    let delay = f64::from(ui.style().interaction.tooltip_delay);
+    if now - began < delay {
+        ctx.request_repaint_after_secs((delay - (now - began)) as f32);
+        return false;
+    }
+    true
+}
+
+/// Fit the illustration beside the menu, or show a compact text hint above or below it.
+pub fn illustrated_menu_tip(ui: &egui::Ui, menu: Rect, resp: &egui::Response, compact_text: &str, add: impl FnOnce(&mut egui::Ui)) -> Option<Rect> {
+    use crate::{Container, Surface};
+    if !tip_ready(ui, resp) {
+        return None;
+    }
+    let ctx = ui.ctx();
+    let tip_id = resp.id.with("sc_dropdown_tip_area");
+    // Keep the outer edge anchored beside the menu even before the first size is known.
+    let size = ctx.read_response(tip_id).map(|r| r.rect.size()).unwrap_or(egui::Vec2::ZERO);
+    let screen = ctx.content_rect();
+    let gap = Tokens::get().space_6;
+    let frame = Container::menu_frame();
+    let padding = frame.total_margin().sum();
+    let right_room = (screen.right() - menu.right() - gap).max(0.0);
+    let left_room = (menu.left() - screen.left() - gap).max(0.0);
+    let minimum = padding.x + 96.0;
+    let on_right = right_room >= minimum && ((size.x > 0.0 && right_room >= size.x) || right_room >= left_room);
+    let room = if on_right { right_room } else { left_room };
+    if room < minimum {
+        let below = screen.bottom() - menu.bottom() - gap;
+        let above = menu.top() - screen.top() - gap;
+        let height = ui.text_style_height(&egui::TextStyle::Body) + padding.y;
+        let width = (screen.width() - padding.x).min(300.0);
+        if below.max(above) < height || width <= 0.0 {
+            return None;
+        }
+        let (y, pivot) =
+            if below >= above { (menu.bottom() + gap, egui::Align2::CENTER_TOP) } else { (menu.top() - gap, egui::Align2::CENTER_BOTTOM) };
+        let area = Container::new(ctx, Surface::Popup)
+            .area(tip_id.with("compact"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .pivot(pivot)
+            .fixed_pos(pos2(screen.center().x, y))
+            .default_size(vec2(width + padding.x, height))
+            .show(ctx, |ui| {
+                Container::new(ctx, Surface::Popup).show_frame(ui, frame, ui.max_rect(), |ui| {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(compact_text).truncate());
+                })
+            });
+        return Some(area.inner.response.rect);
+    }
+    let x = if on_right { menu.right() + gap } else { menu.left() - gap };
+    let y = resp.rect.top().min((screen.bottom() - size.y).max(screen.top()));
+    let area = Container::new(ctx, Surface::Popup)
+        .area(tip_id)
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .pivot(if on_right { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_TOP })
+        .fixed_pos(pos2(x, y))
+        .show(ctx, |ui| {
+            Container::new(ctx, Surface::Popup).show_frame(ui, frame, ui.max_rect(), |ui| {
+                ui.set_max_width(room - padding.x);
+                add(ui);
+            })
+        });
+    Some(area.inner.response.rect)
+}
+
 /// A command being dragged: off a button or cell of the row, or out of a menu.
 type DragPayload = crate::ReorderPayload<String>;
 

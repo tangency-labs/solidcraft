@@ -8761,6 +8761,30 @@ mod tests {
         assert_eq!(app.preferences.ui_font, "");
     }
 
+    #[test]
+    fn illustrated_command_hints_are_opt_in_saved_and_restored() {
+        use super::*;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        assert!(!app.preferences.illustrated_command_hints);
+        assert!(!app.preferences.animate_command_hints);
+        assert!(!lenient(&json!({"theme": "light"})).illustrated_command_hints, "existing preferences leave SolidCraft captures off");
+        assert!(!lenient(&json!({"theme": "light"})).animate_command_hints, "existing preferences keep animation off");
+        assert_eq!(control(&mut app, &json!({"illustrated_command_hints": true})).unwrap()["illustrated_command_hints"], true);
+        assert!(!app.preferences.animate_command_hints, "illustrations can remain still");
+        assert_eq!(control(&mut app, &json!({"animate_command_hints": true})).unwrap()["animate_command_hints"], true);
+        let mut restored = SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(restored.preferences.illustrated_command_hints);
+        assert!(restored.preferences.animate_command_hints);
+        assert!(set(&mut app, &json!({"illustrated_command_hints": "true"})).is_err());
+        assert!(app.preferences.illustrated_command_hints, "a refused value preserves the opt-in");
+        assert!(set(&mut app, &json!({"animate_command_hints": "true"})).is_err());
+        assert!(app.preferences.animate_command_hints, "a refused value preserves the animation opt-in");
+        control(&mut app, &json!({"open": "Interface", "button": "defaults"})).unwrap();
+        assert!(!app.preferences.illustrated_command_hints, "Interface defaults turn SolidCraft captures off");
+        assert!(!app.preferences.animate_command_hints, "Interface defaults stop animation");
+    }
+
     /// The web app's open tabs share their settings (#8644): a running tab loads what another
     /// tab wrote over settings of its own. Everything it had changed is replaced, a pin or a
     /// shortcut the other tab doesn't have included, so both tabs then save the same settings.

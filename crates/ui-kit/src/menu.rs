@@ -133,6 +133,9 @@ pub struct Item {
     /// Why the entry is off: shown on hover, and in the control channel's report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip: Option<String>,
+    /// The host draws the tooltip for this row. The text remains available to the control channel.
+    #[serde(skip)]
+    pub host_tooltip: bool,
     /// Explicit checkbox or radio state; None is an ordinary action.
     pub checked: Option<bool>,
     pub radio: bool,
@@ -185,6 +188,7 @@ impl Default for Item {
             children: Vec::new(),
             swatch: None,
             tip: None,
+            host_tooltip: false,
             checked: None,
             radio: false,
             selected: false,

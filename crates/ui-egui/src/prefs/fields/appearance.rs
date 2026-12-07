@@ -10,6 +10,8 @@ macro_rules! appearance_preferences {
         $next! { $($rest),* ; $($fields)*
             /// Retired: a `#rrggbb` here is folded into the accent option of the theme in use, and this is emptied.
             accent: String = String::new(), PAGE_APPEARANCE;
+            /// Animate illustrated command hints; off keeps their illustrations still.
+            animate_command_hints: bool = false, PAGE_APPEARANCE => check_id("prefs.animate_command_hints");
             /// A picture behind the model in place of the view's background; empty for none.
             background_image: String = String::new(), PAGE_APPEARANCE;
             /// Colour vision mode (#778): `off`, `protan`, `deutan` or `tritan`.
@@ -17,6 +19,8 @@ macro_rules! appearance_preferences {
             /// How wide the edge under the pointer is drawn, in points (#22042): 2, the default, as
             /// before; up to 6 to make it easier to see.
             hover_edge_width: f32 = 2.0, PAGE_APPEARANCE, accept(HOVER_EDGE_WIDTH) => slider("prefs.hover_edge_width", HOVER_EDGE_WIDTH, 0.5, |v| format!("{v:.1} pt"), "prefs:hover_edge_width");
+            /// Show illustrated command hover hints where an illustration is available.
+            illustrated_command_hints: bool = false, PAGE_APPEARANCE => check_id("prefs.illustrated_command_hints");
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a

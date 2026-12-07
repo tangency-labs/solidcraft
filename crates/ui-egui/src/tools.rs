@@ -1807,9 +1807,9 @@ pub(crate) fn polygon_outline(t: &Tool, hover: Vec2, sides: f64) -> Option<Vec<V
 /// The pointer ring is left out where it would touch a dimension's value being placed: drawn
 /// after the value, it would sit on the number (#14231). Its largest radius and half its stroke
 /// count, so a ring centred just outside the value is left out too.
-pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
-    const REACH: f32 = 6.0 + 1.5 / 2.0;
-    !(t.kind == Kind::Dimension && crate::dim_view::draft_text().is_some_and(|r| r.expand(REACH).contains(at)))
+pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2, stroke_width: f32) -> bool {
+    let reach = 6.0 + stroke_width / 2.0;
+    !(t.kind == Kind::Dimension && crate::dim_view::draft_text().is_some_and(|r| r.expand(reach).contains(at)))
 }
 
 /// Highlight an affected sketch curve with the viewport's normal selection style.
@@ -1899,19 +1899,20 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = solidcraft_theme::Tokens::view();
-    let stroke = Stroke::new(1.5, tk.sketch_accent);
+    let stroke = crate::viewport::sketch_preview_stroke(app, tk.sketch_accent);
     if let Some((hp, snap)) = &t.hover
         && let Some(sp) = to(*hp)
     {
-        if !is_constraint_pick_tool(t) && pointer_ring_shown(t, sp) {
+        if !is_constraint_pick_tool(t) && pointer_ring_shown(t, sp, stroke.width) {
             let cursor_stroke = if crate::sketch_tools::reference_snap_at(*hp) { Stroke::new(stroke.width, tk.sketch_projected) } else { stroke };
             painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, cursor_stroke);
         }
         if snap.as_deref() == Some("Midpoint") && t.kind == Kind::HorizontalVertical {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));
         }
-        // The design's coordinates: not when hidden in Preferences, nor while a value is typed and the sketch is drawn at it.
+        // A hint capture hides coordinates, as does the preference or active dimension input.
         if app.preferences.sketch_cursor_coordinates
+            && !app.viewport.hint_capture_emphasize_sketches
             && (t.kind == Kind::Dimension || !is_constraint_pick_tool(t))
             && crate::dim_view::preview_world(app).is_none()
         {

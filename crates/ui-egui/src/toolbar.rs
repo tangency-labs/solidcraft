@@ -2682,6 +2682,7 @@ fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::Command
             let data = RowData::new(app, command);
             let mut item = ui_kit::Item::action(command.id, &data.label, data.icon).key(&data.shortcut).on_if(data.enabled);
             item.checked = data.checked;
+            item.host_tooltip = !data.hint && native_command_hint_available(app, command.id);
             item.tip = match (data.tip, data.help.filter(|_| !data.hint)) {
                 (Some(tip), Some(help)) => Some(format!("{tip}\n\n{help}")),
                 (tip, help) => tip.or(help),
@@ -2810,6 +2811,8 @@ fn record_command_menu_rows(app: &SolveApp, ui: &egui::Ui, rows: &[(ui_kit::Item
         if item.selected {
             crate::scenario::publish_rect("ribbon:reveal", response.rect);
             reveal_tooltip(app, ui, response.rect, command, egui::RectAlign::RIGHT_START);
+        } else if item.host_tooltip && response.hovered() {
+            illustrated_command_menu_hint(app, ui, response, command);
         }
         placed.push((command.id, response.interact_rect));
     }
@@ -2973,6 +2976,7 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
     }
     response.backing_on_hover_ui(|ui| {
         let t = Tokens::get();
+        let illustrated = native_command_hint_available(app, command.id);
         let name = ribbon_command_name(app, command);
         let name_width = ui
             .painter()
@@ -2984,7 +2988,12 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
                 ui.painter().layout_no_wrap(key.to_string(), FontId::monospace(solidcraft_theme::Tokens::get().font_body), t.text_dim).size().x + 24.0
             })
             .unwrap_or(0.0);
-        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + key_width + 12.0));
+        let width = 280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + key_width + 12.0);
+        ui.set_width(if illustrated {
+            width.max(t.command_hint_media_width).min((ui.ctx().content_rect().width() - t.space_24).max(1.0))
+        } else {
+            width
+        });
         ui.horizontal(|ui| {
             // The command's icon at full size, also for the small gallery cells.
             let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
@@ -3008,6 +3017,10 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
                 });
             }
         });
+        let native_shown = illustrated && {
+            ui.add_space(t.space_8);
+            crate::command_hint_media::show(ui, command.id, app.ui.dark, app.preferences.animate_command_hints)
+        };
         let description = match command.id {
             "render.scene" => Some(tr!(app, "render.preview_help")),
             "render.start" => Some(tr!(app, "render.image_help")),
@@ -3029,13 +3042,36 @@ fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft
         // The tool's own help, when it has one (#2758).
         if let Some(help) = crate::command_help::help(command.id).filter(|_| help) {
             ui.add(egui::Label::new(egui::RichText::new(help).color(t.text_dim)).wrap());
-            crate::command_help::illustration(ui, command.id);
+            if !native_shown {
+                crate::command_help::illustration(ui, command.id);
+            }
         }
         let reason = ribbon_disabled_reason(app, command, disabled).map(|s| app.tr_label(s));
         if let Some(reason) = reason {
             ui.add(egui::Label::new(egui::RichText::new(reason).color(t.text_dim)).wrap());
         }
     })
+}
+
+fn native_command_hint_available(app: &SolveApp, command: &str) -> bool {
+    app.preferences.illustrated_command_hints && crate::command_hint_media::available(command)
+}
+
+fn illustrated_command_menu_hint(app: &SolveApp, ui: &egui::Ui, response: &egui::Response, command: &'static solidcraft_engine::CommandSpec) {
+    let row = RowData::new(app, command);
+    let tip = row.tip.as_deref().unwrap_or(&row.label);
+    let menu = egui::containers::AreaState::load(ui.ctx(), response.layer_id.id).map(|state| state.rect()).unwrap_or(response.rect);
+    ribbon::illustrated_menu_tip(ui, menu, response, tip, |ui| {
+        let t = Tokens::get();
+        ui.set_max_width(t.command_hint_media_width.min(ui.available_width()));
+        ui.label(egui::RichText::new(tip).strong());
+        ui.add_space(t.space_8);
+        crate::command_hint_media::show(ui, command.id, app.ui.dark, app.preferences.animate_command_hints);
+        if let Some(help) = row.help {
+            ui.add_space(t.space_2);
+            ui.label(egui::RichText::new(help).weak());
+        }
+    });
 }
 
 /// A revealed command's tooltip, open without the pointer on it (#7287).
@@ -5448,6 +5484,50 @@ mod dropdown_tests {
                 assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "the preview shows {id} in its submenu");
             }
         }
+    }
+
+    #[test]
+    fn illustrated_ribbon_tooltips_cover_custom_pins_and_respect_the_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.illustrated_command_hints = true;
+        crate::toolbar_custom::pin(&mut h.app, "MODEL", "solid.box").unwrap();
+        h.frames(3);
+        crate::command_hint_media::prime_test_poster(&h.ctx, "solid.box", h.app.ui.dark);
+        let at = crate::scenario::handle_at("button:solid.box").unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        let media = crate::scenario::rect_of("command_hint:media:solid.box").expect("pinned Box has a graphical hint");
+        crate::command_hint_media::assert_test_poster_painted(&h.ctx, "solid.box", h.app.ui.dark, media, &h.shapes);
+        assert!(media.width() > 300.0 && media.height() > 150.0);
+        assert!(h.app.session.doc.features.is_empty(), "hovering never starts a command");
+
+        h.app.preferences.illustrated_command_hints = false;
+        h.frame_with(vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        assert!(crate::scenario::rect_of("command_hint:media:solid.box").is_none());
+    }
+
+    #[test]
+    fn illustrated_ribbon_tooltips_follow_sketch_family_choices_and_fit_a_small_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":960,"height":600}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.preferences.illustrated_command_hints = true;
+        h.app.preferences.sketch_variants.remember("sketch.circle.three_point");
+        crate::toolbar_custom::reorder(&mut h.app, "SKETCH", "sketch.circle.center", "CREATE", Some("sketch.line"));
+        h.frames(3);
+        crate::command_hint_media::prime_test_poster(&h.ctx, "sketch.circle.three_point", h.app.ui.dark);
+        let button = crate::scenario::rect_of("button:sketch.circle.center").unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(button.center_top() + vec2(0.0, 10.0))]);
+        h.frames(100);
+        let media = crate::scenario::rect_of("command_hint:media:sketch.circle.three_point").expect("family pin illustrates its chosen variant");
+        crate::command_hint_media::assert_test_poster_painted(&h.ctx, "sketch.circle.three_point", h.app.ui.dark, media, &h.shapes);
+        assert!(media.width() > 200.0 && media.height() > 100.0);
+        assert!(Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 600.0)).contains_rect(media), "media stays on screen: {media:?}");
+        assert!(crate::scenario::rect_of("command_hint:media:sketch.circle.center").is_none());
     }
 
     #[test]
@@ -8778,6 +8858,56 @@ mod command_start_tab_tests {
 mod persistent_ribbon_tests {
     use super::*;
     use crate::scenario::{self, Harness};
+
+    #[test]
+    fn persistent_grid_hints_illustrate_inactive_analysis_and_keep_the_active_clear_hint() {
+        let mut h = harness();
+        h.app.preferences.illustrated_command_hints = true;
+        assert!(h.app.preferences.persistent_ribbon_pressed);
+        open_status_menu(&mut h, "SURFACE QUALITY");
+        crate::command_hint_media::prime_test_poster(&h.ctx, "inspect.zebra", h.app.ui.dark);
+        let at = scenario::handle_at("dropdown:inspect.zebra").unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        let media = scenario::rect_of("command_hint:media:inspect.zebra").expect("inactive analysis has an illustration");
+        crate::command_hint_media::assert_test_poster_painted(&h.ctx, "inspect.zebra", h.app.ui.dark, media, &h.shapes);
+        assert!(media.width() > 300.0 && media.height() > 150.0);
+        h.app.session.execute("inspect.zebra", &json!({})).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        assert!(scenario::rect_of("command_hint:media:inspect.zebra").is_none());
+        let hint = persistent_hint(&h.app, solidcraft_engine::find_command("inspect.zebra").unwrap(), true).unwrap();
+        let mut all = Vec::new();
+        for shape in &h.shapes {
+            shapes(&shape.shape, &mut all);
+        }
+        assert!(all.iter().any(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == hint)));
+    }
+
+    #[test]
+    fn illustrated_ribbon_tooltips_keep_active_analysis_clear_hints() {
+        let mut h = harness();
+        h.app.preferences.illustrated_command_hints = true;
+        crate::command_hint_media::prime_test_poster(&h.ctx, "inspect.zebra", h.app.ui.dark);
+        let at = scenario::handle_at("button:inspect.zebra").unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        let media = scenario::rect_of("command_hint:media:inspect.zebra").expect("inactive pinned analysis has an illustration");
+        crate::command_hint_media::assert_test_poster_painted(&h.ctx, "inspect.zebra", h.app.ui.dark, media, &h.shapes);
+        assert!(media.width() > 300.0 && media.height() > 150.0);
+        h.app.session.execute("inspect.zebra", &json!({})).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(100);
+        assert!(scenario::rect_of("command_hint:media:inspect.zebra").is_none());
+        let hint = persistent_hint(&h.app, solidcraft_engine::find_command("inspect.zebra").unwrap(), true).unwrap();
+        let mut all = Vec::new();
+        for shape in &h.shapes {
+            shapes(&shape.shape, &mut all);
+        }
+        assert!(all.iter().any(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == hint)));
+    }
 
     #[test]
     fn surface_toolbar_switches_layout_without_losing_custom_pins() {

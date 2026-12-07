@@ -49,6 +49,7 @@ mod colour_tokens_tests;
 #[cfg(test)]
 mod colour_vision_tests;
 pub mod command_help;
+mod command_hint_media;
 pub mod command_sketch;
 pub mod context_menu;
 mod context_menu_browser;

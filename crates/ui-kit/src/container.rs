@@ -197,7 +197,7 @@ pub trait BackingTooltipExt: Sized {
 /// node gets the tip as its description, and as its name when it has none (a label is named by
 /// its text, a widget with a `labelled_by` relation by that). Mirrors egui's private
 /// `Response::describe_for_accessibility`, so a converted caller reads the same to a screen reader.
-fn describe_for_accessibility(response: &egui::Response, text: &str) {
+pub(crate) fn describe_for_accessibility(response: &egui::Response, text: &str) {
     if response.ctx.has_accesskit_node(response.id) {
         response.ctx.accesskit_node_builder(response.id, |node| {
             if node.description().is_none() {

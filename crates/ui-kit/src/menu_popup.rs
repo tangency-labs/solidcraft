@@ -315,7 +315,11 @@ fn draw_level(
             Menu::lock_row(&response);
         }
         if let Some(tip) = &item.tip {
-            response.clone().backing_on_hover_text(tip);
+            if item.host_tooltip {
+                crate::container::describe_for_accessibility(&response, tip);
+            } else {
+                response.clone().backing_on_hover_text(tip);
+            }
         }
         if response.hovered() {
             output.hovered = Some(item.clone());
