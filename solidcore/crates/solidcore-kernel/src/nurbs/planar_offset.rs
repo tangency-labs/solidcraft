@@ -143,7 +143,7 @@ fn elevate(f: &[f64], by: usize) -> Vec<f64> {
     let mut cur = f.to_vec();
     for _ in 0..by {
         let n = cur.len(); // new degree n
-        let mut next = Vec::with_capacity(n + 1);
+        let mut next = Vec::new();
         for i in 0..=n {
             let a = if i == 0 {
                 0.0
@@ -169,8 +169,8 @@ fn scale(f: &[f64], s: f64) -> Vec<f64> {
 
 /// De Casteljau split of a Bezier (points) at `t` in `[0, 1]`.
 fn split_points(c: &[Point2], t: f64) -> (Vec<Point2>, Vec<Point2>) {
-    let mut left = Vec::with_capacity(c.len());
-    let mut right = Vec::with_capacity(c.len());
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     let mut cur = c.to_vec();
     while let Some(&first) = cur.first() {
         left.push(first);
@@ -206,7 +206,7 @@ pub fn elevate_points(c: &[Point2], degree: usize) -> Vec<Point2> {
     let mut cur = c.to_vec();
     while !cur.is_empty() && cur.len() < degree + 1 {
         let n = cur.len(); // the new degree
-        let mut next = Vec::with_capacity(n + 1);
+        let mut next = Vec::new();
         for i in 0..=n {
             #[allow(clippy::cast_precision_loss)]
             let w = i as f64 / n as f64;
@@ -620,7 +620,7 @@ pub fn profile_on_knots(
     knots: &[f64],
 ) -> Option<PlanarSpline> {
     let n = knots.len().checked_sub(degree + 1)?;
-    let mut points = Vec::with_capacity(n);
+    let mut points = Vec::new();
     for i in 0..n {
         let u = knots.get(i + 1..=i + degree)?;
         // a span [K_l, K_l+1] of some length with i <= l <= i + degree: the profile's piece there

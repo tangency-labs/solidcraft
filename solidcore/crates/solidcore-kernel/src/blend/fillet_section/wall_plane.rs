@@ -159,7 +159,7 @@ impl Wall {
         let (Some(&l0), Some(&l1)) = (lin_knots.get(1), lin_knots.get(2)) else {
             return Ok(None);
         };
-        let mut base = Vec::with_capacity(count);
+        let mut base = Vec::new();
         let mut push: Option<Vec3> = None;
         let mut scale = 1.0_f64;
         for i in 0..count {
@@ -472,8 +472,8 @@ pub fn wall_and_plane_round(
     // the quarter circle's weights, scaled as the traced net's (1 / sqrt(w_min w_max))
     let w = core::f64::consts::FRAC_1_SQRT_2;
     let ws = 1.0 / w.sqrt();
-    let mut cps = Vec::with_capacity(3 * row0.len());
-    let mut wts = Vec::with_capacity(3 * row0.len());
+    let mut cps = Vec::new();
+    let mut wts = Vec::new();
     for ((&a, &m), &b) in row0.iter().zip(&corner_row).zip(row1.iter()) {
         cps.extend([a, m, b]);
         wts.extend([ws, w * ws, ws]);
@@ -587,7 +587,12 @@ pub fn wall_and_plane_round(
     // the net against the definition at the middles of a few spans spread over it: within
     // its bound (a check of the closed form's reading of the faces, not its proof)
     let step = (s_knots.len() / DEFINITION_CHECKS).max(1);
-    for (&sa, &sb) in s_knots.iter().zip(s_knots.iter().skip(1)).step_by(step) {
+    let every = s_knots
+        .iter()
+        .zip(s_knots.iter().skip(1))
+        .enumerate()
+        .filter(|(i, _)| i.checked_rem(step) == Some(0));
+    for (_, (&sa, &sb)) in every {
         let s = 0.5 * (sa + sb);
         for v in [0.5, 1.0] {
             let Ok(exact) = super::definition::evaluate_definition(k, &blend, s, v, 0, 0, false)
@@ -702,7 +707,7 @@ pub(super) fn closed_form_distance(
         .collect();
     let mut size = radius.max(1.0);
     let mut off = 0.0_f64;
-    let mut pts = Vec::with_capacity(lc.control_points.len());
+    let mut pts = Vec::new();
     for &x in &lc.control_points {
         let p = cf.to2(x);
         size = size.max(p.x.abs()).max(p.y.abs());
@@ -793,7 +798,7 @@ pub(super) fn closed_form_distance(
         // the net's plane row over the whole section: the piece re-expressed (a reference
         // curve only: its own rounding is not the bound's)
         let (q0, q1) = ((0.0 - t0) / (t1 - t0), (1.0 - t0) / (t1 - t0));
-        let mut free = Vec::with_capacity(p + 1);
+        let mut free = Vec::new();
         for row in &piece.net {
             let (whole, _) = extrapolate_curve(row, q0, q1)?;
             let Some(&(p, w)) = whole.get(jf) else {
@@ -808,7 +813,7 @@ pub(super) fn closed_form_distance(
             return Ok(None);
         }
         // H over the section, then over the piece's range across
-        let mut h_net: Vec<Vec<Hpt>> = Vec::with_capacity(p + 1);
+        let mut h_net: Vec<Vec<Hpt>> = Vec::new();
         let mut rounding = 0.0_f64;
         for (&e, &f) in exact.iter().zip(&free) {
             let row: Vec<Hpt> = (0..3)
@@ -852,7 +857,7 @@ pub(super) fn closed_form_distance(
             let b = if jf == 0 { 1.0 - t } else { t };
             b * b
         };
-        let mut share = num(t0).max(num(t1)) / weight(0.5_f64.clamp(t0, t1));
+        let mut share = num(t0).max(num(t1)) / weight(0.5_f64.max(t0).min(t1));
         if t0 >= 0.0 && t1 <= 1.0 {
             share = share.min(1.0);
         }
