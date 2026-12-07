@@ -101,11 +101,14 @@
 //! replaced). For a UV member that is turned into 3D through the surface's partials over the
 //! box of the run's and the piece's points (the joints of the old and new curve there lie in
 //! it), with the offset's proved jump across a C0 knot line in it; a box holding a crease (no
-//! jump proved) is not collapsed. A run is collapsed only where every member's bound plus
-//! its collapse bound is within the budget; the parameters move inside that bound, so every
+//! jump proved) is not collapsed. A collapse moves the members over `[a, d]` only, so its
+//! bound adds to those of earlier collapses over the same parameters and a member's bound grows
+//! by the largest such sum; a run is collapsed only where that stays within the budget. The
+//! parameters move inside that bound, so every
 //! reader that pairs a member with another curve at one parameter stays within it too. Where a
 //! run is left for want of room (the fit took most of the budget), the family is fitted again
-//! within half the budget and its runs collapsed within the whole.
+//! within half the budget and its runs collapsed within the whole, kept where its shortest
+//! span is longer.
 //!
 //! **What the caller gets.** `None` (the source stays as it is) where the family is not one the
 //! fitter takes (a member that is not a polynomial B-spline, members on different knots or
@@ -264,32 +267,38 @@ pub fn refit_trace_or_skip(
         Ok(fit) => collapse_short_runs(k, members, fit, budget, min_span),
         Err(why) => return Ok(Err(why)),
     };
-    if !holds_short_span(&fit, min_span) {
+    let shortest = shortest_span(&fit);
+    if shortest >= min_span {
         return Ok(Ok(fit));
     }
     // a run left under the floor for want of room (the fit took most of the budget): the
-    // family fitted within half the budget, its runs collapsed within the whole
+    // family fitted within half the budget, its runs collapsed within the whole, kept where
+    // its shortest span is longer
     if let Ok(tight) = fit_family(k, members, 0.5 * budget, min_span)? {
         let tight = collapse_short_runs(k, members, tight, budget, min_span);
-        if !holds_short_span(&tight, min_span) {
+        if shortest_span(&tight) > shortest {
             return Ok(Ok(tight));
         }
     }
     Ok(Ok(fit))
 }
 
-/// Whether the family's knot vector holds a span under `min_span`.
-fn holds_short_span(refit: &TraceRefit, min_span: f64) -> bool {
+/// The shortest span of the family's knot vector (infinite for none).
+fn shortest_span(refit: &TraceRefit) -> f64 {
     refit
         .curves
         .first()
         .and_then(polynomial_form)
-        .is_some_and(|(c, _)| {
+        .map_or(f64::INFINITY, |(c, _)| {
             let mut breaks = c.knots().to_vec();
             breaks.dedup();
             breaks
                 .windows(2)
-                .any(|w| matches!(w, [a, b] if b - a < min_span))
+                .filter_map(|w| match w {
+                    [a, b] => Some(b - a),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min)
         })
 }
 
@@ -636,7 +645,11 @@ fn collapse_short_runs(
         };
         curves.push(x);
     }
-    let mut bounds = refit.bounds.clone();
+    // each collapse moves its members over its own parameters only (`[a, d]`, or the piece
+    // before at the end): its bound adds to those of earlier collapses over the same
+    // parameters, and the members' bounds grow by the largest such sum
+    let mut regions: Vec<([f64; 2], Vec<f64>)> = Vec::new();
+    let mut grown = vec![0.0_f64; refit.bounds.len()];
     let mut changed = false;
     let mut from = f64::NEG_INFINITY;
     // (each pass collapses a run or moves past it: at most one pass per knot)
@@ -648,17 +661,31 @@ fn collapse_short_runs(
         else {
             break;
         };
-        let collapsed = collapse_run(k, members, &curves, run).filter(|(_, extra)| {
-            bounds
-                .iter()
-                .zip(extra)
-                .all(|(&b, &e)| up(b + e) <= budget)
-        });
-        match collapsed {
-            Some((next, extra)) => {
-                for (b, e) in bounds.iter_mut().zip(extra) {
-                    *b = up(*b + e);
+        let collapsed = collapse_run(k, members, &curves, run).map(|(next, extra, over)| {
+            // (the extra over earlier collapses meeting these parameters)
+            let mut sum = extra;
+            for (r, s) in &regions {
+                if r[0] <= over[1] && over[0] <= r[1] {
+                    for (x, y) in sum.iter_mut().zip(s) {
+                        *x = up(*x + y);
+                    }
                 }
+            }
+            (next, sum, over)
+        });
+        let fits = |sum: &[f64]| {
+            refit
+                .bounds
+                .iter()
+                .zip(sum.iter().zip(&grown))
+                .all(|(&b, (&e, &g))| up(b + e.max(g)) <= budget)
+        };
+        match collapsed.filter(|(_, sum, _)| fits(sum)) {
+            Some((next, sum, over)) => {
+                for (g, e) in grown.iter_mut().zip(&sum) {
+                    *g = g.max(*e);
+                }
+                regions.push((over, sum));
                 curves = next;
                 changed = true;
                 // (the span starting at `a` is the moved piece's first now, not under the
@@ -672,6 +699,12 @@ fn collapse_short_runs(
     if !changed || after >= refit.before {
         return refit;
     }
+    let bounds = refit
+        .bounds
+        .iter()
+        .zip(&grown)
+        .map(|(&b, &g)| up(b + g))
+        .collect();
     TraceRefit {
         curves: curves
             .into_iter()
@@ -720,7 +753,7 @@ fn collapse_run(
     members: &[TraceMember<'_>],
     curves: &[(NlCurve, u64)],
     [a, b]: [f64; 2],
-) -> Option<(Family, Vec<f64>)> {
+) -> Option<(Family, Vec<f64>, [f64; 2])> {
     let (first, _) = curves.first()?;
     let p = first.degree();
     let kv = first.knots();
@@ -866,7 +899,9 @@ fn collapse_run(
         out.push((collapsed, *dim));
         extra.push(bound);
     }
-    Some((out, extra))
+    // (the parameters the collapse moves the members over)
+    let over = if right { [a, far] } else { [far, b] };
+    Some((out, extra, over))
 }
 
 /// The part of the clamped curve `c` over `[x, y]`, each a knot it holds `p` times or an end
