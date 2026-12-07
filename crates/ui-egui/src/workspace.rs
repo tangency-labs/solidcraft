@@ -889,7 +889,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
     },
     // Datums and frames on the model (RFC 0025): the drawing's GD&T, read on the model's planes.
-    Section { tab: "INSPECT", panel: "ANNOTATE", promoted: 2, ids: &["annotation.datum.add", "annotation.frame.add"] },
+    Section { tab: "INSPECT", panel: "ANNOTATE", promoted: 3, ids: &["sketch.dimension", "annotation.datum.add", "annotation.frame.add"] },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",
