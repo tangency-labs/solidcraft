@@ -820,8 +820,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 asm.face(f);
                 history.push(h);
             }
-            let finished = asm.finish()?;
-            let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+            let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
             if !result.validity().is_empty() {
                 return Err(fail("rebuilt cylinder is not a closed manifold"));
             }
@@ -923,8 +922,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         for f in added {
             asm.face(f);
         }
-        let finished = asm.finish()?;
-        let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+        let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
         if !result.validity().is_empty() {
             return Err(fail("rebuilt cylinder is not a closed manifold"));
         }
@@ -1413,7 +1411,7 @@ fn swept(asm: &Assembly, selected: &AFace, footprint: Vec<Vec<AUse>>, faces: &[A
             f.loops = f.loops.iter().map(|l| reversed(l)).collect();
         }
     }
-    let solid = Body::from_record(a.finish()?.record)?;
+    let solid = solidcraft_kernel::assemble::body(&a)?;
     if !solid.validity().is_empty() {
         return Err(fail("a profile's solid is not closed"));
     }

@@ -373,7 +373,7 @@ impl<'a> Chain<'a> {
                     f.loops = f.loops.iter().map(|l| super::reversed(l)).collect();
                 }
             }
-            let solid = Body::from_record(a.finish().map_err(|_| refusal(raised))?.record).map_err(|_| refusal(raised))?;
+            let solid = solidcraft_kernel::assemble::body(&a).map_err(|_| refusal(raised))?;
             if !solid.validity().is_empty() || meets(body, &solid, raised)? {
                 return Err(refusal(raised));
             }
