@@ -114,6 +114,22 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     }
 }
 
+/// `f` on every item as [`map_on_threads`] runs it, the results dropped.
+pub fn for_each_on_threads<T: Sync>(items: &[T], max_threads: usize, f: impl Fn(&T) + Sync) {
+    let _ = map_on_threads(items, max_threads, f);
+}
+
+/// A thread named `name` for kernel work (an operation, an evaluation, a mesh), with the stack the
+/// kernel asks for. The build without solidcore asks for no stack of its own.
+pub fn kernel_thread(name: &str) -> std::thread::Builder {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::kernel_thread(name),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => std::thread::Builder::new().name(name.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
