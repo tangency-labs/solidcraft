@@ -151,7 +151,7 @@ pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
     }
 }
 
-/// The marks at the arrow's corner, which change the symbol only, and what the weld is.
+/// The marks at the arrow's corner (field weld, all around), and what the weld is.
 pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     group_titled(host, "symbol_marks", "Marks", |sink| {
         render(sink, [Field::toggle("symbol_field_weld", tr!("ui.weld.field"), &mut state.field_weld)]);
@@ -161,7 +161,8 @@ pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event:
         } else {
             state.all_around = false;
         }
-        render(sink, [Field::hint("symbol_marks_hint", "Marks on the symbol only: they do not change the bead.")]);
+        let hint = "Field weld is a mark on the symbol only. All around also builds the bead on each side of the standing part.";
+        render(sink, [Field::hint("symbol_marks_hint", hint)]);
     });
     group_titled(host, "symbol_weld", "Weld", |sink| weld_type(sink, state, event));
 }
@@ -262,7 +263,7 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         one_line(&mut state.wps, 64);
         one_line(&mut state.ndt_note, 256);
     }
-    render(sink, [Field::hint("symbol_tail_hint", "Only the process is drawn in the tail yet. The rest is kept with the weld.")]);
+    render(sink, [Field::hint("symbol_tail_hint", "The tail shows process, quality, position, filler, WPS and note, in that order. The NDT note is kept with the weld.")]);
 }
 
 /// The tail: its own block, on the right of the reference line.
@@ -270,14 +271,11 @@ pub(super) fn tail_block(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_tail", "Tail", |sink| tail(sink, state));
 }
 
-/// The top of the editor: the convention the symbol is drawn in, and what cannot be drawn yet.
+/// The top of the editor: the convention the symbol is drawn in.
 pub(super) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let title = format!("{} · {}", state.number, tr(state.weld_type.info().label));
     group_titled(host, "symbol", &title, |sink| {
         standard(sink, state);
-        if let Some(reason) = symbol::undrawn(state) {
-            render(sink, [Field::hint("symbol_undrawn", tr(reason))]);
-        }
         render(sink, [Field::hint("symbol_help", "The symbol is the form: set each side of the line, the marks and the tail. It is the same record as the bead.")]);
     });
 }

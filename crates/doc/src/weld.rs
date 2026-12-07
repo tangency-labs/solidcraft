@@ -216,43 +216,100 @@ impl Default for WeldSettings {
     }
 }
 impl WeldSettings {
-    /// Build the supported annotation subset from evaluated settings, also used by the form.
-    /// The caller retains unsupported choices in this settings record; no symbol is invented.
+    /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, the
+    /// procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
+    /// to the bytes a tail may hold.
+    fn symbol_tail(&self, tack: bool) -> Option<String> {
+        use solidcraft_feature_weld::symbol_drawing::MAX_TAIL_BYTES;
+        let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
+        let parts: Vec<&str> = [self.process.as_deref(), tack.then_some("tack"), self.quality.as_deref(), self.position.as_deref(), self.filler.as_deref(), wps.as_deref(), self.tail_text.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut tail = parts.join("/");
+        if tail.len() > MAX_TAIL_BYTES {
+            let mut end = MAX_TAIL_BYTES;
+            while end > 0 && !tail.is_char_boundary(end) {
+                end -= 1;
+            }
+            tail.truncate(end);
+        }
+        Some(tail)
+    }
+
+    /// Build the annotation from evaluated settings, also used by the form: every weld type and
+    /// groove shape has its elementary symbol. The caller retains what a symbol cannot carry in
+    /// this settings record; no symbol is invented.
     pub fn symbol(&self) -> solidcraft_feature_weld::symbol_drawing::Result<Weld> {
         use solidcraft_feature_weld::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
         if self.weld_type == "tack" {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process
-            let tail = Some(self.process.as_ref().map_or_else(|| "tack".to_owned(), |p| format!("{p}/tack")));
-            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail };
+            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(true) };
             symbol.validate()?;
             return Ok(symbol);
         }
-        let kind = match self.weld_type.as_str() {
-            "fillet" => Kind::Fillet,
-            "butt" if self.groove == "square" => Kind::SquareButt,
-            "butt" if self.groove == "v" => Kind::SingleVButt,
+        // a spot or a seam made by resistance lies between the sheets (no process: resistance)
+        let resistance = self.process.as_deref().is_none_or(|p| p.starts_with('2'));
+        // a groove welded from both sides carries its single shape on each side
+        let (kind, double) = match (self.weld_type.as_str(), self.groove.as_str()) {
+            ("fillet", _) => (Kind::Fillet, false),
+            ("butt", "square") => (Kind::SquareButt, false),
+            ("butt", "v") => (Kind::SingleVButt, false),
+            ("butt", "bevel") => (Kind::SingleBevelButt, false),
+            ("butt", "u") => (Kind::SingleUButt, false),
+            ("butt", "j") => (Kind::SingleJButt, false),
+            ("butt", "y") => (Kind::VBroadRootButt, false),
+            ("butt", "hy") => (Kind::BevelBroadRootButt, false),
+            ("butt", "x") => (Kind::SingleVButt, true),
+            ("butt", "k") => (Kind::SingleBevelButt, true),
+            ("edge", _) => (Kind::Edge, false),
+            ("plug", _) => (Kind::Plug, false),
+            ("spot", _) => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
+            ("seam", _) => (if resistance { Kind::ResistanceSeam } else { Kind::Seam }, false),
+            ("stud", _) => (Kind::Stud, false),
+            ("surfacing", _) => (Kind::Surfacing, false),
             _ => return Err(Invalid("unsupported weld type or groove shape")),
         };
+        let butt = self.weld_type == "butt";
         let size = if kind == Kind::Fillet {
+            let equal = self.size.get(if self.size_by_leg { "z" } else { "a" }).copied();
             if self.size.contains_key("z1") || self.size.contains_key("z2") {
-                return Err(Invalid("unequal-leg callouts are not supported"));
-            }
-            let value = *self.size.get(if self.size_by_leg { "z" } else { "a" }).ok_or(Invalid("missing fillet size"))?;
-            Some(if let Some(total_mm) = self.size.get("s") {
-                Size::DeepPenetrationThroat {
-                    total_mm: *total_mm,
-                    nominal_mm: if self.size_by_leg { value / std::f64::consts::SQRT_2 } else { value },
-                }
-            } else if self.size_by_leg {
-                Size::Leg(value)
+                // a leg left out takes the equal size, as a leg
+                let leg = equal.map(|value| if self.size_by_leg { value } else { value * std::f64::consts::SQRT_2 });
+                let first_mm = self.size.get("z1").copied().or(leg).ok_or(Invalid("missing fillet size"))?;
+                let second_mm = self.size.get("z2").copied().or(leg).ok_or(Invalid("missing fillet size"))?;
+                Some(Size::UnequalLegs { first_mm, second_mm })
             } else {
-                Size::Throat(value)
-            })
-        } else if self.penetration == "partial" {
-            Some(Size::ButtPenetration(*self.size.get("s").ok_or(Invalid("partial penetration requires s"))?))
+                let value = equal.ok_or(Invalid("missing fillet size"))?;
+                Some(if let Some(total_mm) = self.size.get("s") {
+                    Size::DeepPenetrationThroat {
+                        total_mm: *total_mm,
+                        nominal_mm: if self.size_by_leg { value / std::f64::consts::SQRT_2 } else { value },
+                    }
+                } else if self.size_by_leg {
+                    Size::Leg(value)
+                } else {
+                    Size::Throat(value)
+                })
+            }
+        } else if butt {
+            if self.penetration == "partial" { Some(Size::ButtPenetration(*self.size.get("s").ok_or(Invalid("partial penetration requires s"))?)) } else { None }
         } else {
-            None
+            // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
+            // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
+            let key = match self.weld_type.as_str() {
+                "spot" | "stud" => "d",
+                "seam" | "edge" => "w",
+                "surfacing" => "t",
+                _ => "",
+            };
+            self.size.get(key).map(|value| Size::Nominal(*value))
         };
         let spans = self.spans.as_ref().filter(|s| {
             kind == Kind::Fillet
@@ -268,22 +325,33 @@ impl WeldSettings {
             size,
             length_mm: spans.map(|s| s.length_mm),
             intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
-            // "standard": no surface finish given, so the symbol shows no contour.
+            // "standard": no surface finish given, so the symbol shows no contour. A contour is
+            // a fillet's, a groove's, an edge weld's or a plug's.
             contour: match self.face.as_str() {
+                _ if !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
                 "standard" => None,
                 "flat" => Some(Contour::Flush),
                 "concave" => Some(Contour::Concave),
                 _ => Some(Contour::Convex),
             },
         };
-        let (arrow_side, other_side) = if self.both_sides {
+        // a groove welded from one side: its backing run or strip is drawn on the side away
+        let backing = (butt && !double && !self.both_sides)
+            .then(|| match self.root.as_str() {
+                "backing_run" => Some(Kind::BackingRun),
+                "backing_permanent" | "backing_removable" => Some(Kind::BackingStrip),
+                _ => None,
+            })
+            .flatten()
+            .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None });
+        let (arrow_side, other_side) = if self.both_sides || double {
             (Some(side.clone()), Some(side))
         } else if self.side == "other" {
-            (None, Some(side))
+            (backing, Some(side))
         } else {
-            (Some(side), None)
+            (Some(side), backing)
         };
-        let symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.process.clone() };
+        let symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(false) };
         symbol.validate()?;
         Ok(symbol)
     }

@@ -282,7 +282,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         assert!(p.get("texture").is_none());
         assert!(p.get("tack").is_none());
         let tack = info.weld_type == crate::weld_panel::WeldType::Tack;
-        let supported = tack || matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
+        // every type has its symbol
+        let supported = true;
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
         if tack {
             // ISO 2553 basic symbol: "tack" follows the process in the tail.
@@ -347,7 +348,7 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;
     assert_eq!(params(&dialog).unwrap()["size"]["s"], "2");
-    for (groove, supported) in (0..9).map(|i| (i, i < 2)) {
+    for (groove, supported) in (0..9).map(|i| (i, true)) {
         dialog.panel.groove = groove;
         let p = params(&dialog).unwrap();
         assert_eq!(p["groove"], solidcraft_engine::doc::weld::GROOVES[groove]);

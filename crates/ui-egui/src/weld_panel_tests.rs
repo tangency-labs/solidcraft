@@ -547,23 +547,40 @@ fn weld_symbol_fillet_a3_paints_geometry_and_draw_labels_inside_preview_in_both_
 }
 
 #[test]
-fn weld_symbol_unsupported_type_paints_the_dimmed_icon_and_undefined_hint() {
-    for dark in [false, true] {
-        let state = WeldPanelState { weld_type: WeldType::Spot, ..Default::default() };
-        let (defined, rect, shapes, labels) = symbol_frame(&state, dark);
-        assert!(!defined);
-        assert!(labels.is_empty());
-        let mesh = shapes
-            .iter()
-            .find_map(|shape| match shape {
-                egui::Shape::Mesh(mesh) => Some(mesh),
-                _ => None,
-            })
-            .expect("icon texture mesh");
-        assert!(rect.contains_rect(mesh.calc_bounds()));
-        assert!(!mesh.vertices.is_empty());
-        assert!(mesh.vertices.iter().all(|vertex| (1..255).contains(&vertex.color.a())), "placeholder is visible and dimmed");
+fn weld_symbol_is_drawn_for_every_type_and_groove_shape() {
+    for info in TYPES {
+        let mut state = WeldPanelState::default();
+        state.pick_type(info.weld_type);
+        let (defined, _, shapes, _) = symbol_frame(&state, false);
+        assert!(defined, "{:?}", info.weld_type);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Path(_))), "{:?} paints its lines", info.weld_type);
     }
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Butt);
+    for groove in 0..solidcraft_engine::doc::weld::GROOVES.len() {
+        state.groove = groove;
+        assert!(symbol::record(&state).is_ok(), "groove {groove}");
+        assert!(symbol_frame(&state, false).0, "groove {groove}");
+    }
+}
+
+#[test]
+fn weld_symbol_tail_follows_every_tail_field_and_aws_shows_a_throat_as_its_leg() {
+    let mut state = WeldPanelState::default();
+    state.process = "135".into();
+    state.quality = "ISO 5817-C".into();
+    state.position = "PA".into();
+    state.filler = "G 3Si1".into();
+    state.wps = "12".into();
+    state.tail_text = "site".into();
+    assert_eq!(symbol::record(&state).expect("record").tail.as_deref(), Some("135/ISO 5817-C/PA/G 3Si1/WPS 12/site"));
+    // a fillet sized by its throat is still drawn in full under AWS A2.4, by its leg
+    state.symbol_standard = "aws_a2_4_2020".into();
+    state.size_by_leg = false;
+    state.size.a = "3".into();
+    let (defined, _, _, labels) = symbol_frame(&state, false);
+    assert!(defined);
+    assert!(labels.iter().any(|label| label == "4.2"), "{labels:?}");
 }
 
 #[test]
@@ -802,7 +819,8 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
     let mut state = WeldPanelState::default();
-    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
+    // ISO 2553 system A: the dashed line is below the continuous line for either side
+    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
     state.side = 1;
     assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
     for (name, convention) in [("iso2553_2019_b", Convention::Iso2553_2019B), ("aws_a2_4_2020", Convention::AwsA2_4_2020)] {
@@ -917,4 +935,44 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
         assert!(ctx.memory(|m| m.focused().is_some()), "{letter} focuses an expression editor");
         assert!(state.focus_dimension.is_none(), "{letter} was consumed by its field");
     }
+}
+
+#[test]
+fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|field| field.id.to_string()));
+        }
+    }
+
+    crate::i18n::install();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0
+    };
+    let has = |ids: &[String], id: &str| ids.iter().any(|field| field == id);
+    let mut state = WeldPanelState::default();
+    let open = shown(&mut state);
+    assert!(has(&open, "side") && has(&open, "ends") && has(&open, "all_around") && !has(&open, "all_around_hint"), "{open:?}");
+    // a ring round a stud is all around by itself: no other side, no ends
+    state.closed_run = true;
+    state.side = 1;
+    let closed = shown(&mut state);
+    assert!(has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends"), "{closed:?}");
+    assert_eq!((state.side, state.both_sides), (0, false));
+    // all around an open joint: a bead on each side, so no side to choose; its ends stay
+    state.closed_run = false;
+    state.all_around = true;
+    let around = shown(&mut state);
+    assert!(!has(&around, "side") && has(&around, "ends") && has(&around, "all_around_hint"), "{around:?}");
+    // another weld type has no such mark in the panel
+    state.pick_type(WeldType::Butt);
+    assert!(!has(&shown(&mut state), "all_around"));
 }

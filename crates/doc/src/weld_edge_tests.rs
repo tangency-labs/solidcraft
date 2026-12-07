@@ -330,3 +330,71 @@ fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
     let got = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C);
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
 }
+
+/// A circular segment `w` wide and `h` high turned a quarter about its chord: its volume (the
+/// quarter turn times the segment's first moment about the chord).
+fn quarter_turn(w: f64, h: f64) -> f64 {
+    let c = w / 2.0;
+    let r = (c * c + h * h) / (2.0 * h);
+    FRAC_PI_2 * (2.0 * c.powi(3) / 3.0 - segment(w, h) * (r - h))
+}
+
+/// The runs of an edge weld on plates at x 0..3 and 3..6 (y 0..30, z -15..0), along the flush
+/// joints whose runs' middles are `mids`.
+fn runs_on(mids: &[[f64; 3]]) -> Vec<EdgeRun> {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    mids.iter()
+        .map(|&mid| {
+            let joint = found_at([&a, &b], mid);
+            let edge = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C).unwrap();
+            EdgeRun { edge, path: joint.path, normal: joint.air }
+        })
+        .collect()
+}
+
+/// How many flat faces of `weld` look away from the middle of those plates: the ends of its
+/// caps (a cap's foot looks into the plates).
+fn ends_left(weld: &Body) -> usize {
+    let middle = Vec3::new(3.0, 15.0, -7.5);
+    (0..weld.face_count())
+        .filter(|&f| {
+            let Some(m) = weld.face_plane_normal(f).unwrap() else { return false };
+            weld.face_square_level(f, m.value.into(), middle).unwrap().is_some_and(|l| l.level > 0.0)
+        })
+        .count()
+}
+
+/// The plates' top, the side at y 30, the bottom and the side at y 0: the middles of their runs.
+const ROUND: [[f64; 3]; 4] = [[3.0, 15.0, 0.0], [3.0, 30.0, -7.5], [3.0, 15.0, -15.0], [3.0, 0.0, -7.5]];
+
+#[test]
+fn two_runs_that_meet_at_the_plates_corner_are_one_weld_round_it() {
+    let runs = runs_on(&ROUND[..2]);
+    let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
+    assert!(free_ends(&paths).iter().all(|f| f[0] != f[1]), "each run has one free end: {paths:?}");
+    let got = edge_welds_joined(runs).unwrap();
+    assert_eq!(got.len(), 1, "one weld");
+    let (e, closed) = &got[0];
+    assert!(!*closed, "two free ends");
+    check(&e.body, "round the corner");
+    close(volume(&e.body), segment(6.0, 1.5) * 45.0 + quarter_turn(6.0, 1.5), 1e-6, "two caps and the turn between them");
+    assert_eq!(ends_left(&e.body), 2, "only the two free ends are left");
+    // runs that do not meet (the top and the bottom) stay two welds
+    let two = edge_welds_joined(runs_on(&[ROUND[0], ROUND[2]])).unwrap();
+    assert_eq!(two.len(), 2);
+    assert!(two.iter().all(|(e, closed)| !*closed && ends_left(&e.body) == 2));
+}
+
+#[test]
+fn four_runs_round_the_plates_are_one_closed_weld_with_no_ends() {
+    let runs = runs_on(&ROUND);
+    let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
+    assert!(free_ends(&paths).iter().all(|f| *f == [false, false]), "no free end: {paths:?}");
+    let got = edge_welds_joined(runs).unwrap();
+    assert_eq!(got.len(), 1, "one weld");
+    let (e, closed) = &got[0];
+    assert!(*closed, "all around");
+    check(&e.body, "all around");
+    close(volume(&e.body), segment(6.0, 1.5) * 90.0 + 4.0 * quarter_turn(6.0, 1.5), 1e-6, "four caps and four turns");
+    assert_eq!(ends_left(&e.body), 0, "no end is left");
+}

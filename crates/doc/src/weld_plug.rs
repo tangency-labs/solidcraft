@@ -22,6 +22,8 @@
 //! square to the weld, as the walk goes on through it to the sides. The faces between may be
 //! anything: a straight wall, a countersink, a counterbore's step. The face the user picks must be
 //! one of the hole's faces: its top and bottom faces belong to the part as a whole.
+//! [`plug_holes`] lists the part's holes over the part below, for a weld tool that takes the
+//! plate's face, a rim or the two parts and finds the hole from them.
 //!
 //! The fill is those faces closed by two flat caps (the bottom and top loops) and sewn into a
 //! solid, so it follows the walls whatever their shape. A partial fill is that solid with
@@ -307,13 +309,40 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
     Ok(Plug { body, gap: (gap > tol).then_some(gap) })
 }
 
+/// A closed hole of the top part over the part below, for a weld tool to match its picks against
+/// ([`plug_holes`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlugHole {
+    /// The hole's own faces (its walls and steps): any of them names the hole to [`plug_weld`].
+    pub faces: Vec<usize>,
+    /// The part's faces the hole opens onto: its top face, then its bottom face.
+    pub ends: [usize; 2],
+    /// The way up, out of the part below.
+    pub up: [f64; 3],
+    /// A point of the hole's rim on the bottom face.
+    pub at: [f64; 3],
+}
+
+/// Every closed hole of `top` with a flat top face that opens onto a face facing `below`, in the
+/// order found: what a face of the plate, a rim or the two parts picked can mean. A hole open at
+/// the part's side or with no flat top is left out. Both parts are read, never changed.
+///
+/// # Errors
+/// The errors of the kernel calls.
+pub fn plug_holes(top: &Body, below: &Body) -> Result<Vec<PlugHole>> {
+    let tol = profiles::zone_tolerance()?;
+    let holes = holes_over(top, below, None, tol)?;
+    Ok(holes.into_iter().map(|h| PlugHole { faces: h.faces, ends: [h.top, h.bottom], up: h.up, at: h.at }).collect())
+}
+
 /// A hole of the top part: its record faces and edges.
 struct Hole {
     /// The bottom face and the hole's loop on it.
     bottom: usize,
     bottom_loop: Vec<usize>,
-    /// The hole's faces and the loop on its top face.
+    /// The hole's faces, its top face and the loop on it.
     faces: Vec<usize>,
+    top: usize,
     top_loop: Vec<usize>,
     /// The top face's level above the bottom face.
     thickness: f64,
@@ -326,6 +355,14 @@ struct Hole {
 /// part below `b` at the faying surface: a candidate whose top is not more than `tol` above it is
 /// passed over (brett19 on #22646).
 fn find_hole(t: &Body, b: &Body, picked: usize, tol: f64) -> Result<Hole> {
+    holes_over(t, b, Some(picked), tol)?.into_iter().next().ok_or(PlugRefusal::NotAHole { face: picked })
+}
+
+/// The holes of the top part `t` over the part below `b`, as [`find_hole`] reads them. With
+/// `picked`: the one that face belongs to, and what keeps it from being a plug's hole is the
+/// error. With none: every hole closed all round with a flat top; the others are passed over.
+fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec<Hole>> {
+    let mut found = Vec::new();
     let n = t.face_count();
     let face_edges: Vec<Vec<usize>> = (0..n).map(|f| face_loops(t, f).concat()).collect();
     let across = |edges: &[usize], not: usize| -> Vec<usize> {
@@ -399,17 +436,26 @@ fn find_hole(t: &Body, b: &Body, picked: usize, tol: f64) -> Result<Hole> {
             }
             // the picked face must be the hole's own: the top face is the part's, and a pick of it
             // would name whichever hole comes first
-            if !faces.contains(&picked) {
+            if picked.is_some_and(|p| !faces.contains(&p)) {
                 continue;
             }
             if faces.iter().any(|f| outside.contains(f)) {
-                return Err(PlugRefusal::NotAHole { face: picked });
+                match picked {
+                    Some(face) => return Err(PlugRefusal::NotAHole { face }),
+                    None => continue,
+                }
             }
             let [top] = stops[..] else {
-                return Err(PlugRefusal::NoTopFace);
+                if picked.is_some() {
+                    return Err(PlugRefusal::NoTopFace);
+                }
+                continue;
             };
             let Some(thickness) = t.face_square_level(top, v3(up), v3(at))?.map(|l| l.level) else {
-                return Err(PlugRefusal::NoTopFace);
+                if picked.is_some() {
+                    return Err(PlugRefusal::NoTopFace);
+                }
+                continue;
             };
             // not the faying surface: a face above it, as a counterbore's ceiling from below
             if thickness <= tol {
@@ -418,10 +464,13 @@ fn find_hole(t: &Body, b: &Body, picked: usize, tol: f64) -> Result<Hole> {
             let top_loop = face_edges
                 .get(top)
                 .map_or(Vec::new(), |es| es.iter().copied().filter(|&e| edge_faces(t, e).iter().any(|g| faces.contains(g))).collect());
-            return Ok(Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top_loop, thickness, up, at });
+            found.push(Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top, top_loop, thickness, up, at });
+            if picked.is_some() {
+                return Ok(found);
+            }
         }
     }
-    Err(PlugRefusal::NotAHole { face: picked })
+    Ok(found)
 }
 
 /// The gap under the hole, once the floor is found flat, square and holding the whole bottom loop.

@@ -56,6 +56,8 @@ struct Built {
     beads: Result<(Vec<Body>, Vec<String>), String>,
     /// For a butt weld, the shape of the groove the plates are cut to.
     groove: Option<&'static str>,
+    /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
+    closed: bool,
     /// What it was built from: the weld and the model.
     from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
 }
@@ -226,6 +228,19 @@ fn show_preview(state: &mut WeldDialog, built: Result<(Vec<Body>, Vec<String>), 
     }
 }
 
+/// Tell the panel whether the fillet previewed runs closed round its joint (a ring round a stud
+/// or a tube): such a weld is all around, with no ends and no other side to choose. The all
+/// around mark follows the read when it changes, so a mark set by hand after that is kept; an
+/// edited weld keeps the mark it was saved with.
+fn read_closed(state: &mut WeldDialog, closed: bool) {
+    if closed != state.panel.closed_run {
+        state.panel.closed_run = closed;
+        if state.editing.is_none() {
+            state.panel.all_around = closed;
+        }
+    }
+}
+
 /// As the picks change: the type they mean, unless one was chosen in the panel (before or after
 /// the clicks); then the bead the panel would place, drawn as its preview, or why it cannot be
 /// placed, shown in red. Both are worked out off the window thread; true while they still run.
@@ -286,11 +301,13 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         held.spot_at = hover_at;
     }
     // the groove's name builds nothing (the bead follows the plates as they are cut), so naming
-    // another groove does not build the same bead again
+    // another groove does not build the same bead again; nor does the symbol drawn for the weld
+    // (it follows the groove read from the plates, which would build every butt weld twice)
     let key = {
         let mut asked = p.clone();
         if let Some(fields) = asked.as_object_mut() {
             fields.remove("groove");
+            fields.remove("symbol");
         }
         asked.to_string()
     };
@@ -306,12 +323,16 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                     key,
                     off_thread(move || Built {
                         groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
+                        closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
                         beads: solidcraft_engine::weld_beads::build_weld_preview_noted(&settings, &world),
                         from: (settings, world),
                     }),
                 ));
             }
-            Ok(None) => show_preview(state, Ok((Vec::new(), Vec::new()))),
+            Ok(None) => {
+                show_preview(state, Ok((Vec::new(), Vec::new())));
+                read_closed(state, false);
+            }
             Err(why) => show_preview(state, Err(why)),
         }
     }
@@ -325,6 +346,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 app.session.keep_weld_preview(built.from.0, &built.from.1, beads.clone());
             }
             show_preview(state, built.beads);
+            read_closed(state, built.closed);
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
             if built.groove != state.read_groove {
@@ -375,11 +397,13 @@ fn collect_for_type(d: &mut Dialog) {
     let Kind::Weld(state) = &d.kind else { return };
     let places = takes_places(state.panel.weld_type);
     // what a click may take for this type: a face is never lost to an edge or a corner near the
-    // pointer where the type has no use for one (a surfacing weld's face, a hole's wall)
+    // pointer where the type has no use for one (a surfacing weld's face); a plug weld takes
+    // the hole's rim too
     let accept = {
         use crate::selection::{EDGES, FACES, POINTS, VERTICES};
         match state.panel.weld_type {
-            WeldType::Surfacing | WeldType::Plug => FACES,
+            WeldType::Surfacing => FACES,
+            WeldType::Plug => FACES | EDGES,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
             WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
@@ -733,6 +757,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
+    p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     if let Some(process) = &s.process {
         p.process = process.clone();
     }

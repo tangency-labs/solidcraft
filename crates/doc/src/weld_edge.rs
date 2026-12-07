@@ -545,6 +545,207 @@ fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
 }
 
+/// How near the ends of two runs of an edge weld lie where the runs meet (mm).
+const MEET: f64 = 0.05;
+
+/// One run of an edge weld laid along a flush joint, for [`edge_welds_joined`]: its weld, the
+/// run's two ends (the joint's path) and the way out of the plates' ends there (the joint's
+/// `air`).
+#[derive(Debug)]
+pub struct EdgeRun {
+    pub edge: Edge,
+    pub path: [[f64; 3]; 2],
+    pub normal: [f64; 3],
+}
+
+/// For each of the runs `paths` (their two ends), whether its start and its end are free: no
+/// other run starts or ends there. An end shape belongs at a weld's free ends only; runs with no
+/// free end close a loop (all around).
+pub fn free_ends(paths: &[[[f64; 3]; 2]]) -> Vec<[bool; 2]> {
+    let met = |i: usize, p: [f64; 3]| paths.iter().enumerate().any(|(j, q)| j != i && q.iter().any(|e| apart(*e, p) <= MEET));
+    paths.iter().enumerate().map(|(i, p)| [!met(i, p[0]), !met(i, p[1])]).collect()
+}
+
+/// How far `a` is from `b`.
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    crate::weld_seam::len(crate::weld_seam::sub(a, b))
+}
+
+/// How two runs of an edge weld meet at an end they share.
+enum Meeting {
+    /// Not as one weld: they stay two.
+    Apart,
+    /// In line, or in an inside corner where each cap runs into the other: joined as they are.
+    Touching,
+    /// Over the plates' corner: joined by the cap's section turned about it.
+    Turned(Body),
+}
+
+/// The welds of `runs`, those that meet end to end joined into one weld that runs round the
+/// plates' corner (the top of two plates standing face to face, then down their side): there the
+/// one cap's end is turned about the corner over to the other cap's, and the caps and the turn
+/// are one body. Runs that go on in line are joined as they are. A run that meets no other, or
+/// whose corner is not turned or joined by the kernel, stays a weld of its own. Each weld comes
+/// with whether it closes a loop: it runs all around and has no free end.
+///
+/// A cap is joined where it ends square at the shared point: give a run square ends where
+/// [`free_ends`] says it goes on.
+///
+/// # Errors
+/// The errors of the kernel calls that read the caps.
+pub fn edge_welds_joined(runs: Vec<EdgeRun>) -> Result<Vec<(Edge, bool)>> {
+    let n = runs.len();
+    // each run's group (named by the first run in it), its ends that go on into another run,
+    // and the turns, each with a run of its group
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut joined = vec![[false; 2]; n];
+    let mut turns: Vec<(usize, Body)> = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            for (ei, ej) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                if joined[i][ei] || joined[j][ej] || apart(runs[i].path[ei], runs[j].path[ej]) > MEET {
+                    continue;
+                }
+                match meeting(&runs[i], ei, &runs[j], ej)? {
+                    Meeting::Apart => continue,
+                    Meeting::Touching => {}
+                    Meeting::Turned(turn) => turns.push((i, turn)),
+                }
+                joined[i][ei] = true;
+                joined[j][ej] = true;
+                let (keep, gone) = (group[i].min(group[j]), group[i].max(group[j]));
+                for g in &mut group {
+                    if *g == gone {
+                        *g = keep;
+                    }
+                }
+            }
+        }
+    }
+    let mut edges: Vec<Option<Edge>> = runs.into_iter().map(|r| Some(r.edge)).collect();
+    let mut out = Vec::new();
+    for (g, &first) in group.iter().enumerate() {
+        if first != g {
+            continue;
+        }
+        let members: Vec<usize> = (0..n).filter(|&i| group[i] == g).collect();
+        let welds: Vec<Edge> = members.iter().filter_map(|&i| edges.get_mut(i).and_then(Option::take)).collect();
+        let (mine, rest): (Vec<(usize, Body)>, Vec<(usize, Body)>) = turns.into_iter().partition(|(i, _)| group[*i] == g);
+        turns = rest;
+        if welds.len() < 2 {
+            out.extend(welds.into_iter().map(|e| (e, false)));
+            continue;
+        }
+        let closed = members.iter().all(|&i| joined[i] == [true, true]);
+        let bodies: Vec<&Body> = welds.iter().map(|e| &e.body).chain(mine.iter().map(|(_, turn)| turn)).collect();
+        match solidcraft_kernel::union_all(&bodies) {
+            Ok(body) => out.push((Edge { body, notices: welds.into_iter().flat_map(|e| e.notices).collect() }, closed)),
+            // the kernel does not join them: each is shown as it is, the turns between them
+            Err(_) => {
+                out.extend(welds.into_iter().map(|e| (e, false)));
+                out.extend(mine.into_iter().map(|(_, body)| (Edge { body, notices: Vec::new() }, false)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How run `a`'s end `ea` and run `b`'s end `eb`, at one point, meet.
+fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize) -> Result<Meeting> {
+    // unit directions with a dot product past this run the same way
+    const SAME: f64 = 0.9999;
+    // and with one this near zero are square to each other
+    const SQUARE: f64 = 1e-3;
+    let dot = |u: [f64; 3], v: [f64; 3]| affine::distance_along([0.0; 3], u, v);
+    let at = a.path[ea];
+    // each cap's own way up, how far its foot lies off the run, and the way out of its end
+    let (Some((na, lift)), Some((nb, _))) = (foot(&a.edge.body, a.normal, at)?, foot(&b.edge.body, b.normal, at)?) else {
+        return Ok(Meeting::Apart);
+    };
+    let [_, out_a] = affine::orthonormal_axes(na, crate::weld_seam::sub(at, a.path[1 - ea]))?;
+    let [_, out_b] = affine::orthonormal_axes(nb, crate::weld_seam::sub(b.path[eb], b.path[1 - eb]))?;
+    // both caps end square at the point (an end shaped back from it does not reach the other)
+    let (Some(end_a), Some(_)) = (end_face(&a.edge.body, out_a, at)?, end_face(&b.edge.body, out_b, at)?) else {
+        return Ok(Meeting::Apart);
+    };
+    if dot(na, nb) > SAME {
+        // on the same end faces: one weld only where the runs go on in line
+        return Ok(if dot(out_a, out_b) < -SAME { Meeting::Touching } else { Meeting::Apart });
+    }
+    let (over_a, over_b) = (dot(nb, out_a), dot(na, out_b));
+    if over_a < -SQUARE && over_b < -SQUARE {
+        // an inside corner: each cap runs into the other
+        return Ok(Meeting::Touching);
+    }
+    // an outside corner, the cap standing on the plates' ends there: else no turn
+    let outside = over_a > SQUARE && over_b > SQUARE;
+    if !outside || lift.abs() > MEET {
+        return Ok(Meeting::Apart);
+    }
+    // over the plates' corner: the cap's end turned about the line its foot lies on there, from
+    // its own way up over to the other cap's
+    let cross = |u: [f64; 3], v: [f64; 3]| [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let (turn, along) = (cross(na, nb), cross(na, out_a));
+    let (sine, side) = (crate::weld_seam::len(turn), dot(along, turn));
+    if side.abs() < SAME * sine {
+        // the two ends lean: no turn about the foot takes the one cap over to the other
+        return Ok(Meeting::Apart);
+    }
+    let axis = if side > 0.0 { along } else { scale(along, -1.0) };
+    let angle = sine.atan2(dot(na, nb));
+    let Some(profile) = outline(&a.edge.body, end_a)? else {
+        return Ok(Meeting::Apart);
+    };
+    // (a turn the kernel does not make: the two runs stay as they are)
+    Ok(profiles::revolve_curves(&profile, add(at, scale(na, lift)), axis, angle, true, None).map_or(Meeting::Apart, Meeting::Turned))
+}
+
+/// The way the cap `cap` stands up off the plates' ends (unit) and how far its foot lies from
+/// `at` along it: read from its lowest flat face that looks back along `normal`. None: it has no
+/// such face.
+fn foot(cap: &Body, normal: [f64; 3], at: [f64; 3]) -> Result<Option<([f64; 3], f64)>> {
+    let mut found: Option<([f64; 3], f64)> = None;
+    for f in 0..cap.face_count() {
+        let Some(m) = cap.face_plane_normal(f)? else { continue };
+        let up = scale(m.value, -1.0);
+        if affine::distance_along([0.0; 3], normal, up) < 0.999 * crate::weld_seam::len(normal) {
+            continue;
+        }
+        let Some(l) = cap.face_square_level(f, up.into(), at.into())? else { continue };
+        if found.is_none_or(|(_, low)| l.level < low) {
+            found = Some((up, l.level));
+        }
+    }
+    Ok(found)
+}
+
+/// The flat face of `cap` square to `out` through `at`: where the cap ends there. None: it has
+/// none (its end is shaped, or lies back from the point).
+fn end_face(cap: &Body, out: [f64; 3], at: [f64; 3]) -> Result<Option<usize>> {
+    for f in 0..cap.face_count() {
+        if let Some(l) = cap.face_square_level(f, out.into(), at.into())?
+            && l.level.abs() <= MEET
+        {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
+}
+
+/// The outline of record face `face` of `body` as profile curves, in its loop's order. None: the
+/// face is not bounded by one loop of edges.
+fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
+    let record = body.record();
+    let Some(f) = record.faces.get(face) else { return Ok(None) };
+    let [solidcore_record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
+    let mut out = Vec::new();
+    for used in edges {
+        let Some(edge) = record.edges.get(used.edge as usize) else { return Ok(None) };
+        out.extend(profiles::curve_pieces(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval)?);
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 #[path = "weld_edge_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

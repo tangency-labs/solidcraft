@@ -226,6 +226,9 @@ pub struct WeldPanelState {
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
+    /// rod or a tube): all around by itself, so no ends and no other side are offered.
+    pub closed_run: bool,
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
@@ -301,6 +304,7 @@ impl Default for WeldPanelState {
             different_halves: false,
             field_weld: false,
             all_around: false,
+            closed_run: false,
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,

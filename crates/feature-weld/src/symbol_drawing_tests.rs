@@ -123,7 +123,7 @@ fn verified_iso_intermittent_count_is_optional() {
 fn verified_iso_identification_has_equal_reference_extent() {
     for pos in [IdentificationLine::Above, IdentificationLine::Below] {
         let d = draw(&note(), a(pos));
-        let y = if pos == IdentificationLine::Above { 7.0 } else { -7.0 };
+        let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * 3.5 } else { -IDENTIFICATION_GAP * 3.5 };
         let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == y && b.y == y).collect();
         assert_eq!(dashes.first().unwrap().0.x, 0.0);
         assert_eq!(dashes.last().unwrap().1.x, d.reference_length_mm);
@@ -138,7 +138,7 @@ fn fillet_on_identification_line_keeps_a_complete_base() {
     let h = Style::default().height_mm;
     for pos in [IdentificationLine::Above, IdentificationLine::Below] {
         let d = draw(&n, a(pos));
-        let y = if pos == IdentificationLine::Above { 2.0 * h } else { -2.0 * h };
+        let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * h } else { -IDENTIFICATION_GAP * h };
         let size = label(&d, TextRole::Size(Side::Other));
         let x = size.baseline.x + size.width_mm + h;
         let mut spans: Vec<_> = lines(&d).into_iter().filter(|(a, b)| a.y == y && b.y == y).map(|(a, b)| (a.x.min(b.x), a.x.max(b.x))).collect();
@@ -379,8 +379,8 @@ fn iso_a_side_meaning_follows_line_identity_in_both_positions() {
         assert_eq!(arrow.text, "z5");
         assert_eq!(other.text, "z7");
         assert!(sign * arrow.baseline.y < 0.0);
-        assert!(sign * other.baseline.y > 2.0 * h);
-        assert!(reference_strokes(drawing).iter().any(|(a, b)| a.y == sign * 2.0 * h && b.y == a.y));
+        assert!(sign * other.baseline.y > IDENTIFICATION_GAP * h);
+        assert!(reference_strokes(drawing).iter().any(|(a, b)| a.y == sign * (IDENTIFICATION_GAP * h) && b.y == a.y));
     }
     assert_eq!(n.arrow_side.unwrap().size, Some(Size::Leg(5.0)));
 }
@@ -432,7 +432,8 @@ fn size_prefixes_are_not_silently_converted_to_aws_legs() {
     n.arrow_side.as_mut().unwrap().kind = Kind::SingleVButt;
     n.arrow_side.as_mut().unwrap().size = Some(Size::ButtPenetration(5.0));
     assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "5");
-    assert!(n.draw(Convention::AwsA2_4_2020, Style::default(), number, metric).is_err());
+    // AWS A2.4 writes a groove weld's size in parentheses
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "(5)");
 }
 
 #[test]
@@ -674,7 +675,7 @@ fn identification_line_uses_one_balanced_pattern_at_paper_sizes() {
             let patterned: Vec<_> = d.items.iter().filter(|item| matches!(item, Item::Stroke { pattern: Some(_), .. })).collect();
             assert_eq!(patterned.len(), 1);
             let Item::Stroke { path, closed, pattern: Some(pattern), .. } = patterned[0] else { panic!("expected a patterned identification line") };
-            let y = if pos == IdentificationLine::Above { 2.0 * h } else { -2.0 * h };
+            let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * h } else { -IDENTIFICATION_GAP * h };
             assert_eq!(path, &[line(0.0, y, 7.0 * h, y)]);
             assert!(!closed);
             assert!((pattern.lengths_mm[0] - 1.2 * h).abs() < 1e-12);
@@ -689,8 +690,8 @@ fn identification_line_uses_one_balanced_pattern_at_paper_sizes() {
     else {
         panic!("expected a patterned identification line")
     };
-    assert_eq!(path[0].start(), Vec2::new(0.3, 2.0));
-    assert_eq!(path[0].end(), Vec2::new(7.0, 2.0));
+    assert_eq!(path[0].start(), Vec2::new(0.3, IDENTIFICATION_GAP));
+    assert_eq!(path[0].end(), Vec2::new(7.0, IDENTIFICATION_GAP));
     assert!((pattern.lengths_mm[0] - 1.2).abs() < 1e-12);
     assert!((pattern.lengths_mm[1] - 0.3).abs() < 1e-12);
     assert!((pattern.phase_mm - 0.25).abs() < 1e-12);
@@ -708,4 +709,83 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     n.other_side = None;
     n.tail = Some("WPS-12".into());
     unpatterned(draw(&n, a(IdentificationLine::Above)));
+}
+
+const EVERY_KIND: [Kind; 18] = [
+    Kind::Fillet,
+    Kind::SquareButt,
+    Kind::SingleVButt,
+    Kind::SingleBevelButt,
+    Kind::VBroadRootButt,
+    Kind::BevelBroadRootButt,
+    Kind::SingleUButt,
+    Kind::SingleJButt,
+    Kind::Edge,
+    Kind::Plug,
+    Kind::Spot,
+    Kind::ResistanceSpot,
+    Kind::Seam,
+    Kind::ResistanceSeam,
+    Kind::Stud,
+    Kind::Surfacing,
+    Kind::BackingRun,
+    Kind::BackingStrip,
+];
+
+#[test]
+fn every_kind_draws_on_either_side_in_every_convention() {
+    for kind in EVERY_KIND {
+        let side = WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None };
+        for (arrow, other) in [(true, false), (false, true), (true, true)] {
+            let n = Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
+            for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+                let d = draw(&n, c);
+                // the reference line and at least one stroke of the symbol itself
+                assert!(d.items.len() >= 2, "{kind:?} in {c:?}");
+                let dashed = d.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+                // only ISO system A names a side by its dashed line, and only for a one-sided weld
+                // that has a side: a weld between the sheets sits on the middle of the line
+                let expected = matches!(c, Convention::Iso2553_2019A { .. }) && arrow != other && !kind.is_centred();
+                assert_eq!(dashed, expected, "{kind:?} in {c:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_weld_between_the_sheets_straddles_the_reference_line() {
+    for kind in [Kind::ResistanceSpot, Kind::ResistanceSeam] {
+        let side = WeldSide { kind, size: Some(Size::Nominal(6.0)), length_mm: None, intermittent: None, contour: None };
+        let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
+        let d = draw(&n, Convention::Iso2553_2019B);
+        let circle = d
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Stroke { path, .. } => match path.as_slice() {
+                    [Seg2::Arc { center, .. }] => Some(*center),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert!(circle.y.abs() < 1e-12, "{kind:?}");
+        assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, "6");
+    }
+}
+
+#[test]
+fn unequal_legs_and_plain_sizes_are_written_per_convention() {
+    let mut n = note();
+    n.arrow_side.as_mut().unwrap().size = Some(Size::UnequalLegs { first_mm: 6.0, second_mm: 8.0 });
+    assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "z6\u{d7}8");
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "(6\u{d7}8)");
+    assert!(n.text().unwrap().contains("second leg=8 mm"));
+    // a size's meaning stays with its kind
+    for kind in EVERY_KIND {
+        let nominal = WeldSide { kind, size: Some(Size::Nominal(5.0)), length_mm: None, intermittent: None, contour: None };
+        assert_eq!(nominal.validate().is_ok(), kind.takes_nominal(), "{kind:?}");
+        let depth = WeldSide { kind, size: Some(Size::ButtPenetration(5.0)), length_mm: None, intermittent: None, contour: None };
+        assert_eq!(depth.validate().is_ok(), kind.is_butt(), "{kind:?}");
+    }
 }
