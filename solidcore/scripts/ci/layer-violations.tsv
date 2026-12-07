@@ -144,7 +144,6 @@ crates/solidcore-kernel/src/kernel.rs	topology::edgeuse::p3	4
 crates/solidcore-kernel/src/kernel.rs	topology::topology	6
 crates/solidcore-kernel/src/math.rs	geom::axis2_placement	1
 crates/solidcore-kernel/src/math.rs	geom::certified	6
-crates/solidcore-kernel/src/math.rs	geom::expansion	1
 crates/solidcore-kernel/src/math.rs	geom::extent3d	1
 crates/solidcore-kernel/src/math.rs	nurbs::math	2
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p1.rs	curve::curve::p2	5
