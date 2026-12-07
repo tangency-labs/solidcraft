@@ -41,8 +41,10 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        // Named as solidcore names its own, as another kernel's primitive is.
-        let body = Body::held(held?);
+        // With the history the kernel gives, renumbered and checked over no operands as any body
+        // it makes from nothing, and named as solidcore names its own, as another kernel's
+        // primitive is.
+        let body = made_from_nothing(held?)?;
         return match *p {
             Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
             _ => named_primitive(p, body),
