@@ -127,20 +127,9 @@ impl Curves for Solidcore {
         {
             return Err(CurveRefused("only a clamped spline has joints to take out".into()));
         }
-        let mut out = curve.clone();
-        let mut spent = 0.0;
-        for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
-            for _ in 0..degree {
-                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
-                    Ok((next, bound)) => {
-                        out = next;
-                        spent += bound;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(out)
+        // Each removal certified on the stretch it can move, each span's moves summed
+        // (`curve_knots::without_smooth_joints`).
+        curve_knots::without_smooth_joints(curve, tolerance).map(|(out, _)| out).map_err(refused)
     }
 
     fn rebuild_within(

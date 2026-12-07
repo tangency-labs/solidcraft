@@ -160,6 +160,172 @@ fn remove_one(nurb: &NurbCurve, t: f64) -> solidcore::Result<Result<(NurbCurve, 
     Ok(Ok((removal.curve, bound)))
 }
 
+/// `curve` (a clamped spline or rational spline) with the joints it does not need taken out, and
+/// the largest of the certified bounds it moved by (0 where it moved nowhere): at each of its
+/// joints (a knot held as many times as its degree, [`joints`]) copies of the knot are removed one
+/// at a time ([`NurbCurve::remove_knot`]) while every point of the curve stays within `tol` of
+/// where it was.
+///
+/// Each removal is certified on the part of the curve it can move, not the whole curve: the
+/// stretch between the nearest knots on either side held as many times as the degree (or the
+/// curve's ends). Such a knot cuts the curve exactly (the control point there lies on it, and
+/// the two sides share no other), so the stretch before and after the removal is the curve's
+/// own control points and knots between them, with no arithmetic; the removal is kept to that
+/// stretch when every control point and knot outside it comes out the same (checked, else the
+/// whole curves are compared). The bound is [`certified_distance`], or for a rational curve the
+/// largest span bound of [`certified_rational_distance_by_span`]. Each span of the original
+/// curve keeps the sum of the bounds of the removals that moved it, and a removal is kept only
+/// while every span it moves stays within `tol`: each point is then within `tol` of where it was
+/// (the triangle inequality, span by span).
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline or rational spline, or a
+/// `tol` not finite or negative. A removal past `tol`, one that leaves a weight that is not
+/// positive, or one the kernel refuses or cannot bound ends that joint's removals: it is not an
+/// error.
+pub fn without_smooth_joints(curve: &Curve, tol: f64) -> Result<(Curve, f64)> {
+    let nurb = nurb_of(curve)?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(Error::Argument);
+    }
+    let Natural::Range(lo, hi) = curve.natural() else {
+        return Err(Error::Argument);
+    };
+    let at = solidcore::nurbs::knots::joints(nurb.knots(), nurb.degree(), [lo, hi]);
+    if at.is_empty() {
+        return Ok((curve.clone(), 0.0));
+    }
+    run("curve_knots::without_smooth_joints", |_| {
+        let p = nurb.degree();
+        // the original's spans (between its distinct knots) and what has moved each so far
+        let mut breaks: Vec<f64> = nurb.knots().to_vec();
+        breaks.dedup();
+        let mut spent = vec![0.0_f64; breaks.len().saturating_sub(1)];
+        let mut out = nurb.clone();
+        for &t in &at {
+            for _ in 0..p {
+                // a removal the kernel refuses ends the joint's removals, as one past `tol` does
+                let Ok(removal) = out.remove_knot(t, 1, f64::MAX) else {
+                    break;
+                };
+                if removal.removed == 0 {
+                    break;
+                }
+                let next = removal.curve;
+                if out.is_rational() && !next.cpts().iter().all(|q| q.w > 0.0) {
+                    break;
+                }
+                let (from, to) = stretch(&out, t, [lo, hi]);
+                let bound = match (sliced(&out, from, to), sliced(&next, from, to)) {
+                    (Some(a), Some(b)) if same_outside(&out, &next, from, to) => moved_by(&a, &b),
+                    _ => moved_by(&out, &next),
+                };
+                let Ok(bound) = bound else {
+                    break;
+                };
+                let span = |k: usize| {
+                    breaks
+                        .get(k)
+                        .zip(breaks.get(k + 1))
+                        .is_some_and(|(a, b)| *a >= from && *b <= to)
+                };
+                let fits = spent
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| span(*k))
+                    .all(|(_, s)| *s + bound <= tol);
+                if !bound.is_finite() || !fits {
+                    break;
+                }
+                for (k, s) in spent.iter_mut().enumerate() {
+                    if span(k) {
+                        *s += bound;
+                    }
+                }
+                out = next;
+            }
+        }
+        let most = spent.iter().copied().fold(0.0_f64, f64::max);
+        Ok(record_of(&out).map(|c| (c, most)))
+    })?
+}
+
+/// The stretch of `c` a removal at its interior knot `t` can move: from the nearest knot below
+/// `t` held as many times as the degree (or more: the curve's start) to the nearest one above.
+fn stretch(c: &NurbCurve, t: f64, [lo, hi]: [f64; 2]) -> (f64, f64) {
+    let p = c.degree();
+    let full: Vec<f64> = c
+        .knots()
+        .chunk_by(|a, b| a == b)
+        .filter_map(|run| run.first().filter(|_| run.len() >= p).copied())
+        .collect();
+    let from = full.iter().copied().filter(|k| *k < t).fold(lo, f64::max);
+    let to = full.iter().copied().filter(|k| *k > t).fold(hi, f64::min);
+    (from, to)
+}
+
+/// `c` over `[from, to]`, two of its knots held at least as many times as its degree: its own
+/// control points and knots between them, clamped there (a knot so held cuts the curve exactly),
+/// or `None` when they do not make a curve.
+fn sliced(c: &NurbCurve, from: f64, to: f64) -> Option<NurbCurve> {
+    let (first, last) = control_range(c, from, to)?;
+    let p = c.degree();
+    let inner = c.knots().iter().copied().filter(|k| *k > from && *k < to);
+    let knots: Vec<f64> = std::iter::repeat_n(from, p + 1)
+        .chain(inner)
+        .chain(std::iter::repeat_n(to, p + 1))
+        .collect();
+    let points = c.cpts().get(first..=last)?.to_vec();
+    NurbCurve::new(points, p, knots).ok()
+}
+
+/// The indices of the first and last control points of `c` over `[from, to]`, two of its knots
+/// held at least as many times as its degree: the control point at a knot so held is the one
+/// before its first copy (the first control point at the curve's start, whose first copy is the
+/// first knot).
+fn control_range(c: &NurbCurve, from: f64, to: f64) -> Option<(usize, usize)> {
+    let knots = c.knots();
+    let at = |u: f64| {
+        knots
+            .iter()
+            .position(|k| *k == u)
+            .map(|f| f.saturating_sub(1))
+    };
+    let (a, b) = (at(from)?, at(to)?);
+    (a < b && b < c.cpts().len()).then_some((a, b))
+}
+
+/// Whether `a` and `b` (`b` one control point and one knot fewer, a removal inside `[from, to]`)
+/// hold the same control points and knots outside that stretch, bit for bit.
+fn same_outside(a: &NurbCurve, b: &NurbCurve, from: f64, to: f64) -> bool {
+    let (Some((a0, a1)), Some((b0, b1))) = (control_range(a, from, to), control_range(b, from, to))
+    else {
+        return false;
+    };
+    let (pa, pb) = (a.cpts(), b.cpts());
+    let (ka, kb) = (a.knots(), b.knots());
+    let before = |k: &&f64| **k <= from;
+    let after = |k: &&f64| **k >= to;
+    a0 == b0
+        && pa.get(..=a0) == pb.get(..=b0)
+        && pa.get(a1..) == pb.get(b1..)
+        && ka.iter().filter(before).eq(kb.iter().filter(before))
+        && ka.iter().filter(after).eq(kb.iter().filter(after))
+}
+
+/// The kernel's certified bound of how far `b` is from `a` at the same parameter:
+/// [`certified_distance`], or for rational curves the largest span bound of
+/// [`certified_rational_distance_by_span`].
+fn moved_by(a: &NurbCurve, b: &NurbCurve) -> solidcore::Result<f64> {
+    if !a.is_rational() {
+        return certified_distance(a, b);
+    }
+    Ok(certified_rational_distance_by_span(a, b)?
+        .iter()
+        .map(|s| s.bound)
+        .fold(0.0_f64, f64::max))
+}
+
 /// Why [`remove_knot`] refuses a rational removal: it leaves a weight that is not positive.
 pub const WEIGHT_NOT_POSITIVE: &str = "the removal leaves a weight that is not positive";
 
@@ -691,6 +857,64 @@ mod tests {
         assert_eq!(parts(&back).1, 3);
         assert!(bound <= 1e-9, "{bound}");
         same_shape(&arc, &back, 1e-12);
+    }
+
+    /// A smooth curve put into Bezier form (each inner knot inserted until held three times) loses
+    /// every copy again under `without_smooth_joints`: the same six control points, every point
+    /// within the tolerance (sampled at 1001 parameters), the bound returned within it. As a
+    /// rational curve (weights not all one) the same. A joint where the curve turns a corner keeps
+    /// all its copies.
+    #[test]
+    fn smooth_joints_come_out_and_a_corner_stays() {
+        let w = [1.0, 2.0, 0.5, 1.5, 1.0, 1.0];
+        let plain = cv_curve(&WAVE, 3).unwrap();
+        let Curve::Spline { knots, .. } = &plain else {
+            panic!("a spline")
+        };
+        let rational = Curve::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: WAVE
+                .iter()
+                .zip(w)
+                .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                .collect(),
+        };
+        for c in [plain, rational] {
+            let inner: Vec<f64> = parts(&c)
+                .0
+                .iter()
+                .copied()
+                .filter(|k| *k > 0.0 && *k < 1.0)
+                .collect();
+            let mut bezier = c.clone();
+            for t in &inner {
+                bezier = insert_knot(&insert_knot(&bezier, *t).unwrap(), *t).unwrap();
+            }
+            assert_eq!(parts(&bezier).1, 3 * (inner.len() + 1) + 1, "Bezier form");
+            let (fewer, bound) = without_smooth_joints(&bezier, 1e-9).unwrap();
+            assert_eq!(parts(&fewer).1, 6, "{fewer:?}");
+            assert!(bound <= 1e-9, "{bound}");
+            for i in 0..=1000 {
+                let t = f64::from(i) / 1000.0;
+                assert!(norm(sub(at(&c, t), at(&fewer, t))) <= 1e-9, "at {t}");
+            }
+        }
+        // a corner: two lines' worth of a cubic meeting at a right angle at t = 0.5
+        let corner = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [3.0, 2.0, 0.0],
+                [3.0, 3.0, 0.0],
+            ],
+        };
+        let (kept, bound) = without_smooth_joints(&corner, 1e-9).unwrap();
+        assert_eq!(parts(&kept).1, 7);
+        assert_eq!(bound, 0.0);
     }
 
     /// A rational cubic whose middle weight is not one, its interior knot taken out: the move is
