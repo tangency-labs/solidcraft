@@ -16257,6 +16257,7 @@ mod settings_search_tests {
                 ("Orbit around", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:View center"),
                 ("Under the cursor", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Under the cursor"),
                 ("Origin", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Origin"),
+                ("Orbit around the selection", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around_selection"),
                 ("View navigator", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Axes", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Turn Around button", crate::prefs::PAGE_NAVIGATION, "prefs:navigator_turn_around"),
@@ -16275,8 +16276,9 @@ mod settings_search_tests {
                 h.frames(5);
                 let (_, _, hits) = nav(&h.ctx);
                 let matching: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page).collect();
-                // Axes matches both the navigator's choice and the Turn Around checkbox's label.
-                let expected = if query == "Axes" { 2 } else { 1 };
+                // Axes matches both the navigator's choice and the Turn Around checkbox's label;
+                // Orbit around matches both its choice and the Orbit around the selection checkbox.
+                let expected = if matches!(query, "Axes" | "Orbit around") { 2 } else { 1 };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
                     assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));
@@ -16284,6 +16286,13 @@ mod settings_search_tests {
                         .iter()
                         .find(|(_, hit)| hit.label == tr!(h.app, "prefs.navigation.axes_signed"))
                         .expect("the signed-axes choice matches Axes")
+                        .0
+                } else if query == "Orbit around" {
+                    assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "nav.orbit_around_selection.label")));
+                    matching
+                        .iter()
+                        .find(|(_, hit)| hit.label != tr!(h.app, "nav.orbit_around_selection.label"))
+                        .expect("the Orbit around choice matches Orbit around")
                         .0
                 } else {
                     matching[0].0
