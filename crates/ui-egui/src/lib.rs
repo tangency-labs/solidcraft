@@ -202,6 +202,7 @@ pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
+pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
@@ -2029,10 +2030,10 @@ impl SolveApp {
             .and_then(Value::as_array)
             .map(|a| {
                 // A path listed twice (saved by an older version, or written by two pages) is
-                // shown once (#23033).
+                // shown once (#23033), also when it is spelt two ways (#27583).
                 let mut recent: Vec<String> = Vec::new();
                 for p in a.iter().filter_map(Value::as_str) {
-                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| r == p) {
+                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p)) {
                         recent.push(p.to_string());
                     }
                 }

@@ -1051,6 +1051,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
+        // The route a design was saved on is a record; the process's route builds it.
+        kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
@@ -1135,6 +1137,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
+        plate_face_history,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -1160,6 +1163,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
+        && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

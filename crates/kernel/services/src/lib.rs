@@ -18,6 +18,10 @@ pub use solidcore_ops::ray_spline;
 pub use solidcore_ops::ray_tensor;
 pub use solidcore_ops::spline_space;
 
+/// The record's geometry evaluated (moved from solidcraft-geom, docs/design/kernel-layer.md §12 step 6).
+pub mod brep;
+/// The plan evaluator's glue in `cad_values` (moved from solidcraft-geom's `tess`).
+pub mod plan_glue;
 /// Bounded ray proofs against the faces of a record: which face a ray meets first, certified
 /// (forms picking). Moved from solidcraft-geom (docs/design/kernel-layer.md §12, step 6).
 pub mod ray;

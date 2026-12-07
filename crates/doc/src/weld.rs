@@ -12,6 +12,9 @@ pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "ar
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
+/// accepts them; the panel does not list them yet (Q277).
+pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
@@ -355,7 +358,7 @@ impl WeldSettings {
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
-            ("groove", self.groove.as_str(), GROOVES),
+            ("groove", self.groove.as_str(), if FLARE_GROOVES.contains(&self.groove.as_str()) { FLARE_GROOVES } else { GROOVES }),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
             ("root", self.root.as_str(), ROOTS),
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
@@ -483,6 +486,10 @@ pub struct WeldRecord {
     pub label: Option<String>,
     pub settings: WeldSettings,
     pub symbol: Option<Weld>,
+    /// Where its symbol sits in the 3D view when the user moved it (T309,
+    /// [`crate::weld_symbol_place`]); none: the default place. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -494,6 +501,8 @@ struct WrittenRecord {
     settings: WeldSettings,
     #[serde(default)]
     symbol: Option<Weld>,
+    #[serde(default)]
+    symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -506,7 +515,10 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(symbol) = &r.symbol {
             symbol.validate().map_err(|e| e.to_string())?;
         }
-        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol })
+        if let Some(place) = &r.symbol_place {
+            place.validate()?;
+        }
+        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place })
     }
 }
 impl WeldRecord {
