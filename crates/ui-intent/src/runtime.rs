@@ -105,6 +105,19 @@ impl<Cx> Runtime<Cx> {
         Some(subtree)
     }
 
+    /// Validate new placement snapshots once. An unchanged shared snapshot is immutable.
+    pub fn placement(&self, cx: &Cx, id: &str, previous: Option<&std::sync::Arc<Described>>) -> Option<std::sync::Arc<Described>> {
+        let module = self.modules.get(id)?;
+        let placement = module.placement(cx);
+        if previous.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &placement)) {
+            if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
+                return None;
+            }
+            description_ids(module.id(), &placement.root).ok()?;
+        }
+        Some(placement)
+    }
+
     /// Request rows that fit the collection snapshot the host will update.
     pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
         let NodeKind::Collection(collection) = &node.kind else { return None };
@@ -130,7 +143,7 @@ impl<Cx> Runtime<Cx> {
         let sink = self.post();
         let frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
         host.present(&frame, &sink);
-        let effects = self.dispatch(cx, &frame, &mut report);
+        let effects = self.dispatch(cx, &frame.modules, false, &mut report);
         self.last_frame = frame;
         if report.handled > 0 {
             self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
@@ -143,13 +156,23 @@ impl<Cx> Runtime<Cx> {
     /// A separately placed surface already painted this snapshot. Dispatch its
     /// input now and let the next paint refresh it without allocating the band twice.
     pub fn dispatch_presented(&mut self, cx: &mut Cx, frame: &Frame, host: &mut dyn Host) -> FrameReport {
+        self.apply_presented(cx, &frame.modules, false, host)
+    }
+
+    /// A placement can contain just the active tab. Queued intents from other
+    /// hosts still route against the full module if their node is outside it.
+    pub fn dispatch_placement(&mut self, cx: &mut Cx, placement: &Described, host: &mut dyn Host) -> FrameReport {
+        self.apply_presented(cx, std::slice::from_ref(placement), true, host)
+    }
+
+    fn apply_presented(&mut self, cx: &mut Cx, modules: &[Described], partial: bool, host: &mut dyn Host) -> FrameReport {
         let mut report = FrameReport::default();
-        let effects = self.dispatch(cx, frame, &mut report);
+        let effects = self.dispatch(cx, modules, partial, &mut report);
         host.apply_effects(&effects);
         report
     }
 
-    fn dispatch(&mut self, cx: &mut Cx, frame: &Frame, report: &mut FrameReport) -> Vec<(ModuleId, Effect)> {
+    fn dispatch(&mut self, cx: &mut Cx, modules: &[Described], partial: bool, report: &mut FrameReport) -> Vec<(ModuleId, Effect)> {
         let mut effects = Vec::new();
         let mut batch = self.queue.drain().into_iter().peekable();
         let mut targets = BTreeMap::new();
@@ -171,11 +194,15 @@ impl<Cx> Runtime<Cx> {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
                     if report.handled == 0 && report.invalid.iter().any(|(invalid, _)| invalid == id) {
                         None
-                    } else if report.handled == 0
-                        && let Some(m) = frame.modules.iter().find(|m| &m.module == id && m.instance == intent.instance)
-                    {
-                        Some(node_ids(&m.root))
                     } else {
+                        if report.handled == 0
+                            && let Some(m) = modules.iter().find(|m| &m.module == id && m.instance == intent.instance)
+                        {
+                            let ids = node_ids(&m.root);
+                            if !partial || ids.contains(&intent.node) {
+                                return Some(ids);
+                            }
+                        }
                         let root = module.describe(cx);
                         (&root.id == id.as_node_id() && validate_tree(&root, Some(id)).is_ok()).then(|| node_ids(&root))
                     }

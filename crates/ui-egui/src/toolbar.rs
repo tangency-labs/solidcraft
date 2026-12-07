@@ -1857,17 +1857,18 @@ impl<'n> RibbonPanels<'n> {
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         // The legacy section keys still identify customization, drag targets and
         // geometry (collapsed icon, search highlight and total in the tooltip).
-        let layout = crate::toolbar_custom::panel_lists_for(app, tab);
+        let layout = crate::toolbar_custom::shared_panel_lists(tab, app.preferences.legacy_surface_toolbar);
         let mut panels = Vec::new();
         for section in sections {
             let NodeKind::Group { label: Some(label), children: sets, .. } = &section.kind else { continue };
             let key = section.id.as_str().rsplit('/').next().unwrap_or_default().replace('_', " ").replace(":26", "&").to_ascii_uppercase();
             let Some(&(panel, ref commands, _)) = layout.iter().find(|(name, ..)| *name == key) else { continue };
-            let commands: Vec<_> = commands
+            let commands = commands
                 .iter()
                 .copied()
-                .filter(|c| app.preferences.sketch_construction_lines || solidcraft_engine::cmd::construction_line_mode(c.id).is_none())
-                .collect();
+                .filter(|c| app.preferences.sketch_construction_lines || solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
+            let first_command = commands.clone().next();
+            let commands: Vec<_> = commands.map(|c| c.id).collect();
             let mut large = Vec::new();
             let mut gallery = Vec::new();
             for set in sets {
@@ -1888,15 +1889,25 @@ impl<'n> RibbonPanels<'n> {
                         .map_or(selected, |(_, c)| c);
                     let cell = *purpose == ActionSetPurpose::Gallery;
                     let persistent = !cell && persistent_available(app, selected.id);
+                    let label = resolve(&action.label);
+                    let split_title = title.as_ref().map(resolve).unwrap_or_default();
                     let size = if cell {
                         ButtonSize { width: 0.0, min_width: 0.0 }
                     } else if labels {
-                        ButtonSize { width: ribbon::button_width(painter, ribbon_size_label(app, pinned, family)), min_width: BUTTON_MIN_WIDTH }
+                        // Playback switches its face to Stop History while running, but
+                        // retains the width of Play History. Splits keep their family width.
+                        let sizing = if split.is_some() {
+                            split_title.as_str()
+                        } else if pinned.id == "timeline.play" {
+                            ribbon_size_label(app, pinned, None)
+                        } else {
+                            &label
+                        };
+                        ButtonSize { width: ribbon::button_width(painter, sizing), min_width: BUTTON_MIN_WIDTH }
                     } else {
                         let width = if split.is_some() { 50.0 } else { 40.0 };
                         ButtonSize { width, min_width: width }
                     };
-                    let label = resolve(&action.label);
                     let button = PanelButton {
                         node,
                         shortcut: action.shortcut.as_deref(),
@@ -1925,7 +1936,7 @@ impl<'n> RibbonPanels<'n> {
                         persistent,
                         disabled: disabled_reason(action),
                         coming_soon: coming_soon(app, selected),
-                        split_title: title.as_ref().map(resolve).unwrap_or_default(),
+                        split_title,
                         split_name: family.map(|f| app.tr_label(f.label).to_owned()).unwrap_or_default(),
                     };
                     if cell { gallery.push(button) } else { large.push(button) }
@@ -1938,9 +1949,9 @@ impl<'n> RibbonPanels<'n> {
                 key: format!("{tab}:{panel}"),
                 label: resolve(label),
                 tip: format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len())),
-                icon: large.first().or(gallery.first()).map(|b| b.pinned).or(commands.first().copied()).map(|c| c.info(&app.session).icon),
+                icon: large.first().or(gallery.first()).map(|b| b.pinned).or(first_command).map(|c| c.icon),
                 enabled: !commands.is_empty() || panel == "SELECT",
-                commands: commands.iter().map(|c| c.id).collect(),
+                commands,
                 open: open_menu == Some(popup_id),
                 popup_id,
                 large,
@@ -2290,7 +2301,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         // Every panel with all its buttons (the user's pins have no cap); a toolbar too narrow
         // for them narrows the buttons, then trims panels into their drop-down and the » menu.
         let catalog = app.ribbon_catalog(ui.ctx());
-        let sections = catalog.modules.first().map(|m| tab_sections(&m.root, &tab)).unwrap_or_default();
+        let sections = catalog.as_ref().map(|m| tab_sections(&m.root, &tab)).unwrap_or_default();
         let right = r.right();
         if crate::workspace::visible_tabs(app).is_empty() {
             // Every tab is hidden: the ribbon says how to bring them back.

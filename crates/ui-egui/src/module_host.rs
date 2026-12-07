@@ -3,7 +3,8 @@ mod agent;
 
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Described, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen,
+    TextEntry,
 };
 use crate::ui_kit::{PresentationState, present::status_line};
 pub(crate) use agent::Describe;
@@ -32,16 +33,9 @@ struct CatalogPaint {
     viewport: egui::ViewportId,
     frame: u64,
     document: u64,
-    description: Arc<Frame>,
-}
-
-impl DesktopState {
-    fn catalog_for(&self, ctx: &egui::Context, document: u64) -> Option<&Arc<Frame>> {
-        self.catalog
-            .as_ref()
-            .filter(|p| p.viewport == ctx.viewport_id() && p.frame == ctx.cumulative_frame_nr() && p.document == document)
-            .map(|p| &p.description)
-    }
+    tab: String,
+    render: bool,
+    description: Arc<Described>,
 }
 
 struct DesktopHost<'a> {
@@ -110,26 +104,40 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    #[cfg(test)]
+    pub(crate) fn painted_ribbon(&self) -> Option<&Arc<Described>> {
+        self.module_presentation.catalog.as_ref().map(|p| &p.description)
+    }
+
     /// The ribbon lives in several hosts (including an animated overlay). All
     /// presentations in this frame borrow the same validated module description.
-    pub(crate) fn ribbon_catalog(&mut self, ctx: &egui::Context) -> Arc<Frame> {
-        if let Some(catalog) = self.module_presentation.catalog_for(ctx, self.session.uid) {
-            return catalog.clone();
+    pub(crate) fn ribbon_catalog(&mut self, ctx: &egui::Context) -> Option<Arc<Described>> {
+        let previous = self.module_presentation.catalog.as_ref();
+        let render = crate::render_workspace::active(self);
+        if let Some(p) = previous
+            && p.viewport == ctx.viewport_id()
+            && p.frame == ctx.cumulative_frame_nr()
+            && p.document == self.session.uid
+            && p.tab == self.ui.tab
+            && p.render == render
+        {
+            return Some(p.description.clone());
         }
-        let catalog = Arc::new(self.ui_runtime.describe_matching(self, |id| id.as_str() == "catalog"));
+        let catalog = self.ui_runtime.placement(self, "catalog", previous.map(|p| &p.description))?;
         self.module_presentation.catalog = Some(CatalogPaint {
             viewport: ctx.viewport_id(),
             frame: ctx.cumulative_frame_nr(),
             document: self.session.uid,
+            tab: self.ui.tab.clone(),
+            render,
             description: catalog.clone(),
         });
-        catalog
+        Some(catalog)
     }
 
     pub(crate) fn activate_ribbon_node(&mut self, ctx: &egui::Context, node: &crate::ui_intent::NodeId, rect: Option<egui::Rect>) {
         use crate::ui_intent::{Act, Intent, Phase};
-        let catalog = self.ribbon_catalog(ctx);
-        let Some(module) = catalog.modules.first() else { return };
+        let Some(module) = self.ribbon_catalog(ctx) else { return };
         let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
         if let Err(error) = self.ui_runtime.post().post(intent) {
             log::warn!("Ribbon input for {node}: {error}");
@@ -138,7 +146,7 @@ impl SolveApp {
         let mut rt = std::mem::take(&mut self.ui_runtime);
         let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
         self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
-        let mut report = rt.dispatch_presented(self, &catalog, &mut host);
+        let mut report = rt.dispatch_placement(self, &module, &mut host);
         self.ui_runtime = rt;
         self.module_presentation = host.state;
         self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
@@ -164,19 +172,13 @@ impl SolveApp {
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
         let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
-        // The toolbar still owns its surface. Keep the control channel's visibility
-        // contract for separately placed content, reusing a snapshot from this paint.
-        let catalog = state
-            .catalog_for(ctx, self.session.uid)
-            .and_then(|frame| frame.modules.first())
-            .filter(|m| (query.all || query.module.is_some()) && selected(&m.module));
         let hidden = if query.all || query.module.is_some() {
-            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id) && catalog.is_none_or(|m| m.module != *id))
+            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
         } else {
             Frame::default()
         };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
-        let modules = visible.chain(catalog.into_iter().chain(&hidden.modules).map(|m| (m, false)));
+        let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
         agent::AgentView::describe(state.frame, modules)
     }
 

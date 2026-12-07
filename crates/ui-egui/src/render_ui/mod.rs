@@ -41,9 +41,7 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
     let catalog = app.ribbon_catalog(ui.ctx());
     let jobs: Vec<_> = catalog
-        .modules
-        .first()
-        .into_iter()
+        .iter()
         .flat_map(|m| crate::toolbar::tab_sections(&m.root, "render"))
         .flat_map(crate::toolbar::children)
         .flat_map(crate::toolbar::children)
