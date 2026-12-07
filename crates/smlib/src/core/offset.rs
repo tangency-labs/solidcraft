@@ -66,6 +66,7 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Argument => Error::Argument,
         Ops::Empty => Error::Empty,
         Ops::NoRoom => Error::NoRoom,
+        Ops::WallLeavesNoRoom { wall, needs, deepest, unproved } => Error::WallLeavesNoRoom { wall, needs, deepest, unproved },
         Ops::NoEffect => Error::NoEffect,
         Ops::NotExact => Error::NotExact,
         Ops::NotSolid => Error::NotSolid,
@@ -116,7 +117,8 @@ fn working_copy(call: &'static str, body: &Body) -> Result<Body> {
 
 /// `smlib_shell`: the faces nearest `points` (each within `tolerance`) opened, the rest offset
 /// by `thickness` (negative: inward) into a wall; none gives a closed hollow body. An inward
-/// wall of a solid that leaves no cavity is [`Error::NoRoom`], refused before the shell.
+/// wall of a solid that leaves no cavity is [`Error::WallLeavesNoRoom`], refused before the
+/// shell.
 pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness: f64) -> Result<Body> {
     if !points_ok(points, true) || !tolerance_ok(tolerance) || !distance_ok(thickness) {
         return Err(Error::Argument);

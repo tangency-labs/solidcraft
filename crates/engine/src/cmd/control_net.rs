@@ -431,6 +431,16 @@ impl Session {
             .collect()
     }
 
+    /// How many picked faces Control Net Analysis still has a body for: a deleted body's pick is
+    /// not counted, a hidden body's is (its net comes back when the body is shown).
+    pub(crate) fn control_net_face_count(&self) -> usize {
+        if self.control_nets.is_empty() {
+            return 0;
+        }
+        let Ok(st) = self.world_state() else { return self.control_nets.len() };
+        self.control_nets.iter().filter(|k| st.body(&k.body).is_some()).count()
+    }
+
     /// Each net Control Net Analysis shows now, as `inspect.control_net` reports it.
     fn shown_nets(&self) -> Vec<ShownNet> {
         let Ok(st) = self.world_state() else { return Vec::new() };

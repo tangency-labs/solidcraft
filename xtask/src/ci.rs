@@ -4,11 +4,16 @@
 //! else `main`), committed, uncommitted or untracked. `--all` runs every check whatever changed.
 //!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
+//!
+//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/17] clippy -D
+//! warnings: ok in 3m12s`), and a failure names its step. `--status-file PATH` also keeps one
+//! line of JSON about the current step in that file, for scripts and agents that watch a run.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
-const USAGE: &str = "usage: cargo xtask ci [--all] [--base REF]";
+const USAGE: &str = "usage: cargo xtask ci [--all] [--base REF] [--status-file PATH]";
 
 /// A check that runs only when the branch changes one of `globs`.
 pub struct Gate {
@@ -57,13 +62,14 @@ pub const PATH_GATES: &[Gate] = &[
 ];
 
 /// The checks every run makes, in order, for the report.
-const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, \
+const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules, \
 mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     all: bool,
     base: Option<String>,
+    status_file: Option<PathBuf>,
 }
 
 fn parse(args: &[&str]) -> Result<Options, String> {
@@ -73,6 +79,7 @@ fn parse(args: &[&str]) -> Result<Options, String> {
         match *a {
             "--all" => o.all = true,
             "--base" => o.base = Some(it.next().ok_or(USAGE)?.to_string()),
+            "--status-file" => o.status_file = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -173,6 +180,68 @@ fn runner(check: &str) -> Option<Runner> {
     }
 }
 
+/// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
+const ALWAYS_STEPS: usize = 17;
+
+/// How many steps a run makes: the ones every run makes and the path gates that are on.
+fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
+    ALWAYS_STEPS + plan.iter().filter(|(_, on, _)| *on).count()
+}
+
+/// A step's time as `42s`, `3m12s` or `1h02m05s`.
+fn duration(secs: u64) -> String {
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s:02}s"),
+        (h, m, s) => format!("{h}h{m:02}m{s:02}s"),
+    }
+}
+
+/// The status file's one line: the step, of how many, its name, `running`, `ok` or `failed`, and
+/// the seconds it has taken.
+fn status_line(step: usize, total: usize, name: &str, state: &str, secs: u64) -> String {
+    let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{{\"step\":{step},\"total\":{total},\"name\":\"{name}\",\"state\":\"{state}\",\"seconds\":{secs}}}\n")
+}
+
+/// Numbers and times the steps of a run, and keeps the status file when there is one.
+struct Progress {
+    total: usize,
+    done: usize,
+    status_file: Option<PathBuf>,
+}
+
+impl Progress {
+    /// Runs one step: its number and name before it, its time after it, its number in its error.
+    fn step<T>(&mut self, name: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.done += 1;
+        let (n, total) = (self.done, self.total);
+        eprintln!("ci: [{n}/{total}] {name}");
+        self.status(name, "running", 0);
+        let start = Instant::now();
+        let result = f();
+        let secs = start.elapsed().as_secs();
+        match result {
+            Ok(v) => {
+                eprintln!("ci: [{n}/{total}] {name}: ok in {}", duration(secs));
+                self.status(name, "ok", secs);
+                Ok(v)
+            }
+            Err(e) => {
+                self.status(name, "failed", secs);
+                Err(format!("ci: step {n}/{total} ({name}) failed after {}: {e}", duration(secs)))
+            }
+        }
+    }
+
+    /// Rewrites the status file. A file that cannot be written never fails the run.
+    fn status(&self, name: &str, state: &str, secs: u64) {
+        if let Some(path) = &self.status_file {
+            std::fs::write(path, status_line(self.done, self.total, name, state, secs)).ok();
+        }
+    }
+}
+
 /// The quick gates first, so they fail fast; the wasm check (and doc tests) run while the test
 /// binaries do, which leaves cargo's build lock free. The path gates that read the command
 /// registry run after the tests, which build the CLI.
@@ -195,42 +264,41 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         eprintln!("ci: {} {}: {why}", if *on { "run " } else { "skip" }, g.check);
     }
     let on = |name: &str| plan.iter().any(|(g, run, _)| *run && g.check == name);
-    let gate = |name: &str| -> Result<(), String> {
-        if on(name) {
-            eprintln!("ci: {name}");
-            runner(name).map_or_else(|| Err(format!("no check named `{name}`")), |f| f(root))
-        } else {
-            Ok(())
-        }
+    let mut p = Progress { total: total_steps(&plan), done: 0, status_file: o.status_file.clone() };
+    let gate = |p: &mut Progress, name: &str| -> Result<(), String> {
+        if on(name) { p.step(name, || runner(name).map_or_else(|| Err(format!("no check named `{name}`")), |f| f(root))) } else { Ok(()) }
     };
 
-    crate::rustfmt::run(root, true)?;
-    crate::assets::run(root)?;
-    crate::icons::run(root)?;
-    crate::licences::run(root, true)?;
-    crate::lists::run(root, false)?;
-    crate::skills::run(root)?;
-    gate("scripts/test-format-pending.sh")?;
+    p.step("fmt --check", || crate::rustfmt::run(root, true))?;
+    p.step("assets", || crate::assets::run(root))?;
+    p.step("icons", || crate::icons::run(root))?;
+    p.step("licences --check", || crate::licences::run(root, true))?;
+    p.step("lists", || crate::lists::run(root, false))?;
+    p.step("skills", || crate::skills::run(root))?;
+    gate(&mut p, "scripts/test-format-pending.sh")?;
     // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
-    crate::cmd_layers(o.base.as_deref())?;
-    crate::package_includes::run(root)?;
+    p.step("layers", || crate::cmd_layers(o.base.as_deref()))?;
+    p.step("package-includes", || crate::package_includes::run(root))?;
     // Built on their own only when the change can affect them, and their tests only built: the
     // workspace's test run below runs them (CI's shared-crates job runs them on their own).
-    crate::shared::check(root, paths.as_deref(), crate::shared::Tests::Build)?;
-    crate::ui_containers::run(root)?;
-    crate::mesh_decisions::run(root)?;
+    p.step("shared", || crate::shared::check(root, paths.as_deref(), crate::shared::Tests::Build))?;
+    p.step("ui-containers", || crate::ui_containers::run(root))?;
+    p.step("ui-modules", || crate::ui_modules::run(root, o.base.as_deref()))?;
+    p.step("mesh-decisions", || crate::mesh_decisions::run(root))?;
     // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
     let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
-    crate::app_geometry::run(root, &base)?;
-    crate::ui_text_ids::run(root, &base)?;
+    p.step("app-geometry", || crate::app_geometry::run(root, &base))?;
+    p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
     let (c, what) = crate::clippy_workspace();
-    crate::run(c, what)?;
-    let (wasm, n) = crate::wasm_check()?;
-    crate::test_nextest::run_selected(vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), crate::test::doc_tests(&[], &[])])?;
-    gate("i18n --check")?;
-    gate("kernel-cases --coverage")?;
-    gate("plugin-examples")?;
-    crate::web_offline_test::run(root, None, false)?;
+    p.step("clippy -D warnings", || crate::run(c, what))?;
+    p.step("tests with the wasm check", || {
+        let (wasm, n) = crate::wasm_check()?;
+        crate::test_nextest::run_selected(vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), crate::test::doc_tests(&[], &[])])
+    })?;
+    gate(&mut p, "i18n --check")?;
+    gate(&mut p, "kernel-cases --coverage")?;
+    gate(&mut p, "plugin-examples")?;
+    p.step("web-offline-test", || crate::web_offline_test::run(root, None, false))?;
     let skipped: Vec<&str> = plan.iter().filter(|(_, run, _)| !run).map(|(g, _, _)| g.check).collect();
     if skipped.is_empty() {
         eprintln!("ci: all gates passed");
@@ -292,8 +360,58 @@ mod tests {
     #[test]
     fn parse_reads_all_and_base() {
         assert_eq!(parse(&[]).unwrap(), Options::default());
-        assert_eq!(parse(&["--all", "--base", "main"]).unwrap(), Options { all: true, base: Some("main".into()) });
+        assert_eq!(parse(&["--all", "--base", "main"]).unwrap(), Options { all: true, base: Some("main".into()), ..Options::default() });
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--base"]).is_err());
+    }
+
+    #[test]
+    fn parse_reads_the_status_file() {
+        assert_eq!(parse(&["--status-file", "ci.json"]).unwrap(), Options { status_file: Some("ci.json".into()), ..Options::default() });
+        assert!(parse(&["--status-file"]).is_err());
+    }
+
+    /// Only the steps that run are counted: the ones every run makes, and the path gates that are on.
+    #[test]
+    fn the_numbering_counts_only_the_steps_that_run() {
+        assert_eq!(total_steps(&plan(Some(&[]), false)), ALWAYS_STEPS);
+        assert_eq!(total_steps(&plan(Some(&["assets/locales/en.json".to_string()]), false)), ALWAYS_STEPS + 1);
+        assert_eq!(total_steps(&plan(None, true)), ALWAYS_STEPS + PATH_GATES.len());
+        // `ALWAYS_STEPS` is the number of steps `run` makes outside the path gates.
+        let source = include_str!("ci.rs").split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(source.matches("    p.step(\"").count(), ALWAYS_STEPS, "ALWAYS_STEPS must count the p.step calls in run");
+    }
+
+    /// A step takes the next number, passes its value on, and a failure names the step.
+    #[test]
+    fn a_step_is_numbered_and_a_failure_names_it() {
+        let file = std::env::temp_dir().join(format!("solidcraft-ci-status-{}.json", std::process::id()));
+        let mut p = Progress { total: 3, done: 0, status_file: Some(file.clone()) };
+        assert_eq!(p.step("first", || Ok::<_, String>(7)), Ok(7));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), status_line(1, 3, "first", "ok", 0));
+        let e = p.step("second", || Err::<(), _>("boom".to_string())).unwrap_err();
+        assert_eq!(e, "ci: step 2/3 (second) failed after 0s: boom");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), status_line(2, 3, "second", "failed", 0));
+        std::fs::remove_file(&file).ok();
+        // A status file that cannot be written does not fail the step.
+        let mut p = Progress { total: 1, done: 0, status_file: Some(std::env::temp_dir().join("solidcraft-no-such-folder").join("ci.json")) };
+        assert_eq!(p.step("only", || Ok::<_, String>(())), Ok(()));
+    }
+
+    #[test]
+    fn durations_and_the_status_line_read_plainly() {
+        assert_eq!(duration(0), "0s");
+        assert_eq!(duration(59), "59s");
+        assert_eq!(duration(192), "3m12s");
+        assert_eq!(duration(3600), "1h00m00s");
+        assert_eq!(duration(3725), "1h02m05s");
+        assert_eq!(
+            status_line(7, 20, "clippy -D warnings", "running", 0),
+            "{\"step\":7,\"total\":20,\"name\":\"clippy -D warnings\",\"state\":\"running\",\"seconds\":0}\n"
+        );
+        assert_eq!(
+            status_line(1, 1, "a \"b\" \\ c", "ok", 61),
+            "{\"step\":1,\"total\":1,\"name\":\"a \\\"b\\\" \\\\ c\",\"state\":\"ok\",\"seconds\":61}\n"
+        );
     }
 }

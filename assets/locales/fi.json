@@ -3102,7 +3102,6 @@
   "nav.touchpad.zoom": "Zoomaus (pystyvieritys tai nipistys)",
   "nav.touchscreen.help": "Vedä yhdellä sormella kiertääksesi, kahdella sormella panoroidaksesi ja nipistä zoomataksesi. Poista käytöstä käyttääksesi hiiren määrityksiä sormivedoille.",
   "nav.touchscreen.label": "Kosketusnäyttönavigointi",
-  "nav.upright_orbit_unrolls.help": "Kun näkymä on kallistettu (Katso kohti kallistetussa luonnoksessa tai näkymäkuution kääntönuolet), kiertäminen oikaisee sen pystyyn vetäessäsi, ja malli kääntyy osoittimen suuntaan. Pois: kallistettu näkymä säilyttää kallistuksensa kiertäessäsi, joten ylösalaisin oleva näkymä pysyy ylösalaisin.",
   "nav.upright_orbit_unrolls.label": "Kiertäminen oikaisee kallistetun näkymän pystyyn",
   "navbar.agent_chat": "Avustajan keskustelupaneeli",
   "navbar.agent_cursor": "Näytä agentin kohdistin",

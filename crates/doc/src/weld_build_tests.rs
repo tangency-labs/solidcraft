@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -26,7 +26,7 @@ fn saved(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)
         ..WeldSettings::default()
     };
     edit(&mut settings);
-    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
     let back: WeldRecord = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
     back.settings
 }
@@ -45,7 +45,7 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 /// and in its symbol, made from its settings, alike.
 fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let symbol = s.symbol().ok();
-    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol };
+    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None };
     super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
     record.settings.all_around
@@ -93,6 +93,97 @@ fn a_weld_that_runs_closed_round_its_joint_gets_the_all_around_mark() {
     assert!(!marked(along_foot, &[("web", &web), ("base", &base)]), "along a web's straight foot");
 }
 
+/// T350 (Q277): a butt weld with groove `flare_bevel` and a face pick on a round bar lying on a
+/// plate and one on the plate builds the flush flare-bevel on the side the bar was picked (Q275):
+/// r² (1 − π/4) along the bar's 60, here and on the parts moved and read back.
+#[test]
+fn a_flare_bevel_groove_weld_builds_from_its_record() {
+    let build = |there: bool| {
+        let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [rod, plate] = placed([rod, block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0])], there);
+        let side = rod.face_hits_by_ray(at([30.0, 0.0, 13.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0];
+        let top = at([20.0, 0.0, 8.0], there);
+        let groove = vec![face("plate", face_at(&plate, dir(UP, there), top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+        });
+        let weld = build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(weld.notices.is_empty(), "{:?}", weld.notices);
+        weld.bodies
+    };
+    let here = build(false);
+    let want = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    assert!(here[0].exact_bounds().unwrap().min.x > -1e-6, "the side picked, +x");
+    same_moved(&here, &build(true), "flare-bevel");
+}
+
+/// CodeRabbit on #27469: a flare groove does not drop what it cannot build. With an added fillet,
+/// or with a backing strip (its root and its pick), it is refused; without them it builds.
+#[test]
+fn a_flare_groove_weld_with_an_added_fillet_or_a_backing_strip_is_refused() {
+    let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+    let plate = block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 13.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let bottom = [0.0, 0.0, 0.0];
+    let weld = |edit: &dyn Fn(&mut WeldSettings)| {
+        let groove = vec![face("plate", face_at(&plate, UP, top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+            edit(s);
+        });
+        build_weld(&s, &[("rod", &rod), ("plate", &plate)])
+    };
+    assert!(weld(&|_| {}).is_ok(), "no fillet, no backing");
+    assert!(weld(&|s| s.add_fillet = false).is_ok(), "the fillet left off");
+    let fillet = weld(&|s| s.add_fillet = true).err();
+    assert!(matches!(fillet, Some(WeldBuildRefusal::NotBuiltYet(_))), "{fillet:?}");
+    let backing = weld(&|s| {
+        s.root = "backing_permanent".into();
+        s.picks.insert("backing".into(), vec![face("plate", face_at(&plate, [0.0, 0.0, -1.0], bottom), bottom)]);
+    })
+    .err();
+    assert!(matches!(backing, Some(WeldBuildRefusal::NotBuiltYet(_))), "{backing:?}");
+}
+
+/// T350 (Q277, Q276): a butt weld with groove `flare_v` and a face pick on each of two round bars
+/// 1 mm apart builds the flare-V on the side picked, filled to where they come nearest and closed
+/// flat across the gap: 11 × 5 between their axes and their tops less two quarter discs, along
+/// 60. Within the gap band it builds silent; with the user's gap band at 0.5 mm it says so.
+#[test]
+fn a_flare_v_groove_weld_builds_from_its_record() {
+    let build = |there: bool, band: Option<f64>| {
+        let rod = |x: f64| solidcraft_kernel::cylinder([x, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [a, b] = placed([rod(-5.5), rod(5.5)], there);
+        let hit = |r: &Body, x: f64| r.face_hits_by_ray(at([x, 0.0, 40.0], there), dir([0.0, 0.0, -1.0], there)).unwrap()[0];
+        let (ha, hb) = (hit(&a, -5.5), hit(&b, 5.5));
+        let groove = vec![face("a", ha.face, ha.point), face("b", hb.face, hb.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_v".into();
+            s.face = "flat".into();
+            if let Some(g) = band {
+                s.tolerances.insert("gap".into(), g);
+            }
+        });
+        let weld = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
+        (weld.bodies, weld.notices)
+    };
+    let (here, notices) = build(false, None);
+    assert!(notices.is_empty(), "{notices:?}");
+    let want = (55.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    let b = here[0].exact_bounds().unwrap();
+    assert!((b.min.z - 13.0).abs() < 1e-6 && (b.max.z - 18.0).abs() < 1e-6, "the side picked, above: {b:?}");
+    same_moved(&here, &build(true, None).0, "flare-V");
+    let (_, notices) = build(false, Some(0.5));
+    assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
@@ -108,6 +199,60 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fillet");
 }
 
+/// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
+/// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
+/// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
+#[test]
+fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let sides = [
+        ([10.0, 0.0, 1.5], [1.0, 0.0, 0.0], [15.0, 0.0, 0.0]),
+        ([-10.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [-15.0, 0.0, 0.0]),
+        ([0.0, 3.0, 1.5], [0.0, 1.0, 0.0], [0.0, 8.0, 0.0]),
+        ([0.0, -3.0, 1.5], [0.0, -1.0, 0.0], [0.0, -8.0, 0.0]),
+    ];
+    let line: Vec<WeldPick> =
+        sides.iter().flat_map(|&(t, n, p)| [face("tab", face_at(&tab, n, t), t), face("plate", face_at(&plate, UP, p), p)]).collect();
+    let s = saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+    assert_eq!(bodies.len(), 1);
+    let v = bodies[0].volume_at(1e-9).unwrap();
+    assert!((v - 178.862_461_737_446_84).abs() < 1e-4, "{v}");
+    assert_eq!(bodies[0].lumps().unwrap().len(), 1);
+}
+
+/// T264: a pair of face picks across the clearance names its corner only when they are the
+/// corner's two faces: one side of the tab and the plate's top builds, a second pair both on the
+/// plate's top is refused rather than taken for whichever corner has that face.
+#[test]
+fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let side = [10.0, 0.0, 1.5];
+    let (p, q) = ([15.0, 0.0, 0.0], [0.0, 8.0, 0.0]);
+    let good = [face("tab", face_at(&tab, [1.0, 0.0, 0.0], side), side), face("plate", face_at(&plate, UP, p), p)];
+    let one_face = [face("plate", face_at(&plate, UP, p), p), face("plate", face_at(&plate, UP, q), q)];
+    let parts = [("tab", &tab), ("plate", &plate)];
+    let fillet = |line: Vec<WeldPick>| {
+        saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+            s.face = "flat".into();
+            s.size_by_leg = true;
+        })
+    };
+    assert!(build_weld(&fillet(good.to_vec()), &parts).is_ok());
+    assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
+}
+
 #[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
@@ -121,6 +266,32 @@ fn a_butt_weld_between_two_plates_builds_from_its_record() {
         built(&s, &[("left", &left), ("right", &right)])
     };
     same_moved(&build(false), &build(true), "butt");
+}
+
+/// T208: a butt weld between a plate 120 long and one 100 long builds from its record up to the
+/// shorter plate's end (the 1 × 8 gap along 100, 800 mm³) with a note naming 100 of 120 mm, and
+/// moves with its parts.
+#[test]
+fn a_butt_weld_past_a_plate_s_end_stops_there_with_a_note() {
+    let build = |there: bool| {
+        let [left, right] = placed([block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 100.0])], there);
+        let (x, y) = (dir([1.0, 0.0, 0.0], there), dir([0.0, 1.0, 0.0], there));
+        let (lw, rw, lo, ro) =
+            (at([-0.5, -4.0, 60.0], there), at([0.5, -4.0, 60.0], there), at([-20.0, 0.0, 60.0], there), at([20.0, 0.0, 60.0], there));
+        let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+        let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+        build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let here = build(false);
+    let v = here.bodies[0].volume_at(1e-9).unwrap();
+    assert!((v - 800.0).abs() <= 1e-6 * 800.0, "{v}");
+    let notices = &here.notices;
+    assert!(
+        matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("100.00 mm of the joint's 120.00 mm") && !n.warning),
+        "{notices:?}"
+    );
+    same_moved(&here.bodies, &build(true).bodies, "butt past a plate's end");
 }
 
 #[test]
@@ -212,6 +383,76 @@ fn a_fillet_takes_the_size_it_is_given_by() {
     let (by_leg, by_throat) = (volume(true), volume(false));
     // a 5 throat has legs of 5√2: twice the section of 5 legs
     assert!((by_throat / by_leg - 2.0).abs() < 1e-4, "{by_throat} by throat, {by_leg} by leg");
+}
+
+/// T355: a fillet's size taken up to an edge, a face or a vertex is measured once from the face the
+/// weld rises against: z the leg, a its throat, z1 and z2 the leg on each face. What does not run
+/// along the joint, or lies off its faces, is refused in words.
+#[test]
+fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
+    use super::size_up_to;
+    // a web standing on a plate that ends at x = 12; the weld right of the web, the web's face first
+    let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [12.0, 20.0, 8.0])];
+    let parts = [("web", &web), ("base", &base)];
+    let (w, b) = ([4.0, 0.0, 20.0], [8.0, 0.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 1.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+    // the edge of `body` through `p` whose points all keep coordinate `fixed` and z
+    let edge = |name: &str, body: &Body, p: [f64; 3], fixed: usize| {
+        let index = body
+            .edge_faces_and_points()
+            .iter()
+            .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - p[2]).abs() < 1e-9 && ([q.x, q.y][fixed] - p[fixed]).abs() < 1e-9))
+            .unwrap();
+        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None }
+    };
+    let vertex = |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let near = |r: Result<f64, WeldBuildRefusal>, want: f64| matches!(r, Ok(v) if (v - want).abs() < 1e-9);
+    let plate_edge = edge("base", &base, [12.0, 0.0, 8.0], 0);
+    let plate_end = [12.0, 0.0, 4.0];
+    let plate_end = face("base", face_at(&base, [1.0, 0.0, 0.0], plate_end), plate_end);
+    // the plate's top right edge, its end face and its corner lie 8 from the web's face
+    for target in [&plate_edge, &plate_end, &vertex([12.0, 20.0, 8.0])] {
+        assert!(near(size_up_to(&s, &parts, "z", target), 8.0), "{target:?}");
+        assert!(near(size_up_to(&s, &parts, "z2", target), 8.0), "{target:?}");
+    }
+    assert!(near(size_up_to(&s, &parts, "a", &plate_edge), 8.0 / 2f64.sqrt()));
+    // up the web to its top edge: 32 above the plate, the first leg
+    let web_top = edge("web", &web, [4.0, 0.0, 40.0], 0);
+    assert!(near(size_up_to(&s, &parts, "z1", &web_top), 32.0));
+    let refused = |key: &str, target: &WeldPick, words: &str| {
+        let r = size_up_to(&s, &parts, key, target);
+        assert!(matches!(&r, Err(WeldBuildRefusal::Picks(why)) if why.contains(words)), "{key} {target:?}: {r:?}");
+    };
+    refused("z1", &plate_edge, "other leg's face");
+    // the plate's back top edge runs across the joint; a point in the air lies on neither face
+    refused("z", &edge("base", &base, [0.0, 20.0, 8.0], 1), "does not run along");
+    refused("z", &vertex([50.0, 0.0, 50.0]), "not on one of the joint's faces");
+    refused("h", &plate_edge, "z, a, z1 or z2");
+    let spot = WeldSettings { weld_type: "spot".into(), ..s.clone() };
+    assert!(matches!(size_up_to(&spot, &parts, "z", &plate_edge), Err(WeldBuildRefusal::NotBuiltYet(_))));
+
+    // a face reaches the plate (an end block standing on it, its face 6 from the web's) or does
+    // not (the same block 92 above it): only the one that reaches gives a leg
+    // a block wider than the plate touches it only along the middle of its edge: still on it
+    for (y, z0, leg) in [(20.0, 8.0, Some(6.0)), (30.0, 8.0, Some(6.0)), (20.0, 100.0, None)] {
+        let end = block([10.0, -y, z0], [14.0, y, z0 + 10.0]);
+        let parts = [("web", &web), ("base", &base), ("end", &end)];
+        let p = [10.0, 0.0, z0 + 5.0];
+        let target = face("end", face_at(&end, [1.0, 0.0, 0.0], p), p);
+        let r = size_up_to(&s, &parts, "z", &target);
+        match leg {
+            Some(leg) => assert!(near(r, leg), "on the plate"),
+            None => assert!(matches!(&r, Err(WeldBuildRefusal::Picks(why)) if why.contains("does not reach")), "{r:?}"),
+        }
+    }
+
+    // a part and an index alone are an edge, in `line` and as the target: on one tee, its right
+    // inside edge the joint, the plate's top right edge 8 from the web
+    let tee = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+    let bare = |p: [f64; 3]| WeldPick { edge: None, ..edge("tee", &tee, p, 0) };
+    let s = saved("fillet", &[("z", 1.0)], vec![("line", vec![bare([4.0, 0.0, 8.0])])], |s| s.face = "flat".into());
+    assert!(near(size_up_to(&s, &[("tee", &tee)], "z", &bare([12.0, 0.0, 8.0])), 8.0));
 }
 
 /// A spot-like weld (`weld_type`, `process`) picked at `points` on the upper sheet's top, with
@@ -319,6 +560,46 @@ fn an_edge_weld_builds_from_its_record() {
     same_moved(&build(false), &build(true), "edge");
 }
 
+/// T344: an edge weld's saved face size, ends and side reach the build: a convex cap `h` high, a
+/// concave face on both sides (the joint's own ends at z 0 and the plates' far ends at z -15), and
+/// a rounded end, which keeps the cap within the path.
+#[test]
+fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
+    let [a, b] = [block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0])];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = || vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let parts = [("a", &a), ("b", &b)];
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    // a circular segment 6 wide and h high, 30 long
+    let segment = |h: f64| {
+        let r = (9.0 + h * h) / (2.0 * h);
+        let th = 2.0 * (3.0 / r).asin();
+        r * r / 2.0 * (th - th.sin()) * 30.0
+    };
+    let convex = built(&saved("edge", &[("w", 6.0), ("h", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
+    assert_eq!(convex.len(), 1);
+    assert!((volume(&convex[0]) - segment(1.0)).abs() < 1e-6 * segment(1.0), "convex h 1: {}", volume(&convex[0]));
+    let both = built(
+        &saved("edge", &[("w", 6.0), ("h", 0.5)], vec![("area", area())], |s| {
+            s.face = "concave".into();
+            s.both_sides = true;
+        }),
+        &parts,
+    );
+    assert_eq!(both.len(), 2, "one weld on each side");
+    let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
+    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
+        let bb = body.exact_bounds().unwrap();
+        assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
+        assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));
+    }
+    let other = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.side = "other".into()), &parts);
+    assert!(other.len() == 1 && other[0].exact_bounds().unwrap().max.z < -15.0 + 1e-6, "the other side only");
+    let rounded = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.ends = "rounded".into()), &parts);
+    let bb = rounded[0].exact_bounds().unwrap();
+    assert!(bb.min.y > -1e-6 && bb.max.y < 30.0 + 1e-6 && volume(&rounded[0]) < segment(1.5), "rounded ends within the path: {bb:?}");
+}
+
 #[test]
 fn surfacing_builds_from_its_record_beside_another_part() {
     let build = |there: bool| {
@@ -353,11 +634,6 @@ fn a_weld_that_cannot_build_from_its_record_says_why() {
     // a pick naming a part not given
     let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("gone", top, [0.0, 0.0, 2.5])])], |_| ());
     assert!(matches!(build_weld(&s, &parts), Err(WeldBuildRefusal::PartMissing(name)) if name == "gone"));
-    // a fillet's spans are not read from the record yet
-    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![face("upper", top, [0.0, 0.0, 2.5])])], |s| {
-        s.spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 30.0 });
-    });
-    assert!(matches!(build_weld(&s, &parts), Err(WeldBuildRefusal::NotBuiltYet(_))));
     // a spot wider than the sheets hold: the spot's own refusal
     let s = saved(
         "spot",
@@ -366,6 +642,201 @@ fn a_weld_that_cannot_build_from_its_record_says_why() {
         |_| (),
     );
     assert!(matches!(build_weld(&s, &parts), Err(WeldBuildRefusal::Spot(_))));
+}
+
+/// The settings of a fillet with legs of 5 along the web's side at x = -4 standing on the base,
+/// with `spans`: picked as two faces of `web` and `base` (two names for one part when they are
+/// one), its joint the web's foot, 40 long along y.
+fn intermittent(web: &Body, base: &Body, names: [&str; 2], spans: WeldSpans, there: bool) -> WeldSettings {
+    let (w, b) = (at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there));
+    let line = vec![face(names[0], face_at(web, dir([1.0, 0.0, 0.0], there), w), w), face(names[1], face_at(base, dir(UP, there), b), b)];
+    saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg, s.spans) = ("flat".into(), true, Some(spans));
+    })
+}
+
+/// The web and base of [`intermittent`], here or turned, moved and read back.
+fn web_on_base(there: bool) -> [Body; 2] {
+    placed([block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])], there)
+}
+
+/// T345: an intermittent fillet between two parts builds from its record, its lengths from the
+/// joint's start: 2 lengths of 10 at a pitch of 25 along the 40 foot are 20 of its triangle of
+/// 12.5 (legs 5); turned, moved and read back, the weld moves with the parts.
+#[test]
+fn an_intermittent_fillet_between_two_parts_builds_from_its_record() {
+    let build = |there: bool| {
+        let [web, base] = web_on_base(there);
+        let s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, there);
+        let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(built.notices.is_empty(), "{:?}", built.notices);
+        built.bodies
+    };
+    let here = build(false);
+    let volume: f64 = here.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 12.5 * 20.0).abs() < 1e-6, "{volume}");
+    same_moved(&here, &build(true), "intermittent fillet");
+}
+
+/// T345: an intermittent fillet on one part (the web and base joined) builds from its record as
+/// between two; lengths past the joint's end are cut there, with a notice: 3 lengths of 10 at a
+/// pitch of 20 along 40 build two (the third would start at the end).
+#[test]
+fn an_intermittent_fillet_on_one_part_builds_and_its_lengths_stop_at_the_joint_s_end() {
+    let [web, base] = web_on_base(false);
+    let part = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+    let s = intermittent(&part, &part, ["part", "part"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, false);
+    let built = build_weld(&s, &[("part", &part)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 12.5 * 20.0).abs() < 1e-6, "one part: {volume}");
+    assert!(built.notices.is_empty(), "{:?}", built.notices);
+
+    let s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 3, length_mm: 10.0, pitch_mm: 20.0 }, false);
+    let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 12.5 * 20.0).abs() < 1e-6, "past the end: {volume}");
+    assert!(
+        matches!(
+            built.notices.as_slice(),
+            [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 2, saved: 3, length, .. })] if (length - 40.0).abs() < 1e-6
+        ),
+        "{:?}",
+        built.notices
+    );
+}
+
+/// T345: the first time an intermittent fillet builds from its record it saves where its lengths
+/// start, a `start` pick: a face at one end of the joint (the web's foot, at y = -20 or 20) that
+/// does not reach the other. Built again, the record keeps it; on the parts turned, moved and read
+/// back, with that start moved along, the record keeps it too and the weld is the one here moved.
+#[test]
+fn an_intermittent_fillet_saves_where_its_lengths_start_and_keeps_it_when_the_parts_move() {
+    let spans = WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 };
+    let record = |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
+    let [web, base] = web_on_base(false);
+    let mut here = record(intermittent(&web, &base, ["web", "base"], spans.clone(), false));
+    let first = super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
+    let [pick] = start.as_slice() else { panic!("one start: {start:?}") };
+    let p = pick.face.unwrap_or_else(|| panic!("a face pick: {pick:?}"));
+    assert!((p[0] + 4.0).abs() < 1e-6 && (p[1].abs() - 20.0).abs() < 1e-6 && (p[2] - 8.0).abs() < 1e-6, "at an end of the foot: {p:?}");
+    super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(here.settings.picks.get("start"), Some(&start), "built again");
+
+    let [web2, base2] = web_on_base(true);
+    let (name, end) = (pick.body.clone().unwrap_or_default(), at(p, true));
+    let part = if name == "web" { &web2 } else { &base2 };
+    let moved = face(&name, face_at(part, dir([0.0, p[1].signum(), 0.0], true), end), end);
+    let mut there = record(intermittent(&web2, &base2, ["web", "base"], spans, true));
+    there.settings.picks.insert("start".into(), vec![moved.clone()]);
+    let built = super::build_record(&mut there, &[("web", &web2), ("base", &base2)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(there.settings.picks.get("start"), Some(&vec![moved]), "moved");
+    same_moved(&first.bodies, &built.bodies, "intermittent fillet from its saved start");
+}
+
+/// T345: a start saved at the other end of the joint lays the lengths from there: 2 lengths of 10
+/// at a pitch of 25 along the web's 40 foot (y from -20 to 20) cover y -20 to 15 from the end at
+/// y = -20, and -15 to 20 from the end at y = 20.
+#[test]
+fn an_intermittent_fillet_s_lengths_start_at_the_end_its_saved_start_touches() {
+    let [web, base] = web_on_base(false);
+    let reach = |end: f64| -> [f64; 2] {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, false);
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+        built
+            .bodies
+            .iter()
+            .map(|b| b.exact_bounds().unwrap())
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| [lo.min(b.min.y), hi.max(b.max.y)])
+    };
+    for (end, want) in [(-20.0, [-20.0, 15.0]), (20.0, [-15.0, 20.0])] {
+        let got = reach(end);
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "from y = {end}: {got:?}, not {want:?}");
+    }
+}
+
+/// T345: intermittent lengths on a fillet along two edges (both sides of the web) are refused for
+/// now, naming the fix: weld each edge on its own.
+#[test]
+fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
+    let [web, base] = web_on_base(false);
+    let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
+    let x = [1.0, 0.0, 0.0];
+    let top = face_at(&base, UP, b1);
+    let line = vec![face("web", face_at(&web, x, w1), w1), face("base", top, b1), face("web", face_at(&web, x, w2), w2), face("base", top, b2)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
+    });
+    let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
+    assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralEdges { edges: 2 }))), "{got:?}");
+}
+
+/// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of
+/// `base` (z = 8), picked at y = `y`, with `spans`.
+fn web_and_base_at(web: &Body, base: &Body, y: f64, spans: WeldSpans) -> WeldSettings {
+    let (w, b) = ([-4.0, y, 20.0], [-15.0, y, 8.0]);
+    let line = vec![face("web", face_at(web, [1.0, 0.0, 0.0], w), w), face("base", face_at(base, UP, b), b)];
+    saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg, s.spans) = ("flat".into(), true, Some(spans));
+    })
+}
+
+/// T345 (#27563 review): a web longer than the base under it (y from -100 to 40 on a base from 0
+/// to 40) lays its lengths along the joint the parts meet along, 40 long, not along the web's
+/// whole foot: 2 lengths of 10 at a pitch of 25 are 20 of its triangle of 12.5 (legs 5).
+#[test]
+fn an_intermittent_fillet_on_a_web_longer_than_its_base_lies_along_the_joint() {
+    let (web, base) = (block([-4.0, -100.0, 8.0], [4.0, 40.0, 40.0]), block([-30.0, 0.0, 0.0], [30.0, 40.0, 8.0]));
+    let s = web_and_base_at(&web, &base, 20.0, WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 12.5 * 20.0).abs() < 1e-6, "{volume}");
+    let reach = built
+        .bodies
+        .iter()
+        .map(|b| b.exact_bounds().unwrap())
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| [lo.min(b.min.y), hi.max(b.max.y)]);
+    assert!(reach[0] >= -1e-6 && reach[1] <= 40.0 + 1e-6, "on the base: {reach:?}");
+}
+
+/// T345 (#27563 review): a web standing over an opening in its base (y from 65 to 85 under a foot
+/// from 0 to 100) meets it along two stretches; intermittent lengths there are refused for now,
+/// not laid out on both by the first stretch's length.
+#[test]
+fn an_intermittent_fillet_over_an_opening_in_its_base_is_refused_for_now() {
+    let web = block([-4.0, 0.0, 8.0], [4.0, 100.0, 40.0]);
+    let base = solidcraft_kernel::boolean(&block([-30.0, 0.0, 0.0], [30.0, 100.0, 8.0]), &block([-10.0, 65.0, -1.0], [10.0, 85.0, 9.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let s = web_and_base_at(&web, &base, 30.0, WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
+    assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralJoints { joints: 2 }))), "{got:?}");
+}
+
+/// T345: a weld type that builds no intermittent lengths yet builds whole from a record that saves
+/// them, with a notice: a butt weld (built apart) and surfacing (built by the shared path).
+#[test]
+fn intermittent_lengths_on_a_weld_that_builds_none_are_a_notice() {
+    let spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 30.0 });
+    let [lower, upper] = sheets(false);
+    let s = saved("surfacing", &[("t", 2.0)], vec![("area", vec![face("upper", face_at(&upper, UP, [0.0, 0.0, 2.5]), [0.0, 0.0, 2.5])])], |s| {
+        s.spans = spans.clone();
+    });
+    let built = build_weld(&s, &[("lower", &lower), ("upper", &upper)]).unwrap();
+    assert!(!built.bodies.is_empty());
+    assert_eq!(built.notices, vec![WeldNotice::SpansNotShown], "surfacing");
+
+    let [left, right] = [block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])];
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let (lw, rw, lo, ro) = ([-0.5, -4.0, 60.0], [0.5, -4.0, 60.0], [-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
+    let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+    let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| (s.face, s.spans) = ("flat".into(), spans.clone()));
+    let built = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap();
+    assert!(!built.bodies.is_empty());
+    assert!(built.notices.contains(&WeldNotice::SpansNotShown), "butt: {:?}", built.notices);
 }
 
 #[test]

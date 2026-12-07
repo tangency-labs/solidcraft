@@ -23,33 +23,8 @@ pub fn above(a: f64, b: f64) -> bool {
     matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
 }
 
-/// The next double above `x` (`f64::next_up` needs Rust 1.86; the MSRV is 1.85). The
-/// sign branches prevent integer wrap: positive finite bits are below +infinity's, and
-/// negative nonzero bits are above the sign bit. NaN and +infinity are returned as is.
-#[must_use]
-pub fn next_up(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        x
-    } else if x == 0.0 {
-        f64::from_bits(1)
-    } else if x > 0.0 {
-        f64::from_bits(x.to_bits() + 1)
-    } else {
-        f64::from_bits(x.to_bits() - 1)
-    }
-}
-
-/// The next double below `x`, using the same MSRV-compatible primitive as
-/// [`next_up`]. Both signed zeros step to the negative minimum subnormal;
-/// negative infinity and NaN (including its sign and payload) are unchanged.
-#[must_use]
-pub fn next_down(x: f64) -> f64 {
-    if x.is_nan() {
-        x
-    } else {
-        -next_up(-x)
-    }
-}
+/// The next double above and below `x`, shared with the applications: `cad-nurbs`.
+pub use cad_nurbs::{next_down, next_up};
 
 /// The answer of comparing a certified quantity with a tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

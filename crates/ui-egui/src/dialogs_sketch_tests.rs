@@ -51,7 +51,7 @@ fn a_context_error_offers_no_create_issue_button_10181() {
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Body1"})).unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.settle();
-    h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 5, point: solidcore_record::Vec3::new(20.0, 15.0, 20.0) }];
+    h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 5, point: cad_values::Vec3::new(20.0, 15.0, 20.0) }];
     h.app.start("sketch.project");
     h.frames(4);
     assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::SketchProject { .. })), "the Project panel opens for the live sketch");
@@ -298,7 +298,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     );
     // A model edge is cut with the plane too (#10484).
     let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 10.0) }];
+    d.inputs[0].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 10.0) }];
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(
         cmds,
@@ -346,7 +346,7 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
     let link = &sk.sketch.links[0].id;
     let at: Vec<_> = sk.sketch.link_points(link).iter().filter_map(|p| sk.sketch.point(*p)).map(|p| sk.plane.to_world(p)).collect();
     assert_eq!(at.len(), 1, "{at:?}");
-    assert!(at[0].dist(solidcore_record::Vec3::new(20.0, 0.0, 0.0)) < 1e-6, "{at:?}");
+    assert!(at[0].dist(cad_values::Vec3::new(20.0, 0.0, 0.0)) < 1e-6, "{at:?}");
 }
 
 /// A Project of an edge and a vertex beside it names both in the status line: the curve, and
@@ -362,8 +362,8 @@ fn project_status_names_a_lone_point_beside_a_curve() {
     {
         let d = h.app.dialog.as_mut().expect("Project opens its dialog");
         d.inputs[0].items = vec![
-            Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(20.0, 0.0, 20.0) },
-            Sel::Vertex { body: "Post".into(), point: solidcore_record::Vec3::new(40.0, 30.0, 20.0) },
+            Sel::Edge { body: "Post".into(), index: 0, point: cad_values::Vec3::new(20.0, 0.0, 20.0) },
+            Sel::Vertex { body: "Post".into(), point: cad_values::Vec3::new(40.0, 30.0, 20.0) },
         ];
     }
     h.app.status = None;
@@ -828,6 +828,36 @@ fn sketch_pattern_dialog_preserves_expression_text_when_applying_and_editing() {
     }
 }
 
+#[test]
+fn a_driven_pattern_spacing_shows_its_value_and_takes_a_new_quantity() {
+    let mut h = fixture();
+    let created = |r: &serde_json::Value| r["created"]["curves"][0].as_str().unwrap().to_string();
+    let circle = created(&h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap());
+    h.app.run("sketch.constraint.fix", json!({"entity": circle, "fixed": true})).unwrap();
+    let made = h.app.run("sketch.pattern.rectangular", json!({"entities": [circle], "count": 4, "spacing": 10, "dir": [1, 0]})).unwrap();
+    let (pattern, k) = (made["pattern"].as_str().unwrap().to_string(), made["dimensions"][0].as_str().unwrap().to_string());
+    // A line between the seed and the first copy, made equal to a 12 mm line, sets the spacing.
+    let bridge = created(&h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true})).unwrap());
+    let line = created(&h.app.run("sketch.line", json!({"points": [[0, -10], [12, -10]]})).unwrap());
+    h.app.run("sketch.constraint.horizontal", json!({"line": line})).unwrap();
+    h.app.run("sketch.constraint.fix", json!({"entity": format!("{line}.start"), "fixed": true})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities": [line], "type": "length", "value": 12})).unwrap();
+    h.app.run("sketch.toggle_driven", json!({"constraint": k, "driven": true})).unwrap();
+    h.app.run("sketch.constraint.equal", json!({"a": bridge, "b": line})).unwrap();
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::SketchModify(Mod::PatternRect { count, spacing, .. }) = &mut d.kind else { panic!("expected a sketch pattern dialog") };
+    assert_eq!(spacing, "12 mm");
+    *count = "5".into();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["pattern"], pattern.as_str());
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.patterns.iter().find(|p| p.id == pattern).map(|p| p.instances.len()), Some(4));
+    let driven = sk.constraints.iter().find(|c| c.id == k).unwrap();
+    assert!(driven.driven && driven.kind.value().is_some_and(|v| (v - 12.0).abs() < 1e-6), "{driven:?}");
+}
+
 /// Transform scales, turns and moves what is picked as one, by handles on its box or by the
 /// window's numbers, and OK applies it in a single step.
 #[test]
@@ -917,7 +947,7 @@ fn transform_scales_about_a_picked_center() {
     h.settle();
     let (ids, corner) = {
         let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let corner = sk.points.iter().find(|p| p.id != "origin" && p.pos.dist(solidcore_record::Vec2::new(10.0, 10.0)) < 1e-9).unwrap().id.clone();
+        let corner = sk.points.iter().find(|p| p.id != "origin" && p.pos.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-9).unwrap().id.clone();
         (sk.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), corner)
     };
     let mut d = Dialog::for_command(&h.app, "sketch.transform").unwrap();
@@ -964,7 +994,7 @@ fn transform_turns_only_the_rectangle_clicked_inside_not_the_one_inside_it() {
     h.app.run("sketch.rectangle.two_point", json!({"p0":[20,15],"p1":[30,25]})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
     h.settle();
-    let corners = |h: &Harness, lines: &[&str]| -> Vec<solidcore_record::Vec2> {
+    let corners = |h: &Harness, lines: &[&str]| -> Vec<cad_values::Vec2> {
         let state = h.app.session.world_state().unwrap();
         let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         lines.iter().map(|l| sk.point(sk.resolve_point(&format!("{l}.start")).unwrap()).unwrap()).collect()
@@ -1484,7 +1514,7 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     h.app.start("sketch.project");
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false), "Geometry offers the switch, off");
-    let pick = Sel::Edge { body: "B".into(), index, point: solidcore_record::Vec3::new(20.0, 0.0, 10.0) };
+    let pick = Sel::Edge { body: "B".into(), index, point: cad_values::Vec3::new(20.0, 0.0, 10.0) };
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();

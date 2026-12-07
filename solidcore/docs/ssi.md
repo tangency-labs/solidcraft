@@ -343,7 +343,11 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    tangents that do not point into each other, is a touching point and ends the search.
 3. **Boundary planes.** `do_boundary_plane_test` (`p2.rs`) compares the planar boundaries of the two
    control nets: every sample of each boundary beyond the other's plane proves the surfaces apart;
-   a pair just touching is a graze, answered by intersecting the two boundary curves.
+   a pair just touching is a graze, answered by intersecting the two boundary curves. A stretch
+   the two boundaries share is returned as a curve, typed (coincident, tangent or crossing) from
+   its two end points; an end where the normals are parallel and no direction can be read from
+   the curvatures counts as a point of a tangent curve, because the curve through it is already
+   known.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
    when the curve is open and starts along a boundary. A solution on the seam of a closed

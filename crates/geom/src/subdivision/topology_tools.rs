@@ -1,7 +1,7 @@
 //! Bounded quad topology tools independent of document and viewport state.
 use super::{Cage, Result, bad, key};
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

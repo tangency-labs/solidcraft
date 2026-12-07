@@ -136,6 +136,7 @@ impl State {
     }
     /// Whether the header offers Stop: only while a turn (or the start of the agent) can be
     /// stopped. An idle, connected agent has nothing to stop.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn shows_stop(self) -> bool {
         matches!(self, State::Starting | State::Busy)
     }

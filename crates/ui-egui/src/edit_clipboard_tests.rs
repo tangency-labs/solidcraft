@@ -1,7 +1,7 @@
 //! Copy and Paste from the keyboard and the context menu (#1480).
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -468,7 +468,7 @@ fn contribution_move_copy_of_a_pasted_component_stays_with_its_document() {
 
 #[test]
 fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let file = ContributionPart::new();
     let mut h = crate::scenario::Harness::new();
     *h.app = contribution_saved_part(&file);
@@ -513,7 +513,7 @@ fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
 
 #[test]
 fn contribution_paste_pointer_uses_parent_coordinates_and_safe_fallbacks() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc;
     let mut h = crate::scenario::Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Parent","grounded":false})).unwrap();
@@ -1015,7 +1015,7 @@ fn paste_new_into_selected_parent_keeps_child_face_attachment() {
         .faces(0.01)
         .unwrap()
         .into_iter()
-        .find(|face| body.body.face_plane(face.index).is_some_and(|plane| plane.normal().dot(solidcore_record::Vec3::Z) > 0.999))
+        .find(|face| body.body.face_plane(face.index).is_some_and(|plane| plane.normal().dot(cad_values::Vec3::Z) > 0.999))
         .unwrap();
     let uncut_volume = app.run("inspect.measure", json!({"bodies":[body_name]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
     app.run("sketch.create", json!({"plane":{"body":body_name,"face":face.centroid,"index":face.index,"path":source_path},"name":"Sketch2"}))

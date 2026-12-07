@@ -6,9 +6,9 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
+use cad_values::{Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::hardware_catalog::{HardwareKind, hardware_size, hardware_sizes_of};

@@ -1,8 +1,8 @@
 //! Associative offsets keep their output entity ids while their source curves move.
 use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections};
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OffsetChain {
@@ -351,9 +351,12 @@ impl Sketch {
         reference: Option<&[Vec2]>,
         analysis: crate::Analysis,
     ) -> Option<crate::SolveReport> {
-        let source =
-            |id: &str| self.offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id)) || self.freeform_offsets.iter().any(|o| o.source == id);
-        let output = |id: &str| self.offsets.iter().any(|o| o.owns_output(id)) || self.freeform_offsets.iter().any(|o| o.output == id);
+        let source = |id: &str| {
+            self.offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id))
+                || self.freeform_offsets.iter().any(|o| o.source == id)
+                || self.freeform_chain_offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id))
+        };
+        let output = |id: &str| self.offsets.iter().any(|o| o.owns_output(id)) || self.is_freeform_offset_output(id);
         let source_points: std::collections::BTreeSet<usize> =
             self.curves.iter().filter(|c| source(&c.id)).flat_map(|c| c.kind.point_ids()).collect();
         let outputs: std::collections::BTreeSet<usize> = self.curves.iter().enumerate().filter(|(_, c)| output(&c.id)).map(|(i, _)| i).collect();
@@ -708,13 +711,34 @@ fn crosses_itself(outline: &[Outline], touching: bool) -> bool {
         Shape::Line { a, b } => (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)),
         Shape::Round { c, r, .. } => (c.x - r, c.y - r, c.x + r, c.y + r),
     };
+    // Only pairs whose boxes can overlap in x are visited, found by a sweep over the boxes sorted
+    // by their left side with the very test below, so it only skips pairs that test would skip.
+    // Boxes that aren't finite fall back to every pair.
+    let mut boxes: Vec<_> = outline.iter().enumerate().map(|(i, o)| (bounds(&o.0), i)).collect();
+    let finite = tol.is_finite() && boxes.iter().all(|(b, _)| [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()) && b.0 <= b.2 && b.1 <= b.3);
+    let mut partners: Vec<Vec<usize>> = (0..n).map(|i| if finite { Vec::new() } else { (i + 1..n).collect() }).collect();
+    if finite {
+        boxes.sort_by(|p, q| p.0.0.total_cmp(&q.0.0).then(p.1.cmp(&q.1)));
+        for (k, (a, i)) in boxes.iter().enumerate() {
+            for (_, j) in boxes.iter().skip(k + 1).take_while(|(b, _)| a.2 >= b.0 - tol) {
+                if let Some(v) = partners.get_mut(*i.min(j)) {
+                    v.push(*i.max(j));
+                }
+            }
+        }
+        partners.iter_mut().for_each(|v| v.sort_unstable());
+    }
+    #[cfg(test)]
+    offset_crossing_tests::PAIRS.with(|c| c.set(c.get() + partners.iter().map(Vec::len).sum::<usize>()));
     for i in 0..n {
-        for j in i + 1..n {
+        for j in partners.get(i).into_iter().flatten().copied() {
             let (Some(x), Some(y)) = (outline.get(i), outline.get(j)) else { continue };
             let (bx, by) = (bounds(&x.0), bounds(&y.0));
             if bx.2 < by.0 - tol || by.2 < bx.0 - tol || bx.3 < by.1 - tol || by.3 < bx.1 - tol {
                 continue;
             }
+            #[cfg(test)]
+            offset_crossing_tests::BOXED.with(|c| c.set(c.get() + 1));
             let neighbours = j == i + 1 || (i == 0 && j == n - 1);
             // Neighbours meet at their shared end, where a tangent pair's crossings are rounding
             // noise.
@@ -747,3 +771,7 @@ fn crosses_itself(outline: &[Outline], touching: bool) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[path = "offset_crossing_tests.rs"]
+mod offset_crossing_tests;

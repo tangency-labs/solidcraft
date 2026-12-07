@@ -21,6 +21,7 @@
 //! | [`BSplineCurve::assert_no_periodic_jump`], [`assert_no_periodic_jump_of`] | `AssertNoPeriodicJump` |
 //! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
 //! | `span_bounds`, `SpanBounds` (crate; not upstream, tangency-labs/solidcraft#11574) | none |
+//! | `enclosed_bounds` (private; not upstream, #11574 for every degree) | none |
 //!
 //! The other members of the file belong to `nurbs.b_spline_curve_p1`, `_p2` and
 //! `nurbs.b_spline_curve_n_lib`.
@@ -30,7 +31,9 @@
 //!   `AssertValid`'s first-derivative and radius-of-curvature searches (tests 11 to 14)
 //!   are not run on a curve of degree 1 or 2 made of Bezier spans whose closed-form lower
 //!   bounds (`span_bounds`: the rational Bezier hodograph for the speed, and the conic's
-//!   curvature identity for the radius) clear the test's tolerance. No solution of the search
+//!   curvature identity for the radius) clear the test's tolerance, nor on any other curve
+//!   whose interval enclosures of `C'` and `C' x C''` per knot span (`enclosed_bounds`)
+//!   clear it. No solution of the search
 //!   could then fail the test, so the verdict is the search's. Every other curve is
 //!   searched as upstream does, and every curve is with `Kernel::memoize_curve_caches`
 //!   off.
@@ -1179,6 +1182,127 @@ fn bound_clears(bound: f64, tol: f64) -> bool {
     bound >= tol * (1.0 + 1e-9)
 }
 
+/// The most pieces [`enclosed_bounds`] cuts one knot span into (halving it while its
+/// enclosure does not clear the goal).
+const ENCLOSED_PIECES: usize = 8;
+
+/// Not upstream (tangency-labs/solidcraft#11574, for every degree): lower bounds of the speed
+/// and of the radius of curvature of `curve` over `domain`, proved in rounded interval
+/// arithmetic, for a curve [`span_bounds`] does not cover (degree 3 and up, or knots under
+/// the degree's multiplicity). On each knot span the curve is a rational polynomial, whose
+/// first two derivatives over a piece of it are enclosed in boxes
+/// ([`curve_derivs_over_centred`](crate::nurbs::curve_enclosure::curve_derivs_over_centred)):
+/// the speed is at least the box of `C'`'s distance from the origin, and the radius of
+/// curvature `|C'|^3 / |C' x C''|` at least that distance cubed over the largest length of
+/// the box of `C' x C''`. A piece whose bounds do not clear `speed_goal` and `radius_goal` is
+/// halved, up to [`ENCLOSED_PIECES`] pieces a span. `None` when the curve has no NURBS data,
+/// a degree the searches cannot take, an enclosure fails, or a piece's speed is not proved
+/// positive: the searches then run.
+fn enclosed_bounds(
+    curve: &BSplineCurve,
+    domain: &Extent1d,
+    speed_goal: f64,
+    radius_goal: f64,
+) -> Option<SpanBounds> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
+    let cn = NurbsCurve::of(curve).ok()?;
+    // a degree the searches cannot take (their Bezier segments, `sm_CreateBezSegments`) fails
+    // the tests as the fork does (issue_2009): the searches run and fail
+    if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
+        return None;
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return None;
+    }
+    // a piece's bounds: the speed's and the radius's, both proved
+    let piece = |k: usize, a: f64, b: f64| -> Option<(f64, f64)> {
+        let d = curve_derivs_over_centred(&cn, Ivl::new(a, b), 2, Some(k)).ok()?;
+        let (d1, d2) = (d.get(1)?, d.get(2)?);
+        let sq = |x: Ivl| x * x;
+        let mig = |x: Ivl| Ivl::from(x.mig());
+        let speed = (sq(mig(d1.x)) + sq(mig(d1.y)) + sq(mig(d1.z))).sqrt().lo;
+        if !(speed.is_finite() && speed > 0.0) {
+            return None;
+        }
+        let cross = [
+            d1.y * d2.z - d1.z * d2.y,
+            d1.z * d2.x - d1.x * d2.z,
+            d1.x * d2.y - d1.y * d2.x,
+        ];
+        let turn = (sq(Ivl::from(cross[0].mag()))
+            + sq(Ivl::from(cross[1].mag()))
+            + sq(Ivl::from(cross[2].mag())))
+        .sqrt()
+        .hi;
+        let radius = if turn == 0.0 {
+            f64::INFINITY
+        } else if turn.is_finite() {
+            let s = Ivl::from(speed);
+            (s * s * s / Ivl::from(turn)).lo
+        } else {
+            0.0
+        };
+        Some((
+            speed,
+            if radius.is_nan() {
+                0.0
+            } else {
+                radius.max(0.0)
+            },
+        ))
+    };
+    let mut bounds = SpanBounds {
+        speed: f64::INFINITY,
+        radius: f64::INFINITY,
+    };
+    let mut any = false;
+    for k in cn.p..cn.n {
+        let (Some(&u0), Some(&u1)) = (cn.u.get(k), cn.u.get(k + 1)) else {
+            return None;
+        };
+        // a repeated knot has no span; a span outside the domain is not the test's
+        if u0.is_nan() || u1.is_nan() || u0 >= u1 || u1 <= lo || u0 >= hi {
+            continue;
+        }
+        let (a, b) = (u0.max(lo), u1.min(hi));
+        let mut parts = 1usize;
+        let (speed, radius) = loop {
+            let mut got = Some((f64::INFINITY, f64::INFINITY));
+            for i in 0..parts {
+                let pa = if i == 0 {
+                    a
+                } else {
+                    a + (b - a) * i as f64 / parts as f64
+                };
+                let pb = if i + 1 == parts {
+                    b
+                } else {
+                    a + (b - a) * (i + 1) as f64 / parts as f64
+                };
+                got = match (got, piece(k, pa, pb)) {
+                    (Some((s0, r0)), Some((s1, r1))) => Some((s0.min(s1), r0.min(r1))),
+                    _ => None,
+                };
+                if got.is_none() {
+                    break;
+                }
+            }
+            let clears = got
+                .is_some_and(|(s, r)| bound_clears(s, speed_goal) && bound_clears(r, radius_goal));
+            if clears || parts >= ENCLOSED_PIECES {
+                break got?;
+            }
+            parts *= 2;
+        };
+        bounds.speed = bounds.speed.min(speed);
+        bounds.radius = bounds.radius.min(radius);
+        any = true;
+    }
+    any.then_some(bounds)
+}
+
 /// The distance from the origin to the triangle `a, b, c` (any of them may coincide): to
 /// its plane where the origin projects inside it, else to the nearest of its sides (the
 /// triangle's Voronoi regions; Ericson, *Real-Time Collision Detection*, 5.1.5).
@@ -1915,7 +2039,7 @@ impl BSplineCurve {
 
     /// A copy trimmed to `[lo, hi]` ([`BSplineCurve::trim`]), or `None` where the trim
     /// fails.
-    fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
+    pub(crate) fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
         let mut copy = self.clone();
         let mut interval = Extent1d::from_min_max(lo, hi);
         Ok(ignored(copy.trim(k, &mut interval, TrimMode::Notify))?.map(|()| copy))
@@ -2393,6 +2517,15 @@ impl BSplineCurve {
         } else {
             None
         };
+        // (#11574 for every degree) the enclosed bounds, asked only where the closed form
+        // does not cover the curve and a search would otherwise run
+        let enclosed = |c: &BSplineCurve, domain: &Extent1d, speed: f64, radius: f64| {
+            if k.memoize_curve_caches {
+                enclosed_bounds(c, domain, speed, radius)
+            } else {
+                None
+            }
+        };
         if !degenerate && !analytic {
             // for non degenerate curves
             let mut idx = 1usize;
@@ -2573,6 +2706,9 @@ impl BSplineCurve {
                 // Not upstream (#11574): a curve proved to move faster than `tol` everywhere
                 // has no solution the test below could fail, so the search is not run
                 let (first_derivs_ok, sols) = if bounds.is_some_and(|b| bound_clears(b.speed, tol))
+                    || (bounds.is_none()
+                        && enclosed(self, &domain, tol, 0.0)
+                            .is_some_and(|b| bound_clears(b.speed, tol)))
                     || (k.memoize_curve_caches
                         && linear_bspline_min_speed(self, &domain)
                             .is_some_and(|s| bound_clears(s, tol)))
@@ -2709,7 +2845,10 @@ impl BSplineCurve {
                         .as_ref()
                         .and_then(span_bounds)
                         .is_some_and(|b| bound_clears(b.radius, radius_tol))
-                        || linear_bspline_min_speed(copy_curve, &domain).is_some());
+                        || linear_bspline_min_speed(copy_curve, &domain).is_some()
+                        || (copy_curve.nurb.as_ref().and_then(span_bounds).is_none()
+                            && enclosed(copy_curve, &domain, 0.0, radius_tol)
+                                .is_some_and(|b| bound_clears(b.radius, radius_tol))));
                 let (radii_ok, sols) = if clears {
                     (true, Vec::new())
                 } else {
@@ -3693,6 +3832,77 @@ mod tests {
         )
         .is_none());
         assert!(span_bounds(quad().nurb.as_ref().unwrap()).is_none());
+    }
+
+    /// #11574 for every degree: [`enclosed_bounds`] is a lower bound of the speed and of the
+    /// radius of curvature of cubics (one span, two spans joined C2, a knot of multiplicity
+    /// 2, a sub-domain), sampled at 2001 parameters; and it is `None` where the speed reaches
+    /// 0 (a cusp), so the search runs there.
+    #[test]
+    fn enclosed_bounds_are_lower_bounds() {
+        let p4 = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.5],
+            [3.0, 0.0, 0.0],
+        ];
+        let p6 = [
+            [0.0, 0.0, 0.0],
+            [10.0, 4.0, 0.0],
+            [20.0, -3.0, 1.0],
+            [30.0, 5.0, 2.0],
+            [40.0, 0.0, 0.0],
+            [55.0, 2.0, -1.0],
+        ];
+        let cases = [
+            (
+                "one span",
+                curve(3, &p4, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            ),
+            (
+                "C2 spans",
+                curve(3, &p6, &[0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0]),
+            ),
+            (
+                "C1 knot",
+                curve(3, &p6, &[0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]),
+            ),
+        ];
+        for (name, c) in &cases {
+            for domain in [c.natural_interval(), Extent1d::from_min_max(0.2, 0.7)] {
+                let b = enclosed_bounds(c, &domain, 1.0e9, 1.0e9).unwrap();
+                assert!(b.speed > 0.0 && b.radius > 0.0, "{name}: {b:?}");
+                let (mut speed, mut radius) = (f64::INFINITY, f64::INFINITY);
+                for i in 0..=2000 {
+                    let t = domain.min() + domain.length() * f64::from(i) / 2000.0;
+                    let (s, r) = speed_and_radius(c, t);
+                    speed = speed.min(s);
+                    radius = radius.min(r);
+                }
+                assert!(
+                    b.speed <= speed * (1.0 + 1e-12),
+                    "{name}: speed {} > {speed}",
+                    b.speed
+                );
+                assert!(
+                    b.radius <= radius * (1.0 + 1e-12),
+                    "{name}: radius {} > {radius}",
+                    b.radius
+                );
+            }
+        }
+        // a cusp: the middle control points swapped, so C' vanishes inside the span
+        let cusp = curve(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [3.0, 3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(enclosed_bounds(&cusp, &cusp.natural_interval(), 0.0, 0.0).is_none());
     }
 
     /// tangency-labs/solidcraft#11574: no solution of the first-derivative or of the

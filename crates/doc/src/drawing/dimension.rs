@@ -73,12 +73,12 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::{Curve, Frame, Loop};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
@@ -90,12 +90,13 @@ use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
     DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText, format_dimension,
-    format_limits_pair, valid_fit,
+    format_limits_pair,
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
+pub use crate::model_ref::{Candidate, EdgeEnd, ModelEdge, ModelFace, ModelPoint, Reference, Status};
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
@@ -247,113 +248,9 @@ pub const MAX_SET_TARGETS: usize = 64;
 /// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
 pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
-/// A tolerance or ISO 286 fit code on a single drawing dimension (#26390).
-///
-/// Deviations and limits are saved in internal units (model millimetres for length dimensions,
-/// radians for angle dimensions), just like [`Dimension::last_good`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum DimensionTolerance {
-    /// Deviations from the nominal: `+plus` above and `-minus` below.
-    /// Equal positive deviations (`plus == minus`) display as `±deviation`;
-    /// unequal deviations stack `+upper` over `-lower`.
-    PlusMinus { plus: f64, minus: f64 },
-    /// Absolute upper and lower limits, e.g. `20.1` over `19.9`.
-    Limits { upper: f64, lower: f64 },
-    /// An ISO 286 fit code, e.g. `H7`.
-    Fit { fit: String },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum DimensionToleranceWire {
-    PlusMinus(PlusMinusWire),
-    Limits(LimitsWire),
-    Fit(FitWire),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlusMinusWire {
-    plus: f64,
-    minus: f64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LimitsWire {
-    upper: f64,
-    lower: f64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FitWire {
-    fit: String,
-}
-
-impl Serialize for DimensionTolerance {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let wire = match self {
-            DimensionTolerance::PlusMinus { plus, minus } => DimensionToleranceWire::PlusMinus(PlusMinusWire { plus: *plus, minus: *minus }),
-            DimensionTolerance::Limits { upper, lower } => DimensionToleranceWire::Limits(LimitsWire { upper: *upper, lower: *lower }),
-            DimensionTolerance::Fit { fit } => DimensionToleranceWire::Fit(FitWire { fit: fit.clone() }),
-        };
-        wire.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for DimensionTolerance {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        match DimensionToleranceWire::deserialize(deserializer)? {
-            DimensionToleranceWire::PlusMinus(w) => Ok(DimensionTolerance::PlusMinus { plus: w.plus, minus: w.minus }),
-            DimensionToleranceWire::Limits(w) => Ok(DimensionTolerance::Limits { upper: w.upper, lower: w.lower }),
-            DimensionToleranceWire::Fit(w) => Ok(DimensionTolerance::Fit { fit: w.fit }),
-        }
-    }
-}
-
-impl DimensionTolerance {
-    /// Checks this tolerance's numbers or fit code for a dimension that measures an angle when
-    /// `is_angle` is true.
-    pub fn validate(&self, is_angle: bool) -> Result<()> {
-        match self {
-            DimensionTolerance::PlusMinus { plus, minus } => {
-                if !plus.is_finite() || !minus.is_finite() {
-                    return Err(DocError::Invalid("tolerance deviations must be finite".into()));
-                }
-                if *plus <= -*minus {
-                    return Err(DocError::Invalid(
-                        "upper deviation (+plus) must be greater than lower deviation (-minus); for symmetric ±d use {plus: d, minus: d}".into(),
-                    ));
-                }
-                Tolerance::Deviations { upper: *plus, lower: -*minus }.validate()
-            }
-            DimensionTolerance::Limits { upper, lower } => {
-                if !upper.is_finite() || !lower.is_finite() {
-                    return Err(DocError::Invalid("tolerance limits must be finite".into()));
-                }
-                if upper.abs() > MAX_REAL || lower.abs() > MAX_REAL {
-                    return Err(DocError::Invalid(format!("tolerance limits must be at most {MAX_REAL} in magnitude")));
-                }
-                if upper <= lower {
-                    return Err(DocError::Invalid("upper limit must be greater than lower limit".into()));
-                }
-                Ok(())
-            }
-            DimensionTolerance::Fit { fit } => {
-                if is_angle {
-                    return Err(DocError::Invalid("an angle dimension cannot have an ISO fit code".into()));
-                }
-                if !valid_fit(fit) {
-                    return Err(DocError::Invalid(
-                        "fit class must have a permitted all-upper-case or all-lower-case letter code and grade 01, 0 or 1–18".into(),
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-}
+/// A tolerance or ISO 286 fit code on a single dimension (#26390): the one type sketch dimensions,
+/// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
+pub use solidcraft_sketch::DimensionTolerance;
 
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -493,82 +390,6 @@ pub struct Silhouette {
     pub side: SilhouetteSide,
 }
 
-/// An edge of a body, by its persistent name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelEdge {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    pub name: String,
-    /// The occurrences the body is placed through, from the top; empty for the design's own body.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
-/// A face of a body, by its persistent name, as [`ModelEdge`] names an edge.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelFace {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    /// The face's persistent name.
-    pub name: String,
-    /// As [`ModelEdge::path`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
-/// One end of an edge, as it runs along its curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeEnd {
-    /// Where the edge starts.
-    Start,
-    /// Where the edge ends.
-    End,
-}
-
-/// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
-/// version of it wrote, where `true` was the end the first edge runs to.
-fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<EdgeEnd>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Saved {
-        End(EdgeEnd),
-        Runs(bool),
-    }
-    Ok(match Option::<Saved>::deserialize(d)? {
-        Some(Saved::End(end)) => Some(end),
-        Some(Saved::Runs(true)) => Some(EdgeEnd::End),
-        Some(Saved::Runs(false)) | None => None,
-    })
-}
-
-/// A point of a body: a corner, the end its named edges share, or with `centre` the centre of the
-/// circle or arc its one named edge is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelPoint {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    /// The persistent names of the edges that meet there, or of the circle or arc.
-    pub edges: Vec<String>,
-    /// The centre of the circle or arc `edges` names, not a corner.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub centre: bool,
-    /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
-    /// whose vertices have no other edge): which end of the first named edge it is. Without it
-    /// such a corner reads ambiguous, as it did before it was saved.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
-    pub end_of_first: Option<EdgeEnd>,
-    /// As [`ModelEdge::path`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
 /// Where a dimension's text sits.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -684,7 +505,7 @@ impl Drawing {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
         if let Some(tolerance) = &d.tolerance {
-            tolerance.validate(d.kind.is_angle())?;
+            tolerance.validate(d.kind.is_angle()).map_err(DocError::Invalid)?;
         }
         match &d.override_text {
             Some(text) => {
@@ -732,13 +553,13 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 }
 
 /// An edge reference's rules (a balloon's edge keeps them too).
-pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
+pub(crate) fn check_edge(edge: &ModelEdge) -> Result<()> {
     check_body(&edge.body, edge.origin_feature, &edge.path)?;
     check_edge_name(&edge.name)
 }
 
 /// A point reference's rules.
-pub(super) fn check_face(face: &ModelFace) -> Result<()> {
+pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
     check_body(&face.body, face.origin_feature, &face.path)?;
     check_reference_name(&face.name)
 }
@@ -854,75 +675,6 @@ pub struct Member {
     pub text: String,
 }
 
-/// Where a dimension, or a balloon's edge, stands with the model.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Status {
-    /// Measured.
-    Ok,
-    /// Measured, and showing the text given instead of its number.
-    Overridden,
-    /// A name finds several things, and none is chosen: at most [`MAX_CANDIDATES`] of them, in
-    /// the model's order.
-    Ambiguous(Vec<Candidate>),
-    /// A feature it depends on is suppressed or rolled back.
-    Suppressed,
-    /// A feature it depends on failed: why. It comes back when that feature works again.
-    Failed(String),
-    /// What it measures is gone: why, and at most [`MAX_CANDIDATES`] leads to what took its place,
-    /// offered and never taken.
-    Lost(String, Vec<Candidate>),
-    /// Found, but the view can't measure it so: why (such as an angle to a line the view sees
-    /// end-on).
-    Unmeasurable(String),
-}
-
-impl Status {
-    /// Lost, and why, with no leads: its body or occurrence is gone, or its edges no longer meet.
-    pub(crate) fn lost(why: impl Into<String>) -> Status {
-        Status::Lost(why.into(), Vec::new())
-    }
-}
-
-/// One of the things an ambiguous name finds, or a lead a lost one lists.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Candidate {
-    /// An edge of the body, by its index (as a `{body, index}` reference names it).
-    Edge { body: String, index: usize },
-    /// A point where the named edges meet, in the design's frame.
-    Corner(Vec3),
-    /// A face of the body, by its index (as a `{body, index}` face pick names it).
-    Face { body: String, index: usize },
-}
-
-/// One model reference a record keeps ([`DimensionKind::references`], a note's anchor's), for
-/// [`Document::finds_one`], its path and what it covers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Reference<'a> {
-    Edge(&'a ModelEdge),
-    Point(&'a ModelPoint),
-    Face(&'a ModelFace),
-}
-
-impl<'a> Reference<'a> {
-    /// The occurrences its body is placed through, as [`ModelEdge::path`].
-    pub fn path(self) -> &'a [u64] {
-        match self {
-            Reference::Edge(edge) => &edge.path,
-            Reference::Point(point) => &point.path,
-            Reference::Face(face) => &face.path,
-        }
-    }
-
-    /// Its body's name, as its definition names it.
-    pub fn body(self) -> &'a str {
-        match self {
-            Reference::Edge(edge) => &edge.body,
-            Reference::Point(point) => &point.body,
-            Reference::Face(face) => &face.body,
-        }
-    }
-}
-
 /// How a command names an edge (or a face) to measure, before it is saved by name
 /// ([`Document::edge_reference`], [`Document::face_reference`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -986,7 +738,11 @@ impl Document {
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
         let record = b.body.record();
-        let line = record.edges.get(edge).filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. })).ok_or_else(not_straight)?;
+        let line = record
+            .edges
+            .get(edge)
+            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
+            .ok_or_else(not_straight)?;
         let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
         let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
@@ -1301,6 +1057,15 @@ impl Document {
         }
     }
 
+    /// The cylinder `face` lies on, as the view through `basis` shows it: its two silhouettes, and
+    /// which of them lie on the body's faces on that cylinder, as a `cylinder` or `silhouettes`
+    /// dimension reads them. A whole cylinder has both; a fillet's quarter round only one.
+    pub fn seen_cylinder(&self, model: &Model, face: &ModelFace, basis: &Plane) -> std::result::Result<SeenCylinder, Status> {
+        let on = Lookup::new(self, model).on_cylinder(face)?;
+        let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -1311,11 +1076,21 @@ impl Document {
     /// The point `pick` names, as [`Document::edge_reference`] names an edge: a corner by the edges
     /// that meet there, a centre by its circle or arc. A point must be the end of 2 to
     /// [`MAX_VERTEX_EDGES`] edges of one body, edges given must meet at one point, and a centre's
-    /// edge must be a circle or an arc.
+    /// edge must be a circle or an arc. Every placed body counts. A view that hides one of them
+    /// uses [`Document::corner_reference_drawn`].
     pub fn corner_reference(&self, model: &Model, pick: &CornerPick, path: &[u64]) -> Result<ModelPoint> {
+        self.corner_reference_drawn(model, pick, path, |_| true)
+    }
+
+    /// As [`Document::corner_reference`], except a point is taken from the bodies `drawn` keeps
+    /// when any body meeting there is one of them. A body the view hides then doesn't make a
+    /// shared corner ambiguous (#25952). When none of the bodies there are drawn, they all stay,
+    /// so a corner only a hidden body has is still named and the view can say it doesn't draw
+    /// that part. Edges and a centre are named as they are given: the caller already chose the body.
+    pub fn corner_reference_drawn(&self, model: &Model, pick: &CornerPick, path: &[u64], drawn: impl Fn(&str) -> bool) -> Result<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edges) = match pick {
-            CornerPick::Point(p) => picker.corner_at(*p)?,
+            CornerPick::Point(p) => picker.corner_at(*p, &drawn)?,
             CornerPick::Edges(picks) => {
                 // One past the most a corner names, so the record's rule refuses the rest.
                 let picked = picks.iter().take(MAX_VERTEX_EDGES + 1).map(|e| picker.edge(e)).collect::<Result<Vec<_>>>()?;
@@ -1460,6 +1235,17 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeenCylinder {
+    pub cylinder: Cylinder,
+    /// The way from the axis to one of its two silhouettes on the view, a unit vector square to the
+    /// axis and to the view's normal; the other silhouette is the opposite way.
+    pub way: Vec3,
+    /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
+    pub on: [bool; 2],
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).
@@ -2840,8 +2626,10 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The corner at `p`: the body whose edges end there, and those edges.
-    fn corner_at(&mut self, p: Vec3) -> Result<(usize, Vec<usize>)> {
+    /// The corner at `p`: the body whose edges end there, and those edges. Bodies `drawn` turns
+    /// away are set aside when another body at `p` is drawn, so a corner two bodies share is the
+    /// one the view draws (#25952). When none of the bodies there are drawn, every body stays.
+    fn corner_at(&mut self, p: Vec3, drawn: impl Fn(&str) -> bool) -> Result<(usize, Vec<usize>)> {
         let mut found: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for i in 0..self.state.bodies.len() {
             if self.placed(i).is_none() {
@@ -2860,6 +2648,12 @@ impl<'a> Picker<'a> {
             found.retain(|(_, _, exact)| *exact);
         }
         let mut found: Vec<(usize, Vec<usize>)> = found.into_iter().map(|(i, edges, _)| (i, edges)).collect();
+        // After the exact corner has won: a body the view does not draw does not make that corner
+        // ambiguous. If the view draws none of them, they all stay, and the caller names the hidden one.
+        let shown: Vec<_> = found.iter().filter(|(i, _)| self.state.bodies.get(*i).is_some_and(|b| drawn(&b.name))).cloned().collect();
+        if !shown.is_empty() {
+            found = shown;
+        }
         let corner = at(&EdgePick::Point(p));
         match found.pop() {
             Some(_) if !found.is_empty() => Err(DocError::Invalid(format!("{corner} is a corner of more than one body: give its edges"))),

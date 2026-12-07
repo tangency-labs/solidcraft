@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.weld.status": "Weld Status" },
+  "ar": { "cmd.weld.status": "حالة اللحام" },
+  "he": { "cmd.weld.status": "מצב ריתוך" },
+  "ja": { "cmd.weld.status": "溶接の状態" },
+  "vi": { "cmd.weld.status": "Trạng thái mối hàn" },
+  "zh": { "cmd.weld.status": "焊缝状态" }
+}

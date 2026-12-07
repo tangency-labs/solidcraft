@@ -882,6 +882,11 @@ pub struct CertifiedOffset {
     pub surface: Nurb,
     /// The certified bound of `|G(u, v) - (S + d n)(u, v)|` over the domain.
     pub bound: f64,
+    /// The bound a record of the sheet states for `G` at the base's own parameters: the value
+    /// [`offset_net_bound`] proves from the two nets under the identity map, bit for bit, taken
+    /// from the construction's own last round ([`record_bound`]). `None` for a sampled net, or
+    /// where that round could not give it (the record's writer then proves it).
+    pub record_bound: Option<f64>,
 }
 
 /// The knots of `G` in one direction: the base's breakpoints `breaks` (an interior one
@@ -2056,6 +2061,7 @@ fn error_forms_for_patch(
 /// the u breakpoint at `mid.0` and/or the v breakpoint at `mid.1`, returned per direction.
 /// The bound is the sheet's own certificate on the patch, or the smaller of it and the
 /// quarter patches' when the patch is above `tol`.
+#[cfg(test)]
 fn patch_bound(
     spatch: &Patch,
     sub: [f64; 4],
@@ -2065,11 +2071,41 @@ fn patch_bound(
     b: &Binomials,
     mid: (f64, f64),
 ) -> Result<(f64, [Option<f64>; 2])> {
+    patch_proof(spatch, sub, gpatch, d, tol, b, mid).map(|p| (p.bound, p.splits))
+}
+
+/// What [`patch_proof`] proves of one offset patch.
+#[derive(Debug, Clone, Copy)]
+struct PatchProof {
+    /// The patch's bound: its own certificate, or the smaller of it and its quarters'.
+    bound: f64,
+    /// The splits a patch above the tolerance asks for.
+    splits: [Option<f64>; 2],
+    /// The patch's own certificate (`ErrorForms::bound`).
+    whole: f64,
+    /// Its quarter patches' certificate, where it was taken.
+    quarters: Option<f64>,
+}
+
+/// [`patch_bound`] with the certificates it took on the way, which the sheet's record bound
+/// ([`record_bound`]) reads again.
+fn patch_proof(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+    mid: (f64, f64),
+) -> Result<PatchProof> {
     let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
-    let mut bound = forms.bound(d);
+    let whole = forms.bound(d);
+    let mut bound = whole;
+    let mut taken = None;
     let mut splits = [None, None];
     if bound > tol {
         let (quarters, u_halves) = forms.quarter_bound(d);
+        taken = Some(quarters);
         bound = bound.min(quarters);
         if bound > tol {
             // (the halves only where the quarters leave the patch above `tol`: they choose the
@@ -2085,7 +2121,94 @@ fn patch_bound(
             }
         }
     }
-    Ok((bound, splits))
+    Ok(PatchProof {
+        bound,
+        splits,
+        whole,
+        quarters: taken,
+    })
+}
+
+/// The bound [`offset_net_bound`] proves for the net `g` (its patches `gp` over the breakpoints
+/// `gub`, `gvb`) at the base's own parameters (the identity map), from the certificates the
+/// construction's last round took on each patch (`proofs`, in `gp`'s order): bit for bit the
+/// same value, since it folds the same certificates of the same patches in the same order. A
+/// patch whose sides the identity map does not reproduce exactly (an enclosure's middle is not
+/// the breakpoint), or whose base patch differs, is proved again on the sides that function
+/// reads; a quarter certificate the round did not take is taken here. `None` where any of that
+/// fails (the record's writer then proves the net itself, and meets the failure there).
+#[allow(clippy::too_many_arguments)]
+fn record_bound(
+    ub: &[f64],
+    vb: &[f64],
+    ps: &[Vec<Patch>],
+    gub: &[f64],
+    gvb: &[f64],
+    gp: &[Vec<Bernstein3>],
+    proofs: &[PatchProof],
+    d: f64,
+    b: &Binomials,
+) -> Option<f64> {
+    const IDENTITY: AxisMap = (0.0, 1.0);
+    let mut proofs = proofs.iter();
+    let mut worst: f64 = 0.0;
+    for (iu, row) in gp.iter().enumerate() {
+        let (&a0, &b0) = (gub.get(iu)?, gub.get(iu + 1)?);
+        let (a, bb) = (
+            breakpoint_on_base(IDENTITY, a0, ub),
+            breakpoint_on_base(IDENTITY, b0, ub),
+        );
+        for (iv, gpatch) in row.iter().enumerate() {
+            let proof = proofs.next()?;
+            let (&c0, &e0) = (gvb.get(iv)?, gvb.get(iv + 1)?);
+            let (c, e) = (
+                breakpoint_on_base(IDENTITY, c0, vb),
+                breakpoint_on_base(IDENTITY, e0, vb),
+            );
+            // the base patch the record's proof reads, and the one the round read (at the
+            // patch's middle): the same where the patch lies in one base patch
+            let (ui, vi) = (span_of(ub, a), span_of(vb, c));
+            let fits = matches!(
+                (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
+                (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
+                    if u0 <= a && bb <= u1 && v0 <= c && e <= v1
+            );
+            if !fits {
+                return None;
+            }
+            let spatch = ps.get(ui)?.get(vi)?;
+            let same_patch =
+                span_of(ub, 0.5 * (a0 + b0)) == ui && span_of(vb, 0.5 * (c0 + e0)) == vi;
+            let sub = [a, bb, c, e];
+            // `include_patch_bound`, with a quarter certificate that may have to be taken here
+            // (and may fail, where the record's own proof would fail too)
+            let again = if same_patch && sub == [a0, b0, c0, e0] {
+                None
+            } else {
+                Some(error_forms_for_patch(spatch, sub, gpatch, d, b).ok()?)
+            };
+            let (whole, quarters) = match &again {
+                None => (proof.whole, proof.quarters),
+                Some(forms) => (forms.bound(d), None),
+            };
+            // (quarters only where `include_patch_bound` reads them: NaN reads them too)
+            if whole <= worst {
+                continue;
+            }
+            let quarters = match (quarters, &again) {
+                (Some(q), _) => q,
+                (None, Some(forms)) => forms.quarter_bound(d).0,
+                (None, None) => {
+                    error_forms_for_patch(spatch, sub, gpatch, d, b)
+                        .ok()?
+                        .quarter_bound(d)
+                        .0
+                }
+            };
+            worst = include_patch_bound(worst, whole, || quarters);
+        }
+    }
+    proofs.next().is_none().then_some(worst)
 }
 
 /// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
@@ -2138,6 +2261,70 @@ pub(crate) fn offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
+    use crate::geom::certificates::{proved_once, Rigor};
+    // check-once: a pure function of these numbers (it reads no tolerance), proved once where the
+    // sheet is built and read back by the record's writer and reader and by every later stage
+    // that meets the same numbers, on any kernel sharing the certificates
+    let key = offset_net_key(k, s, g, map, d);
+    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
+    proved_once(k, key, Rigor::Proved, || {
+        prove_offset_net_bound(k, s, g, map, d)
+    })
+}
+
+/// The key [`offset_net_bound`] keeps its answer under in the kernel's certificates
+/// ([`crate::geom::certificates::Proof::OffsetNet`]): the two nets' content, the map and the
+/// distance. A builder that already holds the bound of a net it made (the bound its last round
+/// took on every patch) keeps it under this key ([`keep_offset_net_bound`]), so the record's
+/// writer and reader read it instead of proving it.
+pub(crate) fn offset_net_key(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::certificates::{key_of_content, Proof};
+    let [(ua, us), (va, vs)] = map;
+    // A net with a weight of exactly one on every point is keyed as the polynomial net the
+    // proof reads it as (no number changes): a body read back from its record holds its sheets'
+    // nets with unit weights where the builder held them without any (solidcore#3551). A net
+    // with another weight is refused by the proof and keyed as it is (nothing is kept).
+    let held = polynomial_form(g);
+    let keyed = held.as_deref().unwrap_or(g);
+    key_of_content(k, Proof::OffsetNet, &[s, keyed], &[ua, us, va, vs, d])
+}
+
+/// Keeps `bound`, the value [`offset_net_bound`] gives for these numbers bit for bit, as its
+/// answer: for a builder that reached it while building the net.
+pub(crate) fn keep_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+    bound: f64,
+) {
+    use crate::geom::certificates::{lock, Certificate, Rigor};
+    if let Some(key) = offset_net_key(k, s, g, map, d) {
+        lock(k).keep(
+            key,
+            Certificate {
+                value: bound,
+                rigor: Rigor::Proved,
+            },
+        );
+    }
+}
+
+/// [`offset_net_bound`] proved now.
+fn prove_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
@@ -2151,29 +2338,24 @@ pub(crate) fn offset_net_bound(
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
     let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
-    // The map `a + scale x` is enclosed with the rounding of computing it. A net breakpoint whose
-    // enclosure holds a breakpoint of the base is that breakpoint: the map sends a stored knot to the
-    // joint it was made at, and the rounding must not read as a patch crossing it.
-    let to_base = |(a, scale): AxisMap, x: f64, breaks: &[f64]| {
-        let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
-        breaks
-            .iter()
-            .copied()
-            .find(|&t| at.lo <= t && t <= at.hi)
-            .unwrap_or(0.5 * (at.lo + at.hi))
-    };
     let mut worst: f64 = 0.0;
     for (iu, row) in gp.iter().enumerate() {
         let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
             return Err(invalid("net u breakpoint"));
         };
-        let (a, bb) = (to_base(map[0], a, &ub), to_base(map[0], bb, &ub));
+        let (a, bb) = (
+            breakpoint_on_base(map[0], a, &ub),
+            breakpoint_on_base(map[0], bb, &ub),
+        );
         for (iv, gpatch) in row.iter().enumerate() {
             k.check_cancelled(OP)?;
             let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                 return Err(invalid("net v breakpoint"));
             };
-            let (c, e) = (to_base(map[1], c, &vb), to_base(map[1], e, &vb));
+            let (c, e) = (
+                breakpoint_on_base(map[1], c, &vb),
+                breakpoint_on_base(map[1], e, &vb),
+            );
             let (ui, vi) = (span_of(&ub, a), span_of(&vb, c));
             let piece_fits = matches!(
                 (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
@@ -2197,6 +2379,20 @@ pub(crate) fn offset_net_bound(
         }
     }
     Ok(worst)
+}
+
+/// A net breakpoint `x` at the base's parameter `a + scale x`, as [`offset_net_bound`] reads it:
+/// the map is enclosed with the rounding of computing it, and a net breakpoint whose enclosure
+/// holds a breakpoint of the base (`breaks`) is that breakpoint (the map sends a stored knot to
+/// the joint it was made at, and the rounding must not read as a patch crossing it); any other
+/// is the enclosure's middle.
+fn breakpoint_on_base((a, scale): AxisMap, x: f64, breaks: &[f64]) -> f64 {
+    let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+    breaks
+        .iter()
+        .copied()
+        .find(|&t| at.lo <= t && t <= at.hi)
+        .unwrap_or(0.5 * (at.lo + at.hi))
 }
 
 /// Accumulate `min(whole, quarters)` into the sheet's maximum. If `whole` is already
@@ -2413,6 +2609,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         let mut worst: f64 = 0.0;
         let mut split_u: Vec<f64> = Vec::new();
         let mut split_v: Vec<f64> = Vec::new();
+        let mut proofs: Vec<PatchProof> = Vec::new();
         for (iu, row) in gp.iter().enumerate() {
             let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
                 return Err(invalid("offset u breakpoint"));
@@ -2430,7 +2627,10 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
                 let (bound, splits) = match judge {
                     Judge::Proved => {
-                        patch_bound(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?
+                        let proof =
+                            patch_proof(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                        proofs.push(proof);
+                        (proof.bound, proof.splits)
                     }
                     Judge::Sampled => {
                         sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
@@ -2442,9 +2642,16 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             }
         }
         if worst <= tol {
+            // the bound the sheet's record states, from this round's certificates (a sampled
+            // net has none: its record states the sampled bound)
+            let record_bound = match judge {
+                Judge::Proved => record_bound(&ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b),
+                Judge::Sampled => None,
+            };
             return Ok(CertifiedOffset {
                 surface: g,
                 bound: worst,
+                record_bound,
             });
         }
         for (extra, mut add) in [(&mut extra_u, split_u), (&mut extra_v, split_v)] {
@@ -4511,6 +4718,95 @@ mod tests {
                 "{name}: {proved} vs {reference}"
             );
         }
+    }
+
+    /// The bound a certified sheet's record states is taken from the construction's last round
+    /// (`record_bound`), not proved again on the sheet: it is the value the record's writer and
+    /// reader prove (`sheet_bound`, `offset_net_bound` at the identity map), bit for bit, on the
+    /// parabola (one span and two), the rational quarter cylinder inset and outset, the #18557
+    /// round's 32 spans inset 0.24, and the parabola extended past its end (a joint at
+    /// multiplicity p).
+    #[test]
+    fn a_certified_sheets_record_bound_is_the_one_its_record_proves() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::offset_definition::sheet_bound;
+        use crate::surface::surface::Surface;
+        let k = Kernel::default();
+        let extended = extended_net(
+            &parabola(false),
+            crate::surface::extend::Continuity::Natural,
+            6.0,
+        );
+        for (name, s, d, tol) in [
+            ("parabola", parabola(false), 2.0, 1e-7),
+            ("parabola, two spans", parabola(true), -3.0, 1e-7),
+            ("quarter cylinder, inset", quarter_cylinder(), -5.0, 1e-7),
+            ("quarter cylinder, outset", quarter_cylinder(), 5.0, 1e-7),
+            (
+                "#18557 round, inset 0.24",
+                spline_round_spans(),
+                -0.24,
+                1e-6,
+            ),
+            ("parabola extended", extended, 2.0, 1e-7),
+        ] {
+            let made = certified_offset(&k, &s, d, tol).unwrap();
+            let base = Surface::from(BSplineSurface::from_nurb(s, false));
+            let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+            let proved = sheet_bound(&k, &base, &net, d).unwrap();
+            let taken = made
+                .record_bound
+                .unwrap_or_else(|| panic!("{name}: no record bound"));
+            assert_eq!(
+                taken.to_bits(),
+                proved.to_bits(),
+                "{name}: {taken} vs {proved}"
+            );
+        }
+        // a sampled net states its sampled bound: no record bound is taken from it
+        let (sampled, was) = sampled_offset(&k, &parabola(false), 2.0, 1e-7).unwrap();
+        assert!(!was || sampled.record_bound.is_none());
+    }
+
+    /// solidcore#3551: a sheet's net read back with a weight of exactly one on every point is
+    /// the polynomial net it was built as, so its proof is found, not run again; a net with
+    /// another weight is not that net (the proof refuses it and nothing is kept).
+    #[test]
+    fn a_net_read_back_with_unit_weights_finds_its_proof() {
+        use crate::geom::certificates::lock;
+        let k = Kernel::default();
+        let identity = [(0.0, 1.0), (0.0, 1.0)];
+        let s = parabola(false);
+        let d = 2.0;
+        let g = certified_offset(&k, &s, d, 1e-7).unwrap().surface;
+        let weighted = |w: &dyn Fn(usize) -> f64| {
+            let rows = g
+                .cpts()
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .map(|c| CPoint::new(c.x, c.y, c.z, w(i)))
+                        .collect()
+                })
+                .collect();
+            Nurb::new(
+                rows,
+                g.p(),
+                g.q(),
+                g.u_knots().to_vec(),
+                g.v_knots().to_vec(),
+            )
+            .unwrap()
+        };
+        let built = offset_net_bound(&k, &s, &g, identity, d).unwrap();
+        let (hits, proofs) = lock(&k).counts();
+        let read_back = offset_net_bound(&k, &s, &weighted(&|_| 1.0), identity, d).unwrap();
+        assert_eq!(read_back.to_bits(), built.to_bits());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
+        let other = weighted(&|i| if i == 0 { 0.5 } else { 1.0 });
+        assert!(offset_net_bound(&k, &s, &other, identity, d).is_err());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
     }
 
     /// A certificate is a maximum of per-patch minima. Once a patch establishes

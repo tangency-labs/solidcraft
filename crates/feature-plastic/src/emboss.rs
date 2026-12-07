@@ -17,18 +17,21 @@
 //! laid flat, exactly.
 mod chain;
 mod flat;
+mod scan;
+#[cfg(test)]
+mod scan_tests;
 mod strip;
 mod wall;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_geom::brep::form;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::Change;
 use solidcraft_kernel::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
+use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel::services::brep::form;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::prelude::*;
 
@@ -38,9 +41,17 @@ fn fail(s: &str) -> KernelError {
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
 const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
+/// The start of every refusal of an emboss onto a picked face ([`refuse`]).
+const REFUSED: &str = "emboss: ";
 /// A refusal of an emboss onto a picked face.
 fn refuse(s: &str) -> KernelError {
-    KernelError::Invalid(format!("emboss: {s}"))
+    KernelError::Invalid(format!("{REFUSED}{s}"))
+}
+/// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
+/// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+#[must_use]
+pub fn refused_by_picked_face(error: &str) -> bool {
+    error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
 }
 fn angle(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
     wall::angle_about(p, o, axis, radial, tangent)
@@ -2114,6 +2125,8 @@ fn seg_box(seg: &Seg2) -> (Vec2, Vec2) {
 /// where they meet. Out of `budget` halvings it answers that they meet, which refuses the
 /// profile rather than build a body that crosses itself.
 fn segs_meet(s: Seg2, t: Seg2, tol: f64, budget: &mut usize) -> bool {
+    #[cfg(test)]
+    scan::count::bump(|c| c.segs_meet += 1);
     let ((sl, sh), (tl, th)) = (seg_box(&s), seg_box(&t));
     if sl.x > th.x + tol || tl.x > sh.x + tol || sl.y > th.y + tol || tl.y > sh.y + tol {
         return false;
@@ -2312,6 +2325,8 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
     }
     // A line is cut where another line along it starts or ends.
     let ends: Vec<Vec2> = pieces.iter().filter(|(s, _)| matches!(s, Seg2::Line { .. })).flat_map(|(s, _)| [s.start(), s.end()]).collect();
+    let finder = scan::Ends::new(&ends, tol);
+    let (mut near, mut picked): (Vec<usize>, Vec<Vec2>) = (Vec::new(), Vec::new());
     let mut cut: Vec<(Seg2, Vec<usize>)> = Vec::with_capacity(pieces.len());
     for (seg, from) in &pieces {
         let Seg2::Line { a, b } = *seg else {
@@ -2319,7 +2334,7 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
             continue;
         };
         let d = b - a;
-        let ts = solidcraft_kernel::affine::points_along_segment(a, b, &ends, tol);
+        let ts = finder.along(a, b, tol, &mut near, &mut picked);
         let mut last = a;
         for t in ts.into_iter().chain(std::iter::once(1.0)) {
             let next = if t >= 1.0 { b } else { a + d * t };
@@ -2340,28 +2355,13 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
             _ => false,
         },
     };
-    let mut gone = vec![false; cut.len()];
-    for i in 0..cut.len() {
-        for j in i + 1..cut.len() {
-            if gone[i] || gone[j] {
-                continue;
-            }
-            if let (Some((s, _)), Some((t, _))) = (cut.get(i), cut.get(j))
-                && same(s, t)
-                && let (Some(gi), Some(gj)) = (gone.get(i).copied(), gone.get(j).copied())
-                && !gi
-                && !gj
-            {
-                gone[i] = true;
-                gone[j] = true;
-            }
-        }
-    }
+    let gone = scan::cancel_pairs(&cut, tol, &same);
     if !gone.iter().any(|g| *g) {
         return Ok((regions, false));
     }
     let rest: Vec<(Seg2, Vec<usize>)> = cut.into_iter().zip(gone).filter_map(|(p, g)| (!g).then_some(p)).collect();
     let mut used = vec![false; rest.len()];
+    let starts = scan::Starts::new(rest.iter().map(|(s, _)| s.start()).collect(), tol);
     let mut loops: Vec<NL> = Vec::new();
     for k in 0..rest.len() {
         if used[k] {
@@ -2372,7 +2372,7 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         let (start, mut end) = (seg.start(), seg.end());
         let mut lp = NL { lp: Loop2 { segs: vec![*seg] }, from: vec![from.clone()] };
         while end.dist(start) > tol {
-            let next = (0..rest.len()).find(|j| !used[*j] && rest.get(*j).is_some_and(|(s, _)| s.start().dist(end) <= tol));
+            let next = starts.first_near(end, tol, &used, &mut near);
             let Some(j) = next else { return Err(fail("touching profiles do not close into outlines")) };
             used[j] = true;
             let Some((s, f)) = rest.get(j) else { continue };
@@ -2387,14 +2387,23 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
     }
     let (outers, holes): (Vec<NL>, Vec<NL>) = loops.into_iter().partition(|l| l.lp.signed_area() > 0.0);
     let mut joined: Vec<NumberedRegion> = outers.into_iter().map(|outer| NumberedRegion { outer, holes: Vec::new() }).collect();
+    let outer_set = {
+        let outers: Vec<&Loop2> = joined.iter().map(|r| &r.outer.lp).collect();
+        scan::LoopSet::new(&outers, tol)
+    };
     for hole in holes {
         let probe = hole.lp.segs.first().map(|s| s.start()).ok_or_else(|| fail("empty hole"))?;
-        let owner = joined
-            .iter_mut()
-            .filter(|r| r.outer.lp.contains(probe))
-            .min_by(|a, b| a.outer.lp.signed_area().total_cmp(&b.outer.lp.signed_area()))
+        outer_set.holding(probe, &mut near);
+        let area = |k: usize| joined.get(k).map_or(0.0, |r| r.outer.lp.signed_area());
+        let owner = near
+            .iter()
+            .copied()
+            .filter(|&k| joined.get(k).is_some_and(|r| scan::loop_contains(&r.outer.lp, probe)))
+            .min_by(|&a, &b| area(a).total_cmp(&area(b)))
             .ok_or_else(|| fail("a hole of touching profiles lies outside them"))?;
-        owner.holes.push(hole);
+        if let Some(region) = joined.get_mut(owner) {
+            region.holes.push(hole);
+        }
     }
     Ok((joined, true))
 }
@@ -2410,59 +2419,80 @@ fn curve_controls(s: &Seg2) -> Option<(Vec<Vec2>, f64)> {
     }
 }
 
+/// Whether edges `a` and `b` (a loop's number, the edge's place in it and the segment) cross or
+/// come within `tol` of each other; two that meet end to end in a loop do not count.
+fn edge_pair_hit(loops: &[&Loop2], a: &(usize, usize, Seg2), b: &(usize, usize, Seg2), tol: f64) -> bool {
+    let ((l, i, s), (ll, j, t)) = (a, b);
+    let len = loops.get(*l).map(|lp| lp.segs.len()).unwrap_or(0);
+    if l == ll && ((*i + 1) % len == *j || (*j + 1) % len == *i) {
+        return false;
+    }
+    #[cfg(test)]
+    scan::count::bump(|c| c.edge_pairs += 1);
+    let (a, b, c, d) = (s.start(), s.end(), t.start(), t.end());
+    let ab = b - a;
+    let cd = d - c;
+    let cross = ab.cross(cd);
+    let intersects = match (s, t) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) if cross.abs() > tol * tol => {
+            let u = (c - a).cross(cd) / cross;
+            let v = (c - a).cross(ab) / cross;
+            (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)
+        }
+        (Seg2::Line { .. }, Seg2::Line { .. }) => false,
+        // A curve's chord is not the curve: halve both until their boxes part or meet.
+        _ => {
+            #[cfg(test)]
+            scan::count::bump(|c| c.meet_entries += 1);
+            let mut budget = 20_000usize;
+            segs_meet(*s, *t, tol, &mut budget)
+        }
+    };
+    intersects
+        || [a, b].iter().any(|p| t.point_at(t.closest_param(*p)).dist(*p) < tol)
+        || [c, d].iter().any(|p| s.point_at(s.closest_param(*p)).dist(*p) < tol)
+}
+
 fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
     let loops: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).collect();
     let edges: Vec<_> = loops.iter().enumerate().flat_map(|(l, lp)| lp.segs.iter().enumerate().map(move |(i, s)| (l, i, *s))).collect();
-    for (k, (l, i, s)) in edges.iter().enumerate() {
-        for (ll, j, t) in edges.iter().skip(k + 1) {
-            let len = loops.get(*l).map(|lp| lp.segs.len()).unwrap_or(0);
-            if l == ll && ((*i + 1) % len == *j || (*j + 1) % len == *i) {
-                continue;
-            }
-            let (a, b, c, d) = (s.start(), s.end(), t.start(), t.end());
-            let ab = b - a;
-            let cd = d - c;
-            let cross = ab.cross(cd);
-            let intersects = match (s, t) {
-                (Seg2::Line { .. }, Seg2::Line { .. }) if cross.abs() > tol * tol => {
-                    let u = (c - a).cross(cd) / cross;
-                    let v = (c - a).cross(ab) / cross;
-                    (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)
-                }
-                (Seg2::Line { .. }, Seg2::Line { .. }) => false,
-                // A curve's chord is not the curve: halve both until their boxes part or meet.
-                _ => {
-                    let mut budget = 20_000usize;
-                    segs_meet(*s, *t, tol, &mut budget)
-                }
-            };
-            if intersects
-                || [a, b].iter().any(|p| t.point_at(t.closest_param(*p)).dist(*p) < tol)
-                || [c, d].iter().any(|p| s.point_at(s.closest_param(*p)).dist(*p) < tol)
-            {
-                return Err(fail("profile boundaries intersect or touch"));
-            }
-        }
+    // Only the pairs of edges that can come near each other are worked out ([`scan::any_edge_pair`]).
+    let segs: Vec<Seg2> = edges.iter().map(|(_, _, s)| *s).collect();
+    let touch = scan::any_edge_pair(&segs, tol, |k, m| match (edges.get(k), edges.get(m)) {
+        (Some(a), Some(b)) => edge_pair_hit(&loops, a, b, tol),
+        _ => false,
+    });
+    if touch {
+        return Err(fail("profile boundaries intersect or touch"));
     }
+    let outers: Vec<&Loop2> = regions.iter().map(|r| &r.outer).collect();
+    let region_set = scan::LoopSet::new(&outers, tol);
+    let mut near: Vec<usize> = Vec::new();
     for (i, r) in regions.iter().enumerate() {
         if r.area() <= tol * tol {
             return Err(fail("profile has no area"));
         }
+        let holes: Vec<&Loop2> = r.holes.iter().collect();
+        let hole_set = scan::LoopSet::new(&holes, tol);
         for (h, lp) in r.holes.iter().enumerate() {
-            if !r.outer.contains(lp.segs.first().ok_or_else(|| fail("empty hole"))?.start()) {
+            if !scan::loop_contains(&r.outer, lp.segs.first().ok_or_else(|| fail("empty hole"))?.start()) {
                 return Err(fail("hole outside profile"));
             }
-            for other in r.holes.iter().skip(h + 1) {
-                if lp.contains(other.segs.first().ok_or_else(|| fail("empty hole"))?.start())
-                    || other.contains(lp.segs.first().ok_or_else(|| fail("empty hole"))?.start())
+            hole_set.after(h, &mut near);
+            for &o in &near {
+                let Some(other) = r.holes.get(o) else { continue };
+                if scan::loop_contains(lp, other.segs.first().ok_or_else(|| fail("empty hole"))?.start())
+                    || scan::loop_contains(other, lp.segs.first().ok_or_else(|| fail("empty hole"))?.start())
                 {
                     return Err(fail("nested profile holes"));
                 }
             }
         }
-        for other in regions.iter().skip(i + 1) {
-            if r.contains(other.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
-                || other.contains(r.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
+        region_set.after(i, &mut near);
+        for &o in &near {
+            let Some(other) = regions.get(o) else { continue };
+            if scan::region_contains(r, other.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
+                || scan::region_contains(other, r.outer.segs.first().ok_or_else(|| fail("empty profile"))?.start())
             {
                 return Err(fail("overlapping profiles"));
             }

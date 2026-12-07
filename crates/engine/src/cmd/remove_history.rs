@@ -65,7 +65,7 @@ fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     if !matches!(solidcraft_kernel::failing_check(&body.body), Ok(None)) {
         return None;
     }
-    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body };
+    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
     let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
     let imp = solidcraft_kernel::records_import(&records).ok()?;
     (imp.bodies.len() == 1 && imp.warnings.is_empty()).then_some(FrozenPayload::Records(records))

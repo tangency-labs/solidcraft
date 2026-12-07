@@ -863,7 +863,7 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
 /// twice its largest gap. All curves, trims, surfaces and points stay in place.
-pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
@@ -907,9 +907,13 @@ pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize
         };
         let needed = needed.max(gap);
         if needed < limit {
-            edge::set_tolerance(b, e, needed, false, false)?;
-            ends.extend(proved);
-            tightened_edges += 1;
+            let faces = edge::faces(b, e, None)?;
+            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &[e], |b| {
+                edge::set_tolerance(b, e, needed, false, false)
+            })? {
+                ends.extend(proved);
+                tightened_edges += 1;
+            }
         }
     }
     let mut tightened_vertices = 0;
@@ -923,8 +927,14 @@ pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize
             needed = needed.max(b.edge(e)?.tolerance);
         }
         if needed < limit && trim_ends_within(k, b, v, needed)? {
-            vertex::set_tolerance(b, v, needed, false, false)?;
-            tightened_vertices += 1;
+            let edges = vertex::edges(b, v, None)?;
+            let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
+            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
+                vertex::set_tolerance(b, v, needed, false, false)?;
+                super::tolerance_defects::reset_vertex_gap_caches(b, v)
+            })? {
+                tightened_vertices += 1;
+            }
         }
     }
     Ok((tightened_edges, tightened_vertices))

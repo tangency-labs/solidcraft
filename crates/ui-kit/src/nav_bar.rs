@@ -195,7 +195,8 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, mut menu: impl FnMut(&str) -> Menu
     solidcraft_ui_registry::publish_rect("nav:outer", bar.rect);
     let previous_open = open.clone();
     let mut action = None;
-    let active = bar.active || ui.rect_contains_pointer(bar.rect) || !open.is_empty();
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = bar.active || (!dragging && ui.rect_contains_pointer(bar.rect)) || !open.is_empty();
     let opacity = crate::navigation_opacity(bar.idle, active);
     let background = ui.interact(bar.rect, ui.scope_id().with("navigation_bar_context"), egui::Sense::click());
     let opacity = if bar.idle == NavigationIdle::Hide {

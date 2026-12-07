@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{CurveKind, Sketch};
 
     #[test]

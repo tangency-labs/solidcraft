@@ -15,6 +15,7 @@
 //! Planar faces and straight edges only. Any other face or edge, and a seam, is no candidate
 //! and is passed over; a query that fails is the caller's error, never taken for no contact.
 
+use crate::curve::curve::CurveKind;
 use crate::error::EntityRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType, ANG_TOL_RAD};
 use crate::intersect::api_intersectors::curve_plane_parameters;
@@ -25,6 +26,7 @@ use crate::math::det;
 use crate::query::api_queries::{edge_inward, face_normal_at_edge, get_edges, get_faces};
 use crate::query::brep::{face_hits, BrepClassifier, Ray};
 use crate::query::face::p1::point_on_face;
+use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId};
@@ -490,12 +492,15 @@ fn runs_on_face(
     };
     let mut cuts = vec![0.0, 1.0];
     for e in face::edges(b, f, None, false, None)? {
-        // An edge without a curve is a point: it crosses nothing.
-        let Some(curve) = edge::curve(b, e)? else {
+        // An edge without a curve is a point: it crosses nothing. The edge's evaluation copy
+        // carries its tolerance, which crossing a spline edge with the plane reads; the edge's own
+        // curve has none recorded (SmEdge::GetTolerance unported for a bare curve), and a coped
+        // tube's spline edges failed there.
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
             continue;
         };
         let interval = edge::interval(b, e)?;
-        for s in curve_plane_parameters(k, curve, &interval, a, across)? {
+        for s in curve_plane_parameters(k, &curve, &interval, a, across)? {
             let &p = curve
                 .evaluate(k, s, 0, true, false)?
                 .first()
@@ -566,4 +571,315 @@ fn plane_of(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<FacePlane>> {
 
 fn lerp(a: Point3, b: Point3, t: f64) -> Point3 {
     a + Vec3::between(a, b) * t
+}
+
+/// A circular edge, shorter than a whole circle, between a planar face square to the circle's
+/// axis (the edge lies on it) and a cylindrical face about that axis: the top edge of a bent
+/// flange or a pipe's end, where it goes round a bend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SideArc {
+    /// The edge.
+    pub edge: EdgeId,
+    /// Its start and end points.
+    pub ends: [Point3; 2],
+    /// The point halfway along it, which tells which way round it goes.
+    pub mid: Point3,
+    /// The circle's centre.
+    pub centre: Point3,
+    /// The circle's unit axis.
+    pub axis: Vec3,
+    /// The circle's radius.
+    pub radius: f64,
+    /// The planar face beside the edge, with its plane.
+    pub flat: (FaceId, FacePlane),
+    /// The cylindrical face beside the edge.
+    pub round: FaceId,
+    /// Whether the cylindrical face's outward normal points away from the axis (the outside of a
+    /// bend), not towards it (the inside).
+    pub convex: bool,
+}
+
+/// The circular edges of `b` ([`SideArc`]), each with exactly two faces, neither on both sides of
+/// it: a planar face square to the circle's axis and a cylinder about that axis, of the circle's
+/// radius within `tol`. Any other edge is passed over, and so is a circle or a cylinder the kernel
+/// holds as a spline.
+///
+/// # Errors
+/// Those of reading the body's topology, and of the arc, planarity, normal and evaluation
+/// queries.
+pub fn side_arcs(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Vec<SideArc>> {
+    let mut out = Vec::new();
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(out);
+    }
+    let parallel = det::cos(ANG_TOL_RAD);
+    for e in get_edges(b)? {
+        // The edge's evaluation copy, which carries the edge's tolerance (the edge's own curve has
+        // none recorded: SmEdge::GetTolerance unported for a bare curve). Only a circle the kernel
+        // holds as one is an arc here: a spline is not taken for one from samples of it, which
+        // bound nothing between them.
+        let Some(ev) = edge::evaluation_curve(b, e)? else {
+            continue;
+        };
+        let arc = match ev.kind() {
+            CurveKind::Ellipse(circle) if circle.is_circle() => circle.is_arc(k, 9, tol)?,
+            _ => None,
+        };
+        let Some((frame, radius, _, _)) = arc else {
+            continue;
+        };
+        let (centre, axis) = (frame.origin(), frame.z_axis());
+        if !(radius.is_finite() && radius > tol) {
+            continue;
+        }
+        let vertices = edge::vertices(b, e, None)?;
+        let &[Some(v0), Some(v1)] = vertices.as_slice() else {
+            continue;
+        };
+        // A whole circle has one vertex at both ends: no run with two ends. An arc that nearly
+        // closes has two, however close, and is kept.
+        if v0 == v1 {
+            continue;
+        }
+        let ends = [vertex::point(b, v0)?, vertex::point(b, v1)?];
+        let span = edge::interval(b, e)?;
+        let Some(&mid) = ev.evaluate(k, span.mid(), 0, true, false)?.first() else {
+            continue;
+        };
+        let mut faces = Vec::new();
+        let mut uses = Vec::new();
+        let mut seam = false;
+        for u in edge::edgeuses(b, e, None, None)? {
+            let Some(f) = eu::face(b, u)? else {
+                continue;
+            };
+            let fu = eu::faceuse(b, u)?;
+            seam |= uses.contains(&(f, fu));
+            uses.push((f, fu));
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+        let &[f0, f1] = faces.as_slice() else {
+            continue;
+        };
+        if seam {
+            continue;
+        }
+        let (flat, round) = match (plane_of(k, b, f0)?, plane_of(k, b, f1)?) {
+            (Some(p), None) => ((f0, p), f1),
+            (None, Some(p)) => ((f1, p), f0),
+            _ => continue,
+        };
+        if flat.1.normal.dot(axis).abs() < parallel {
+            continue;
+        }
+        let Some(surface) = face::surface(b, round)? else {
+            continue;
+        };
+        let Some(AnalyticSupport::Cylinder {
+            placement,
+            radius: r,
+        }) = AnalyticSupport::of(surface)
+        else {
+            continue;
+        };
+        if placement.z_axis().dot(axis).abs() < parallel
+            || off_axis(placement.origin(), centre, axis) > tol
+            || (r - radius).abs() > tol
+        {
+            continue;
+        }
+        let Some(fu) = outer_faceuse(b, round)? else {
+            continue;
+        };
+        let normal = face_normal_at_edge(k, b, e, round, fu)?.normal.value;
+        let Ok(outward) = radial(centre, axis, mid).unitize() else {
+            continue;
+        };
+        out.push(SideArc {
+            edge: e,
+            ends,
+            mid,
+            centre,
+            axis,
+            radius,
+            flat,
+            round,
+            convex: normal.dot(outward) > 0.0,
+        });
+    }
+    Ok(out)
+}
+
+/// A circular edge of each body side by side ([`flush_arcs`]): on one circle's axis, their flat
+/// faces flush and their cylinders facing across the gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlushArcs {
+    /// The first body's edge, then the second's.
+    pub edges: [EdgeId; 2],
+    /// The flush faces beside them, the first body's first.
+    pub flush: [FaceId; 2],
+    /// The stretch the arcs share, its ends on the first body's edge, from its start round
+    /// `axis` by the right-hand rule to its end.
+    pub run: [Point3; 2],
+    /// The first body's circle's centre.
+    pub centre: Point3,
+    /// The unit axis the run turns about, from `run[0]` to `run[1]` by the right-hand rule.
+    pub axis: Vec3,
+    /// The first body's circle's radius.
+    pub radius: f64,
+    /// The angle the run turns through, radians, more than 0 and less than a whole turn.
+    pub sweep: f64,
+    /// The gap across the facing cylinders, the same at both ends; negative where the bodies
+    /// overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space over the joint: the first body's flush
+    /// face's outward normal.
+    pub air: Vec3,
+}
+
+/// Circular edges of two bodies (each from [`side_arcs`]) side by side within `reach`: on one
+/// axis (parallel within [`ANG_TOL_RAD`], centres within `tol` of it), their flat faces flush
+/// (parallel, pointing the same way, the second's whole circle within `tol` of the first's plane),
+/// and their cylinders facing each other (the outside of one bend towards the inside of the other)
+/// no farther apart than `reach` anywhere round.
+/// Each stretch of angle the two arcs share is its own entry; a stretch no longer than `tol` is
+/// none.
+#[must_use]
+pub fn flush_arcs(a: &[SideArc], b: &[SideArc], reach: f64, tol: f64) -> Vec<FlushArcs> {
+    let mut out = Vec::new();
+    if !(reach.is_finite() && reach >= 0.0 && tol.is_finite() && tol > 0.0) {
+        return out;
+    }
+    let parallel = det::cos(ANG_TOL_RAD);
+    for sa in a {
+        let na = sa.flat.1.normal;
+        for sb in b {
+            let off = off_axis(sb.centre, sa.centre, sa.axis);
+            // The sine of the angle between the axes.
+            let tilt = sb.axis.cross(sa.axis).length();
+            // Off the first flat face, a point of the second circle is its centre's height and at
+            // most its radius times the sine of the angle between that face's normal and the
+            // circle's axis more: bounded so over the whole circle, the stretch shared included.
+            let height = sa.flat.1.height(sb.centre).abs() + sb.radius * na.cross(sb.axis).length();
+            if sb.flat.1.normal.dot(na) < parallel
+                || sb.axis.dot(sa.axis).abs() < parallel
+                || off > tol
+                || height > tol
+            {
+                continue;
+            }
+            // The outside of one bend faces the inside of the other.
+            let gap = match (sa.convex, sb.convex) {
+                (true, false) => sb.radius - sa.radius,
+                (false, true) => sa.radius - sb.radius,
+                _ => continue,
+            };
+            // A point of the second circle lies off the first circle's axis by its radius, give or
+            // take the centre's offset and its radius times the squared sine of the tilt: the gap
+            // anywhere round is within that of the radii's difference.
+            if gap.abs() + off + sb.radius * tilt * tilt > reach {
+                continue;
+            }
+            let Some(frame) = ArcFrame::new(sa) else {
+                continue;
+            };
+            let (Some(ia), Some(ib)) = (frame.interval(sa), frame.interval(sb)) else {
+                continue;
+            };
+            for shift in [-std::f64::consts::TAU, 0.0, std::f64::consts::TAU] {
+                let lo = ia[0].max(ib[0] + shift);
+                let hi = ia[1].min(ib[1] + shift);
+                if (hi - lo) * sa.radius <= tol {
+                    continue;
+                }
+                out.push(FlushArcs {
+                    edges: [sa.edge, sb.edge],
+                    flush: [sa.flat.0, sb.flat.0],
+                    run: [frame.at(lo), frame.at(hi)],
+                    centre: sa.centre,
+                    axis: sa.axis,
+                    radius: sa.radius,
+                    sweep: hi - lo,
+                    gap: [gap, gap],
+                    air: na,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Angles about a [`SideArc`]'s circle: 0 at its start, increasing round `u × w`.
+struct ArcFrame {
+    centre: Point3,
+    radius: f64,
+    u: Vec3,
+    w: Vec3,
+}
+
+impl ArcFrame {
+    fn new(s: &SideArc) -> Option<Self> {
+        let u = radial(s.centre, s.axis, s.ends[0]).unitize().ok()?;
+        let w = s.axis.cross(u).unitize().ok()?;
+        Some(Self {
+            centre: s.centre,
+            radius: s.radius,
+            u,
+            w,
+        })
+    }
+
+    /// `p`'s angle in [0, 2π).
+    fn angle(&self, p: Point3) -> f64 {
+        let r = Vec3::between(self.centre, p);
+        let t = det::atan2(r.dot(self.w), r.dot(self.u));
+        if t < 0.0 {
+            t + std::f64::consts::TAU
+        } else {
+            t
+        }
+    }
+
+    /// The angles `s` covers, `[lo, hi]` with `lo` in [0, 2π) and `hi` above it by less than a
+    /// whole turn, read the way round its middle point lies.
+    fn interval(&self, s: &SideArc) -> Option<[f64; 2]> {
+        let (t0, t1, tm) = (
+            self.angle(s.ends[0]),
+            self.angle(s.ends[1]),
+            self.angle(s.mid),
+        );
+        // Going up from t0, the middle comes before the end: t0 to t1; else the arc runs the other
+        // way, so it covers t1 up to t0.
+        let up = |from: f64, to: f64| {
+            let d = to - from;
+            if d < 0.0 {
+                d + std::f64::consts::TAU
+            } else {
+                d
+            }
+        };
+        let (lo, len) = if up(t0, tm) < up(t0, t1) {
+            (t0, up(t0, t1))
+        } else {
+            (t1, up(t1, t0))
+        };
+        (len > 0.0 && len < std::f64::consts::TAU).then_some([lo, lo + len])
+    }
+
+    fn at(&self, t: f64) -> Point3 {
+        self.centre + (self.u * det::cos(t) + self.w * det::sin(t)) * self.radius
+    }
+}
+
+/// `p`'s distance from the line through `centre` along unit `axis`.
+fn off_axis(p: Point3, centre: Point3, axis: Vec3) -> f64 {
+    radial(centre, axis, p).length()
+}
+
+/// The part of `p - centre` square to unit `axis`.
+fn radial(centre: Point3, axis: Vec3, p: Point3) -> Vec3 {
+    let r = Vec3::between(centre, p);
+    r - axis * r.dot(axis)
 }

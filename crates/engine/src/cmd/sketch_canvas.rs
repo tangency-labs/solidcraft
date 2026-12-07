@@ -1,7 +1,7 @@
 //! Canvases (reference images on planes) and decals (images on planar faces).
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::PlaneRef;
 use solidcraft_doc::canvas::{Canvas, CanvasAnchor, MAX_CANVAS_BYTES, image_info};
 use solidcraft_geom::prelude::*;
@@ -136,8 +136,21 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     }
     let (vals, _) = s.doc.param_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
-    // A decal sits where the face was picked.
-    let at = p.get("at").or_else(|| p.get("plane").and_then(|v| v.get("face"))).and_then(crate::params::vec3).map(|q| pl.to_local(q));
+    // A decal (or canvas on a picked face) sits where the face was picked; `plane.face` stays in
+    // world coordinates for face capture, whereas `at` is already in the active component's frame.
+    let at = p
+        .get("at")
+        .and_then(crate::params::vec3)
+        .or_else(|| {
+            let world = p.get("plane").and_then(|v| v.get("face")).and_then(crate::params::vec3)?;
+            let frame = s.active_component_frame();
+            if solidcraft_doc::is_identity(&frame) {
+                Some(world)
+            } else {
+                solidcraft_doc::mat_inverse(&frame).map(|inv| solidcraft_doc::apply_point(&inv, world))
+            }
+        })
+        .map(|q| pl.to_local(q));
     let center = p.get("center").and_then(vec2).or(at).unwrap_or(Vec2::ZERO);
     let width = num(p, "width").unwrap_or(100.0);
     if !(width > 1e-6 && width < 1e7) {
@@ -609,8 +622,8 @@ fn corners_in_sketch(s: &Session, c: &Canvas, sketch: u64, cmd: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_geom::PlaneGeom as _;
 
     use crate::Session;
@@ -892,7 +905,7 @@ mod tests {
 
     #[test]
     fn canvases_on_model_planes_follow_rebuilds_and_reopen() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_geom::PlaneGeom as _;
 
         let mut s = Session::default();
@@ -1075,7 +1088,7 @@ mod tests {
         bl + (br - bl) * s + (tl - bl) * t
     }
 
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_geom::Vec2Geom as _;
 
     /// A line drawn on the image ends up at the asked direction, turned about its first point,
@@ -1171,7 +1184,7 @@ mod tests {
     }
 
     /// A canvas's world corners as the viewport and URDF export take them.
-    fn world_corners(s: &Session, id: u64) -> [solidcore_record::Vec3; 4] {
+    fn world_corners(s: &Session, id: u64) -> [cad_values::Vec3; 4] {
         let (vals, _) = s.doc.param_values();
         let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
         s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
@@ -1182,7 +1195,7 @@ mod tests {
     /// While anchored, its own placement is refused; clearing the anchor gives it back.
     #[test]
     fn an_anchored_canvas_follows_its_sketch_points_and_their_parameters() {
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
         use solidcraft_geom::prelude::*;
         let mut s = Session::default();
         s.execute("parameters.add", &json!({"name": "w", "expression": "40 mm"})).unwrap();
@@ -1263,7 +1276,7 @@ mod tests {
     /// image already there. Off the sketch's plane, framing is refused and nothing is left behind.
     #[test]
     fn an_image_framed_in_the_open_sketch_follows_its_constraints_and_dimensions() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_geom::prelude::*;
         let mut s = Session::default();
         let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -1332,7 +1345,7 @@ mod tests {
     /// its own is drawn.
     #[test]
     fn an_image_framed_inside_an_outline_fills_it() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_geom::prelude::*;
         let mut s = Session::default();
         let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();

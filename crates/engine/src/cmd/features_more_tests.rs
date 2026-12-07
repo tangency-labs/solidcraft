@@ -221,7 +221,7 @@ fn turned_part(base: bool) -> (Session, solidcraft_doc::Mat) {
 }
 
 /// A sketch on the face at world point `at`, with `draw` given the point's place in the sketch.
-fn sketch_on_face(s: &mut Session, at: solidcore_record::Vec3, draw: impl FnOnce(&mut Session, solidcore_record::Vec2, solidcore_record::Plane)) {
+fn sketch_on_face(s: &mut Session, at: cad_values::Vec3, draw: impl FnOnce(&mut Session, cad_values::Vec2, cad_values::Plane)) {
     run(s, "sketch.create", json!({"plane": {"face": [at.x, at.y, at.z]}, "project_edges": false}));
     let plane = s
         .doc
@@ -251,7 +251,7 @@ fn a_sketch_on_a_turned_sub_components_face_cuts_and_joins_it_from_the_top_level
     let hole = std::f64::consts::PI * 4.0 * 3.0;
     for base in [false, true] {
         let (mut s, placed) = turned_part(base);
-        let top = solidcraft_doc::apply_point(&placed, solidcore_record::Vec3::new(5.0, 5.0, 10.0));
+        let top = solidcraft_doc::apply_point(&placed, cad_values::Vec3::new(5.0, 5.0, 10.0));
         sketch_on_face(&mut s, top, |s, c, _| {
             run(s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
         });
@@ -267,7 +267,7 @@ fn a_sketch_on_a_turned_sub_components_face_cuts_and_joins_it_from_the_top_level
                 assert!((body_volume(&t, "Stock") - want).abs() < 1e-3 * hole, "{case}: {}", body_volume(&t, "Stock"));
                 // In the part's own frame: through the middle of its top, not beside it.
                 let stock = t.model.state().body("Stock").unwrap().mesh();
-                let at = |x: f64, y: f64, z: f64| stock.contains(solidcore_record::Vec3::new(x, y, z));
+                let at = |x: f64, y: f64, z: f64| stock.contains(cad_values::Vec3::new(x, y, z));
                 if expected == "cut" {
                     assert!(!at(5.0, 5.0, 8.0) && at(5.0, 5.0, 6.0) && at(1.0, 1.0, 9.0), "{case}");
                 } else {
@@ -289,7 +289,7 @@ fn a_revolve_from_a_turned_sub_components_face_joins_and_cuts_it_from_the_top_le
     let half = std::f64::consts::PI * 3.0;
     for (operation, want) in [("join", 1000.0 + half), ("cut", 1000.0 - half)] {
         let (mut s, placed) = turned_part(true);
-        let top = solidcraft_doc::apply_point(&placed, solidcore_record::Vec3::new(5.0, 5.0, 10.0));
+        let top = solidcraft_doc::apply_point(&placed, cad_values::Vec3::new(5.0, 5.0, 10.0));
         let mut axis = json!(null);
         sketch_on_face(&mut s, top, |s, c, plane| {
             run(s, "sketch.rectangle.two_point", json!({"p0": [c.x - 3.0, c.y], "p1": [c.x + 3.0, c.y + 1.0]}));
@@ -309,7 +309,7 @@ fn a_revolve_from_a_turned_sub_components_face_joins_and_cuts_it_from_the_top_le
 #[test]
 fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
     let (mut s, placed) = turned_part(true);
-    let at = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&placed, solidcore_record::Vec3::new(x, y, z));
+    let at = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&placed, cad_values::Vec3::new(x, y, z));
     let (top, origin, along) = (at(5.0, 5.0, 10.0), at(0.0, 0.0, 10.0), at(1.0, 0.0, 10.0));
     let dir = along - origin;
     run(
@@ -328,8 +328,8 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
 #[test]
 fn a_loft_from_a_turned_sub_components_face_joins_it_from_the_top_level() {
     let (mut s, placed) = turned_part(true);
-    let top = solidcraft_doc::apply_point(&placed, solidcore_record::Vec3::new(5.0, 5.0, 10.0));
-    let mut centre = solidcore_record::Vec2::new(0.0, 0.0);
+    let top = solidcraft_doc::apply_point(&placed, cad_values::Vec3::new(5.0, 5.0, 10.0));
+    let mut centre = cad_values::Vec2::new(0.0, 0.0);
     sketch_on_face(&mut s, top, |s, c, _| {
         run(s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
         centre = c;
@@ -354,7 +354,7 @@ fn a_loft_from_a_turned_sub_components_face_joins_it_from_the_top_level() {
 fn a_cut_from_the_top_level_shows_in_every_placement_and_a_later_placement_is_refused() {
     let (mut s, placed) = turned_part(true);
     let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
-    let top = solidcraft_doc::apply_point(&placed, solidcore_record::Vec3::new(5.0, 5.0, 10.0));
+    let top = solidcraft_doc::apply_point(&placed, cad_values::Vec3::new(5.0, 5.0, 10.0));
     let mut first = s.scratch();
     sketch_on_face(&mut first, top, |s, c, _| {
         run(s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
@@ -368,7 +368,7 @@ fn a_cut_from_the_top_level_shows_in_every_placement_and_a_later_placement_is_re
     assert!(placements.iter().all(|v| (v - want).abs() < 1e-2), "{placements:?}");
 
     let (_, moved) = s.doc.path_placement(&[second]).unwrap();
-    let top = solidcraft_doc::apply_point(&moved, solidcore_record::Vec3::new(5.0, 5.0, 10.0));
+    let top = solidcraft_doc::apply_point(&moved, cad_values::Vec3::new(5.0, 5.0, 10.0));
     sketch_on_face(&mut s, top, |s, c, _| {
         run(s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
     });
@@ -386,7 +386,7 @@ fn a_cut_from_the_top_level_shows_in_every_placement_and_a_later_placement_is_re
 #[test]
 fn a_sketch_on_a_top_level_body_beside_a_turned_part_cuts_only_that_body() {
     let (mut s, _) = turned_part(true);
-    sketch_on_face(&mut s, solidcore_record::Vec3::new(-30.0, -30.0, 5.0), |s, c, _| {
+    sketch_on_face(&mut s, cad_values::Vec3::new(-30.0, -30.0, 5.0), |s, c, _| {
         run(s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
     });
     assert_eq!(crate::auto_operation(&s, &json!({"distance": -2})).unwrap(), Some("cut"));
@@ -600,7 +600,7 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     assert_eq!(measure(&mut s)["body_count"], 1);
     let class = |p: [f64; 3]| {
         let bodies = &s.model.state().bodies;
-        bodies.iter().any(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        bodies.iter().any(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
     };
     // Just outside the tube (radius 10.03) near the rib's face, between the tube and where the
     // old wall stopped: material now.
@@ -827,7 +827,7 @@ fn shallow_cylinder_wrap_emboss_and_deboss_keep_distinct_face_names_and_appearan
 
 #[test]
 fn projected_emboss_on_a_full_revolve_changes_only_the_sketch_side() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass;
 
     // The flat top keeps the spline wall clear of the revolve axis. The mark is 6 by 4 mm.
@@ -857,7 +857,7 @@ fn projected_emboss_on_a_full_revolve_changes_only_the_sketch_side() {
 
 #[test]
 fn projected_emboss_keeps_a_tilted_profile_that_already_fit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass;
 
     let mut s = Session::default();
@@ -934,10 +934,43 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
 }
 
 /// The point an Emboss feature saved for its face.
-fn saved_emboss_face(s: &Session, name: &str) -> solidcore_record::Vec3 {
+fn saved_emboss_face(s: &Session, name: &str) -> cad_values::Vec3 {
     match s.doc.find_feature(name).map(|f| &f.kind) {
         Some(solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. }) => *face.at,
         other => panic!("{name} saved no face: {other:?}"),
+    }
+}
+
+#[test]
+fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
+    // #21423: text that runs past the top of the back half cylinder of a slot-shaped side. With a
+    // flat side picked, the round under the text is the face it would go on, and it refuses the
+    // text; the refusal gives the round's reason, not only that the text is not fitting the flat
+    // side. With the round picked the round's own refusal is kept as it was.
+    for (face, picked_elsewhere) in [([10.0, 0.0, 6.0], true), ([0.0, 25.0, 6.0], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, 15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 25, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Back"}));
+        run(&mut s, "sketch.text", json!({"text": "D", "at": [-4, 9], "height": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let saved = s.doc.to_json();
+        let before = volume(&mut s);
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "name": "E"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
+        assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
+        // An error of another kind, here a parameter's, is kept as it is.
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "touching": "invalid"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`touching` must be") && !e.contains("not on the picked face"), "{face:?}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{face:?}");
+        assert_eq!(volume(&mut s), before, "{face:?}");
     }
 }
 
@@ -1129,7 +1162,7 @@ fn emboss_face_off_the_part_says_how_far() {
 fn in_body(s: &Session, name: &str, p: [f64; 3]) -> bool {
     let state = s.model.state();
     let mesh = state.body(name).unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap();
-    mesh.contains(solidcore_record::Vec3::new(p[0], p[1], p[2]))
+    mesh.contains(cad_values::Vec3::new(p[0], p[1], p[2]))
 }
 
 /// The point at `radius` from the Z axis and height `z`, `theta` radians round from +Y towards
@@ -1299,7 +1332,7 @@ fn exact_cylinder_volume(s: &Session) -> f64 {
 
 #[test]
 fn cylinder_emboss_persists_selection_and_replays_radial_depth() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = cylinder_badge();
     let before = exact_cylinder_volume(&s);
     run(
@@ -1826,11 +1859,7 @@ fn cylinder_cross_component_emboss_keeps_source_owner_and_placements() {
             .bodies
             .iter()
             .find(|b| {
-                b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().contains(solidcore_record::Vec3::new(
-                    40.5 + pick_offset,
-                    0.,
-                    7.5,
-                ))
+                b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().contains(cad_values::Vec3::new(40.5 + pick_offset, 0., 7.5))
             })
             .unwrap()
             .name
@@ -1860,7 +1889,7 @@ fn cylinder_cross_component_emboss_keeps_source_owner_and_placements() {
                     .body
                     .mesh(&solidcraft_kernel::MeshTolerance::chord(0.001))
                     .unwrap()
-                    .contains(solidcore_record::Vec3::new(x, 0., 7.5)))
+                    .contains(cad_values::Vec3::new(x, 0., 7.5)))
             );
         }
         let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
@@ -2017,7 +2046,7 @@ fn check_body_offset(auto: bool) {
             .body
             .mesh(&solidcraft_kernel::MeshTolerance::chord(0.001))
             .unwrap()
-            .contains(solidcore_record::Vec3::new(0., 10.5, 7.5))
+            .contains(cad_values::Vec3::new(0., 10.5, 7.5))
     );
 }
 
@@ -2568,7 +2597,7 @@ fn loft_cut_through_a_shelled_basin_in_either_order() {
 
 #[test]
 fn cylinder_auto_inference_saves_a_profile_anchor_and_replays_both_depth_signs() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for mode in ["emboss", "deboss"] {
         let mut s = cylinder_badge();
         let before = exact_cylinder_volume(&s);
@@ -2640,7 +2669,7 @@ fn cylinder_auto_inference_ignores_remote_finite_tangent_walls_in_each_body_orde
 
 #[test]
 fn cylinder_auto_inference_retains_selected_holes_and_nested_islands() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for mode in ["emboss", "deboss"] {
         let mut s = cylinder_badge();
         run(&mut s, "sketch.edit", json!({"sketch":"Badge"}));
@@ -2869,9 +2898,9 @@ fn sketch_on_a_hidden_face(hide: &str, draw: impl FnOnce(&mut Session, &dyn Fn(f
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Stock"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new", "body_name": "Block"}));
-    sketch_on_face(&mut s, solidcore_record::Vec3::new(5.0, 5.0, 10.0), |s, _, plane| {
+    sketch_on_face(&mut s, cad_values::Vec3::new(5.0, 5.0, 10.0), |s, _, plane| {
         let at = |x: f64, y: f64| {
-            let p = plane.to_local(solidcore_record::Vec3::new(x, y, 10.0));
+            let p = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
             [p.x, p.y]
         };
         draw(s, &at);
@@ -3087,7 +3116,7 @@ fn cutting_a_text_removes_each_letter_whether_its_letters_stand_apart_or_touch()
 /// corners rounded and reflex ones trimmed where the offsets cross, a region's area is
 /// A + P e + C e² while the offset meets nothing, C being half each loop's turning (π for an
 /// outer loop, −π for a hole) less tan(t/2) − t/2 at each reflex corner of turn t.
-fn steiner(regions: &[&solidcore_record::Region2]) -> (f64, f64, f64) {
+fn steiner(regions: &[&cad_values::Region2]) -> (f64, f64, f64) {
     let (mut a, mut p, mut c) = (0.0, 0.0, 0.0);
     for r in regions {
         a += r.area();
@@ -3110,7 +3139,7 @@ fn steiner(regions: &[&solidcore_record::Region2]) -> (f64, f64, f64) {
 }
 
 /// The text's letters (its profiles less their counters, a counter being a profile too).
-fn letters(s: &Session) -> Vec<solidcore_record::Region2> {
+fn letters(s: &Session) -> Vec<cad_values::Region2> {
     let state = s.world_state().unwrap();
     let ss = state.sketch(s.active_sketch.unwrap()).unwrap();
     let sorted = |ids: &[String]| {
@@ -3183,7 +3212,7 @@ fn a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge() {
                         for i in 0..8 {
                             let q = seg.point_at(f64::from(i) / 8.0);
                             assert!(
-                                mesh.contains(solidcore_record::Vec3::new(q.x, q.y, h / 2.0)),
+                                mesh.contains(cad_values::Vec3::new(q.x, q.y, h / 2.0)),
                                 "{what}: ({}, {}) outside the letter half-way up",
                                 q.x,
                                 q.y
@@ -3532,7 +3561,7 @@ fn a_taper_on_two_sides_keeps_the_straight_cap_names() {
                 p["taper"] = json!(t);
             }
             run(&mut s, "solid.extrude", p);
-            let pts = [solidcore_record::Vec3::new(w / 2.0, y, z0), solidcore_record::Vec3::new(w / 2.0, y, z1)];
+            let pts = [cad_values::Vec3::new(w / 2.0, y, z0), cad_values::Vec3::new(w / 2.0, y, z1)];
             solidcraft_doc::naming::face_names_at(&s.model.state(), &pts)
         };
         let straight = caps(None);
@@ -4136,8 +4165,8 @@ fn coil_from_a_sketch_cuts_a_thread_groove() {
 
 /// The flat faces of a d 20, pitch 7 coil of 3.25 turns about Z: each face's normal and the
 /// helix's unit tangent at the end it caps (#20737).
-fn coil_ends(end_cut: Option<&str>, clockwise: bool) -> (Session, Vec<(solidcore_record::Vec3, solidcore_record::Vec3)>) {
-    use solidcore_record::Vec3;
+fn coil_ends(end_cut: Option<&str>, clockwise: bool) -> (Session, Vec<(cad_values::Vec3, cad_values::Vec3)>) {
+    use cad_values::Vec3;
     use std::f64::consts::TAU;
     let mut s = Session::default();
     let mut p = json!({"diameter": 20, "revolutions": 3.25, "pitch": 7, "section_size": 2, "clockwise": clockwise});
@@ -4178,7 +4207,7 @@ fn a_coil_cut_square_ends_its_wire_square_to_the_helix() {
 
 #[test]
 fn a_coil_keeps_its_ends_through_the_axis_by_default() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for end_cut in [None, Some("axial")] {
         let (s, ends) = coil_ends(end_cut, false);
         let faces = s.model.state().bodies[0].body.faces(1e-4).unwrap();
@@ -5525,7 +5554,7 @@ fn a_sketch_coil_cut_follows_its_profile_and_target() {
 /// in world coordinates and land the plate in the same place.
 #[test]
 fn move_origin_and_matrix_use_world_coordinates_for_placed_bodies() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for transform in [
         json!({"origin": ["110 mm", "15 mm", 0], "angle": "90 deg", "translate": ["0 mm", "0 mm", "7 mm"]}),
         json!({"matrix": [0,-1,0,125, 1,0,0,-95, 0,0,1,7]}),
@@ -5545,7 +5574,7 @@ fn move_origin_and_matrix_use_world_coordinates_for_placed_bodies() {
 /// origin, in one undo step.
 #[test]
 fn a_matrix_turn_maps_each_translated_component_about_the_world_origin() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     for (name, x) in [("A", 100), ("B", 200)] {
         let component = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
@@ -5567,7 +5596,7 @@ fn a_matrix_turn_maps_each_translated_component_about_the_world_origin() {
 /// origin instead. The component here is only shifted 100 mm along X.
 #[test]
 fn a_turn_with_no_pivot_keeps_the_components_origin_in_a_placed_component() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let about_component = (Vec3::new(90.0, 0.0, 0.0), Vec3::new(100.0, 10.0, 10.0));
     let about_world = (Vec3::new(-10.0, 100.0, 0.0), Vec3::new(0.0, 110.0, 10.0));
     for (extra, (min, max)) in [
@@ -5594,7 +5623,7 @@ fn a_turn_with_no_pivot_keeps_the_components_origin_in_a_placed_component() {
 /// component's own Z: the plate stood up by +90° about X has its Z along world −Y.
 #[test]
 fn a_turn_with_no_axis_keeps_the_components_z_in_a_turned_component() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     placed_plate(&mut s, "Plate", 0.0, 90.0);
     run(&mut s, "solid.move", json!({"bodies": ["Plate"], "angle": "90 deg"}));
@@ -5607,7 +5636,7 @@ fn a_turn_with_no_axis_keeps_the_components_z_in_a_turned_component() {
 /// An origin or a matrix moves each repeated placement of one part alike, in one undo step.
 #[test]
 fn move_origin_and_matrix_apply_to_each_repeated_placement() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for transform in [json!({"origin": ["50 mm", 0, 0], "angle": "90 deg"}), json!({"matrix": [0,-1,0,50, 1,0,0,-50, 0,0,1,0]})] {
         let mut s = Session::default();
         let (a, b) = twice_placed_blade(&mut s);
@@ -5643,9 +5672,9 @@ fn slotted_ball() -> Session {
 }
 
 /// The record edge passing nearest `p`, sampled along its exact curve.
-fn record_edge_near(body: &solidcraft_kernel::Body, p: solidcore_record::Vec3) -> usize {
-    let off = |e: &solidcore_record::brep::Edge| {
-        let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
+    let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
+        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -5659,7 +5688,7 @@ fn record_edge_near(body: &solidcraft_kernel::Body, p: solidcore_record::Vec3) -
 /// alone; rounding either arc from one pick removes the same material.
 #[test]
 fn a_slot_arc_split_by_a_balls_seam_selects_and_rounds_like_its_mirror() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let half_pick = Vec3::new(5.0, -7.16004021723299, 21.435908825062725);
     let mirror_pick = Vec3::new(-5.0, 0.0, 23.956439237387144);
     let s = slotted_ball();
@@ -6703,6 +6732,264 @@ fn a_loft_end_angle_turns_the_walls_out_of_the_square() {
     let leaning = square_to_circle(&s, "solid.loft", json!({"leave": [{"angle": 20}, null]})).unwrap();
     assert!(leaning.2.is_empty(), "{:?}", leaning.2);
     assert!(leaning.0 > plain.0 * (1.0 + 1e-3), "{} vs {}", leaning.0, plain.0);
+}
+
+/// A disc of radius 10 extruded 10 up as "Stock", and a circle of radius 5 drawn 20 above its
+/// top (#20545): a loft from the top face to the small circle meets the cylinder's wall along
+/// the top rim.
+fn stock_and_small_circle() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The top's outline drawn again, for a loft from a sketch instead of the face.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The loft from Stock's top face to the small circle, joined into Stock, with `extra` (whose
+/// `sections` replace those).
+fn neck_params(extra: Value) -> Value {
+    let mut p = json!({"sections": [{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}], "operation": "join", "name": "Neck"});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k.as_str()] = v.clone();
+    }
+    p
+}
+
+/// The seam on Stock's top rim, measured with `inspect.continuity` on the exact faces: its order
+/// and its worst normal angle (degrees), curvature jump (1/mm) and jump of the curvature's change
+/// (1/mm²).
+fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+    let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let v = run(s, "inspect.continuity", json!({"body": "Stock", "edges": [[h, h, 10.0]], "samples": 65}));
+    let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+    let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+    (e["order"].as_str().unwrap_or_default().to_string(), at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2"))
+}
+
+/// Loft's end continuity (#20545), measured across the rim where the loft leaves the extruded
+/// cylinder with `inspect.continuity` at its default tolerances (1°, 0.01 /mm, 0.001 /mm²). g0
+/// passes through the rim with a crease: the straight cone from radius 10 to 5 over 20 turns the
+/// normal by atan(5 / 20) = 14.04°. g1 leaves square to the face, tangent to the wall; g2 also
+/// has the wall's zero curvature up the rim (along the rim both run through the same circle);
+/// g3 also the wall's zero change of it. The order the analysis finds is the one asked: each
+/// asked measure lies four orders of magnitude under its tolerance (what is left is the
+/// analysis's own foot-point precision on the cylinder, not the loft), and the next one above it.
+#[test]
+fn a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked() {
+    let crease = (5.0_f64 / 20.0).atan().to_degrees();
+    let mut seen = Vec::new();
+    for g in ["g0", "g1", "g2", "g3"] {
+        let mut s = stock_and_small_circle();
+        run(&mut s, "solid.loft", neck_params(json!({"continuity": [g, "g0"]})));
+        let validity = s.model.state().body("Stock").unwrap().body.validity();
+        assert!(validity.is_empty(), "{g}: {validity:?}");
+        let (order, angle, bend, change) = rim_seam(&mut s);
+        seen.push((g, order, angle, bend, change));
+    }
+    for (g, order, angle, bend, change) in &seen {
+        eprintln!("{g}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+    }
+    for (g, order, angle, bend, change) in &seen {
+        assert_eq!(order, g, "{seen:?}");
+        let k = g[1..].parse::<u8>().unwrap();
+        if k == 0 {
+            assert!((angle - crease).abs() < 1e-6, "{g}: {angle} vs {crease}");
+        } else {
+            assert!(*angle < 1e-4, "{g}: {angle}");
+        }
+        if k >= 2 {
+            assert!(*bend < 1e-6, "{g}: {bend}");
+        }
+        if k >= 3 {
+            assert!(*change < 1e-7, "{g}: {change}");
+        }
+    }
+}
+
+/// Without `continuity`, or with both ends g0, the loft is the one it always was, bit for bit; the
+/// field is saved only above g0, and a design keeps it through saving and reopening and through a
+/// redefine that names none (#20545).
+#[test]
+fn a_loft_s_continuity_defaults_to_g0_and_is_kept() {
+    let from_top = json!([{"sketch": "Top"}, {"sketch": "Small"}]);
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    let mut plain = stock_and_small_circle();
+    run(&mut plain, "solid.loft", neck_params(json!({"sections": from_top.clone()})));
+    let mut g0 = stock_and_small_circle();
+    run(&mut g0, "solid.loft", neck_params(json!({"sections": from_top.clone(), "continuity": ["g0", "g0"]})));
+    assert_eq!(volume(&plain).to_bits(), volume(&g0).to_bits());
+    assert!(!g0.doc.to_json().contains("\"continuity\""), "g0 is not saved");
+    let mut s = stock_and_small_circle();
+    run(&mut s, "solid.loft", neck_params(json!({"sections": from_top.clone(), "continuity": ["g2", "g0"]})));
+    let tangent = volume(&s);
+    assert!(tangent > volume(&plain) * 1.01, "square ends hold more than the cone: {tangent} vs {}", volume(&plain));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(volume(&reopened).to_bits(), tangent.to_bits());
+    let mut again = neck_params(json!({"sections": from_top.clone()}));
+    again.as_object_mut().unwrap().remove("name");
+    run(&mut s, "timeline.redefine", json!({"feature": "Neck", "command": "solid.loft", "params": again}));
+    assert_eq!(volume(&s).to_bits(), tangent.to_bits(), "a redefine without continuity keeps g2");
+    assert_eq!(rim_seam(&mut s).0, "g2");
+}
+
+/// A loft end above g0 on a body's face follows the faces beside it (#20545). Straight walls
+/// square to the face (a disc's cylinder, an ellipse's splines extruded along the face's
+/// normal) take g1 to g3 as the face's extrusion does. Walls drafted at one angle (a disc and a
+/// block extruded with a taper: a cone, and four planes meeting at sharp corners) take g1 to g3
+/// along the face's outline drafted alike, and the seam on the rim is measured: the order the
+/// analysis finds is the one asked, with each asked measure four orders of magnitude under
+/// its tolerance, as on square walls. A block whose top edge is rounded is refused above g0,
+/// naming the end, and the design is left as it was; g0 still builds. A section drawn in a
+/// sketch is never checked.
+#[test]
+fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
+    let stock = |profile: &dyn Fn(&mut Session), extrude: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        profile(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut e = json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"});
+        for (k, v) in extrude.as_object().unwrap() {
+            e[k.as_str()] = v.clone();
+        }
+        run(&mut s, "solid.extrude", e);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let disc = |s: &mut Session| {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    };
+    let ellipse = |s: &mut Session| {
+        run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 6}));
+    };
+    let block = |s: &mut Session| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    };
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    for (what, profile) in [("disc", &disc as &dyn Fn(&mut Session)), ("ellipse", &ellipse)] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock(profile, json!({}));
+            let before = volume(&s);
+            run(&mut s, "solid.loft", neck_params(json!({"continuity": [g, "g0"]})));
+            assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
+        }
+    }
+    // Drafted walls: the rim point the seam is measured at, on the top face's edge (a positive
+    // taper grows the profile away from the start).
+    let grown = 10.0 * (1.0 + 5.0_f64.to_radians().tan());
+    let shrunk = 10.0 * (1.0 - 5.0_f64.to_radians().tan());
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let mut seen = Vec::new();
+    // (the last entry lofts to the face, so its last end follows the walls)
+    for (what, profile, taper, rim, last) in [
+        ("disc out", &disc as &dyn Fn(&mut Session), "5 deg", [grown * h, grown * h, 10.0], false),
+        ("disc in", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], false),
+        ("block in", &block, "-5 deg", [shrunk, 0.0, 10.0], false),
+        ("disc in, last end", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], true),
+    ] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock(profile, json!({"taper": taper}));
+            let before = volume(&s);
+            let params = if last {
+                json!({"sections": [{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}], "continuity": ["g0", g]})
+            } else {
+                json!({"continuity": [g, "g0"]})
+            };
+            run(&mut s, "solid.loft", neck_params(params));
+            assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
+            let validity = s.model.state().body("Stock").unwrap().body.validity();
+            assert!(validity.is_empty(), "{what}, {g}: {validity:?}");
+            let v = run(&mut s, "inspect.continuity", json!({"body": "Stock", "edges": [rim], "samples": 65}));
+            let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+            let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+            let order = e["order"].as_str().unwrap_or_default().to_string();
+            seen.push((what, g, order, at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2")));
+        }
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        eprintln!("{what} {g}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        assert_eq!(order, g, "{what}: {seen:?}");
+        let k = g[1..].parse::<u8>().unwrap();
+        assert!(*angle < 1e-4, "{what} {g}: {angle}");
+        if k >= 2 {
+            assert!(*bend < 1e-6, "{what} {g}: {bend}");
+        }
+        if k >= 3 {
+            assert!(*change < 1e-7, "{what} {g}: {change}");
+        }
+    }
+    let mut rounded = stock(&block, json!({}));
+    run(&mut rounded, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": 2, "body": "Stock"}));
+    let before = rounded.doc.to_json();
+    for (ends, which) in [(["g1", "g0"], "first"), (["g0", "g2"], "last")] {
+        let sections = if which == "first" {
+            json!([{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}])
+        } else {
+            json!([{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}])
+        };
+        let e = rounded.execute("solid.loft", &neck_params(json!({"sections": sections, "continuity": ends}))).unwrap_err().to_string();
+        assert!(e.contains(&format!("the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls")), "{e}");
+        assert_eq!(rounded.doc.to_json(), before, "{e}");
+    }
+    run(&mut rounded, "solid.loft", neck_params(json!({"continuity": ["g0", "g0"]})));
+    // The same outline drawn in a sketch above the tapered stock is not a face: it is lofted from.
+    let mut s = stock(&disc, json!({"taper": "5 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 9}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        neck_params(
+            json!({"sections": [{"sketch": "Top"}, {"sketch": "Small"}], "continuity": ["g2", "g0"], "operation": "new", "body_name": "Neck"}),
+        ),
+    );
+}
+
+/// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
+/// angle, connectors or guide rails, which it does not take yet; the design is left as it was.
+#[test]
+fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
+    let mut s = stock_and_small_circle();
+    let before = s.doc.to_json();
+    for extra in [
+        json!({"continuity": ["g4", "g0"]}),
+        json!({"continuity": ["g1"]}),
+        json!({"continuity": "g1"}),
+        json!({"continuity": ["fast", "g0"]}),
+        json!({"continuity": ["g1", "g0"], "leave": [{"angle": 10}, null]}),
+    ] {
+        let e = s.execute("solid.loft", &neck_params(extra.clone())).unwrap_err().to_string();
+        assert!(!e.is_empty(), "{extra}");
+        assert_eq!(s.doc.to_json(), before, "{extra}: {e}");
+    }
+}
+
+/// A loft with an end above g0 (#20545) shows no angle or strength arrows at either end: they
+/// measure against the loft without a continuity, which it then is not, as Surface Loft's.
+#[test]
+fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
+    let s = square_and_circle();
+    let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
+    assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
+    for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
+        let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
+        assert_eq!(h.ends.len(), 2);
+        assert!(h.ends.iter().all(|e| e.angle_refused.is_some() && e.strength_refused.is_some()), "{continuity}: {:?}", h.ends);
+    }
 }
 
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a

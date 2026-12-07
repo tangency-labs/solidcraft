@@ -334,7 +334,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
     let orbiting = axis_view_orbit(app, ui, rect, true);
-    let active = orbiting || ui.rect_contains_pointer(outer);
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = orbiting || (!dragging && ui.rect_contains_pointer(outer));
     let t = Tokens::get().navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
     let ppp = ui.ctx().pixels_per_point();
@@ -342,7 +343,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     let side = px * SS;
     let image = Rect::from_center_size(c, vec2(px as f32, px as f32) / ppp);
     let step = image.width() / side as f32;
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
+    let hover = (!dragging)
+        .then(|| ui.input(|i| i.pointer.hover_pos()))
+        .flatten()
+        .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
     let mesh = &shape.mesh;
     let key = (shape.id, app.cam.basis());
     let cam = app.cam;
@@ -633,7 +637,7 @@ mod tests {
     }
 
     /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
-    /// viewport beside the Browser. Clicking the custom Navigation Cube's arrows, roll arrows, and
+    /// viewport beside the Browser. Clicking the custom Navigator's arrows, roll arrows, and
     /// faces must pivot around the model's center (keeping it steady on screen) rather than the
     /// off-center camera target.
     #[test]
@@ -667,7 +671,7 @@ mod tests {
         assert!(after_face.distance(before) < 1.0, "face click drifted from {before:?} to {after_face:?}");
     }
 
-    /// #26176: Dragging on the custom Navigation Cube orbits around the model's center by default
+    /// #26176: Dragging on the custom Navigator orbits around the model's center by default
     /// (and around the origin when `Orbit around` is `Origin`), keeping the pivot fixed on screen.
     #[test]
     fn custom_navigator_drag_orbits_around_model_center_and_respects_origin() {
@@ -754,7 +758,7 @@ mod tests {
         assert!(diff.abs() < 1e-6, "plain click still rolls 90°, diff={diff}");
     }
 
-    /// #26173 (b): The custom Navigation Cube shows a Turn Around button that flips the view 180°
+    /// #26173 (b): The custom Navigator shows a Turn Around button that flips the view 180°
     /// around screen-up to the opposite side, keeps the model center fixed, and respects
     /// `navigator_turn_around`.
     #[test]

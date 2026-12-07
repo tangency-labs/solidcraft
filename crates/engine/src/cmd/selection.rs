@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;

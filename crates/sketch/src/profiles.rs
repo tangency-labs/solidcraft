@@ -12,9 +12,9 @@ use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::{Aabb2, Ring};
-use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
 use crate::model::{CurveKind, Sketch};
 use crate::shape::{Shape, intersections_within};
@@ -1657,7 +1657,7 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => out.push(hull(&[p0, p1, p2, p3])),
         Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => out.push(hull(&[a, apex, b])),
-        Seg2::Bezier { n, ref p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
+        Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
         // Anything else: the very points the search samples.
@@ -1719,7 +1719,7 @@ fn fingerprint(sk: &Sketch, curves: &[usize], max_edges: usize) -> u128 {
     (u128::from(a.finish()) << 64) | u128::from(b.finish())
 }
 
-fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
+pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     let v = |x: &mut dyn std::hash::Hasher, p: Vec2| {
         x.write_u64(p.x.to_bits());

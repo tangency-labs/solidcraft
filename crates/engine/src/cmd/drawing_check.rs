@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;

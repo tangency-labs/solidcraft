@@ -1,6 +1,6 @@
 use super::*;
 use crate::drawing_view::{NamedView, PRESETS};
-use solidcore_record::{Loop2, Vec3};
+use cad_values::{Loop2, Vec3};
 
 const EPS: f64 = 1e-9;
 

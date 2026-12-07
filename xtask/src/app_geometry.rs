@@ -57,7 +57,7 @@ pub const LIST: &str = "xtask/app-geometry.txt";
 /// The crates that are apps or sit between an app and the kernel: the document, the engine, the
 /// UI, file formats, and SolidCraft's own kernel and geometry layers, whose geometry moves into
 /// solidcore.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel", "crates/geom"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel-solidcore", "crates/geom"];
 
 /// The geometry operation `call` is, if it is one.
 fn geometry_use(call: &Call) -> Option<&'static str> {
@@ -168,12 +168,23 @@ fn base(root: &Path, base_ref: Option<&str>) -> Result<(String, BTreeSet<String>
 /// The sites of revision `rev`, its Rust extracted into `dir`.
 fn sites_at(root: &Path, rev: &str, dir: &Path) -> Result<BTreeSet<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // A crate the revision does not have yet (one moved since) is left out: `git archive` fails on
+    // a pathspec that matches nothing, and `scan` skips it anyway.
+    let present = |c: &&&str| {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "-e", &format!("{rev}:{c}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
     let mut archive = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["archive", "--format=tar", rev, "--"])
         // The crates' Rust, and the assets' Rust their `#[path]` modules include.
-        .args(CRATES.iter().chain(&["assets"]).map(|c| format!(":(glob){c}/**/*.rs")))
+        .args(CRATES.iter().chain(&["assets"]).filter(present).map(|c| format!(":(glob){c}/**/*.rs")))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -458,7 +469,7 @@ mod tests {
     #[test]
     fn listed_sites_pass_and_counts_are_per_crate() {
         let ok = grade(LISTED, &found(&BOTH), Some(&base(&BOTH))).unwrap();
-        assert!(ok.contains("doc 1, engine 0, ui-egui 1, io 0, kernel 0, geom 0"), "{ok}");
+        assert!(ok.contains("doc 1, engine 0, ui-egui 1, io 0, kernel-solidcore 0, geom 0"), "{ok}");
     }
 
     #[test]

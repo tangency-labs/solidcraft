@@ -420,7 +420,9 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
 their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
 degrees of freedom out of joint answers, and
-`motion.play` with `quiet: true` gives the poses of only the parts that moved.
+`motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
+from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
+its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
 
 **Motion Trace** (`motion.trace`, on the **ASSEMBLE** panel) draws the path a point of a part
 takes while a joint is driven or a motion study plays, such as the coupler curve of a four-bar.

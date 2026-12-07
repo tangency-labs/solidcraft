@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::io::vfs;
+use solidcraft_engine::schema::ParamCheck;
 use solidcraft_engine::timing;
 
 use solidcraft_mcp_server::{Effect, object, string, tool};
@@ -198,7 +199,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              list_commands (engine.commands, narrowed by its arguments), describe_command (engine.describe), execute ({command, params}), \
              measure (inspect.measure), compare_picture (inspect.compare_picture, numbers only: no overlay PNG), \
              inspect_design (document.inspect), undo, redo, export, save, open, new_design, crash_reports; screenshot, \
-             body_topology, batch and pending can't be steps. On an error the steps already run are undone (unless \
+             body_topology, batch and pending can't be steps. Before the first step runs, every step's params are checked \
+             against its command's schema as call_command checks them: a mismatch refuses the batch, naming the step and \
+             the field (a server run with --param-check warn runs such steps and adds param_warnings instead). On an \
+             error the steps already run are undone (unless \
              rollback: false). Connected to the desktop, rollback batches refuse known commands that open or switch design tabs. \
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
@@ -2736,11 +2740,22 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     let steps = &mapped;
     let atomic_layout = rollback && steps.iter().any(layout_step);
     // A step the batch would refuse at its turn refuses it now, before anything runs (#5853).
-    // Only where the commands run in this process: a running app may be another version, with
-    // commands this one lacks, and checks the batch against its own registry when it gets it.
-    if b.in_process()
-        && let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, b.param_check(), &[])
-    {
+    // Unknown command ids only where the commands run in this process: a running app may be
+    // another version, with commands this one lacks, and checks the batch against its own
+    // registry when it gets it.
+    // At the default level, `off`, every step's parameters are also checked against its
+    // command's contract, as `call_command` checks a call: otherwise a key the command doesn't
+    // take is dropped and the step builds something else (`solid.box` with `centred`, the key a
+    // stored box has, placed the box by its corner). `warn` runs such a step and reports it,
+    // and `strict` refuses it here or in the app, as before.
+    let level = b.param_check();
+    let refusal = match (b.in_process(), level) {
+        (true, ParamCheck::Off) => solidcraft_engine::batch_preflight::check(steps, ParamCheck::Strict, &[]),
+        (true, level) => solidcraft_engine::batch_preflight::check(steps, level, &[]),
+        (false, ParamCheck::Off) => solidcraft_engine::batch_preflight::contracts(steps),
+        (false, _) => None,
+    };
+    if let Some(refusal) = refusal {
         return preflight_refusal(refusal, steps.len(), rollback, dry_run);
     }
     // A tool step's result as the tool would reply it: a `list_commands` step's catalog filtered,

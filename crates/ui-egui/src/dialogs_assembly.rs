@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Control, Field};
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -1453,7 +1453,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             };
             let upper = plane_name.to_ascii_uppercase();
             let (local_origin, local_normal) = if matches!(upper.as_str(), "XY" | "XZ" | "YZ") {
-                let p = solidcore_record::Plane::named(&upper)?;
+                let p = cad_values::Plane::named(&upper)?;
                 (p.origin, p.normal().normalized().unwrap_or(Vec3::Z))
             } else {
                 let selected_component = if occ == 0 { 0 } else { s.doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).unwrap_or(0) };
@@ -3233,7 +3233,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     Ok(names.join("|"))
                 };
                 match &edge.curve {
-                    solidcore_record::brep::Curve::Circle { .. } => {
+                    solidcraft_kernel::api::record::brep::Curve::Circle { .. } => {
                         let cylinders: Vec<_> = faces
                             .iter()
                             .copied()
@@ -3255,7 +3255,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                             _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
                         }
                     }
-                    solidcore_record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    solidcraft_kernel::api::record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
                     _ => return Err("alignment edge must be an exact line or circle".into()),
                 }
             } else {

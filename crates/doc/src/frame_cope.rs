@@ -2,8 +2,8 @@
 //! certificate. Every quantity (how a mate fits an end, how far a cut reaches, the unwrapped cut)
 //! is the kernel's, through `solidcraft_feature_frames::tube_cope_route`. No display mesh is used.
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_feature_frames::tube_cope_route::{self as ops, Refusal, TemplateRefusal};
 
 use crate::{DocError, ModelBody, Result};

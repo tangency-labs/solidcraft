@@ -552,6 +552,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     s.set_doc(doc);
     s.refresh();
     s.undo.push(before);
+    s.trim_undo_history();
     for k in kept {
         warnings.push(format!(
             "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",

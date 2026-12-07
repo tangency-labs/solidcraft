@@ -5,8 +5,8 @@
 //! or third-party ray-tracer implementation is used. See `docs/render-raytrace-core.md`.
 
 use crate::job::CancelToken;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 
 mod aging;
 mod anisotropic_faces;

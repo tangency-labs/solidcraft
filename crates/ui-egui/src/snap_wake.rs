@@ -9,8 +9,8 @@
 //! face's points), or when the input stops taking them. An explicit face-pivot pick instead
 //! shows just the selected face's points from the start, independent of hover and that preference.
 
+use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::snap::{SnapKind, SnapPoint};

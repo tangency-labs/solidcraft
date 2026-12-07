@@ -5,13 +5,13 @@
 //! (`drawing.view.detail`). The right panel chooses Circle or Rectangle and says what the next
 //! click does. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 
+use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::json;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;

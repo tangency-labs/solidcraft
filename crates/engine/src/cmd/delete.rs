@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
@@ -552,8 +552,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use std::sync::Arc;
 
+    use cad_values::Vec2;
     use serde_json::{Value, json};
-    use solidcore_record::Vec2;
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
     use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
     use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1363,7 +1363,7 @@ mod tests {
         run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 3, "id": "hole"}));
         let index = {
             let st = s.model.state();
-            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, solidcore_record::Vec2::new(30.0, 10.0)).unwrap()
+            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, cad_values::Vec2::new(30.0, 10.0)).unwrap()
         };
         let before = curves(&s, sk);
         assert_eq!(before.len(), 5, "four lines and a circle: {before:?}");

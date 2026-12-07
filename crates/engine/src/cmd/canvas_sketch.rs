@@ -9,8 +9,8 @@
 //! is checked before anything is decoded (a small, highly compressible PNG can declare a huge
 //! size), and the decoder itself runs under the same limit.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::canvas::{Canvas, image_info};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::Geom2;

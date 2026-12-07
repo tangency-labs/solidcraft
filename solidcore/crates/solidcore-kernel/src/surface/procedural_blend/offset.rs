@@ -161,6 +161,26 @@ pub fn procedural_collapses(
     Ok(Some(moved_radius(r, tau, distance, tol).is_none()))
 }
 
+/// Whether the offset of an exact round `round` (the definition of `surface`) by `distance`
+/// collapses onto its spine: [`exact_offset`]'s [`BlendOffset::Collapsed`] for the moved
+/// radius, whatever the round's kind (a round on a conic spine is its B-spline net, whose
+/// kind alone never collapses).
+///
+/// # Errors
+///
+/// `InvalidInput` for a surface that is not its round's ball's; those of the evaluation.
+pub fn exact_collapses(
+    k: &Kernel,
+    surface: &Surface,
+    round: &ExactRound,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
+    let r = round.radius();
+    let tau = ball_side(k, surface, middle(k, surface)?, r)?;
+    Ok(moved_radius(r, tau, distance, tol).is_none())
+}
+
 /// The offset of a procedural round's surface by `distance`, or `None` where its
 /// definition has no offset identity (a section of order 2 and up, or a radius law).
 ///

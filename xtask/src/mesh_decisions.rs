@@ -1,7 +1,7 @@
 //! `cargo xtask mesh-decisions`: model decisions use exact geometry. What an operation does,
 //! which bodies it touches, which face or edge a point or a name refers to, depths and nearness
 //! are worked out from the exact B-rep (SMLib: `Body::exact_bounds`, `apart` in
-//! `crates/kernel/src/ops.rs`, point classification, projection). A mesh, a body's display
+//! `crates/kernel-solidcore/src/ops.rs`, point classification, projection). A mesh, a body's display
 //! tessellation or an imported mesh body, is for display, export, picking previews and measuring
 //! mesh bodies.
 //!
@@ -25,7 +25,7 @@ use syn::visit::{self, Visit};
 pub const LIST: &str = "xtask/mesh-decisions";
 
 /// The crates whose code decides geometry: the document, the engine and the kernel.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel-solidcore"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
 /// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
@@ -64,9 +64,9 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/engine/src/slicer_files.rs", "the mesh export a 3D-printing slicer opens"),
     ("crates/engine/src/snap.rs", "the pointer's snap preview over the display mesh"),
     ("crates/engine/src/view.rs", "the viewport's meshes, edges and highlights"),
-    ("crates/kernel/src/meshbody.rs", "mesh bodies"),
-    ("crates/kernel/src/native/preview.rs", "a feature's preview mesh"),
-    ("crates/kernel/src/polybool.rs", "mesh bodies: booleans of a body with a closed triangle mesh"),
+    ("crates/kernel-solidcore/src/meshbody.rs", "mesh bodies"),
+    ("crates/kernel-solidcore/src/native/preview.rs", "a feature's preview mesh"),
+    ("crates/kernel-solidcore/src/polybool.rs", "mesh bodies: booleans of a body with a closed triangle mesh"),
 ];
 
 /// Functions, in modules that also decide geometry, whose job is the display mesh itself, a
@@ -89,6 +89,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_in_place_at", "the display plan's mesh where the body stands"),
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_soon", "the display plan's mesh, made ahead"),
     ("crates/doc/src/eval.rs:ModelBody::refined_display", "the display plan at a finer quality"),
+    ("crates/doc/src/eval.rs:ModelBody::refined_source", "the display plan at a finer quality, made once from the shared definition body"),
     ("crates/doc/src/eval.rs:ModelState::warm_display", "display meshes made ahead"),
     ("crates/doc/src/eval.rs:ModelState::warm_display_at", "display meshes made ahead"),
     ("crates/doc/src/eval.rs:ModelState::warm_meshes", "display meshes made ahead"),
@@ -109,12 +110,13 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "mesh bodies: File > Package without history keeps a body the user chose as a mesh, as the mesh exports write it",
     ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
-    ("crates/kernel/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
-    ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
-    ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
-    ("crates/kernel/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
-    ("crates/kernel/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),
-    ("crates/kernel/src/step_in/records.rs:mesh_part", "mesh bodies: an imported part given as triangles, checked and made a mesh body"),
+    ("crates/kernel-solidcore/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
+    ("crates/kernel-solidcore/src/body.rs:Body::display_plan", "the display plan the viewport draws, the router's or the held kernel's"),
+    ("crates/kernel-solidcore/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
+    ("crates/kernel-solidcore/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
+    ("crates/kernel-solidcore/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
+    ("crates/kernel-solidcore/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),
+    ("crates/kernel-solidcore/src/step_in/records.rs:mesh_part", "mesh bodies: an imported part given as triangles, checked and made a mesh body"),
 ];
 
 /// What a function does with a mesh, the patterns the check matches:
@@ -609,7 +611,7 @@ mod tests {
         let src = root.join("crates/doc/src");
         std::fs::create_dir_all(src.join("eval")).unwrap();
         std::fs::create_dir_all(root.join("crates/engine/src")).unwrap();
-        std::fs::create_dir_all(root.join("crates/kernel/src/tess")).unwrap();
+        std::fs::create_dir_all(root.join("crates/kernel-solidcore/src/tess")).unwrap();
         std::fs::write(src.join("lib.rs"), "mod eval;\n#[cfg(test)]\nmod tests;\n").unwrap();
         std::fs::write(src.join("eval.rs"), "#[path = \"more.rs\"]\nmod more;\nmod nested;\n").unwrap();
         std::fs::write(src.join("more.rs"), "fn skip(mb: &ModelBody) -> bool { mb.mesh().triangles.is_empty() }").unwrap();
@@ -620,9 +622,9 @@ mod tests {
             std::fs::create_dir_all(root.join(feature).join("src")).unwrap();
             std::fs::write(root.join(feature).join("src/lib.rs"), "").unwrap();
         }
-        std::fs::write(root.join("crates/kernel/src/lib.rs"), "mod tess;").unwrap();
-        std::fs::write(root.join("crates/kernel/src/tess/mod.rs"), "fn mesher(b: &Body) { b.mesh_plan(&t); }").unwrap();
-        let found = scan_skipping(&root, &[("crates/kernel/src/tess", "the mesher")], &[]).unwrap();
+        std::fs::write(root.join("crates/kernel-solidcore/src/lib.rs"), "mod tess;").unwrap();
+        std::fs::write(root.join("crates/kernel-solidcore/src/tess/mod.rs"), "fn mesher(b: &Body) { b.mesh_plan(&t); }").unwrap();
+        let found = scan_skipping(&root, &[("crates/kernel-solidcore/src/tess", "the mesher")], &[]).unwrap();
         assert!(scan_skipping(&root, &[("crates/doc/src/gone.rs", "gone")], &[]).is_err(), "a skipped module that is gone fails");
         assert!(scan_skipping(&root, &[], &[("crates/doc/src/more.rs:other", "x")]).is_err(), "a skipped function without a mesh fails");
         let keys: Vec<&str> = found.keys().map(String::as_str).collect();
@@ -632,7 +634,7 @@ mod tests {
         std::fs::write(root.join(LIST).join("crates/doc/src/eval/nested.rs/hit.txt"), "picks a face\n").unwrap();
         std::fs::write(root.join(LIST).join("crates/doc/src/more.rs/skip.txt"), "skips a body\n").unwrap();
         std::fs::write(root.join(LIST).join("README.md"), "not a site\n").unwrap();
-        let skips: &[(&str, &str)] = &[("crates/kernel/src/tess", "the mesher")];
+        let skips: &[(&str, &str)] = &[("crates/kernel-solidcore/src/tess", "the mesher")];
         check(&root, skips, &[]).unwrap();
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.exact_bounds(); }").unwrap();
         assert!(check(&root, skips, &[]).unwrap_err().contains("FIXED: crates/doc/src/eval/nested.rs:hit"));

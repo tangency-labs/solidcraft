@@ -6,9 +6,9 @@
 //! and chamfers on random edges, shells, holes and patterns. Every step is checked: the command
 //! succeeds, every body is a sound solid, and the volume moves the right way.
 
+use cad_values::Vec3;
 use serde::Serialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::fuzz::Rng;
 pub use solidcraft_kernel::fuzz::{BoolCase, boolean_case, boolean_shapes};

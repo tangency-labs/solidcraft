@@ -28,8 +28,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
+use cad_values::Seg2;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Seg2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source, check_label};
 use solidcraft_geom::drawing_view::is_paper_coordinate;

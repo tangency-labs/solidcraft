@@ -34,6 +34,13 @@ pub type Jacobian3 = [[(f64, f64); 3]; 3];
 /// for every `P ∈ X`, `Φ(P) - Φ(m) ∈ J · (P - m) + slack`.
 pub type JetEnclosure = (Jacobian3, Box3);
 
+/// Closed 3×3×3 Hessian interval enclosure `H[row][a][b]` (`∂²Φ_row / ∂x_a ∂x_b`).
+pub type Hessian3 = [[[(f64, f64); 3]; 3]; 3];
+
+/// Enclosures `(J, H)` of `Φ`'s first and second partial derivatives at every point of a
+/// 3D box.
+pub type SecondJetEnclosure = (Jacobian3, Hessian3);
+
 /// A deterministic 3D space deformation `Φ: R³ -> R³`.
 pub trait SpaceMap {
     /// Map a 3D point `p` to its deformed position.
@@ -68,6 +75,25 @@ pub trait SpaceMap {
     ///
     /// Propagates kernel cancellation and underlying geometry evaluation errors.
     fn enclose_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<JetEnclosure>> {
+        let _ = (k, p_box);
+        Ok(None)
+    }
+
+    /// Certified outward-rounded enclosures `(J, H)` of `Φ`'s first and second partial
+    /// derivatives over `p_box`, for a map that is continuously differentiable on all of
+    /// `p_box` (no clamping or kink inside it) and twice differentiable piece by piece: `H`
+    /// encloses the second partials of every piece, which is all the integral form of the
+    /// Taylor remainder needs. `Φ` must be the map [`SpaceMap::map_point`] evaluates.
+    ///
+    /// The fit proofs use it for a second-order (Taylor) bound, whose overestimate shrinks
+    /// with the cube of the cell size instead of the square. Returns `Ok(None)` (the default)
+    /// where the map cannot give one; the proofs then keep the first-order
+    /// [`SpaceMap::enclose_jet`] bound alone.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel cancellation and underlying geometry evaluation errors.
+    fn enclose_second_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<SecondJetEnclosure>> {
         let _ = (k, p_box);
         Ok(None)
     }

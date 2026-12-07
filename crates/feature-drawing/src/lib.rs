@@ -10,6 +10,7 @@ pub mod leader;
 pub mod ops;
 pub mod paper_gaps;
 pub mod polyline_thin;
+pub mod round_axes;
 pub mod round_reach;
 pub mod section_reach;
 pub mod stroke_runs;

@@ -25,8 +25,8 @@ changed too, so macOS asks once more for the permissions it had granted.
 Documentation, the browser app and the Flatpak feed use the SolidCraft project Pages URLs.
 
 **Which file?**
-- **Windows:** `SolidCraft-{version}-windows-x64.exe` runs as is. Or install the `.msi`, or unzip the
-  `-portable.zip` (x64, x86 and arm64). IT admins: `solidcraft-{version}-windows-policy-templates.zip`
+- **Windows:** install the `.msi`, or unzip the `-portable.zip` and run `solidcraft.exe`
+  (x64, x86 and arm64). IT admins: `solidcraft-{version}-windows-policy-templates.zip`
   holds the Intune and Group Policy templates ([Managing SolidCraft in an organization](https://github.com/tangency-labs/solidcraft/blob/main/docs/book/src/guide/managed-deployment.md)).
 - **macOS 11+**: open the `.dmg` for your Mac (`-macos-aarch64` for Apple silicon, `-macos-x86_64` for
   Intel) and drag `SolidCraft.app` onto Applications. The CLI is in `solidcraft-cli-{version}-macos-<arch>.zip`.

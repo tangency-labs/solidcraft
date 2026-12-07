@@ -4,7 +4,7 @@
 //! pictures without a GPU. Picking drawn lines: the drawn point nearest the pointer
 //! ([`nearest_drawn_point`]). The opaque, clear-coat and metallic-flake shading models and the section hatch. The
 //! grid's spacing and reach for a view ([`grid`]). It
-//! draws solidcore-tess's display meshes and knows no app's geometry crate, GPU API or UI
+//! draws the neutral display meshes (cad-mesh) and knows no app's geometry crate, GPU API or UI
 //! toolkit: the GPU pipelines are `solidcraft-viewport-gpu`, the egui glue
 //! `solidcraft-viewport-egui`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -12,6 +12,7 @@
 
 mod analysis;
 pub mod app_icon;
+pub mod arcball;
 mod camera;
 pub mod clear_coat;
 pub mod flakes;

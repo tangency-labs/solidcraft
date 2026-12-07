@@ -1,0 +1,707 @@
+//! Operations on bodies: booleans, placements and splits by a plane, through SMLib. Bodies apart
+//! from each other join without any intersection work, their records side by side.
+
+use crate::placement::Rigid;
+use solidcore_record::Vec3;
+use solidcore_record::brep::part;
+use solidcraft_geom::prelude::*;
+
+use crate::body::Body;
+use crate::history::{BodyHistory, History};
+use crate::{KernelError, Result, guard};
+
+pub use solidcraft_kernel_api::BoolOp;
+
+/// Boolean of two bodies in SMLib. The result may be empty (`Ok(None)`) for a cut that removes
+/// everything or an intersection of disjoint bodies. A result SMLib's check refuses is an error.
+///
+/// The result carries its exact history ([`Body::history`]) over the operands `[a, b]`, from
+/// SMLib's own tags, or none where a body's order cannot be matched to SMLib's. A cut by a tool
+/// apart from the body is the body itself (its faces and edges kept), and their intersection empty.
+pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    // Stopped by its watch (an agent's request cancelled while it computes, #1989): no more
+    // booleans. One SMLib already runs to its end.
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("boolean"));
+    }
+    crate::profile::timed(crate::profile::Kind::Boolean, "boolean", || {
+        // A tool apart from the body (their exact boxes, grown by the tolerances, do not meet)
+        // leaves a cut the body itself and an intersection nothing, with no intersection work.
+        if matches!(op, BoolOp::Cut | BoolOp::Intersect) && apart(a, b)? {
+            return Ok(match op {
+                BoolOp::Cut => Some(crate::boolean_record::operand(a, 0, &crate::record::counts(&[a, b]))),
+                _ => None,
+            });
+        }
+        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
+        with_operand_roles(a, b, op, r)
+    })
+}
+
+/// A boolean's result with each edge cut where its crease turns over
+/// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
+/// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
+/// (it only adds vertices on edges, which the result is whole without).
+fn crease_flips_cut(body: Body, a: &Body, b: &Body) -> Body {
+    match crate::blend::split_crease_flips(&body, &[a, b]) {
+        Ok(Some(cut)) => cut,
+        Ok(None) => body,
+        Err(e) => {
+            log::debug!("boolean: edges left whole where their crease turns over: {e}");
+            body
+        }
+    }
+}
+
+/// The union of `bodies` (at least one) in one SMLib call, each body taking part in about
+/// log2(n) of its unions, the result checked once. A result SMLib's check refuses is an error.
+///
+/// The result carries its exact history over `bodies` in order, as [`boolean`]'s does, and
+/// what the operands' faces stood for (their regularization protection and the planar roles on
+/// supports it kept).
+pub fn union_all(bodies: &[&Body]) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("union"));
+    }
+    crate::profile::timed(crate::profile::Kind::Boolean, "union_all", || {
+        if bodies.is_empty() {
+            return Err(KernelError::Invalid("a union of no bodies".into()));
+        }
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
+        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+    })
+}
+
+/// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
+/// record's tolerance (as [`union_apart`] takes them), do not meet. Never for a mesh body. The
+/// way to skip work on bodies that cannot meet: a mesh's box is not the body's.
+pub fn apart(a: &Body, b: &Body) -> Result<bool> {
+    if a.is_mesh() || b.is_mesh() {
+        return Ok(false);
+    }
+    // Every vertex and analytic edge point lies in the body's exact box, so where two bodies'
+    // inner boxes, grown alike, meet, their exact boxes meet too, and nothing need be measured.
+    if let (Some(va), Some(vb)) = (grown_inner_box(a), grown_inner_box(b))
+        && va.meets(&vb)
+    {
+        return Ok(false);
+    }
+    let (ba, exact_a) = a.conservative_bounds()?;
+    let (bb, exact_b) = b.conservative_bounds()?;
+    let ga = ba.inflated(2.0 * a.tolerance());
+    let gb = bb.inflated(2.0 * b.tolerance());
+    if !ga.meets(&gb) {
+        return Ok(true);
+    }
+    if exact_a && exact_b {
+        return Ok(false);
+    }
+    let ga = if exact_a { ga } else { a.exact_bounds()?.inflated(2.0 * a.tolerance()) };
+    let gb = if exact_b { gb } else { b.exact_bounds()?.inflated(2.0 * b.tolerance()) };
+    Ok(!ga.meets(&gb))
+}
+
+/// A boolean's result with what its operands' faces stood for carried over: regularization
+/// protection, the lines they were split along on purpose, exact imported face identities carried
+/// through [`Body::history`], and the planar construction and shell roles on supports it kept.
+pub(crate) fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
+    let r = r
+        .map(|result| result.map(|body| body.inherit_regularization_protection(a).inherit_regularization_protection(b).inherit_split_lines(&[a, b])));
+    match op {
+        BoolOp::Cut => r.and_then(|result| {
+            result
+                .map(|body| carry_imported_sources(body, &[a, b], |operand| operand == 0).with_preserved_boolean_planar_sources(a, b, true))
+                .transpose()
+        }),
+        BoolOp::Union => r.and_then(|result| {
+            result.map(|body| carry_imported_sources(body, &[a, b], |_| true).with_preserved_union_planar_sources(&[a, b])).transpose()
+        }),
+        // Every face of an intersection lies on one operand's face, as a union's does: the same
+        // roles carry over (#565).
+        BoolOp::Intersect => r.and_then(|result| {
+            result.map(|body| carry_imported_sources(body, &[a, b], |_| true).with_preserved_union_planar_sources(&[a, b])).transpose()
+        }),
+    }
+}
+
+/// Carry [`crate::FaceSource::Imported`] identities from allowed operands onto `body` through its
+/// exact B-rep [`Body::history`]: kept, modified or split faces keep their imported identity;
+/// generated faces, faces from disallowed operands (such as a `Cut` tool) and faces merged from
+/// differing sources stay `None`.
+fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
+    let has_imported = operands.iter().enumerate().any(|(k, b)| {
+        allowed(k) && b.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| matches!(s, crate::FaceSource::Imported { .. })))
+    });
+    if !has_imported {
+        return body;
+    }
+    let Some(history) = body.history() else {
+        return body;
+    };
+    if history.faces.len() != body.face_count() {
+        return body;
+    }
+    let origin_source = |origin: &crate::history::FaceOrigin| match *origin {
+        crate::history::FaceOrigin::Face { operand, face } if allowed(operand) => operands
+            .get(operand)
+            .and_then(|b| b.face_sources())
+            .and_then(|sources| sources.get(face))
+            .and_then(Option::as_ref)
+            .filter(|s| matches!(s, crate::FaceSource::Imported { .. }))
+            .cloned(),
+        _ => None,
+    };
+    let mapped: Vec<Option<crate::FaceSource>> = history
+        .faces
+        .iter()
+        .map(|f| {
+            if f.change == crate::history::Change::Generated {
+                return None;
+            }
+            let mut sources = f.origins.iter().map(&origin_source);
+            let first = sources.next().flatten()?;
+            sources.all(|s| s.as_ref() == Some(&first)).then_some(first)
+        })
+        .collect();
+    if mapped.iter().all(Option::is_none) {
+        return body;
+    }
+    body.with_face_sources(Some(std::sync::Arc::new(mapped)))
+}
+
+/// The union of bodies when no two of them meet or touch, as one body of several pieces (see
+/// [`join_apart`]); `None` when fewer than two are given, one is a mesh, or two of them are not
+/// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
+/// boxes overlap are not apart without measuring the exact boxes).
+pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
+        if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
+            return Ok(None);
+        }
+        // Every vertex and analytic edge point lies in its body's exact box, so where two bodies'
+        // inner boxes, grown alike, meet, their exact boxes meet too: the answer is `None` without
+        // measuring any exact box, which on a rounded spline body can take tens of seconds.
+        let inner_boxes: Vec<solidcraft_geom::Aabb3> = bodies.iter().filter_map(grown_inner_box).collect();
+        if any_two_meet(&inner_boxes) {
+            return Ok(None);
+        }
+        // Copies of one template share a single `source_bounds` cell; only fan out on threads when
+        // more than one distinct bounds cell still needs SMLib measurement.
+        let distinct_cold = {
+            let mut seen = std::collections::HashSet::new();
+            for b in bodies {
+                if let Some(k) = b.cold_bounds_key() {
+                    seen.insert(k);
+                    if seen.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            seen.len()
+        };
+        let mut entries: Vec<(solidcraft_geom::Aabb3, bool)> = if distinct_cold > 1 {
+            crate::par::map_on_threads(bodies, 16, |b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact)))
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact))).collect::<Result<Vec<_>>>()?
+        };
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        if any_two_meet_pairs(&entries, &mut candidates) {
+            return Ok(None);
+        }
+        if !candidates.is_empty() {
+            // Only conservative (rotated-template) boxes overlapped: upgrade just those bodies to
+            // exact tight bounds and re-check the colliding pairs.
+            let mut to_upgrade: Vec<usize> = Vec::new();
+            for &(i, j) in &candidates {
+                if !entries[i].1 {
+                    to_upgrade.push(i);
+                }
+                if !entries[j].1 {
+                    to_upgrade.push(j);
+                }
+            }
+            to_upgrade.sort_unstable();
+            to_upgrade.dedup();
+            if to_upgrade.len() > 1 {
+                let upgraded: Vec<solidcraft_geom::Aabb3> = crate::par::map_on_threads(&to_upgrade, 16, |&idx| {
+                    let b = &bodies[idx];
+                    b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))
+                })
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
+                .collect::<Result<Vec<_>>>()?;
+                for (idx, bb) in to_upgrade.into_iter().zip(upgraded) {
+                    entries[idx] = (bb, true);
+                }
+            } else {
+                for idx in to_upgrade {
+                    let b = &bodies[idx];
+                    entries[idx] = (b.exact_bounds()?.inflated(2.0 * b.tolerance()), true);
+                }
+            }
+            if candidates.iter().any(|&(i, j)| entries[i].0.meets(&entries[j].0)) {
+                return Ok(None);
+            }
+        }
+        join_apart(bodies)
+    })
+}
+
+/// A box of points guaranteed to lie on B-rep body `x`: its vertices, exact world-space extrema
+/// of full-circle/full-ellipse edges (regardless of seam angle), and sampled interior points on
+/// its other curved edges, so cylinders/revolved solids whose vertices all sit on one seam line
+/// still have a full 3D inner box. Strictly inside the body's exact box, and reads pending lazy
+/// rigid moves directly from their source record without materializing the moved record. `None`
+/// for a body another kernel holds (no record is read for it).
+pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
+    use solidcore_record::brep::Curve;
+    // Another kernel's body gives no record to read for it: its box alone says where it is.
+    if x.held_body().is_some() && x.own().is_none() {
+        return None;
+    }
+    let target = x.own().unwrap_or(x);
+    let (rec, motion) = match target.record.lazy().filter(|_| target.record.pending()) {
+        Some(lazy) => (lazy.source(), Some(lazy.motion())),
+        None => (x.kernel_record(), None),
+    };
+    let map_point = |p: [f64; 3]| -> Vec3 {
+        crate::body::v3(match motion {
+            Some(m) => m.point(p),
+            None => p,
+        })
+    };
+    let map_dir = |d: [f64; 3]| -> Vec3 {
+        crate::body::v3(match motion {
+            Some(m) => m.direction(d),
+            None => d,
+        })
+    };
+    let mut b = solidcraft_geom::Aabb3::EMPTY;
+    for v in &rec.vertices {
+        let p = map_point(v.point);
+        if p.is_finite() {
+            b.add(p);
+        }
+    }
+    let samples: u32 = if rec.edges.len() <= 256 { 8 } else { 4 };
+    for e in &rec.edges {
+        let [t0, t1] = e.interval;
+        if !(t0.is_finite() && t1.is_finite()) {
+            continue;
+        }
+        match e.parameters() {
+            Curve::Line { .. } => {}
+            Curve::Circle { frame, radius } if (t1 - t0).abs() >= std::f64::consts::TAU - 1e-6 => {
+                add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * *radius, map_dir(frame.y_axis) * *radius);
+            }
+            Curve::Ellipse { frame, radii } if (t1 - t0).abs() >= std::f64::consts::TAU - 1e-6 => {
+                add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
+            }
+            curve => {
+                if let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) {
+                    for i in 1..samples {
+                        if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
+                            let p = map_point([p.x, p.y, p.z]);
+                            if p.is_finite() {
+                                b.add(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (!b.is_empty()).then_some(b)
+}
+
+/// Add the exact world-space X/Y/Z extremum points of a full circle or ellipse
+/// `p(θ) = o + u cos θ + v sin θ` to `b`. Every added point lies on the curve itself.
+fn add_full_conic_extrema(b: &mut solidcraft_geom::Aabb3, o: Vec3, u: Vec3, v: Vec3) {
+    for (a, c) in [(u.x, v.x), (u.y, v.y), (u.z, v.z)] {
+        let m = a.abs().max(c.abs());
+        let len = if m == 0.0 || !m.is_finite() {
+            m
+        } else {
+            let (x, y) = (a / m, c / m);
+            m * (x * x + y * y).sqrt()
+        };
+        if len > 1e-12 && len.is_finite() {
+            let d = u * (a / len) + v * (c / len);
+            let p1 = o + d;
+            let p2 = o - d;
+            if p1.is_finite() {
+                b.add(p1);
+            }
+            if p2.is_finite() {
+                b.add(p2);
+            }
+        }
+    }
+}
+
+/// [`inner_box`] grown by twice the body's record tolerance (as its exact box is in [`apart`] and
+/// [`union_apart`]). It lies inside the grown exact box, so where two of them meet, the exact boxes
+/// meet too.
+fn grown_inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
+    inner_box(x).map(|b| b.inflated(2.0 * x.tolerance()))
+}
+
+/// Whether any two of `boxes` meet, swept along x: only boxes whose x ranges overlap are compared.
+fn any_two_meet(boxes: &[solidcraft_geom::Aabb3]) -> bool {
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&i, &j| boxes.get(i).map(|b| b.min.x).unwrap_or(0.0).total_cmp(&boxes.get(j).map(|b| b.min.x).unwrap_or(0.0)));
+    for (k, &i) in order.iter().enumerate() {
+        let Some(a) = boxes.get(i) else { continue };
+        for &j in order.iter().skip(k + 1) {
+            let Some(b) = boxes.get(j) else { continue };
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.meets(b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sweep `entries` (`(grown_box, is_exact)`) along x. Returns `true` immediately when two exact
+/// boxes meet; otherwise records every meeting pair involving at least one conservative box in
+/// `non_exact_pairs` and returns `false`.
+fn any_two_meet_pairs(entries: &[(solidcraft_geom::Aabb3, bool)], non_exact_pairs: &mut Vec<(usize, usize)>) -> bool {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| entries.get(i).map(|e| e.0.min.x).unwrap_or(0.0).total_cmp(&entries.get(j).map(|e| e.0.min.x).unwrap_or(0.0)));
+    for (k, &i) in order.iter().enumerate() {
+        let Some(&(a, exact_a)) = entries.get(i) else { continue };
+        for &j in order.iter().skip(k + 1) {
+            let Some(&(b, exact_b)) = entries.get(j) else { continue };
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.meets(&b) {
+                if exact_a && exact_b {
+                    return true;
+                }
+                non_exact_pairs.push((i, j));
+            }
+        }
+    }
+    false
+}
+
+/// Candidate index pairs `[a, b]` (`a < b`) of `pieces` whose exact bounding boxes (each grown
+/// by its record tolerance) meet, swept along x. Pieces whose exact bounds are unavailable or
+/// non-finite are conservatively paired with every other piece.
+pub fn overlapping_piece_pairs(pieces: &[Body]) -> Vec<[usize; 2]> {
+    let mut boxed: Vec<(usize, solidcraft_geom::Aabb3)> = Vec::with_capacity(pieces.len());
+    let mut unboxed: Vec<usize> = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        match p.exact_bounds() {
+            Ok(b) if !b.is_empty() && b.min.is_finite() && b.max.is_finite() => {
+                boxed.push((i, b.inflated(p.tolerance())));
+            }
+            _ => unboxed.push(i),
+        }
+    }
+    boxed.sort_by(|(_, a), (_, b)| a.min.x.total_cmp(&b.min.x));
+    let mut candidates: Vec<[usize; 2]> = Vec::new();
+    for (k, &(i, ba)) in boxed.iter().enumerate() {
+        for &(j, bb) in boxed.iter().skip(k + 1) {
+            if bb.min.x > ba.max.x {
+                break;
+            }
+            if ba.meets(&bb) {
+                candidates.push([i.min(j), i.max(j)]);
+            }
+        }
+    }
+    for &u in &unboxed {
+        for other in 0..pieces.len() {
+            if other == u || (other < u && unboxed.contains(&other)) {
+                continue;
+            }
+            candidates.push([u.min(other), u.max(other)]);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
+/// Bodies the caller knows are apart (no two meet or touch), as one body of several pieces,
+/// without any intersection work: [`union_apart`] without its check, for tools whose making
+/// shows they are apart. Each face and edge of the result is its piece's own (its history over
+/// `bodies`). `None` for fewer than two bodies or a mesh.
+pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
+        return Ok(None);
+    }
+    let (joined, part) = joined(bodies)?;
+    let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
+    let history = crate::history::of_part(&part, &counts);
+    Ok(Some(joined.with_checked_history(Some(history), &counts)))
+}
+
+/// Bodies (apart from each other) as one body of several pieces, their face sources carried.
+pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+    match pieces.len() {
+        0 => Ok(None),
+        1 => Ok(pieces.into_iter().next()),
+        _ => joined(&pieces).map(|(body, _)| Some(body)),
+    }
+}
+
+/// The records of `bodies` side by side, as one body, and where its items come from.
+fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
+    let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
+    let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
+    // Each face's source, numbered as `compound` numbers the inputs: one after another.
+    let sources: Vec<Option<crate::FaceSource>> =
+        bodies.iter().flat_map(|b| (0..b.face_count()).map(move |f| b.face_sources().and_then(|s| s.get(f)).cloned().flatten())).collect();
+    let mapped = bodies
+        .iter()
+        .any(|b| b.face_sources().is_some())
+        .then(|| std::sync::Arc::new(part.faces.iter().map(|&f| sources.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
+    let mut body = Body::from_record(part.brep.clone())?.with_face_sources(mapped);
+    body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
+    Ok((body, part))
+}
+
+/// Affine transform by a column-major 4x4 matrix (rotations, translations, reflections,
+/// scalings). A rigid motion moves the record itself, every parameter and index as it was, and
+/// so does a scaling or shear of a body of planes, splines, lines and conics (its planes stay
+/// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
+/// Either way the result's faces and edges are the body's, in its history.
+pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "transform_matrix");
+    if m.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(KernelError::Invalid("non-finite transform".into()));
+    }
+    if let Some(placed) = body.mesh_transformed(&m) {
+        let history = History::identity(&placed);
+        return placed.with_history(history, &[body]);
+    }
+    let sources = body.transformed_sources(m)?;
+    let splits = body.transformed_split_lines(&m);
+    // A rigid motion the record is sure to move exactly by: moved when first read, so a part
+    // placed many times keeps one record until a placement's own geometry is needed.
+    if let Some(motion) = Rigid::of_matrix(&m)
+        && let Some(lazy) = body.moved_lazily(motion, m)
+    {
+        return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
+    }
+    let exact = match Rigid::of_matrix(&m) {
+        // (a body with a blend by its definition is moved by the kernel, the definition with it)
+        Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
+        None => crate::placement::mapped(body.kernel_record(), &m),
+    };
+    let (placed, sources, paint) = match exact {
+        Some(record) => {
+            let moved = Body::from_record(record)?;
+            let history = History::identity(&moved);
+            (moved.with_history(history, &[body])?, sources, body.paint().cloned())
+        }
+        None => {
+            // SMLib numbers the moved body's faces afresh: each face's source and paint follow it
+            // by the history (a face whose origin is not known keeps no source; with no history
+            // the paint stays as it was). A mirror image of planes and splines is the record
+            // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
+            // any face made again (which took minutes for a sheet of a few thousand faces).
+            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
+                Some(part) => {
+                    let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
+                    Body::from_record(part.brep)?.with_history(history, &[body])?
+                }
+                None => transformed(body, &m)?,
+            };
+            let origin: Vec<Option<usize>> = (0..placed.face_count()).map(|f| moved_from(placed.history(), f)).collect();
+            let sources = sources.map(|s| std::sync::Arc::new(origin.iter().map(|o| o.and_then(|j| s.get(j).cloned().flatten())).collect()));
+            let paint = body.paint().cloned().map(|mut p| {
+                if placed.history().is_none() {
+                    return p;
+                }
+                p.faces = p
+                    .faces
+                    .iter()
+                    .flat_map(|fp| {
+                        origin.iter().enumerate().filter(|(_, o)| **o == Some(fp.face)).map(|(face, _)| crate::FacePaint { face, ..fp.clone() })
+                    })
+                    .collect();
+                p
+            });
+            (placed, sources, paint)
+        }
+    };
+    Ok(placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body))
+}
+
+/// The face of the operand that face `f` of a moved body is, by the move's history.
+fn moved_from(history: Option<&History>, f: usize) -> Option<usize> {
+    match history?.faces.get(f)?.origins.as_slice() {
+        [crate::history::FaceOrigin::Face { operand: 0, face }] => Some(*face),
+        _ => None,
+    }
+}
+
+/// `body` moved by a matrix that is not a rigid motion, in SMLib, its history from SMLib's tags.
+fn transformed(body: &Body, m: &[[f64; 4]; 4]) -> Result<Body> {
+    let failed = |what: &str, e: solidcraft_smlib::Error| KernelError::smlib(format!("SMLib transform: {what}"), e);
+    let (handle, order) = crate::native::smlib_body_ordered(body)?;
+    let moved = handle.tagged(0).map_err(|e| failed("tag", e))?.transformed(m).map_err(|e| failed("operation", e))?;
+    let (result, result_order) = crate::native::body_from_smlib_ordered(&moved)?;
+    let history = match (order, result_order) {
+        (Some(o), Some(r)) => moved.history().ok().and_then(|h| h.history(&[o], &r).ok()),
+        _ => None,
+    };
+    Ok(result.with_checked_history(history, &[(body.face_count(), body.edge_count())]))
+}
+
+/// [`transform_matrix`] for showing a body where an assembly places it (world placement).
+pub fn place_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    transform_matrix(body, m)
+}
+
+/// Rigid transform: rotate about `axis` through `origin` by `angle` radians, then translate.
+pub fn transform(body: &Body, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+    if !(translate.is_finite() && origin.is_finite() && angle.is_finite()) {
+        return Err(KernelError::Invalid("non-finite transform".into()));
+    }
+    // Same motion as a matrix: rotate about the line through `origin`, then translate.
+    let ax = if angle.abs() > 1e-12 { axis.normalized().ok_or_else(|| KernelError::Invalid("rotation axis".into()))? } else { Vec3::Z };
+    let (c, s) = (angle.cos(), angle.sin());
+    let t = 1.0 - c;
+    let r = [
+        [t * ax.x * ax.x + c, t * ax.x * ax.y + s * ax.z, t * ax.x * ax.z - s * ax.y],
+        [t * ax.x * ax.y - s * ax.z, t * ax.y * ax.y + c, t * ax.y * ax.z + s * ax.x],
+        [t * ax.x * ax.z + s * ax.y, t * ax.y * ax.z - s * ax.x, t * ax.z * ax.z + c],
+    ];
+    let ro = Vec3::new(
+        r[0][0] * origin.x + r[1][0] * origin.y + r[2][0] * origin.z,
+        r[0][1] * origin.x + r[1][1] * origin.y + r[2][1] * origin.z,
+        r[0][2] * origin.x + r[1][2] * origin.y + r[2][2] * origin.z,
+    );
+    let tr = origin - ro + translate;
+    let m = [[r[0][0], r[0][1], r[0][2], 0.0], [r[1][0], r[1][1], r[1][2], 0.0], [r[2][0], r[2][1], r[2][2], 0.0], [tr.x, tr.y, tr.z, 1.0]];
+    transform_matrix(body, m)
+}
+
+/// Split a body with a plane: the parts on the positive and the negative side of the plane
+/// (only the non-empty ones).
+pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Vec<Body>> {
+    let _span = solidcraft_profile::span("kernel", "split_by_plane");
+    let mut out = Vec::new();
+    for positive in [true, false] {
+        out.extend(half_space(body, plane, positive)?.0);
+    }
+    Ok(out)
+}
+
+/// The part of a body on one side of a plane (`None` when nothing is there), and the tool it is
+/// cut with: the part is the body's intersection with [`half_box`] (the tool), whose history it
+/// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
+/// start cap on the positive side and its end cap on the negative side.
+pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    let _span = solidcraft_profile::span("kernel", "half_space");
+    // The box's own construction roles describe no face of the design: the cut face has none.
+    let tool = half_box(body, plane, positive)?.with_face_sources(None);
+    // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
+    if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        if !on_kept_side {
+            return Ok((None, tool));
+        }
+        // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
+        // and none of the box's (its own history describes the step that built it, not this one).
+        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+        kept.operands = 2;
+        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
+    }
+    // Through the router, so a second kernel in the build makes the cut too (solidcore's own
+    // boolean otherwise, as before).
+    Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
+}
+
+/// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
+/// construction face roles are cleared before the intersection.
+pub fn intersect_prism(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    region: &solidcore_record::Region2,
+    start: f64,
+    end: f64,
+) -> Result<Option<Body>> {
+    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
+        .pop()
+        .ok_or_else(|| KernelError::Failed("section prism".into()))?
+        .with_face_sources(None);
+    boolean(body, &tool, BoolOp::Intersect)
+}
+
+/// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
+/// side [`half_space`] keeps with `positive` false): one boolean with their common region, made of boxes, where
+/// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
+/// boolean. Also the region cut with (`None` when no plane cut).
+pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    let _span = solidcraft_profile::span("kernel", "behind_planes");
+    let mut region: Option<Body> = None;
+    for plane in planes {
+        match wholly_on_one_side(body, plane, false)? {
+            Some(true) => continue,
+            Some(false) => return Ok((None, None)),
+            None => {}
+        }
+        let side = half_box(body, plane, false)?;
+        region = Some(match region {
+            None => side,
+            Some(r) => {
+                crate::route::boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?
+            }
+        });
+    }
+    let Some(region) = region else { return Ok((Some(body.clone()), None)) };
+    let region = region.with_face_sources(None);
+    Ok((crate::route::boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+}
+
+/// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
+/// `positive`), wholly on the other (`Some(false)`), or across it (`None`). Within a billionth of the body's size of
+/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
+fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
+    let b = body.exact_bounds()?;
+    let [lo, hi] = crate::measure::box_levels(body, plane)?;
+    let tol = 1e-9 * (1.0 + b.diagonal());
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    let (above, below) = (lo >= -tol, hi <= tol);
+    Ok(match (above, below) {
+        (true, false) => Some(positive),
+        (false, true) => Some(!positive),
+        _ => None,
+    })
+}
+
+/// A box covering everything of `body` on one side of a plane, its start cap in the plane.
+pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
+    body.require_brep("split")?;
+    let bb = body.exact_bounds()?;
+    let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
+    let c = plane.to_local(bb.center());
+    let sq = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&[
+            solidcore_record::Vec2::new(c.x - reach, c.y - reach),
+            solidcore_record::Vec2::new(c.x + reach, c.y - reach),
+            solidcore_record::Vec2::new(c.x + reach, c.y + reach),
+            solidcore_record::Vec2::new(c.x - reach, c.y + reach),
+        ]),
+        holes: vec![],
+    };
+    let (lo, hi) = if positive { (0.0, reach) } else { (-reach, 0.0) };
+    crate::build::extrude(plane, std::slice::from_ref(&sq), lo, hi)?.pop().ok_or_else(|| KernelError::Failed("half space".into()))
+}
+
+#[cfg(test)]
+#[path = "placement_tests.rs"]
+mod placement_tests;

@@ -24,9 +24,9 @@
 //! solidcore's (`solidcraft_kernel::services::{face_pair, mid_joint, mid_sheet}`); this module chooses and
 //! sequences.
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::services::face_pair::{
     CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
     facing_cylinders, facing_planes, inset, material_toward_axis, round_directions,
@@ -3211,7 +3211,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::{Loop2, Vec2};
+    use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
     use std::f64::consts::{FRAC_PI_2, PI};
 

@@ -368,6 +368,32 @@ fn tab_in_the_box_goes_to_the_next_axis() {
     assert!((b.min.y - 12.0).abs() < 1e-6 && b.min.x.abs() < 1e-6, "moved along Y: {b:?}");
 }
 
+/// After a body is picked in the view (the form's X Distance has the keyboard), dragging the Y
+/// arrow and typing straight away edits Y, not X: the release does not hand the keyboard back to
+/// the form's first field.
+#[test]
+fn typing_after_an_arrow_drag_edits_the_dragged_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.start("solid.move");
+    h.frames(2);
+    let top = h.at(&json!({"world": [10, 10, 20]})).unwrap();
+    h.step(&json!({"click": top})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.body_names(), ["Body1"]);
+    let start = h.at(&json!({"handle": "move_y"})).unwrap();
+    let end = h.at(&json!({"world": [10, 30, 10]})).unwrap();
+    h.step(&json!({"drag": [start, end], "steps": 12})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_mut().and_then(|d| d.primary()).map(|p| p.0), Some("Y"));
+    h.step(&json!({"text": "12"})).unwrap();
+    h.frames(1);
+    let Some(Kind::Move { x, y, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not a move") };
+    assert_eq!((x.as_str(), y.as_str()), ("0 mm", "12"), "typing edits Y");
+}
+
 /// Move/Copy of sketch geometry has the same box: Tab steps X to Y, and dragging the Y arrow
 /// shows Y, so typing then edits Y alone.
 #[test]
@@ -867,7 +893,7 @@ fn a_triad_drag_on_a_gpu_moves_its_layer_and_uploads_nothing() {
     assert_eq!((h.app.preview.key, moved.key), (still, layer.key), "a step of the drag hands the renderer no scene");
     assert!((h.app.preview.bounds.min.x - 20.0).abs() < 1e-6, "{:?}", h.app.preview.bounds);
     // Isocurves follow the bodies' places, which a layer moves on the GPU alone: built whole.
-    h.app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Body1".into(), at: solidcore_record::Vec3::new(10.0, 15.0, 10.0), count: 3 });
+    h.app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Body1".into(), at: cad_values::Vec3::new(10.0, 15.0, 10.0), count: 3 });
     h.frames(2);
     assert!(h.app.preview.moving_layer().is_none() && h.app.preview.active, "drawn where it lands, in the preview's own scene");
     assert_ne!(h.app.preview.key, still);

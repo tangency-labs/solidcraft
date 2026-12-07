@@ -78,19 +78,7 @@ fn invalid(message: &'static str) -> SolidError {
     SolidError::invalid_input("reconstruct mesh", message)
 }
 
-/// Version of this producer's face, edge and vertex construction order.
-/// Bump this when either representation changes that order; applications include the
-/// version in source-bound geometry identities rather than assuming an unstated order.
-pub const FACE_ORDER_VERSION: u32 = 1;
-
-/// How the converter represented the source mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReconstructionKind {
-    /// Certified planes and circular cylinders, including planar shoulders.
-    Analytic,
-    /// The source mesh's planar facets, with adjacent coplanar triangles joined.
-    Faceted,
-}
+pub use crate::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 
 /// A converted solid and the representation selected from its source geometry.
 #[derive(Debug)]

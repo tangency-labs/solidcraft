@@ -516,13 +516,13 @@ mod tests {
     fn today() -> Coupling {
         let crates = [
             krate("crates/doc", &["solidcore-record", "solidcore-ops", "serde"]),
-            krate("crates/kernel", &["solidcore-ops"]),
+            krate("crates/kernel-solidcore", &["solidcore-ops"]),
             krate("crates/smlib", &["solidcore"]),
             krate("crates/kernel-api", &["solidcore-record"]),
             krate("apps/solidcraft", &["solidcore-record"]),
             krate("crates/theme", &["serde"]),
         ];
-        measure(&crates, &refs(&[("crates/doc", 40), ("crates/kernel", 900), ("crates/kernel-api", 30), ("apps/solidcraft", 2)]))
+        measure(&crates, &refs(&[("crates/doc", 40), ("crates/kernel-solidcore", 900), ("crates/kernel-api", 30), ("apps/solidcraft", 2)]))
     }
 
     const LIST: &str = "# header\n\ndep apps/solidcraft solidcore-record\ndep crates/doc solidcore-ops\ndep crates/doc solidcore-record\nrefs apps/solidcraft 2\nrefs crates/doc 40\n";
@@ -624,7 +624,7 @@ mod tests {
                 {"name": "serde", "rename": "serde1"},
                 {"name": "solidcore-tess"}
             ]},
-            {"manifest_path": "/w/crates/kernel/Cargo.toml", "dependencies": [{"name": "solidcore-ops", "rename": "ops"}]}
+            {"manifest_path": "/w/crates/kernel-solidcore/Cargo.toml", "dependencies": [{"name": "solidcore-ops", "rename": "ops"}]}
         ]});
         let got = renamed(&meta, std::path::Path::new("/w"));
         assert_eq!(got.len(), 1, "{got:?}");

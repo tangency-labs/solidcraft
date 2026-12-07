@@ -1,7 +1,7 @@
 use super::*;
-use crate::brep::eval::SurfaceEval;
 use crate::linkage::surface_jet;
 use solidcore_record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 /// A homogeneous point of an edge.
 fn eval_edge_h(e: &IsoEdge, t: f64) -> SplineResult<HPoint> {
@@ -20,7 +20,7 @@ fn spec() -> IsoSpec<'static> {
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
 /// form (rational quadratic quarter arcs, as SMLib holds circles); run backwards when `reverse`.
 fn arc(frame: Frame, r: f64, [a0, a1]: [f64; 2], reverse: bool) -> IsoEdge {
-    let (form, [t0, t1]) = crate::brep::form::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
+    let (form, [t0, t1]) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
     let Curve::RationalSpline { knots, homogeneous } = form else { panic!("a circle's form is rational") };
     let h: Vec<HPoint> = homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
     let p = knots.len() - h.len() - 1;

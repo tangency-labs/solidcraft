@@ -9,10 +9,10 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde::Serialize;
 use solidcraft_color::srgb;
 use solidcraft_geom::pixel_grid::{MAX_SIDE_PX, PixelGrid};
-use solidcraft_kernel_api::record::{Plane, Vec2, Vec3};
 
 use super::{CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, Result};
 use crate::{FaceAppearance, ProductScene, RenderFormat, RenderMode, RenderOperation, RenderRequest};

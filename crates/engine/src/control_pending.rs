@@ -18,6 +18,7 @@ const READ_METHODS: &[&str] = &[
     "document.revision",
     "engine.commands",
     "ui.at",
+    "ui.describe",
     "ui.handles",
     "ui.inspect",
     "ui.selection",
@@ -125,6 +126,7 @@ mod tests {
     fn reads_are_told_from_changes() {
         for (m, p) in [
             ("ui.inspect", json!({})),
+            ("ui.describe", json!({"all":true})),
             ("ui.screenshot", json!({})),
             ("ui.help", json!({})),
             ("ui.help", json!({"item": null})),
@@ -145,6 +147,7 @@ mod tests {
             ("engine.execute", json!({})),
             ("engine.batch", json!({"commands": []})),
             ("ui.click", json!({"x": 1, "y": 2})),
+            ("ui.intent", json!({"intents":[]})),
             ("ui.help", json!({"item": "about"})),
             ("ui.help", json!({"item": "report"})),
             ("ui.help", json!({"item": "updates"})),

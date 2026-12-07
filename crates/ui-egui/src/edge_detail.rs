@@ -10,7 +10,7 @@
 //! difference. The edges keep their ends (edges stay joined, vertices stay where they are).
 //! Display only: picking, measuring, exports and the B-rep use the reference mesh.
 
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 
 /// The most a simplified edge may move on the screen (physical pixels). The edges are drawn about
 /// 1.3 px wide, anti-aliased.

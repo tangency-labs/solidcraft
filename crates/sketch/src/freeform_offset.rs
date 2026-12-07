@@ -5,9 +5,9 @@
 //! node limit, interior splits align the curves geometrically instead of requiring
 //! identical parameter speeds; stored nodes and interpolation remain unchanged.
 use crate::{CurveKind, Sketch, SketchError, fit_beziers_mode};
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 mod trim;
 pub use trim::FreeformOffsetOutput;
@@ -156,7 +156,7 @@ impl H {
         let (points, weights) = match *seg {
             Seg2::Line { a, b } => (vec![a, b], vec![1.0; 2]),
             Seg2::Cubic { p0, p1, p2, p3 } => (vec![p0, p1, p2, p3], vec![1.0; 4]),
-            Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(&n) => {
+            Seg2::Bezier { n, p } if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) => {
                 (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
             }
             Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => (vec![a, apex, b], vec![1.0, w, 1.0]),
@@ -460,6 +460,26 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
 }
 
 impl Sketch {
+    /// Whether curve `id` is made by a free-form offset: a linked one, or a chain offset (a
+    /// trimmed offset, or the compact offset of one open spline or conic). Its points are the
+    /// offset's, which a rebuild from the source puts back, so it is not edited on its own.
+    pub fn is_freeform_offset_output(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.output == id) || self.freeform_chain_offsets.iter().any(|o| o.outputs.iter().any(|out| out == id))
+    }
+
+    /// Whether curve `id` is the source of a linked free-form offset, which keeps one node role
+    /// per source piece and so refuses a source edit that adds or removes pieces. A chain
+    /// offset's source is not one of these: its offset is fitted again from whatever the
+    /// source has become.
+    pub fn is_linked_freeform_offset_source(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.source == id)
+    }
+
+    /// Whether the sketch holds a free-form offset of either kind, which a solve rebuilds.
+    pub fn has_freeform_offsets(&self) -> bool {
+        !self.freeform_offsets.is_empty() || !self.freeform_chain_offsets.is_empty()
+    }
+
     /// Validate persisted association roles without solving or certifying geometry.
     pub fn validate_freeform_offsets(&self) -> Result<()> {
         if self.freeform_offsets.is_empty() {

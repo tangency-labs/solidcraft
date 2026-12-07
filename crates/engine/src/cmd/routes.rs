@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
@@ -23,14 +24,15 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
      resolved to the part as shown and kept in that part's local coordinates. A component name must select one placement. If an \
      occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
-     fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. One undo step";
+     fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length:      lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's      direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide,      not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every      anchor: `round` is refused with them. One undo step";
 
-pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round} | \
+pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides} | \
      {state: broken, anchor, reason: path|point|component|source}]}]: every saved route, each anchor where it sits now or why it \
      cannot be read. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
 
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
-     `route.create`'s form); name?; od? (null clears the diameter; omit to keep it) → route (unchanged), name. One undo step";
+     `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
+     them) or cut_length? (shared out over the spans as laid at the pose shown) → route (unchanged), name. One undo step";
 
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 
@@ -177,16 +179,23 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
     let at = given.point.as_ref().and_then(vec3).ok_or_else(|| bad(cmd, "`point` must be [x, y, z], a world point"))?;
     // Unlike the ad-hoc trace, authoring takes a point on the part as shown. Capturing or
     // discarding a pending move must carry the anchor with the part, not leave it offset.
-    let (component, local) = if path.is_empty() {
-        (0, at)
+    let direction = given.direction.map(|d| Vec3::new(d[0], d[1], d[2]));
+    let (component, local, direction) = if path.is_empty() {
+        (0, at, direction)
     } else {
         let placement = s.shown_occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
-        let local = solidcraft_doc::mat_inverse(&placement.world)
-            .map(|inverse| solidcraft_doc::apply_point(&inverse, at))
+        let inverse = solidcraft_doc::mat_inverse(&placement.world)
+            .ok_or_else(|| bad(cmd, "cannot convert `point` into the occurrence's local coordinates"))?;
+        let local = Some(solidcraft_doc::apply_point(&inverse, at))
             .filter(|p| p.is_finite())
             .ok_or_else(|| bad(cmd, "cannot convert `point` into the occurrence's local coordinates"))?;
-        (placement.component, local)
+        (placement.component, local, direction.map(|d| turned(&inverse, d)))
     };
+    let direction = direction
+        .map(|d| {
+            solidcraft_feature_route::shape::unit_direction(d).ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length"))
+        })
+        .transpose()?;
     let sources = s.doc.route_sources(&path);
     if let Some(source) = sources.iter().find(|source| !source.is_known()) {
         return Err(bad(
@@ -197,7 +206,109 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
             ),
         ));
     }
-    Ok(RouteAnchor { occurrence: path, component, point: local, radius: given.radius, round: given.round, sources })
+    Ok(RouteAnchor { occurrence: path, component, point: local, radius: given.radius, round: given.round, direction, slides: given.slides, sources })
+}
+
+/// A direction carried through a placement: the matrix's turn alone, without its move.
+pub(super) fn turned(m: &solidcraft_doc::Mat, d: Vec3) -> Vec3 {
+    solidcraft_doc::apply_point(m, d) - solidcraft_doc::apply_point(m, Vec3::new(0.0, 0.0, 0.0))
+}
+
+/// A saved anchor's direction as a world direction at the shown placement, if it resolves.
+fn shown_direction(s: &Session, anchor: &RouteAnchor, d: Vec3) -> Option<Vec3> {
+    if anchor.occurrence.is_empty() {
+        return Some(d);
+    }
+    s.shown_occurrence_placement(&anchor.occurrence).ok().map(|placement| turned(&placement.world, d))
+}
+
+/// The lengths a route holds: `lengths` as given (one a span, each finite and at least its
+/// anchors' distance as shown), or `cut_length` shared out over the spans as laid at the pose
+/// shown, or neither. Not both.
+fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>, cut_length: Option<f64>, cmd: &str) -> Result<Option<Vec<f64>>> {
+    let shown = || -> Result<Vec<Vec3>> {
+        anchors
+            .iter()
+            .enumerate()
+            .map(|(i, anchor)| anchor_at(s, anchor, true).map_err(|broken| bad(cmd, format!("anchor {i} is broken: {}", broken.word()))))
+            .collect()
+    };
+    match (lengths, cut_length) {
+        (Some(_), Some(_)) => Err(bad(cmd, "give `lengths` or `cut_length`, not both")),
+        (None, None) => Ok(None),
+        (Some(lengths), None) => {
+            if lengths.len() + 1 != anchors.len() {
+                return Err(bad(
+                    cmd,
+                    format!("`lengths` lists one length a span: {} for {} anchors", anchors.len().saturating_sub(1), anchors.len()),
+                ));
+            }
+            for (span, l) in lengths.iter().enumerate() {
+                if !l.is_finite() || *l < 0.0 || *l >= 1e7 {
+                    return Err(bad(cmd, format!("span {span}'s length must be a number of mm, 0 or more (smaller than 1e7)")));
+                }
+            }
+            reaches(anchors, &lengths, &shown()?, cmd)?;
+            Ok(Some(lengths))
+        }
+        (None, Some(cut)) => {
+            let cut = radius(Some(cut), cmd, "`cut_length`")?.unwrap_or(0.0);
+            let points = shown()?;
+            solidcraft_feature_route::shape::lengths_for_cut(&points, cut).map(Some).ok_or_else(|| {
+                let reach: f64 = points.windows(2).map(|p| (p[1] - p[0]).len()).sum();
+                bad(cmd, format!("`cut_length` {cut} mm is shorter than the anchors are apart as shown ({reach} mm)"))
+            })
+        }
+    }
+}
+
+/// Refuse `lengths` that cannot reach the anchors as shown: a tied span shorter than its
+/// anchors are apart, or spans joined by sliding anchors shorter together than theirs (length
+/// moves through a sliding anchor, so only the sum must reach).
+fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
+    let reach: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
+    let mut first = 0;
+    for last in 0..lengths.len() {
+        // A run ends at a span whose far anchor is tied (or the route's end).
+        if anchors.get(last + 1).is_some_and(|a| a.slides) && last + 1 < lengths.len() {
+            continue;
+        }
+        let held: f64 = lengths[first..=last].iter().sum();
+        let apart: f64 = reach[first..=last].iter().sum();
+        if held + 1e-9 * apart.max(1.0) < apart {
+            let spans = if first == last {
+                format!("span {first} holds {held} mm, shorter than its")
+            } else {
+                format!("spans {first} to {last} hold {held} mm, shorter than their")
+            };
+            return Err(bad(cmd, format!("{spans} anchors are apart as shown ({apart} mm)")));
+        }
+        first = last + 1;
+    }
+    Ok(())
+}
+
+/// Each anchor's `round` and `slides`.
+fn flags(anchors: &[RouteAnchor]) -> Vec<(bool, bool)> {
+    anchors.iter().map(|a| (a.round, a.slides)).collect()
+}
+
+/// What a route's shape reads must make sense together: only a corner slides, and a route
+/// with lengths passes through every anchor, so it rounds none.
+pub(super) fn shape_inputs(flags: &[(bool, bool)], lengths: Option<&[f64]>, cmd: &str) -> Result<()> {
+    let last = flags.len().saturating_sub(1);
+    if let Some(i) = flags.iter().enumerate().position(|(i, &(_, slides))| slides && (i == 0 || i == last)) {
+        return Err(bad(cmd, format!("anchor {i} is an end of the route: `slides` marks a corner the cable runs through")));
+    }
+    if lengths.is_some()
+        && let Some(i) = flags.iter().position(|&(round, _)| round)
+    {
+        return Err(bad(
+            cmd,
+            format!("anchor {i} is marked `round`: a route with lengths passes through every anchor, so leave `round` out or the lengths off"),
+        ));
+    }
+    Ok(())
 }
 
 impl Session {
@@ -232,10 +343,12 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     Bends::given(&params.anchors, None, cmd)?;
     let od = radius(params.od, cmd, "`od`")?;
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
+    let lengths = cable_lengths(s, &anchors, params.lengths, params.cut_length, cmd)?;
+    shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od });
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -267,10 +380,13 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                             at: [at.x, at.y, at.z],
                             radius: anchor.radius,
                             round: anchor.round,
+                            direction: anchor.direction.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
+                            slides: anchor.slides,
                         },
                         Err(broken) => RouteAnchorShown::Broken { anchor: i, reason: broken.reason() },
                     })
                     .collect(),
+                lengths: route.lengths.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -291,11 +407,40 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .transpose()?;
     let route = &s.doc.cable_routes[index];
+    let replaced = anchors.is_some();
+    let anchors = anchors.unwrap_or_else(|| route.anchors.clone());
+    let lengths = match (params.lengths, params.cut_length) {
+        (Some(Some(_)), Some(_)) => return Err(bad(cmd, "give `lengths` or `cut_length`, not both")),
+        (Some(None), Some(_)) => return Err(bad(cmd, "`lengths: null` clears the lengths: leave `cut_length` out")),
+        (Some(Some(given)), None) => cable_lengths(s, &anchors, Some(given), None, cmd)?,
+        (None, Some(cut)) => cable_lengths(s, &anchors, None, Some(cut), cmd)?,
+        (Some(None), None) => None,
+        // Kept: they must still be one a span of the new anchors, and reach them as shown. A
+        // name or diameter edit checks nothing: a motion may well have taken the cable past
+        // its reach, and Route Check reports that.
+        (None, None) => match &route.lengths {
+            Some(kept) if kept.len() + 1 != anchors.len() => {
+                return Err(bad(cmd, "the route holds one length a span: give `lengths` or `cut_length` for the new anchors, or `lengths: null`"));
+            }
+            Some(kept) if replaced => {
+                let shown = anchors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, anchor)| anchor_at(s, anchor, true).map_err(|broken| bad(cmd, format!("anchor {i} is broken: {}", broken.word()))))
+                    .collect::<Result<Vec<_>>>()?;
+                reaches(&anchors, kept, &shown, cmd)?;
+                Some(kept.clone())
+            }
+            kept => kept.clone(),
+        },
+    };
+    shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
     let updated = CableRoute {
         id: route.id,
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
-        anchors: anchors.unwrap_or_else(|| route.anchors.clone()),
+        anchors,
         od: od.unwrap_or(route.od),
+        lengths,
     };
     let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
     // An identical edit must leave the document shared, or it adds an empty undo step.

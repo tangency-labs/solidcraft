@@ -56,9 +56,16 @@ pub enum Error {
     NoMatch { point: usize },
     /// Selection point `point` is equally near to two edges (faces).
     Ambiguous { point: usize },
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall that leaves no cavity, with its sizes (solidcore-ops'
+    /// `WallLeavesNoRoom`, solidcraft#27213): the wall; how far in from the faces it is offset
+    /// from a point had to be shown to be (more than this: the wall and half the kernel's
+    /// resolution); the deepest point the kernel's room test reached (not a proof; `None` where
+    /// it reached none); and whether a point that deep was found but its distance not proved.
+    WallLeavesNoRoom { wall: f64, needs: f64, deepest: Option<f64>, unproved: bool },
     /// An offset whose walls would meet (a shell's): the offsets of two faces touch without
     /// crossing, a hole's wall offset just reaching a side's, so the result would pinch to
     /// nothing along a line. A thinner or a thicker wall builds.
@@ -69,11 +76,14 @@ pub enum Error {
     /// would meet at that point, which the offset does not build. Moved clear of the edge,
     /// or across it, the feature shells. `detail` is the kernel's own failure, kept whole.
     OutlineTouches { at: [f64; 3], detail: String },
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (solidcore's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
-    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason> },
+    /// A blend larger than its faces allow, refused with a smaller size (solidcore-ops'
+    /// `Error::TooLarge`): the size, what it sizes, a point at the middle of the edge it was found
+    /// for, a point on the limiting face, and why there is no room, when the refusal names them.
+    /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore builds its
+    /// estimate once, at the blend's own rigor); else `size` is solidcore's estimate of the
+    /// largest that fits, not shown to build, or 0 where that estimate was built and refused
+    /// (no size named).
+    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
     /// the least setback solidcore's fill takes, `at` the corner's point when solidcore gives
@@ -185,12 +195,16 @@ impl std::fmt::Display for Error {
             Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
             Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
+            // solidcore-ops' own words, once
+            &Error::WallLeavesNoRoom { wall, needs, deepest, unproved } => {
+                write!(f, "{}", solidcore_ops::Error::WallLeavesNoRoom { wall, needs, deepest, unproved })
+            }
             Error::WallsTouch => write!(f, "the offset's walls would meet along a line, which leaves no solid there"),
             Error::OutlineTouches { at: [x, y, z], detail } => write!(
                 f,
                 "a face's outline touches itself at ({x:.5}, {y:.5}, {z:.5}), where a corner of one of its loops lies on another, and the offset does not build walls that meet at a point; the kernel's failure: {detail}"
             ),
-            Error::TooLarge { size, kind, at, face, why } => {
+            Error::TooLarge { size, kind, at, face, why, builds } => {
                 write!(f, "the blend is larger than its faces allow")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at the edge at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -201,7 +215,13 @@ impl std::fmt::Display for Error {
                 if let Some(why) = why {
                     write!(f, ": {}", why.words_for(*kind))?;
                 }
-                write!(f, "; the largest {} that fits is {size}", kind.word())
+                if *builds {
+                    write!(f, "; it builds at a {} of {size}", kind.word())
+                } else if *size > 0.0 {
+                    write!(f, "; the largest {} that fits is {size}", kind.word())
+                } else {
+                    Ok(())
+                }
             }
             Error::SetbackTooShort { least, at, builds } => {
                 write!(f, "the setback is too short for the corner's fill")?;

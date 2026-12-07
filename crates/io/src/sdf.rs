@@ -11,10 +11,10 @@
 
 use std::collections::HashSet;
 
+use cad_values::Vec3;
 use solidcraft_doc::{Document, IDENTITY, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::urdf::{
     BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, metres,

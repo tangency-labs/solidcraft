@@ -10,14 +10,15 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+use solidcraft_feature_route::shape::{Hold, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded, RouteRoundedSample,
-    RouteSlackLoop, RouteTurn, RouteUnresolved, RouteUnrounded,
+    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded,
+    RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteTurn, RouteUnresolved, RouteUnrounded,
 };
 use crate::{Result, Session, Vec3};
 
@@ -39,7 +40,12 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      the span's straight is within this of what the arcs need} | {result: unresolved_corner, sample, corner, reason: reversal|coincident}] (each pose the motion \
      reached; an arc takes its straight off each span it joins, and a span between two rounded corners holds both), length? {min_mm, max_mm, \
      swing_mm} (only when every reached pose fits)}, clearance? {min_mm, at_sample, part, at, \
-     stopped_at?} (sampled surface gap only, not a collision certificate; the design is not changed)";
+     stopped_at?} (sampled surface gap only, not a collision certificate), shape? (with lengths: the call's `lengths` for \
+     `anchors` — one a span in mm, with each anchor's direction? and slides? as `route.create` takes them — or a saved route's own: \
+     the curve of least bending through the anchors that holds the lengths, solved at every pose from the one before) \
+     {samples: [{result: solved, sample, tightest_mm} | {result: too_short, sample, first, last, deficit_mm} | {result: unsettled, \
+     sample, residual_mm}], tightest: {sample, span, radius_mm, at}, poses_below_radius? (with `radius`), self_contact? (with an \
+     od: {sample, distance_mm, at} or null)} (the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
@@ -150,6 +156,22 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "give `anchors`, or a saved `route` by id or name")),
         (Some(_), Some(_)) => return Err(bad(cmd, "give `anchors`, or a saved `route`, not both")),
     };
+    // A cable of set lengths: the call's for its anchors, or a saved route's own.
+    let lengths: Option<Vec<f64>> = match (&saved, params.lengths) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "a saved route holds its own lengths: leave `lengths` out")),
+        (Some(route), None) => route.lengths.clone(),
+        (None, given) => given,
+    };
+    let flags: Vec<(bool, bool)> = match saved {
+        Some(route) => route.anchors.iter().map(|a| (a.round, a.slides)).collect(),
+        None => anchors.iter().map(|a| (a.round, a.slides)).collect(),
+    };
+    super::routes::shape_inputs(&flags, lengths.as_deref(), cmd)?;
+    if let Some(lengths) = &lengths
+        && (lengths.len() + 1 != flags.len() || lengths.iter().any(|l| !l.is_finite() || *l < 0.0 || *l >= 1e7))
+    {
+        return Err(bad(cmd, "`lengths` lists one length a span, each a number of mm, 0 or more (smaller than 1e7)"));
+    }
     let explicit_od = radius(params.od, cmd, "`od`")?;
     let cut_length = radius(params.cut_length, cmd, "`cut_length`")?;
     let budget_s = match params.budget_s {
@@ -221,6 +243,29 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         });
         anchored.push(super::traced_point(s, &call, cmd)?);
     }
+    // Each anchor's path and its direction in the part's own frame, where the shape reads them.
+    let directed: Vec<(Vec<u64>, Option<Vec3>)> = match (saved, lengths.is_some()) {
+        (_, false) => Vec::new(),
+        (Some(route), true) => route.anchors.iter().map(|a| (a.occurrence.clone(), a.direction)).collect(),
+        (None, true) => {
+            let mut placed = s.scratch();
+            placed.clear_pending_moves();
+            anchors
+                .iter()
+                .zip(&anchored)
+                .map(|(anchor, (path, _))| {
+                    let Some(d) = anchor.direction else { return Ok((path.clone(), None)) };
+                    let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, path, cmd)?)
+                        .ok_or_else(|| bad(cmd, "the occurrence's placement is not invertible"))?;
+                    let local = super::routes::turned(&inverse, Vec3::new(d[0], d[1], d[2]));
+                    let local = solidcraft_feature_route::shape::unit_direction(local)
+                        .ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length"))?;
+                    Ok((path.clone(), Some(local)))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+    let mut sampled_directions: Vec<Vec<Option<Vec3>>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
     let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
     let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
@@ -262,6 +307,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+        }
+        if !directed.is_empty() {
+            let directions = directed
+                .iter()
+                .map(|(path, d)| d.map(|d| super::path_world(&t, path, cmd).map(|m| super::routes::turned(&m, d))).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            sampled_directions.push(directions);
         }
         sampled.push(at);
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
@@ -314,9 +366,65 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 at: clearance_best.as_ref().map(|&(_, _, at, _)| at),
                 stopped_at: clearance_stop,
             }),
+            shape: lengths
+                .as_ref()
+                .map(|lengths| shapes(&sampled, &sampled_directions, &flags, lengths, default_radius, explicit_od.or(saved.and_then(|r| r.od)), cmd))
+                .transpose()?,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The cable's shape at every sampled pose, each solved from the one before, and what its
+/// bends come to over the motion.
+fn shapes(
+    sampled: &[Vec<Vec3>],
+    directions: &[Vec<Option<Vec3>>],
+    flags: &[(bool, bool)],
+    lengths: &[f64],
+    radius: Option<f64>,
+    od: Option<f64>,
+    cmd: &str,
+) -> Result<RouteShape> {
+    let world = |v: Vec3| [v.x, v.y, v.z];
+    let mut seed: Option<Shape> = None;
+    let mut samples = Vec::with_capacity(sampled.len());
+    let mut tightest: Option<RouteBend> = None;
+    let mut below = 0;
+    let mut contact: Option<RouteSelfContact> = None;
+    for (sample, (points, dirs)) in sampled.iter().zip(directions).enumerate() {
+        let anchors: Vec<ShapeAnchor> = points
+            .iter()
+            .zip(dirs)
+            .zip(flags)
+            .map(|((&point, &direction), &(_, slides))| ShapeAnchor { point, hold: if slides { Hold::Sliding } else { Hold::Tied }, direction })
+            .collect();
+        match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
+            Ok(solved) => {
+                let bend = solved.tightest();
+                if let Some(bend) = &bend {
+                    if radius.is_some_and(|r| bend.radius_mm < r) {
+                        below += 1;
+                    }
+                    if tightest.as_ref().is_none_or(|t| bend.radius_mm < t.radius_mm) {
+                        tightest = Some(RouteBend { sample, span: bend.span, radius_mm: bend.radius_mm, at: world(bend.at) });
+                    }
+                }
+                if let Some(touch) = od.and_then(|od| solved.closest_contact(od))
+                    && contact.as_ref().is_none_or(|c| touch.distance_mm < c.distance_mm)
+                {
+                    contact = Some(RouteSelfContact { sample, distance_mm: touch.distance_mm, at: world(touch.at) });
+                }
+                samples.push(RouteShapeSample::Solved { sample, tightest_mm: bend.map(|b| b.radius_mm) });
+                seed = Some(solved);
+            }
+            Err(ShapeError::TooShort { first, last, deficit_mm }) => samples.push(RouteShapeSample::TooShort { sample, first, last, deficit_mm }),
+            Err(ShapeError::Unsettled { residual_mm, .. }) => samples.push(RouteShapeSample::Unsettled { sample, residual_mm }),
+            Err(ShapeError::Straightened { span, anchor }) => samples.push(RouteShapeSample::Straightened { sample, span, anchor }),
+            Err(ShapeError::Invalid(why)) => return Err(bad(cmd, why)),
+        }
+    }
+    Ok(RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact) })
 }
 
 fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3> {

@@ -25,8 +25,8 @@
 //!
 //! Bead rows on flat faces only.
 
-use solidcore_record::brep::Curve as RecordCurve;
-use solidcore_record::{Plane, Region2, Vec3};
+use cad_values::{Plane, Region2, Vec3};
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine};

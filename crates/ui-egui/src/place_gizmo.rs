@@ -36,6 +36,7 @@ mod rest;
 mod snap_fit;
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_values::Vec3;
 use egui::{Pos2, vec2};
 use look::{
     CARDINALS, CrossStyle, DIM, DIM_S, MARKER_ACTIVE, MARKER_HOT, RING_ACTIVE, RING_OPEN, RING_PX, RingStyle, angle_label, compass, crosshair,
@@ -44,7 +45,6 @@ use look::{
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;

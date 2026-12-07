@@ -171,3 +171,96 @@ fn choices_close_what_the_pick_and_standard_refuse_with_the_reason() {
     let runout = choices(Standard::AsmeY14_5_2018, Feature::Surface, CircularRunout);
     assert!(runout.needs_datum && runout.datums.is_none() && runout.material.is_some());
 }
+
+/// A model annotation plane (RFC 0025) on XY in component 0, with datum A on a face and a frame on
+/// an edge naming it.
+fn model_plane() -> crate::annotations::AnnotationPlane {
+    use crate::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource};
+    let face = ModelFace { body: "Box".into(), origin_feature: 1, name: "f:bottom".into(), path: Vec::new() };
+    let edge = ModelEdge { body: "Box".into(), origin_feature: 1, name: "f:top|f:front".into(), path: Vec::new() };
+    AnnotationPlane {
+        id: 10,
+        component: 0,
+        name: "Front".into(),
+        on: PlaneSource::Plane { plane: crate::PlaneRef::Origin { name: "XZ".into() } },
+        sketch: solidcraft_sketch::Sketch::new(),
+        frames: vec![ModelFrame {
+            id: 12,
+            controls: ModelControls::Edge { edge, along: Some(0.5) },
+            at: [10.0, 40.0],
+            characteristic: Characteristic::Parallelism,
+            zone: Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None },
+            datums: vec![DatumReference { identifier: "A".into(), material: None }],
+        }],
+        datums: vec![ModelDatum {
+            id: 11,
+            controls: ModelControls::Face { face, at: Vec3::new(40.0, 20.0, 0.0) },
+            at: [0.0, -10.0],
+            letters: "A".into(),
+        }],
+        hidden: false,
+    }
+}
+
+#[test]
+fn model_annotations_are_saved_with_the_design_and_an_older_design_has_none() {
+    let mut doc = crate::Document::new("Plate");
+    doc.annotations.planes.push(model_plane());
+    doc.annotations.standards.insert(0, Standard::AsmeY14_5_2018);
+    let json = serde_json::to_string(&doc).unwrap();
+    let back: crate::Document = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.annotations, doc.annotations);
+    // Model references keep the drawing dimension's saved shape.
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let datum = &saved["annotations"]["planes"][0]["datums"][0]["controls"]["face"]["face"];
+    assert_eq!(*datum, serde_json::json!({"body": "Box", "origin_feature": 1, "name": "f:bottom"}));
+    // Ids are shared with every other item of the design.
+    assert!(doc.next_item_id().unwrap() > 12);
+    // An older design: no annotations at all, and none written back.
+    let old: crate::Document = serde_json::from_str(&serde_json::to_string(&crate::Document::new("Old")).unwrap()).unwrap();
+    assert!(old.annotations.is_empty());
+    assert!(!serde_json::to_string(&old).unwrap().contains("annotations"));
+}
+
+#[test]
+fn model_annotations_keep_the_gdt_rules_and_list_what_needs_attention_per_component() {
+    use crate::annotations::Annotations;
+    let mut a = Annotations { planes: vec![model_plane()], ..Annotations::default() };
+    a.validate().unwrap();
+    assert!(a.findings("mm").is_empty(), "{:?}", a.findings("mm"));
+    assert_eq!(a.standard_in_use(0, "mm"), Standard::Iso1101_2017Iso5459_2024);
+    assert_eq!(a.standard_in_use(0, "in"), Standard::AsmeY14_5_2018);
+    assert_eq!(a.next_datum_letter(0).as_deref(), Some("B"));
+    assert_eq!(a.frames_naming(0, "A"), vec![12]);
+    // Another component has its own letters: its frame naming A finds no datum.
+    let mut other = model_plane();
+    (other.id, other.component, other.frames[0].id, other.datums[0].id) = (20, 7, 22, 21);
+    other.datums.clear();
+    a.planes.push(other);
+    assert_eq!(a.findings("mm"), vec![Attention::MissingDatum { frame: 22, letters: "A".into() }]);
+    // A repeated letter in one component, and a grammar the standard refuses.
+    let mut twice = model_plane();
+    (twice.id, twice.frames[0].id, twice.datums[0].id) = (30, 32, 31);
+    twice.frames[0].characteristic = Characteristic::Concentricity;
+    a.planes.push(twice);
+    a.standards.insert(0, Standard::AsmeY14_5_2018);
+    let findings = a.findings("mm");
+    assert!(findings.contains(&Attention::DuplicateDatum { datum: 31, letters: "A".into() }), "{findings:?}");
+    assert!(findings.iter().any(|f| matches!(f, Attention::InvalidFrame { frame: 32, .. })), "{findings:?}");
+    // The records' own rules.
+    let mut bad = Annotations { planes: vec![model_plane(), model_plane()], ..Annotations::default() };
+    assert!(bad.validate().unwrap_err().to_string().contains("repeats an id"));
+    bad.planes.truncate(1);
+    bad.planes[0].datums[0].letters = "I".into();
+    assert!(bad.validate().is_err());
+    bad.planes[0].datums[0].letters = "A".into();
+    bad.planes[0].name = String::new();
+    assert!(bad.validate().is_err());
+    bad.planes[0].name = "Front".into();
+    bad.planes[0].frames[0].controls = crate::annotations::ModelControls::Dimension { constraint: "d9".into() };
+    assert!(bad.validate().unwrap_err().to_string().contains("size dimension"));
+    // A file that breaks them is refused, as a drawing that breaks its records' rules is.
+    let mut doc = crate::Document::new("Plate");
+    doc.annotations = bad;
+    assert!(serde_json::from_str::<crate::Document>(&serde_json::to_string(&doc).unwrap()).is_err());
+}

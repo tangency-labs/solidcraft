@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.model_gdt.dimension_title": "Dimension",
+    "ui.model_gdt.measure": "Measure",
+    "ui.model_gdt.measure_tip": "One or two edges or vertices the dimension measures.",
+    "ui.model_gdt.pick_dimension": "Pick one or two edges or vertices to measure.",
+    "ui.model_gdt.place_dimension": "Click in the view to place the text on its plane, or pick a second edge or vertex."
+  },
+  "ar": {
+    "ui.model_gdt.dimension_title": "بُعد",
+    "ui.model_gdt.measure": "القياس",
+    "ui.model_gdt.measure_tip": "حافة أو حافتان أو رأس أو رأسان يقيسها البُعد.",
+    "ui.model_gdt.pick_dimension": "اختر حافة أو حافتين أو رأسًا أو رأسين لقياسها.",
+    "ui.model_gdt.place_dimension": "انقر في العرض لوضع النص على مستواه، أو اختر حافة أو رأسًا ثانيًا."
+  },
+  "he": {
+    "ui.model_gdt.dimension_title": "מידה",
+    "ui.model_gdt.measure": "מדידה",
+    "ui.model_gdt.measure_tip": "קצה אחד או שניים, או קודקוד אחד או שניים, שהמידה מודדת.",
+    "ui.model_gdt.pick_dimension": "בחרו קצה או קודקוד אחד או שניים למדידה.",
+    "ui.model_gdt.place_dimension": "לחצו בתצוגה כדי למקם את הטקסט על המישור שלו, או בחרו קצה או קודקוד שני."
+  },
+  "ja": {
+    "ui.model_gdt.dimension_title": "寸法",
+    "ui.model_gdt.measure": "測定対象",
+    "ui.model_gdt.measure_tip": "寸法が測るエッジまたは頂点（1つか2つ）。",
+    "ui.model_gdt.pick_dimension": "測るエッジまたは頂点を1つか2つ選択してください。",
+    "ui.model_gdt.place_dimension": "ビューをクリックして文字を平面上に配置するか、2つ目のエッジまたは頂点を選択してください。"
+  },
+  "vi": {
+    "ui.model_gdt.dimension_title": "Kích thước",
+    "ui.model_gdt.measure": "Đo",
+    "ui.model_gdt.measure_tip": "Một hoặc hai cạnh hay đỉnh mà kích thước đo.",
+    "ui.model_gdt.pick_dimension": "Chọn một hoặc hai cạnh hay đỉnh để đo.",
+    "ui.model_gdt.place_dimension": "Nhấp vào khung nhìn để đặt chữ lên mặt phẳng của nó, hoặc chọn cạnh hay đỉnh thứ hai."
+  },
+  "zh": {
+    "ui.model_gdt.dimension_title": "尺寸",
+    "ui.model_gdt.measure": "测量",
+    "ui.model_gdt.measure_tip": "尺寸测量的一条或两条边、一个或两个顶点。",
+    "ui.model_gdt.pick_dimension": "选择要测量的一条或两条边或顶点。",
+    "ui.model_gdt.place_dimension": "在视图中单击，将文字放在其平面上，或再选择一条边或一个顶点。"
+  }
+}

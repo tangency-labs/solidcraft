@@ -149,6 +149,11 @@ On macOS, SolidCraft 0.56 and older update from `solidcraft-macos-universal.dmg`
 both kinds of Mac. Releases still publish it beside the two new disk images for now, so those
 versions keep updating in one click.
 
+Releases from 0.58.0 on no longer attach the raw `SolidCraft-<version>-windows-x64.exe`. A
+standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its Download button
+opens the release page: download the `.msi` or the portable zip once by hand, and later versions
+update themselves.
+
 The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its
 updates, so it never checks. Release builds compare versions as [semver](https://semver.org): a nightly build counts

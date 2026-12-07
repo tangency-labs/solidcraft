@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
@@ -291,10 +291,10 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
             let mut pts = Vec::new();
             for (e, forward) in edges {
                 let Some(edge) = b.edge_exact(e as usize) else { continue };
-                let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()) else { continue };
+                let Ok(eval) = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()) else { continue };
                 let [t0, t1] = edge.interval;
                 let n_samples = match &eval {
-                    solidcraft_geom::brep::eval::CurveEval::Line { .. } => 1,
+                    solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
                     _ => 8,
                 };
                 for k in 0..n_samples {
@@ -812,8 +812,8 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.component = mb.component;
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
-    next.source_transform = mb.source_transform;
-    next.support_frame = mb.support_frame;
+    next.source_transform = mb.source_transform.clone();
+    next.support_frame = mb.support_frame.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -951,7 +951,7 @@ fn convert_to_sheet(
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
-                tool.source_transform = mb.source_transform;
+                tool.source_transform = mb.source_transform.clone();
                 tool.imported = mb.imported.clone();
                 st.bodies.push(tool);
             }
@@ -1737,7 +1737,7 @@ pub(super) fn sheet_eval(
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
             // their edges (see `SurfaceSheet::slit_inside_corners`).
             let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.3)).fold(0.0, f64::max);
-            let depth = (rr + t) * (steepest / 2.0).tan() + offset.abs() + t;
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
             // How much further out than the sheet unfolded about its sharp each flange lies flat:
             // its bend's allowance less the setbacks either side of the sharp, the bend's outside
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where

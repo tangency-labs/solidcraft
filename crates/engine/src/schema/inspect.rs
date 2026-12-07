@@ -470,7 +470,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             },
             starts: t.starts,
             axis_point: t.axis_point.into(),
-            axis: solidcore_record::Vec3::from(t.axis).into(),
+            axis: cad_values::Vec3::from(t.axis).into(),
             start: t.start,
             end: t.end,
         }
@@ -1524,8 +1524,8 @@ pub struct SketchPlaneReply {
     pub y_dir: [f64; 3],
 }
 
-impl From<solidcore_record::Plane> for SketchPlaneReply {
-    fn from(plane: solidcore_record::Plane) -> Self {
+impl From<cad_values::Plane> for SketchPlaneReply {
+    fn from(plane: cad_values::Plane) -> Self {
         Self { origin: plane.origin.into(), x_dir: plane.x.into(), y_dir: plane.y.into() }
     }
 }

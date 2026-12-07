@@ -6,8 +6,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_doc::joints::cam::{self, Cam, CamProfile, Follower};
 use solidcraft_doc::joints::{self, Coupling, Joint, JointDynamics, JointExprs, JointKind, JointOrigin, MotionLink, NamedOrigin, Size, Snap, XRef};
@@ -740,6 +740,24 @@ pub(crate) fn occurrence_at(s: &Session, p: Vec3) -> Option<u64> {
     placement_at(s, p).map(|path| path.last().copied().unwrap_or(0))
 }
 
+/// Distance from `p` to an imported mesh body's triangles (`0.0` inside a closed mesh's solid
+/// material, keeping wall distance inside a hollow cavity), or `None` if past `limit`.
+fn mesh_point_distance(body: &solidcraft_kernel::Body, p: Vec3, limit: f64) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let (positions, indices) = body.triangle_mesh()?;
+    if body.is_closed_mesh()
+        && body.exact_bounds().is_ok_and(|bb| bb.contains(p))
+        && matches!(body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside | solidcraft_kernel::PointClass::OnBoundary))
+    {
+        return Some(0.0);
+    }
+    let set = solidcraft_geom::mesh_distance::TriangleSet::try_from_indexed(positions, indices, &[], None).ok()?;
+    let probe = solidcraft_geom::mesh_distance::TriangleSet::try_from_indexed(&[p], &[[0, 0, 0]], &[], None).ok()?;
+    set.closest(&probe, limit).map(|c| c.distance)
+}
+
 /// The placement (occurrence ids from the root; empty for the root) whose bodies are nearest a
 /// world point. Each copy of a sub-assembly placed more than once is a placement of its own; on a
 /// tie, the smaller path (the earlier occurrences) wins.
@@ -777,7 +795,13 @@ pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
             break;
         }
         let d = if b.body.is_mesh() {
-            bb_d
+            match best {
+                Some((bd, _)) => match mesh_point_distance(&b.body, q, bd + 1e-9) {
+                    Some(d) => d,
+                    None => continue,
+                },
+                None => mesh_point_distance(&b.body, q, f64::INFINITY).unwrap_or(bb_d),
+            }
         } else if b.body.contains(q) {
             // The point is inside this part, so it is on it, however far its nearest face is:
             // a part of a linked subassembly is built where the linked design has it, away from

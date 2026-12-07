@@ -3,8 +3,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES, SvgShape};
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Sketch};
 
@@ -270,7 +270,7 @@ pub(super) fn bounds_of(geom: &[Geom2]) -> Option<(Vec2, Vec2)> {
             // Points along the curve, not its apex, which can lie well outside it (an elliptical
             // arc of a DXF comes in as conics, #8155).
             Geom2::Conic { a, apex, b, rho } if *rho > 0.0 && *rho < 1.0 => {
-                let seg = solidcore_record::Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) };
+                let seg = cad_values::Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) };
                 pts.extend((0..=64).map(|i| seg.point_at(f64::from(i) / 64.0)));
             }
             Geom2::Conic { a, apex, b, .. } => pts.extend([*a, *apex, *b]),
@@ -1132,8 +1132,8 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec2;
     use serde_json::json;
-    use solidcore_record::Vec2;
     use solidcraft_geom::prelude::*;
     use solidcraft_io::Geom2;
 
@@ -2211,6 +2211,9 @@ EOF
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
         *s.doc_mut() = doc;

@@ -295,7 +295,7 @@ fn refine_panel(f: &mut impl FnMut(f64) -> Option<f64>, left: (f64, f64), middle
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel::{box_solid, extrude, fillet, transform_matrix};
+    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 
     use super::*;
@@ -350,6 +350,32 @@ mod tests {
         let up = report_body(&block, DEFAULTS, bounds.min.z)?;
         assert!(up.faces.is_empty(), "{up:?}");
         assert!(up.unchecked_faces.is_empty(), "{up:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn quarter_tube_checks_both_walls_and_measures_the_overhang_in_each_direction() -> Result<()> {
+        let length = 200.0;
+        let outer_radius = 120.0;
+        let inner_radius = 117.6;
+        let outer = cylinder(Vec3::ZERO, Vec3::X, outer_radius, length)?;
+        let inner = cylinder(Vec3::ZERO, Vec3::X, inner_radius, length)?;
+        let tube = boolean(&outer, &inner, BoolOp::Cut)?.expect("hollow tube");
+        let quadrant = box_solid(Vec3::ZERO, Vec3::new(length, 130.0, 130.0))?;
+        let bend = boolean(&tube, &quadrant, BoolOp::Intersect)?.expect("quarter tube");
+
+        let inner_area = inner_radius * length * std::f64::consts::FRAC_PI_4;
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / outer_radius).acos();
+        let outer_area = outer_radius * length * (std::f64::consts::FRAC_PI_4 - plate_angle);
+        for (direction, plate_level, count, expected_area) in
+            [(Vec3::Z, 0.0, 1, inner_area), (Vec3::Y, 0.0, 2, inner_area), (-Vec3::Z, -outer_radius, 1, outer_area)]
+        {
+            let report = report_body(&bend, Settings { direction, ..DEFAULTS }, plate_level)?;
+            assert!(report.unchecked_faces.is_empty(), "{direction:?}: {report:?}");
+            assert_eq!(report.faces.len(), count, "{direction:?}: {report:?}");
+            let area = report.faces.iter().map(|face| face.area_mm2).sum::<f64>();
+            assert!((area - expected_area).abs() < 0.1, "{direction:?}: {area}, expected {expected_area}");
+        }
         Ok(())
     }
 

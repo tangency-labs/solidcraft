@@ -31,8 +31,7 @@
 
 use crate::math::det;
 use core::cell::{Cell, RefCell};
-use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use crate::blend::fillet_section::certificate::{
     below_continuity, curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred,
@@ -49,6 +48,7 @@ use crate::blend::fillet_section::station::{
 };
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::geom::certificates::{lock as certificates, Certificate, Rigor};
 use crate::geom::nurbs_enclosure::{
     nurbs_partials_over_piece, partials_over_piece_memo, MiddleMemo, Shift,
 };
@@ -90,15 +90,6 @@ const FIRST_PIECES: usize = 32;
 /// before falling back to [`reparametrisation`]: two full halvings of [`FIRST_PIECES`]
 /// (`32 + 64 + 128 = 224`) fit within `256`.
 const IDENTITY_FAST_PIECES: usize = 256;
-/// The most trim bounds a [`TrimBoundMemo`] keeps; the oldest goes first.
-const TRIM_MEMO_CAPACITY: usize = 4096;
-/// The largest trim pair (stored `f64` values across curve, trim and net) kept in a
-/// [`TrimBoundMemo`].
-const TRIM_MEMO_MAX_FLOATS: usize = 8192;
-/// The most retained key bytes a [`TrimBoundMemo`] holds across all entries (16 MiB);
-/// the oldest entry is evicted first whenever an insert would pass this budget.
-const TRIM_MEMO_MAX_BYTES: usize = 16 * 1024 * 1024;
-
 /// Outcome of a certified trim-image gap bound ([`MovedTrimPair::bound_before`],
 /// [`MovedTrimPair::bound_after`]): distinguishes a budget-stopped bisection whose evaluated
 /// endpoints stayed within `enough` from a gap proved past `over` or structurally unenclosed.
@@ -115,88 +106,36 @@ pub(crate) enum TrimBoundOutcome {
     Unproved,
 }
 
-/// Exact bit-for-bit identity of a [`bound_trim_pair`] invocation over `range`,
-/// preceded by a deterministic FNV-1a pre-hash so ordered-map lookups compare a single
-/// `u64` first while equality stays exact bit for bit. Stored once behind an [`Arc`] in
-/// [`TrimBoundMemo`].
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TrimBoundKey {
-    hash: u64,
-    bits: Vec<u64>,
-}
-
-impl TrimBoundKey {
-    /// Approximate heap and inline bytes retained by this key.
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(self.bits.capacity().saturating_mul(size_of::<u64>()))
-    }
-}
-
-/// Not upstream (#22467): exact-input memo of [`bound_trim_pair`] outcomes, keyed by the exact
-/// content of the pair's data and bound parameters ([`TrimBoundKey`]), and by the content
-/// digests of a surface or curve that evaluates from more than that data (#22596,
-/// [`PairEvaluation`]). Each key is stored once
-/// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
-/// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
-#[derive(Debug, Default)]
-pub(crate) struct TrimBoundMemo {
-    bounds: BTreeMap<Arc<TrimBoundKey>, TrimBoundOutcome>,
-    order: VecDeque<Arc<TrimBoundKey>>,
-    retained_bytes: usize,
-}
-
-impl TrimBoundMemo {
-    /// The exact outcome previously computed for `key`, if any.
-    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<TrimBoundOutcome> {
-        self.bounds.get(key).copied()
-    }
-
-    /// Number of cached trim outcomes (tests).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.bounds.len()
-    }
-
-    /// Total key bytes retained by the memo (tests).
-    #[cfg(test)]
-    pub(crate) const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    /// Records `outcome` for `key`, storing the key once and evicting the oldest entries past
-    /// [`TRIM_MEMO_CAPACITY`] or [`TRIM_MEMO_MAX_BYTES`].
-    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: TrimBoundOutcome) {
-        if let Some(existing) = self.bounds.get_mut(&key) {
-            *existing = outcome;
-            return;
+impl TrimBoundOutcome {
+    /// The outcome as the kernel's certificates keep it ([`crate::geom::certificates`]): a proved
+    /// bound as itself (never negative), the other outcomes as `-1`, `-2` and `-3`.
+    fn to_certificate(self) -> f64 {
+        match self {
+            Self::Proved(bound) => bound,
+            Self::ExceedsOver => -1.0,
+            Self::BudgetStopped => -2.0,
+            Self::Unproved => -3.0,
         }
-        let entry_bytes = key.retained_bytes();
-        if entry_bytes > TRIM_MEMO_MAX_BYTES {
-            return;
+    }
+
+    /// The outcome [`Self::to_certificate`] kept as `value`.
+    #[allow(clippy::float_cmp)] // the three codes are exact
+    fn from_certificate(value: f64) -> Self {
+        if value == -1.0 {
+            Self::ExceedsOver
+        } else if value == -2.0 {
+            Self::BudgetStopped
+        } else if value == -3.0 {
+            Self::Unproved
+        } else {
+            Self::Proved(value)
         }
-        while self.order.len() >= TRIM_MEMO_CAPACITY
-            || self.retained_bytes.saturating_add(entry_bytes) > TRIM_MEMO_MAX_BYTES
-        {
-            match self.order.pop_front() {
-                Some(old) => {
-                    if self.bounds.remove(&old).is_some() {
-                        self.retained_bytes =
-                            self.retained_bytes.saturating_sub(old.retained_bytes());
-                    }
-                }
-                None => break,
-            }
-        }
-        let key = Arc::new(key);
-        self.retained_bytes = self.retained_bytes.saturating_add(entry_bytes);
-        self.order.push_back(Arc::clone(&key));
-        self.bounds.insert(key, outcome);
     }
 }
 
 /// Returns packed evaluation flags when `(surface, curve, uv)` all evaluate directly from the
 /// exact NURBS data carried in [`TrimPair`], so [`bound_trim_pair`] depends on nothing outside
-/// [`TrimBoundKey`].
+/// [`trim_bound_key`].
 fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
@@ -261,10 +200,15 @@ impl PairEvaluation {
     }
 }
 
-/// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
-/// `residual`; `None` for a pair past [`TRIM_MEMO_MAX_FLOATS`], a net carrying a cone apex, or
-/// a failed fallible reservation.
+/// The key a [`bound_trim_pair`] call over `range` with net-to-surface residual `residual` is
+/// kept under in the kernel's certificates ([`crate::geom::certificates::Proof::TrimImageGap`]):
+/// the digest of every bit the bound reads (the pair's data, the bound's parameters, how the
+/// parameters correspond, and the evaluation's flags or digests). `None` for a net carrying a
+/// cone apex, a failed fallible reservation, or a kernel that keeps no memo.
+#[allow(clippy::too_many_arguments)]
 fn trim_bound_key(
+    k: &Kernel,
+    correspondence: Correspondence,
     pair: &TrimPair,
     [r0, r1]: [f64; 2],
     residual: f64,
@@ -274,7 +218,7 @@ fn trim_bound_key(
     collapse_unproved: bool,
     any_within_enough: bool,
     evaluation: PairEvaluation,
-) -> Option<TrimBoundKey> {
+) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
         return None;
     }
@@ -289,9 +233,6 @@ fn trim_bound_key(
             .checked_add(net.u.len())?
             .checked_add(net.v.len())?
             .checked_add(net.pw.len())?;
-    if floats > TRIM_MEMO_MAX_FLOATS {
-        return None;
-    }
     // (the digests' words, and a flag bit above the NURBS flags' four that tells the two kinds
     // of key apart)
     let (eval_flags, digests) = match evaluation {
@@ -311,7 +252,8 @@ fn trim_bound_key(
         | (u64::from(budget.is_some()) << 3)
         | (u64::from(collapse_unproved) << 4)
         | (u64::from(any_within_enough) << 5)
-        | (eval_flags << 6);
+        | (u64::from(correspondence == Correspondence::SameParameter) << 6)
+        | (eval_flags << 7);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -357,12 +299,17 @@ fn trim_bound_key(
     bits.extend(net.u.iter().copied().map(f64::to_bits));
     bits.extend(net.v.iter().copied().map(f64::to_bits));
     bits.extend(net.pw.iter().copied().map(f64::to_bits));
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &word in &bits {
-        hash ^= word;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(TrimBoundKey { hash, bits })
+    crate::geom::certificates::key(
+        k,
+        crate::geom::certificates::Proof::TrimImageGap,
+        false,
+        |d| {
+            for &word in &bits {
+                d.u64(word);
+            }
+            Some(())
+        },
+    )
 }
 
 /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
@@ -1611,20 +1558,110 @@ struct Sides<'a> {
 
 /// The enclosure of the gap at one trim parameter.
 fn reparametrised_endpoint(sides: &Sides<'_>, s: &NetSurface, t: f64) -> Result<Option<f64>> {
-    let at = Ivl::from(t);
-    let Some(r) = psi_over(sides.psi, at, 0, sides.range)? else {
+    let Some(r) = psi_over(sides.psi, Ivl::from(t), 0, sides.range)? else {
         return Ok(None);
     };
     let Some(&r0) = r.first() else {
         return Ok(None);
     };
-    let c = curve_derivs_over(sides.curve, r0, 0, None)?;
-    let w = curve_derivs_over(sides.trim, at, 0, None)?;
+    gap_at(sides, s, r0, t)
+}
+
+/// The enclosure of the gap at the trim parameter `t`, the curve taken over `at`: the
+/// enclosure of `ψ(t)` ([`reparametrised_endpoint`]), or one parameter of the curve alone.
+fn gap_at(sides: &Sides<'_>, s: &NetSurface, at: Ivl, t: f64) -> Result<Option<f64>> {
+    let c = curve_derivs_over(sides.curve, at, 0, None)?;
+    let w = curve_derivs_over(sides.trim, Ivl::from(t), 0, None)?;
     let (Some(c0), Some(_)) = (c.first().copied(), w.first()) else {
         return Ok(None);
     };
     let surf = s.partials(&w, 0, 0)?.0.at(0, 0);
     Ok(norm_upper(minus(c0, surf)))
+}
+
+/// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
+/// over the last units in the last place before `y`, which are the span's that ends there
+/// and hold that span's limit at `y` (an interval that ends on a knot is the span it lies
+/// in, [`curve_derivs_over`]), to its point at `y`, the span's that starts there. `None`
+/// when it is not enclosed.
+fn jump_size(cn: &NurbsCurve, y: f64) -> Result<Option<f64>> {
+    let before = y - (y.abs() * f64::EPSILON).max(f64::MIN_POSITIVE);
+    if !(before.is_finite() && before < y) {
+        return Ok(None);
+    }
+    let after = curve_derivs_over(cn, Ivl::from(y), 0, None)?;
+    let limit = curve_derivs_over(cn, Ivl::new(before, y), 0, None)?;
+    let (Some(&after), Some(&limit)) = (after.first(), limit.first()) else {
+        return Ok(None);
+    };
+    Ok(norm_upper(minus(after, limit)))
+}
+
+/// The end values and the first-order term of a piece `[a, b]` that `g` jumps in
+/// ([`piece_reparametrised`], which has the argument): `ends` and `term` are what the
+/// piece's two ends and its slope give, `r0` the range `ψ` sweeps over the piece and `p1`
+/// its derivative there. They come back as they are where `g` jumps once at most in the
+/// piece. For more, the gap at each jump whose parameter is known joins the end values,
+/// and the size of each jump of the curve that `ψ` crosses at a parameter nothing gives
+/// joins the term, once more than the times `ψ` may cross it. `None` when one of them is
+/// not enclosed.
+fn across_jumps(
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    [a, b]: [f64; 2],
+    [r0, p1]: [Ivl; 2],
+    (mut ends, mut term): (f64, Ivl),
+    mut endpoint: impl FnMut(f64) -> Result<Option<f64>>,
+) -> Result<Option<(f64, Ivl)>> {
+    let identity = is_identity(sides.psi);
+    let of_trim: Vec<f64> = sides
+        .trim_jumps
+        .iter()
+        .copied()
+        .filter(|&x| a <= x && x <= b)
+        .collect();
+    let of_curve: Vec<f64> = sides
+        .curve_jumps
+        .iter()
+        .copied()
+        .filter(|&y| r0.lo <= y && y <= r0.hi)
+        .collect();
+    // (the times `ψ` may cross one parameter of the curve in the piece: once where it does
+    // not turn there, else as often as a polynomial of its degree may on each of its spans)
+    let crossings = if identity || p1.lo >= 0.0 || p1.hi <= 0.0 {
+        1
+    } else {
+        let knots = sides
+            .psi
+            .u
+            .chunk_by(|x, y| x == y)
+            .filter(|run| run.first().is_some_and(|&x| a < x && x < b))
+            .count();
+        sides.psi.p.max(1).saturating_mul(knots + 1)
+    };
+    if of_trim.len() + crossings.saturating_mul(of_curve.len()) < 2 {
+        return Ok(Some((ends, term)));
+    }
+    for &x in of_trim.iter().filter(|&&x| a < x && x < b) {
+        let Some(g) = endpoint(x)? else {
+            return Ok(None);
+        };
+        ends = ends.max(g);
+    }
+    for &y in &of_curve {
+        if !identity {
+            let Some(size) = jump_size(sides.curve, y)? else {
+                return Ok(None);
+            };
+            term = term + Ivl::from(crossings as f64 + 1.0) * Ivl::from(size);
+        } else if y < b {
+            let Some(g) = gap_at(sides, s, Ivl::from(y), y)? else {
+                return Ok(None);
+            };
+            ends = ends.max(g);
+        }
+    }
+    Ok(Some((ends, term)))
 }
 
 /// A split adds one new endpoint. The original endpoints are also used by its children, and
@@ -1684,6 +1721,34 @@ fn cached_trim_endpoint(
 /// as it does inside it, for the trim and, under either `ψ`, for the curve, and the piece
 /// takes the first-order term, which holds for one such knot: each side of the jump is
 /// reached from the piece's end on that side, `|g(s)| <= |g(end)| + h sup |g'|`.
+///
+/// More than one jump in a piece leaves a stretch between two of them that neither end of
+/// the piece reaches: `g` is continuous along a stretch, with the slope enclosed, and not
+/// across a jump. (A trim that jumps away from its curve and back inside one piece has no
+/// gap at either end of it and no slope.) [`across_jumps`] counts the jumps in the piece,
+/// the trim's in it and the curve's in the range `ψ` sweeps, each of the curve's as often
+/// as `ψ` may cross it there: once under the identity and where `ψ'` keeps one sign over
+/// the piece, and else at most `ψ`'s degree times on each of its spans the piece meets.
+/// For two or more:
+///
+/// - A jump at a known parameter starts a stretch with the value `g` has at it, the far
+///   side's, so that value joins the end values and each stretch is reached from its own
+///   start, the piece's or such a jump: `|g(s)| <= |g(start)| + h sup |g'|`. The trim's
+///   jumps are at their knots, and `endpoint` there takes the trim at the knot itself.
+///   Under the identity the curve's are at theirs, and the curve is taken at the knot
+///   alone ([`gap_at`]): `endpoint`'s enclosure of `ψ` at it is a few units in the last
+///   place wide and may end on the knot, which is the span before the jump. A jump of the
+///   curve on the piece's end `b` starts no stretch of this piece but the next one's
+///   first (at the range's end the curve is the one before the jump, as `ψ`'s clamped
+///   enclosure has it). These are values of `g`, as the two ends' are.
+/// - Under a fitted `ψ` nothing gives the parameter where it crosses a jump of the curve.
+///   `g` changes there by the curve's jump ([`jump_size`]) and by nothing else, so from
+///   the last known start before `s` the bound above holds with the sizes of the curve's
+///   jumps crossed between the two added, each as often as `ψ` may cross it; and once
+///   more, for a start that `ψ` takes to such a knot exactly, where its enclosure may end
+///   on the knot and give the curve's point before the jump. That sum joins the term and
+///   not the end values: it is no value of `g`, and it holds the piece open until a cut
+///   parts the jumps, where the bound is the one of a single jump again.
 ///
 /// A fitted `ψ` has no such range: its control values are rounded, it takes a corner's
 /// parameter at no piece's end, and only its enclosure says what the piece sweeps. A corner
@@ -1746,7 +1811,12 @@ fn piece_reparametrised(
         let Some(m) = norm_upper(minus(cp, sw)) else {
             return Ok(None);
         };
-        return Ok(PieceBound::with(ends, h * Ivl::from(m), slack));
+        let first_order = (ends, h * Ivl::from(m));
+        let Some((ends, term)) = across_jumps(sides, s, [a, b], [r0, p1], first_order, endpoint)?
+        else {
+            return Ok(None);
+        };
+        return Ok(PieceBound::with(ends, term, slack));
     }
     let cpp = plus(scaled(*c2, p1 * p1), scaled(*c1, p2));
     let term = second_term(s, &wd, cp, cpp, h, surf_centre)?;
@@ -7378,9 +7448,11 @@ fn bound_trim_pair(
     // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
     // of each later boolean, and every other trim's structured bound was worked out again.
     // A bound read back runs no bisection and counts none.)
-    let memo_key = if k.memoize_curve_caches && fitted && count_move_pieces {
+    let memo_key = if k.memoize_curve_caches {
         PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
+                k,
+                correspondence,
                 pair,
                 range,
                 to_surface,
@@ -7395,25 +7467,23 @@ fn bound_trim_pair(
     } else {
         None
     };
-    if let Some(key) = memo_key.as_ref() {
-        let cached = k
-            .caches
-            .trim_move_bounds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key);
+    // (the bound proves whatever "Certify geometry" says: kept as proved)
+    if let Some(key) = memo_key {
+        let cached = certificates(k).get(key, Rigor::Proved);
         if let Some(cached) = cached {
             k.check_cancelled(OP)?;
-            return Ok(cached);
+            return Ok(TrimBoundOutcome::from_certificate(cached));
         }
     }
-    let finish = |memo_key: Option<TrimBoundKey>, outcome: TrimBoundOutcome| {
+    let finish = |memo_key: Option<crate::geom::content::ContentId>, outcome: TrimBoundOutcome| {
         if let Some(key) = memo_key {
-            k.caches
-                .trim_move_bounds
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, outcome);
+            certificates(k).keep(
+                key,
+                Certificate {
+                    value: outcome.to_certificate(),
+                    rigor: Rigor::Proved,
+                },
+            );
         }
         Ok(outcome)
     };
@@ -9690,6 +9760,47 @@ mod tests {
         (bound, pieces)
     }
 
+    /// [`same_parameter_pieces`] through the reparametrisation `psi` in the identity's place.
+    fn reparametrised_pieces(
+        curve: &NurbsCurve,
+        trim: &NurbsCurve,
+        psi: &NurbsCurve,
+        net: &NetSurface,
+        range: [f64; 2],
+        floor: f64,
+    ) -> (f64, usize) {
+        let [lo, hi] = range;
+        let sides = Sides {
+            curve,
+            trim,
+            psi,
+            curve_kinks: kinks(curve, lo, hi),
+            trim_kinks: kinks(trim, lo, hi),
+            curve_jumps: jumps(curve, lo, hi),
+            trim_jumps: jumps(trim, lo, hi),
+            range,
+        };
+        let mut pieces = 0;
+        let bound = bisect(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [f64::NEG_INFINITY, f64::INFINITY],
+            None,
+            |a, b| {
+                pieces += 1;
+                piece_reparametrised(&sides, net, a, b, false, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            },
+        )
+        .unwrap()
+        .expect("the gap is enclosed");
+        (bound, pieces)
+    }
+
     /// tangency-labs/solidcraft#25065: a corner of the curve at a piece's end, at equal
     /// parameters, costs no piece. The polyline of `a_trim_with_a_corner_is_bounded` has its
     /// corner at `0.5`, the end of the sixteenth of the bisection's 32 first pieces. With
@@ -9836,6 +9947,177 @@ mod tests {
                 "pair {i}: {same:e} against {step:e}"
             );
         }
+    }
+
+    /// Two jumps inside one piece. Along one line of the plane the curve runs from `0.1` of
+    /// the face's width to `0.9` and the trim with it, at equal parameters, but for the
+    /// stretch between the parameters `0.51` and `0.52`, both inside the seventeenth of the
+    /// bisection's 32 first pieces. There the two are `step`, `0.192` of the width, apart:
+    /// the trim jumps away at `0.51` and back at `0.52`; or the curve does; or the trim
+    /// jumps away at `0.51` and the curve after it at `0.52`. The gap is nothing at both
+    /// ends of every piece and `step` all along the stretch, and it has no slope anywhere.
+    /// The stretch is reached from neither end of its piece, so the two end values and the
+    /// first-order term bound the piece by rounding. It is bounded from the gap at the jump
+    /// it starts on. The bound is `step`, within the closing fraction.
+    ///
+    /// At equal parameters both jumps' parameters are known: the gap at the first is among
+    /// the piece's end values and the piece closes as it stands, in 32 pieces. Through a
+    /// `ψ` that is not the identity by its structure (the cubic through `(0, 0)` and
+    /// `(1, 1)`), a jump of the trim is still at its own parameter (32 pieces), but a jump
+    /// of the curve is where `ψ` crosses it, which nothing gives: the piece carries the
+    /// sizes of the curve's jumps in its term, and stays open until a cut parts the two
+    /// jumps (34 pieces).
+    #[test]
+    fn a_stretch_between_two_jumps_in_one_piece_is_bounded_from_the_jump_it_starts_on() {
+        let t = Top::new();
+        let at = |x: f64| [x, 0.5];
+        let step = (t.point(at(0.7), 0.0) - t.point(at(0.508), 0.0)).length();
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let probes = [0.1, 0.5, 0.9].map(|x| Point2::new(t.uv(at(x)).x, t.uv(at(x)).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        // (the fractions of the width at the control points, and the knots)
+        let line: (&[f64], &[f64]) = (&[0.1, 0.9], &[0.0, 0.0, 1.0, 1.0]);
+        let away_and_back: (&[f64], &[f64]) = (
+            &[0.1, 0.508, 0.7, 0.708, 0.516, 0.9],
+            &[0.0, 0.0, 0.51, 0.51, 0.52, 0.52, 1.0, 1.0],
+        );
+        // (`0.192` of the width back from `0.51` on, and from `0.52` on)
+        let back_first: (&[f64], &[f64]) = (
+            &[0.1, 0.508, 0.316, 0.708],
+            &[0.0, 0.0, 0.51, 0.51, 1.0, 1.0],
+        );
+        let back_second: (&[f64], &[f64]) = (
+            &[0.1, 0.516, 0.324, 0.708],
+            &[0.0, 0.0, 0.52, 0.52, 1.0, 1.0],
+        );
+        let on_curve = |(xs, knots): (&[f64], &[f64])| {
+            let points: Vec<_> = xs.iter().map(|&x| t.point(at(x), 0.0)).collect();
+            Top::curve(&points, 1, knots.to_vec(), false)
+        };
+        let on_trim = |(xs, knots): (&[f64], &[f64])| {
+            let points: Vec<_> = xs.iter().map(|&x| t.uv(at(x))).collect();
+            Top::curve(&points, 1, knots.to_vec(), true)
+        };
+        // (the pair, and the pieces through `ψ`)
+        let pairs = [
+            (on_curve(line), on_trim(away_and_back), FIRST_PIECES),
+            (on_curve(away_and_back), on_trim(line), FIRST_PIECES + 2),
+            (on_curve(back_second), on_trim(back_first), FIRST_PIECES + 2),
+        ];
+        let psi = hermite_psi(&[(0.0, 0.0), (1.0, 1.0)], [0.0, 1.0]).unwrap();
+        assert!(!is_identity(&psi));
+        let mut wrong = Vec::new();
+        // (a bound of the bisection alone is to be `step` within the closing fraction, in the
+        // pieces given; the kernel's own, which adds what else it bounds, is to hold)
+        let mut check = |what: &str, g: f64, pieces: Option<[usize; 2]>| {
+            let close = pieces.is_none() || g <= step * (1.0 + 2.0 * CLOSE_RELATIVE);
+            let held = g >= step * (1.0 - 1.0e-12) && close;
+            if !held || pieces.is_some_and(|[got, expected]| got != expected) {
+                wrong.push(format!("{what}: {g:e} against {step:e}, pieces {pieces:?}"));
+            }
+        };
+        for (i, (curve, trim, through_psi)) in pairs.iter().enumerate() {
+            let (cn, wn) = (data(curve, false), data(trim, true));
+            let (cj, wj) = (jumps(&cn, 0.0, 1.0), jumps(&wn, 0.0, 1.0));
+            assert_eq!(cj.len() + wj.len(), 2, "pair {i}: two jumps");
+            assert!(
+                cj.iter().chain(&wj).all(|&x| 0.5 < x && x < 0.53125),
+                "pair {i}: both inside one first piece"
+            );
+            let (g, pieces) = same_parameter_pieces(&cn, &wn, &net, [0.0, 1.0], 1e-9);
+            check(
+                &format!("pair {i} at equal parameters"),
+                g,
+                Some([pieces, FIRST_PIECES]),
+            );
+            let (g, pieces) = reparametrised_pieces(&cn, &wn, &psi, &net, [0.0, 1.0], 1e-9);
+            check(
+                &format!("pair {i} through ψ"),
+                g,
+                Some([pieces, *through_psi]),
+            );
+            let same = trim_same_parameter_gap_bound_within(
+                &t.k,
+                &t.surface,
+                curve,
+                trim,
+                [0.0, 1.0],
+                1e-9,
+                [f64::NEG_INFINITY, f64::INFINITY],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            check(&format!("pair {i} from the kernel's bound"), same, None);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One jump of the curve crossed twice in one piece. `ψ` is one quadratic span that
+    /// rises to its largest value at `0.515`, inside the seventeenth of the bisection's 32
+    /// first pieces, and falls again. The curve runs along one line of the plane and steps
+    /// `0.05` of the face's width aside at a parameter just below that value, which `ψ`
+    /// crosses `1e-7` before its turn and again `1e-7` after it. The trim is the curve's
+    /// line as it is before the step, taken through `ψ`. So the gap is `step`, that `0.05`,
+    /// between the two crossings and nothing anywhere else, at every piece's end too, until
+    /// a piece is `1e-7` long; and its slope is nothing but the width of `ψ'`'s enclosure,
+    /// which falls with the piece and is under the floor from a piece `1.5e-5` long on. The
+    /// first-order term reaches the stretch between the crossings from neither end: it
+    /// bounded the gap by the floor. A `ψ` that may turn in a piece may cross a jump of the
+    /// curve there as often as its degree, and the piece carries the jump's size for each.
+    /// The bound is `step`, within the closing fraction.
+    #[test]
+    fn a_jump_of_the_curve_crossed_twice_in_one_piece_is_bounded_by_its_size() {
+        let t = Top::new();
+        let at = |x: f64| [x, 0.5];
+        // (the fraction of the width the curve is at, before its step, at the parameter `v`)
+        let on = |v: f64| 0.1 + 0.8 * v;
+        let values = [0.3, 0.9, 0.335];
+        let [c0, c1, c2] = values;
+        // (`ψ(s) = top - bend (s - turn)^2`)
+        let bend = 2.0 * c1 - c0 - c2;
+        let turn = (c1 - c0) / bend;
+        let top =
+            c0 * (1.0 - turn) * (1.0 - turn) + 2.0 * c1 * turn * (1.0 - turn) + c2 * turn * turn;
+        let apart = 1.0e-7;
+        let y = top - bend * apart * apart;
+        assert!(0.5 < turn - apart && turn + apart < 0.53125 && y < top);
+        let psi = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: values.iter().flat_map(|&c| [c, 0.0, 0.0, 1.0]).collect(),
+        };
+        let aside = 0.05;
+        let step = (t.point(at(on(y) + aside), 0.0) - t.point(at(on(y)), 0.0)).length();
+        let stepped = [on(0.0), on(y), on(y) + aside, on(1.0) + aside];
+        let curve = Top::curve(
+            &stepped.map(|x| t.point(at(x), 0.0)),
+            1,
+            vec![0.0, 0.0, y, y, 1.0, 1.0],
+            false,
+        );
+        let trim = Top::curve(
+            &values.map(|c| t.uv(at(on(c)))),
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            true,
+        );
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let (cn, wn) = (data(&curve, false), data(&trim, true));
+        assert_eq!(jumps(&cn, 0.0, 1.0), [y]);
+        assert!(jumps(&wn, 0.0, 1.0).is_empty());
+        let probes = [0.1, 0.5, 0.9].map(|x| Point2::new(t.uv(at(x)).x, t.uv(at(x)).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        let (g, _) = reparametrised_pieces(&cn, &wn, &psi, &net, [0.0, 1.0], 1e-9);
+        assert!(
+            g >= step * (1.0 - 1.0e-12) && g <= step * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "{g:e} against {step:e}"
+        );
     }
 
     /// A quarter circle on a cone with a trim along it: the cone is one rational quadratic
@@ -13126,52 +13408,6 @@ mod tests {
         assert!(about <= h * h, "{about:e} at h {h:e}");
     }
 
-    /// #22467: `TrimBoundMemo` stores each key once behind an `Arc`, evicts oldest entries
-    /// once the retained byte budget (`TRIM_MEMO_MAX_BYTES`) is reached, and updates existing
-    /// keys in place without growing entry count or retained bytes.
-    #[test]
-    fn trim_bound_memo_enforces_retained_byte_budget() {
-        let mut memo = TrimBoundMemo::default();
-        let make_key = |id: u64, words: usize| {
-            let mut bits = Vec::new();
-            bits.try_reserve_exact(words).unwrap();
-            bits.push(id);
-            bits.resize(words, id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            TrimBoundKey { hash: id, bits }
-        };
-        // ~64 KiB per key: 300 keys (~19.2 MiB) exceed TRIM_MEMO_MAX_BYTES (16 MiB) well
-        // before TRIM_MEMO_CAPACITY (4096).
-        let words = 8192;
-        for id in 0_u32..300 {
-            memo.insert(
-                make_key(u64::from(id), words),
-                TrimBoundOutcome::Proved(f64::from(id)),
-            );
-            assert!(
-                memo.retained_bytes() <= TRIM_MEMO_MAX_BYTES,
-                "retained {} > {}",
-                memo.retained_bytes(),
-                TRIM_MEMO_MAX_BYTES
-            );
-        }
-        assert!(memo.len() < 300, "byte cap did not evict oldest entries");
-        assert_eq!(memo.get(&make_key(0, words)), None);
-        assert_eq!(
-            memo.get(&make_key(299, words)),
-            Some(TrimBoundOutcome::Proved(299.0))
-        );
-        // Updating an existing key keeps len and retained_bytes unchanged.
-        let len_before = memo.len();
-        let bytes_before = memo.retained_bytes();
-        memo.insert(make_key(299, words), TrimBoundOutcome::BudgetStopped);
-        assert_eq!(memo.len(), len_before);
-        assert_eq!(memo.retained_bytes(), bytes_before);
-        assert_eq!(
-            memo.get(&make_key(299, words)),
-            Some(TrimBoundOutcome::BudgetStopped)
-        );
-    }
-
     /// #22820: `end_row` recognizes interior `C^0` knot rows of exact multiplicity `q`
     /// (such as a canonical sphere's equator at `v = 0.5`) as well as clamped end rows, while
     /// refusing simple interior knots where the surface does not interpolate a single row.
@@ -13215,7 +13451,7 @@ mod tests {
     }
 
     /// #22820: `pure_nurbs_flags` accepts NURBS-evaluated analytic surfaces (`Sphere`) and
-    /// curves (`Ellipse`), so `TrimBoundMemo` caches sphere/ellipse move bounds across moves.
+    /// curves (`Ellipse`), so the kernel's certificates keep sphere/ellipse move bounds across moves.
     #[test]
     fn pure_nurbs_flags_accepts_sphere_and_ellipse() {
         use crate::geom::axis2_placement::Axis2Placement;

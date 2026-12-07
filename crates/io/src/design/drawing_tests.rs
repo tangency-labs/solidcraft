@@ -347,9 +347,9 @@ fn drawing_files_open_from_disk_in_either_form() {
 
 // W38a acceptance through the real design container, not only Drawing JSON.
 fn design_with_sheet_sketches() -> Document {
+    use cad_values::Vec2;
     use solidcraft_doc::drawing::{Owner, SheetSketch, Units};
     use solidcraft_doc::sketch::{ConstraintKind, PointExprs, Sketch};
-    use solidcraft_kernel::api::record::Vec2;
 
     let mut doc = plate();
     let mut ids = IdSource::seeded(7082);

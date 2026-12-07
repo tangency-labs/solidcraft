@@ -10,7 +10,7 @@ use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace}
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRuleParams, ConfigTable,
+    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRuleParams, ConfigTable,
     ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate, ConfigUpdateParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -48,9 +48,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
-        .output(output_schema_for::<ConfigTableReply>)
+        .output(output_schema_for::<crate::schema::config::ConfigRowOutput>)
         .params(
-        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool"
+        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool; reply?: full (default, the whole table) or short (the row only)"
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
@@ -238,6 +238,7 @@ fn add_column(s: &mut Session, c: Column, cmd: &str) -> Result<()> {
     let t = &mut s.doc_mut().configs;
     t.columns.push(c);
     for r in &mut t.rows {
+        let r = std::sync::Arc::make_mut(r);
         r.cells.push(cur.clone());
     }
     Ok(())
@@ -350,6 +351,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.columns.iter().position(|x| *x == c).ok_or_else(|| bad(cmd, "not a column of the table"))?;
         t.columns.remove(i);
         for r in &mut t.rows {
+            let r = std::sync::Arc::make_mut(r);
             if i < r.cells.len() {
                 r.cells.remove(i);
             }
@@ -384,11 +386,11 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
-        t.row_identities.remove(&removed.id);
+        std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
-        return show(s, p);
+        return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
         // Only moves the row: the others keep their order, and the active row stays active.
@@ -401,8 +403,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|v| *v < rows.len())
             .ok_or_else(|| bad(cmd, "valid index required"))?;
         let row = rows.remove(i);
+        let (id, name) = (row.id, row.name.clone());
         rows.insert(position, row);
-        return show(s, p);
+        return row_reply(s, p, id, name, Some(position), false);
+    }
+    if idx.is_none() && s.doc.configs.rows.len() >= solidcraft_doc::config::MAX_ROWS {
+        return Err(bad(cmd, format!("configuration table limit is {} rows", solidcraft_doc::config::MAX_ROWS)));
     }
     let from = match p.get("from") {
         None | Some(Value::Null) => None,
@@ -498,6 +504,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             let t = &mut s.doc_mut().configs;
             let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
+                let r = std::sync::Arc::make_mut(r);
                 r.cells = cells;
                 if let Some(n) = rename {
                     let old_name = r.name.clone();
@@ -526,7 +533,28 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let mut trial = s.scratch();
         activate(&mut trial, &json!({"row":validated_name})).map_err(|e| bad(cmd, e.to_string()))?;
     }
-    show(s, p)
+    let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
+    let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
+    row_reply(s, p, id, validated_name, Some(index), false)
+}
+
+/// `config.row`'s reply: the whole table unless the call asks for `reply: short`.
+fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<usize>, deleted: bool) -> Result<Value> {
+    if p.get("reply").and_then(Value::as_str) != Some("short") {
+        return show(s, p);
+    }
+    to_reply(
+        "config.row",
+        ConfigRowReply {
+            id,
+            name,
+            index,
+            deleted,
+            row_count: s.doc.configs.rows.len(),
+            active: s.doc.configs.active.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
@@ -787,6 +815,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     if !t.rules.is_empty() {
         let mut trial = (*s.doc).clone();
         if let Some(r) = trial.configs.rows.get_mut(index) {
+            let r = std::sync::Arc::make_mut(r);
             r.cells = cells.clone();
         }
         let trace = trial.apply_configuration_with_trace(row.id).map_err(|e| bad(cmd, e.to_string()))?;
@@ -812,6 +841,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let name = row.name.clone();
     let configs = &mut s.doc_mut().configs;
     if let Some(r) = configs.rows.get_mut(index) {
+        let r = std::sync::Arc::make_mut(r);
         r.cells = cells;
     }
     configs.active = Some(name.clone());
@@ -985,6 +1015,41 @@ mod tests {
             let actual = solidcraft_kernel::measure(&body.body).unwrap().volume;
             assert!((actual - expected).abs() < 1e-5, "row{i}: {actual} != {expected}");
         }
+    }
+
+    #[test]
+    fn row_reply_size_is_bounded() {
+        let mut s = Session::default();
+        let names: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        for name in &names {
+            run(&mut s, "parameters.add", json!({"name":name,"expression":"10 mm"}));
+        }
+        run(&mut s, "config.configure", json!({"params":names}));
+        let mut tenth = 0;
+        for i in 1..=300 {
+            let reply = run(&mut s, "config.row", json!({"name":format!("row{i:03}"),"reply":"short"}));
+            let size = serde_json::to_vec(&reply).unwrap().len();
+            if i == 10 {
+                tenth = size;
+            }
+            if i == 300 {
+                assert!(size <= tenth + 4, "{size} versus {tenth}");
+            }
+        }
+        let moved = run(&mut s, "config.row", json!({"name":"row300","index":1,"reply":"short"}));
+        assert_eq!(moved["index"], 1);
+        assert_eq!(moved["row_count"], 301);
+        let renamed = run(&mut s, "config.row", json!({"name":"row300","rename":"Renamed","reply":"short"}));
+        assert_eq!(renamed["id"], moved["id"]);
+        assert_eq!(renamed["name"], "Renamed");
+        let deleted = run(&mut s, "config.row", json!({"name":"Renamed","delete":true,"reply":"short"}));
+        assert_eq!(deleted["id"], moved["id"]);
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["index"], Value::Null);
+        assert_eq!(deleted["row_count"], 300);
+        // Without `reply`, an edit still replies with the whole table.
+        let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
+        assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
     }
 
     #[test]
@@ -1879,7 +1944,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "config.configure", json!({"features":["TestSketch"]}));
         // A row saved by an older reader may already contain invalid suppression text.
-        s.doc_mut().configs.rows[0].cells[0] = "banana".into();
+        std::sync::Arc::make_mut(&mut s.doc_mut().configs.rows[0]).cells[0] = "banana".into();
         let before = s.doc.clone();
         let undo_len = s.undo.len();
         for params in [json!({"name":"Copy", "from":"Default"}), json!({"name":"Default", "rename":"Renamed"})] {
@@ -2100,7 +2165,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Other"}));
         assert!(s.execute("config.row", &json!({"name": "Other", "rename": "Default"})).is_err());
         // A malformed persisted row must fail atomically rather than silently apply its prefix.
-        s.doc_mut().configs.rows.first_mut().unwrap().cells.pop();
+        std::sync::Arc::make_mut(s.doc_mut().configs.rows.first_mut().unwrap()).cells.pop();
         let before = s.doc.clone();
         assert!(s.execute("config.activate", &json!({"row": "Default"})).is_err());
         assert_eq!(s.doc, before);

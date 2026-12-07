@@ -941,7 +941,8 @@ mod tests {
     #[test]
     fn accepted_native_face_query_qualifies_all_eight_primitive_families() {
         use super::super::face_pick::{Answer, CaptureError, Owner, Query};
-        use solidcraft_engine::{doc::forms::Definition, geom::brep::eval::SurfaceEval, geom::subdivision::primitives::Parameters};
+        use solidcraft_engine::{doc::forms::Definition, geom::subdivision::primitives::Parameters};
+        use solidcraft_kernel::services::brep::eval::SurfaceEval;
 
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let parameters = Parameters { kind: kind.into(), dimensions: [10.0; 3], segments: [4, 4, 2], radii: [5.0, 2.0], ..Default::default() };

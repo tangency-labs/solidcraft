@@ -13,6 +13,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use solidcraft_doc::joints::{self, Assembly, Joint, JointDynamics, JointKind, JointOrigin};
 use solidcraft_doc::{
     CollisionShape, DesignLink, Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, PhysicalOverride,
@@ -20,7 +21,6 @@ use solidcraft_doc::{
 };
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, Result, export_mesh_noted, stl_binary, weld, weld_eps};
 

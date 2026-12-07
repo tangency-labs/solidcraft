@@ -167,7 +167,9 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
     // comes into what the section keeps is inside (back faces past it count up, front faces
     // down), and the nearest hidden back face past it, which shows the cap where no kept one
     // does (its body reaches past another plane first): its depth, colour, plane and the cap's
-    // depth.
+    // depth. A see-through body's kept back faces are kept there too: its cap shows only where
+    // the count says the cut lies inside a body, as the viewport's `Cut::fill` reads its
+    // stencil, since no front face of its own is drawn over a back face it sees through.
     let mut count = if scene.clip.is_empty() { Vec::new() } else { vec![0i32; sw * sh] };
     let mut hole: Vec<Option<(f32, [f64; 3], usize, f32, ([f64; 3], bool))>> = if scene.clip.is_empty() { Vec::new() } else { vec![None; sw * sh] };
     // The screen depth slope (per canvas pixel) of the surface each pixel shows, for the lines'
@@ -277,7 +279,7 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                             if let Some(n) = count.get_mut(i) {
                                 *n += if inside { 1 } else { -1 };
                             }
-                            if let Some(h) = hole.get_mut(i).filter(|h| hid && inside && h.is_none_or(|(d, ..)| z < d)) {
+                            if let Some(h) = hole.get_mut(i).filter(|h| (hid || sm.glass()) && inside && h.is_none_or(|(d, ..)| z < d)) {
                                 let cz = cut_at(at).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
                                 *h = Some((z, base, span.by.unwrap_or(0), cz, (tint, turned)));
                             }
@@ -285,9 +287,9 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                         if hid {
                             continue;
                         }
-                        // A see-through body in the solid pass draws only its cut face, which is
-                        // where the view ray sees it from inside.
-                        if !pass.glass() && sm.glass() && !inside {
+                        // A see-through body in the solid pass only counts and offers its cut
+                        // face (above); the cap is drawn after the pass, where the count says so.
+                        if !pass.glass() && sm.glass() {
                             continue;
                         }
                         // Where the cut lies inside a body, the cap hides all the section keeps
@@ -337,8 +339,8 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
             }
         }
         if pass == Pass::Solid {
-            // The caps no kept back face shows, where the cut lies inside a body and nothing
-            // kept is nearer.
+            // The caps no kept back face shows, and see-through bodies' caps, where the cut lies
+            // inside a body and nothing kept is nearer.
             for (i, h) in hole.iter().enumerate() {
                 let (Some((z, base, k, cz, part)), Some(n)) = (h, count.get(i)) else { continue };
                 if *n == 0 || c.depth.get(i).is_none_or(|d| *d <= *z) {
@@ -575,7 +577,7 @@ mod tests {
     use super::*;
     use crate::StandardView;
     use crate::scene::{MAX_SECTION_PLANES, SECTION_HATCH_ANGLES, SceneLine, SceneMesh};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// Lines are cut by the section in 3D: the kept piece ends on the plane.
@@ -1052,16 +1054,46 @@ mod tests {
                     }
                 }
                 // The kept top face, past the cut: blended over the background, so unlike the
-                // same pixel of the solid body.
+                // same pixel of the solid body, and no cap shows through it (the view ray comes
+                // into the body through the top, so the cut does not lie inside it there): it is
+                // the uncut body's pixel.
                 let solid = render(&body(1.0, vec![(Vec3::X, 0.0)]), &cam, 240, 240);
+                let uncut = render(&body(opacity, Vec::new()), &cam, 240, 240);
                 let top = Vec3::new(-10.0, 0.0, 20.0);
                 assert_ne!(pixel_at(&c, &cam, top), pixel_at(&solid, &cam, top), "opacity {opacity}, fov {fov}: the kept top is see-through");
+                assert_eq!(pixel_at(&c, &cam, top), pixel_at(&uncut, &cam, top), "opacity {opacity}, fov {fov}: a cap shows through the kept top");
             }
             let mut cam = Camera { distance: 50.0, ..Default::default() };
             cam.set_view(StandardView::Top);
             let c = render(&body(opacity, vec![(Vec3::Z, 10.0)]), &cam, 160, 160);
             let got = hatch_angle(&c.rgba, c.w, (80, 80), 24);
             assert!(same_way(got, 45.0, 2.0), "opacity {opacity}: hatched at {got} degrees, not 45");
+        }
+    }
+
+    /// A see-through body a section does not cut (its planes all miss it) draws exactly as with
+    /// no section: no cap behind its walls, orthographic and in perspective, with one plane and
+    /// with two.
+    #[test]
+    fn a_see_through_body_the_section_misses_shows_no_cap() {
+        let body = |clip: Vec<(Vec3, f64)>| Scene {
+            meshes: vec![SceneMesh {
+                opacity: 0.66,
+                ..SceneMesh::solid(Arc::new(block(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0))), Rgb(150, 160, 175))
+            }],
+            radius: 40.0,
+            clip,
+            ..Default::default()
+        };
+        for fov in [0.0f64, 0.5] {
+            let mut cam = Camera { distance: if fov > 0.0 { 60.0 / (fov * 0.5).tan() } else { 120.0 }, fov, ..Default::default() };
+            cam = cam.looking_from(Vec3::new(1.0, 0.5, 0.7));
+            let want = render(&body(Vec::new()), &cam, 240, 240);
+            for clip in [vec![(Vec3::X, 1000.0)], vec![(Vec3::X, 1000.0), (Vec3::X, 10000.0)]] {
+                let c = render(&body(clip.clone()), &cam, 240, 240);
+                let differ = c.rgba.chunks(4).zip(want.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+                assert_eq!(differ, 0, "fov {fov}, {clip:?}: {differ} pixels differ from the body without a section");
+            }
         }
     }
 

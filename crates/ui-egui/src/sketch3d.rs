@@ -19,9 +19,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::tools::Tool;

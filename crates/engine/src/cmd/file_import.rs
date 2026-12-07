@@ -618,12 +618,15 @@ pub(crate) fn component_name(path: &str, name: Option<&str>) -> String {
     if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
         return n.chars().take(128).collect();
     }
-    std::path::Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(128).collect())
-        .unwrap_or_else(|| "Import".into())
+    file_stem_name(std::path::Path::new(path)).map(|s| s.chars().take(128).collect()).unwrap_or_else(|| "Import".into())
+}
+
+/// The name a component made from the file at `path` takes: the file's name without its
+/// extension (`B.sc` → "B"), or `None` when that is empty. A component inserted from or
+/// extracted to a design file is named after the file, not the name stored inside it: a copy
+/// of `A.sc` saved as `B.sc` comes in as "B".
+pub(crate) fn file_stem_name(path: &std::path::Path) -> Option<String> {
+    path.file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Add an import feature `kind` (named `feature_name`, with the file's `body_names`) inside a

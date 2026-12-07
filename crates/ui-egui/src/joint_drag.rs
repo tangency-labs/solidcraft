@@ -25,9 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::Pos2;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::DragPreview;
 use solidcraft_engine::doc::joints::JointKind;
 use solidcraft_engine::doc::{Document, Mat, ModelState, apply_point, apply_vector, joints, mat_inverse};
@@ -147,15 +147,17 @@ fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
 /// - with contact sets on, which stop a drag where parts touch: only the command checks that;
 /// - while moves are shown but not captured (a free move, an exploded view that leaves the part
 ///   where it is): shown frames would solve from the design's placements, not the ones shown;
-/// - in a design with more joints than the release's `from` takes, which could not say where the
-///   last frame started;
+/// - in a design with more joints that can move than the release's `from` takes, which could not
+///   say where the last frame started. `from` lists only joints whose values the drag changed, so
+///   rigid joints, which have none, never count: an imported assembly holds its parts with
+///   thousands of them, and running its frames on the design redrew all of it at each one;
 /// - with the assembly's Move handles open, or a component active in its place in the assembly:
 ///   the handles, and the sketches of the active component, are placed from the design.
 fn on_the_design(app: &SolveApp) -> bool {
     let s = &app.session;
     s.doc.assembly.contact_enabled
         || !s.pending_moves.is_empty()
-        || s.doc.assembly.joints.len() > solidcraft_engine::cmd::MAX_REACH_JOINTS
+        || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
         || app.viewport.joint_handles.is_some()
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
 }
@@ -456,8 +458,8 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::{Value, json};
-    use solidcore_record::Vec3;
     use solidcraft_engine::Sel;
     use solidcraft_engine::doc::{apply_point, joints};
     use solidcraft_engine::geom::prelude::*;
@@ -543,6 +545,28 @@ mod tests {
         assert!(!h.app.session.log.iter().any(|l| l.contains("Reach")), "frames are not echoed: {:?}", h.app.session.log);
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+    }
+
+    /// A study step previewed through the control channel (`motion.play` with `preview`) is shown
+    /// as a drag's frame and changes nothing in the design. An exploded view shown afterwards
+    /// changes the moves the preview was shown over, without changing the design: the preview
+    /// ends with its frame, so the frame doesn't draw over the exploded parts.
+    #[test]
+    fn a_play_preview_ends_when_the_moves_it_was_shown_over_change() {
+        let (mut h, end, ..) = hinged_arm();
+        run(&mut h, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm", "translate": [0, 0, 20]}]}));
+        let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let r = h.call("engine.execute", json!({"command": "motion.play", "params": {"study": "Swing", "step": 10, "preview": true}}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc) && h.app.session.undo.len() == undo, "a preview changes nothing");
+        assert!(h.app.session.play_preview.is_some() && !h.app.session.drag_moves().is_empty(), "the step is shown");
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "the design keeps the arm where it was");
+        run(&mut h, "explode.show", json!({"view": "Apart"}));
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "showing the view changes the moves only");
+        assert!(h.app.session.play_preview.is_none() && h.app.session.drag_preview.is_none(), "the preview ends with the moves it was shown over");
     }
 
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
@@ -1311,6 +1335,32 @@ mod tests {
         h.frames(2);
         let stopped = drag_on_the_design(&mut h, end, a, b);
         assert!(stopped.y > 10.0 && stopped.y < 40.0, "the arm turned up to the blocker, not through it: {stopped:?}");
+    }
+
+    /// An imported assembly holds its parts with thousands of rigid joints. They have no values
+    /// for the release's `from`, so they leave a drag's frames shown: a gantry held by 2,332 of
+    /// them ran each frame on the design and redrew every part, at four frames a second. More
+    /// joints that can move than `from` takes still run the frames on the design.
+    #[test]
+    fn rigid_joints_past_the_reach_limit_leave_a_drags_frames_shown() {
+        let (mut h, ..) = hinged_arm();
+        let hinge = h.app.session.doc.assembly.joints[0].clone();
+        let hinge = &hinge;
+        let copies = |kind: joints::JointKind, from: u64| {
+            (0..=solidcraft_engine::cmd::MAX_REACH_JOINTS as u64).map(move |i| joints::Joint {
+                id: from + i,
+                name: format!("Copy {i}"),
+                kind,
+                values: if kind == joints::JointKind::Rigid { Vec::new() } else { hinge.values.clone() },
+                ..hinge.clone()
+            })
+        };
+        let first = h.app.session.doc.assembly.joints.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Rigid, first));
+        assert!(!super::on_the_design(&h.app), "rigid joints past the limit leave the frames shown");
+        let next = first + solidcraft_engine::cmd::MAX_REACH_JOINTS as u64 + 1;
+        h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Revolute, next));
+        assert!(super::on_the_design(&h.app), "joints that can move past the limit run the frames on the design");
     }
 
     /// While the view shows a move not captured yet (`occurrence.move` with `capture: false`, an

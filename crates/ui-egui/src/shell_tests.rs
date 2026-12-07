@@ -17,7 +17,7 @@ fn assert_panel_host_preserves_design(h: &mut Harness, exercise: impl FnOnce(&mu
     let recomputed = h.app.session.model.recomputed;
     let camera = h.app.cam;
     let render_domain = h.app.viewport.rect;
-    let sample_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(1.0, 2.0, 3.0)];
+    let sample_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0)];
     let screen_points = render_domain.map(|domain| sample_points.map(|point| crate::viewport::projection(&h.app, domain).to_screen(point)));
     let preferences = serde_json::to_value(&h.app.preferences).unwrap();
     exercise(h);
@@ -799,7 +799,7 @@ fn host_full_canvas_and_same_pass_controls_follow_actual_sizing_footprints_witho
                     assert_eq!(frame.layout.render_domain, logical_rect(domain));
                     assert_eq!(frame.layout.viewport, Some(logical_rect(domain)));
                     assert_eq!(h.app.cam, camera);
-                    let model_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)]
+                    let model_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)]
                         .map(|point| crate::viewport::projection(&h.app, domain).to_screen(point));
                     if let Some(first) = first_projection {
                         assert_eq!(model_points, first, "the newly visible panel cannot shift model pixels or framing");
@@ -898,7 +898,7 @@ fn first_invisible_host_sizing_pass_allows_real_wheel_navigation_and_the_visible
 #[test]
 fn actual_host_fit_and_centring_respect_the_shared_sketch_options_at_both_scales() {
     use crate::panel_runtime::logical_rect;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     for scale in [1.0, 2.0] {
         let mut h = Harness::new();
@@ -1245,7 +1245,7 @@ fn both_modes_keep_their_geometry_and_fit_clear_of_covered_rects() {
             assert!(!layout.drawable.intersect(covered).is_positive(), "{layout:?} {covered:?}");
         }
         let projection = crate::viewport::projection(&h.app, viewport);
-        for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)] {
+        for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)] {
             assert!(layout.drawable.contains(projection.to_screen(point).unwrap()));
         }
         h.app.start("solid.extrude");
@@ -1299,7 +1299,7 @@ fn sketch_options_and_compass_share_measured_clearance() {
             assert!(palette.contains(crate::scenario::handle_at("sketch_palette:look_at").unwrap()));
             let proj = crate::viewport::projection(&h.app, layout.viewport);
             let usable = layout.usable.as_ref().expect("shared usable region");
-            for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 0.0, 0.0)] {
+            for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)] {
                 let projected = proj.to_screen(point).unwrap();
                 assert!(
                     usable.free.iter().any(|piece| crate::panel_runtime::egui_rect(*piece).contains(projected)),

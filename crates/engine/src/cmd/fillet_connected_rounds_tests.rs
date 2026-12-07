@@ -280,9 +280,10 @@ fn a_refused_fillet_carries_the_kernel_calls_code() {
 
 /// #22148: a failure's code carries its class into the timeline JSON. A can (a cylinder of radius
 /// 10, open at its top) shelled thicker than its radius is refused by the operations library
-/// itself, before the kernel builds anything ("the wall is too thick: it leaves no room inside
-/// the body", kind 0, `NoRoom`); solidcore classes only its own errors, so the class is
-/// `unclassed`, in the command's error and in the timeline JSON, in full and in short. (The
+/// itself, before the kernel builds anything ("the wall may be too thick: no room for a cavity
+/// could be shown inside the body", kind 0, `NoRoom`); solidcore classes only its own errors, so
+/// the class is `unclassed`, in the command's error and in the timeline JSON, in full and in
+/// short. (The
 /// kernel's classes reach the code through the same copy: `solidcraft_kernel::failure`'s tests.)
 #[test]
 fn a_failures_class_reaches_the_timeline_json() {

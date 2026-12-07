@@ -408,7 +408,7 @@ impl<O: ClassObject> CurveClassification<O> {
         if i != j {
             for index in [i, j] {
                 let (coin, end) =
-                    are_coincident_maybe(a.kernel(), a.geometry(), self, self, index)?;
+                    are_coincident_maybe(a.kernel(), a.geometry(), self, self, index, None)?;
                 match coin {
                     // unsure only for an end classified to an edge whose object is not an
                     // edge (`are_coincident_maybe`): the classification's object (rule 9)

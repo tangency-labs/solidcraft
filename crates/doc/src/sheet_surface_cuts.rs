@@ -46,9 +46,9 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -370,10 +370,13 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
 
 /// How a wall of a cut lies to a flat panel, read exactly from its surface (see [`lean`]).
 enum Lean {
-    /// Square to the panel all over (a plane square to it, a cylinder whose axis runs through the
-    /// thickness), or a floor parallel to it: the panel's faces show what it took. A wall of no
-    /// analytic kind is read so too, as it was.
+    /// Square to the panel all over: a plane square to it or a cylinder whose axis runs through
+    /// the thickness.
     Square,
+    /// A plane parallel to the panel, at its depth from the panel's surface.
+    Parallel(f64),
+    /// A surface with no analytic kind. The panel reader still compares both faces.
+    Unclassified,
     /// On a cylinder lying along the panel, its axis square to the fibers: a point of its axis,
     /// the axis, and its radius.
     Lying(Vec3, Vec3, f64),
@@ -385,22 +388,60 @@ enum Lean {
     Leaning,
 }
 
-/// How face `f` of `b` lies to a flat panel whose material lies toward `z` (see [`Lean`]): a
-/// direction is along `z`, or square to it, within the body's tolerance across it, as
+/// How face `f` of `b` lies to a flat panel in `frame` (see [`Lean`]): a direction is
+/// along the thickness, or square to it, within the body's tolerance across it, as
 /// [`on_panel`] reads a face parallel to the panel.
-fn lean(b: &Body, f: usize, z: Vec3, t: f64, tol: f64) -> Lean {
+fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
+    let z = frame.z;
     let (size, slight) = (b.size(), t / 10.0);
     let along = |v: Vec3, over: f64| v.cross(z).len() * over <= tol;
     let across = |v: Vec3, over: f64| v.dot(z).abs() * over <= tol;
     match face_surface(b, f) {
-        Some(FaceSurface::Plane { normal, .. }) if along(normal.vec(), size) || across(normal.vec(), size) => Lean::Square,
+        Some(FaceSurface::Plane { normal, point }) if along(normal.vec(), size) => {
+            Lean::Parallel(Plane { origin: frame.shift, x: frame.x, y: frame.y }.height(point))
+        }
+        Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec(), size) => Lean::Lying(origin, axis.vec(), radius),
         Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), slight) => Lean::Slight,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), slight) => Lean::Slight,
         Some(_) => Lean::Leaning,
-        None => Lean::Square,
+        None => Lean::Unclassified,
     }
+}
+
+/// A round that gives a flat panel material back can grow both broad faces. The face comparison
+/// includes these grown faces in `walls`, even though they are the rims of the round. Their
+/// outlines can reach the bend. The other faces must run square through the panel, meeting one
+/// of its broad faces or another square wall at each edge.
+fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t: f64, tol: f64) -> bool {
+    let mut through = false;
+    for &wall in walls {
+        let Some(face) = q.record().faces.get(wall) else { return false };
+        match lean(body, wall, frame, t, tol) {
+            Lean::Parallel(depth) if depth.abs() <= tol || (depth - t).abs() <= tol => continue,
+            Lean::Square => {}
+            _ => return false,
+        }
+        let (mut near, mut far) = (false, false);
+        for bound in &face.loops {
+            let Bounds::Edges { edges } = bound else { return false };
+            for edge in edges {
+                let Some(other) = q.edge_faces(edge.edge as usize).into_iter().find(|&f| f != wall) else { return false };
+                match lean(body, other, frame, t, tol) {
+                    Lean::Parallel(depth) if depth.abs() <= tol => near = true,
+                    Lean::Parallel(depth) if (depth - t).abs() <= tol => far = true,
+                    Lean::Square => {}
+                    _ => return false,
+                }
+            }
+        }
+        if !(near && far) {
+            return false;
+        }
+        through = true;
+    }
+    through
 }
 
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
@@ -424,13 +465,13 @@ fn lying(
     tol: f64,
 ) -> std::result::Result<(Vec<Region2>, BTreeSet<usize>), String> {
     let (mut bands, mut read) = (Vec::new(), BTreeSet::new());
-    if !here.iter().any(|f| matches!(lean(now, *f, frame.z, t, tol), Lean::Lying(..))) {
+    if !here.iter().any(|f| matches!(lean(now, *f, frame, t, tol), Lean::Lying(..))) {
         return Ok((bands, read));
     }
     let size = now.size();
     let parallel = |u: Vec3, v: Vec3| u.cross(v).len() * size <= tol;
     for group in components(q, here).map_err(|e| e.to_string())? {
-        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame.z, t, tol) {
+        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame, t, tol) {
             Lean::Lying(o, a, r) => Some((o, a, r)),
             _ => None,
         }) else {
@@ -1915,8 +1956,8 @@ fn onto_panels(
         let folded = Folded::new(carriers(sk, &dev, fold.as_ref(), &pieces)?, fold.as_ref(), t);
         for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
-            touched.extend(reach.iter().copied());
-            let mut panels = reach.iter().map(|k| match pieces.get(*k).map(|p| p.0) {
+            let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
+            let mut panels = reach.iter().map(|k| match piece(k) {
                 Some(Piece::Panel(i)) => Some(i),
                 _ => None,
             });
@@ -1924,6 +1965,22 @@ fn onto_panels(
             if first.is_some() && panels.all(|i| i == first) {
                 continue;
             }
+            // A round can grow the two panel faces whose outlines meet the bend. Let the
+            // panel's own reader keep the round when its walls run between those faces.
+            if !sk.unfolded
+                && let Some(p) = first
+                && reach.iter().all(|k| match piece(k) {
+                    Some(Piece::Panel(i)) => i == p,
+                    Some(Piece::Zone(_)) => true,
+                    _ => false,
+                })
+                && sk.sheet.panels.get(p).is_some_and(|panel| matches!(panel.surface, Surface::Plane))
+                && let Some(Some(frame)) = frames.get(p)
+                && through_flat_panel(now, &qb, &group, frame, t, tol)
+            {
+                continue;
+            }
+            touched.extend(reach.iter().copied());
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
@@ -1999,8 +2056,8 @@ fn onto_panels(
         // outline's ends are joined within ([`Lean::Slight`]) is square, its faces' outlines one
         // within that: its shadow would step aside by less than that where its lean turns (a cut
         // drawn on a plane tilted 1e-7 rad, #23743).
-        let leans: Vec<Lean> = others.iter().map(|f| lean(now, *f, frame.z, t, tol)).collect();
-        let leaning = leans.iter().any(|l| !matches!(l, Lean::Square | Lean::Slight));
+        let leans: Vec<Lean> = others.iter().map(|f| lean(now, *f, frame, t, tol)).collect();
+        let leaning = leans.iter().any(|l| !matches!(l, Lean::Square | Lean::Parallel(_) | Lean::Slight | Lean::Unclassified));
         let slight = leans.iter().any(|l| matches!(l, Lean::Slight));
         // The panel's flat material before the cut, and each face's after it (its own face, or
         // a floor seen from it).
@@ -2365,7 +2422,7 @@ fn flat_gone(
     walls: &[usize],
     tol: f64,
 ) -> std::result::Result<Option<Vec<Region2>>, String> {
-    if walls.iter().any(|f| !matches!(lean(now, *f, sk.flat.z, sk.sheet.thickness, tol), Lean::Square)) {
+    if walls.iter().any(|f| !matches!(lean(now, *f, &sk.flat, sk.sheet.thickness, tol), Lean::Square | Lean::Parallel(_) | Lean::Unclassified)) {
         return Ok(None);
     }
     let t = sk.sheet.thickness;
@@ -2447,7 +2504,7 @@ fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f
 mod tests {
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+    use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
     use super::{holds, loop_box_in, ray_crossings, reaches, seg_box};

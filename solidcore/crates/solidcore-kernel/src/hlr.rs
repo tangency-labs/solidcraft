@@ -2008,6 +2008,7 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
         }
         pieces = merged;
     }
+    let mut pieces = split_folded(pieces, c, p, view, &tiny, ctx)?;
     for piece in &mut pieces {
         let mut pts = vec![view.screen(p.apply(c.at(piece.t[0])))];
         pts.extend(
@@ -2030,6 +2031,98 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
             .fold(0., f64::max);
     }
     Ok(pieces)
+}
+
+/// Cuts the hidden pieces of an arc seen edge-on where it turns back on screen and where the
+/// other run has an end. Two parts of the line it folds onto are then either the same place or
+/// apart, so `cover` can drop the second of a pair. Other pieces are returned as they are, and
+/// a cut that would leave a part too small to see (`tiny`) is not made. The cuts are sorted
+/// once and each piece takes its range of them; cancellation is polled every 4096 pieces.
+fn split_folded(
+    pieces: Vec<Piece>,
+    c: &C3,
+    p: &Placement,
+    view: &View,
+    tiny: &dyn Fn([f64; 2]) -> bool,
+    ctx: &Ctx,
+) -> Result<Vec<Piece>, HlrError> {
+    let C3::Arc { x, y, r, .. } = c else {
+        return Ok(pieces);
+    };
+    // On screen: centre + U cos t + V sin t, a straight line when U and V are parallel.
+    // The rotation alone: a far translation would round the directions.
+    let [rx, ry, rz] = p.rotation;
+    let lin = |w: Vec3| view.screen(rx * w.x + ry * w.y + rz * w.z);
+    let (u, v) = (lin(*x * r[0]), lin(*y * r[1]));
+    let long = if det::hypot(u[0], u[1]) >= det::hypot(v[0], v[1]) {
+        u
+    } else {
+        v
+    };
+    let len = det::hypot(long[0], long[1]);
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    if !(len > 0. && cross <= 1e-12 * len * len) {
+        return Ok(pieces);
+    }
+    // The turns are at base + k pi, and t and 2 base - t are one place.
+    let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
+    let base = det::atan2(along(v), along(u));
+    let (pi, tau) = (std::f64::consts::PI, std::f64::consts::TAU);
+    let hidden = |piece: &Piece| piece.visibility == Visibility::Hidden;
+    let mut marks = vec![(base, pi)];
+    for piece in pieces.iter().filter(|piece| hidden(piece)) {
+        marks.extend(piece.t.map(|t| (2. * base - t, tau)));
+    }
+    // Every cut of every hidden piece, from the start of the first: an arc is at most one turn,
+    // so three periods of any mark hold it.
+    let lo = pieces
+        .iter()
+        .filter(|piece| hidden(piece))
+        .map(|piece| piece.t[0])
+        .fold(f64::INFINITY, f64::min);
+    let mut all = Vec::new();
+    for (at, period) in &marks {
+        let first = ((lo - at) / period).ceil();
+        all.extend((0..3).map(|k| at + (first + f64::from(k)) * period));
+    }
+    all.retain(|t| t.is_finite());
+    all.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i % 4096 == 4095 && ctx.cancelled() {
+            return Err(HlrError::Cancelled);
+        }
+        if !hidden(&piece) {
+            out.push(piece);
+            continue;
+        }
+        let [start, end] = piece.t;
+        let (a, b) = (
+            all.partition_point(|t| *t <= start),
+            all.partition_point(|t| *t < end),
+        );
+        let mut from = start;
+        for cut in all.get(a..b).unwrap_or_default().iter().copied() {
+            if tiny([from, cut]) || tiny([cut, end]) {
+                continue;
+            }
+            out.push(Piece {
+                t: [from, cut],
+                visibility: piece.visibility,
+                covered: false,
+                geometry: Vec::new(),
+                accuracy: piece.accuracy,
+                points: Vec::new(),
+                sag: 0.,
+            });
+            from = cut;
+        }
+        out.push(Piece {
+            t: [from, end],
+            ..piece
+        });
+    }
+    Ok(out)
 }
 
 /// The centre of the placed bodies' boxes, after checking the placements.
@@ -3522,13 +3615,14 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
         }
     }
     // Which coincident pieces hide a piece: visible ones hide hidden and uncertain pieces;
-    // a duplicate of a visible or hidden piece on an earlier line is dropped.
+    // a duplicate of a visible or hidden piece on an earlier line is dropped, and so is one of
+    // an earlier hidden piece of the same line (the way back of a circle seen edge-on).
     let hides = |key: (usize, usize), own: Visibility, other: (usize, usize), state: Visibility| {
         other != key
             && match (own, state) {
                 (Visibility::Hidden | Visibility::Uncertain, Visibility::Visible) => true,
-                (Visibility::Visible, Visibility::Visible)
-                | (Visibility::Hidden, Visibility::Hidden) => other.0 < key.0,
+                (Visibility::Visible, Visibility::Visible) => other.0 < key.0,
+                (Visibility::Hidden, Visibility::Hidden) => other < key,
                 _ => false,
             }
     };

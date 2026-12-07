@@ -1636,6 +1636,31 @@ fn a_previewed_study_shows_a_flexible_occurrences_parts_without_changing_the_des
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `motion.play` with `preview` shows a flexible occurrence's parts the same way: the arm turns
+/// by the copy's poses, which counts as moving, while the design and its history stay. Applying
+/// a step ends the preview's poses with it.
+#[test]
+fn motion_play_preview_shows_a_flexible_occurrences_parts_without_changing_the_design() {
+    let dir = scratch("play-preview-poses");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    let saved = mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]);
+    let up = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    let at_rest = together(shifted(&saved, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    let turned = together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": name, "points": [[0, 0], [10, 90]]}]}));
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    let r = run(&mut s, "motion.play", json!({"study": "Swing", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "a turned pose is a move: {r}");
+    assert_eq!(boxes(&s), turned, "the arm is shown turned");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "the design and its history stay");
+    assert!(s.play_preview.as_ref().is_some_and(|p| p.poses) && s.pending_poses.is_some());
+    run(&mut s, "motion.play", json!({"study": "Swing", "step": 0}));
+    assert!(s.play_preview.is_none() && s.pending_poses.is_none(), "applying a step ends the preview's poses");
+    assert_eq!(boxes(&s), at_rest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A feature reads every part where the design has it, and the world shows the parts of a
 /// flexible occurrence where its joints stand. A reference picked on a part that stands in a
 /// pose would be looked for where the part is not shown, so the command is refused and says how

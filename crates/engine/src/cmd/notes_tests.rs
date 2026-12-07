@@ -107,3 +107,26 @@ fn bad_calls_are_refused() {
     assert!(s.execute("note.update", &json!({"note": id})).is_err());
     assert_eq!(s.doc.notes[0].text, "x");
 }
+
+/// RFC 0025 §4.1: a note on an annotation plane is the plane's component's, and goes with the plane.
+#[test]
+fn a_note_on_an_annotation_plane_is_its_components_and_goes_with_the_plane() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": component, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Deburr", "plane": plane}));
+    let listed = run(&mut s, "note.list", json!({}));
+    assert_eq!((&listed["notes"][0]["component"], &listed["notes"][0]["plane"]), (&json!(component), &json!(plane)));
+    assert!(s.execute("note.add", &json!({"text": "Other", "plane": plane, "component": 0})).is_err(), "the plane's component, or none");
+    assert!(s.execute("note.add", &json!({"text": "Other", "plane": 999999})).is_err(), "no such plane");
+    assert!(s.execute("note.add", &json!({"text": "Other", "component": 999999})).is_err(), "no such component");
+    let root = run(&mut s, "note.add", json!({"text": "Root"}))["note"].as_u64().unwrap();
+    let listed = run(&mut s, "note.list", json!({}));
+    assert_eq!(listed["notes"][1]["component"], json!(0), "a note on no plane is the root's, as before");
+    assert!(listed["notes"][1].get("plane").is_none());
+    run(&mut s, "annotation.plane.delete", json!({"plane": plane}));
+    let ids: Vec<u64> = run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [root], "the plane's note went with it");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 2, "one step, which Undo brings back");
+}

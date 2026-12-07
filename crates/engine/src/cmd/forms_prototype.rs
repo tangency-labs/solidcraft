@@ -349,14 +349,14 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         let mut definition = current.definition();
         let source = crate::doc::forms::SupportRef::face(body, args.face)?;
         let (mut profile, cage) = old.reattach(&definition, &state, source, [mapping.swap, mapping.reverse_u, mapping.reverse_v])?;
-        profile.continuity = args.continuity;
+        profile.continuity = args.continuity.0;
         profile.partition = args.partition.unwrap_or(old.partition);
         definition.profile = Some(Box::new(profile));
         definition.cage = cage;
         raw_form(s)?.adopt_profile(definition)?;
         return Ok(raw_form(s)?.inspect());
     }
-    let (mut profile, cage) = crate::doc::forms::Profile::seed(body, args.face, args.segments, args.continuity)?;
+    let (mut profile, cage) = crate::doc::forms::Profile::seed(body, args.face, args.segments, args.continuity.0)?;
     profile.partition = args.partition.unwrap_or_else(|| s.forms_prototype.as_ref().and_then(|f| f.profile.as_ref()).is_none_or(|p| p.partition));
     let mut definition = crate::doc::forms::Definition {
         imported: None,
@@ -447,7 +447,7 @@ fn matching_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Valu
     if let Some(v) = args.curvature_relative {
         tolerances.curvature_relative = v;
     }
-    let request = crate::doc::forms::MatchRequest { adjacent_faces: args.adjacent_faces, source, edge: args.edge, order: args.order, tolerances };
+    let request = crate::doc::forms::MatchRequest { adjacent_faces: args.adjacent_faces, source, edge: args.edge, order: args.order.0, tolerances };
     let (definition, report) = crate::doc::forms::Matching::attach(&definition, &state, request, args.tolerance.unwrap_or(0.01))?;
     let form = raw_form(s)?;
     form.apply_matching(definition, report)?;
@@ -2956,6 +2956,43 @@ mod tests {
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
         let ring = crate::geom::subdivision::matching::opening(&form.cage, edge).unwrap();
         assert!(ring.iter().all(|&v| (form.surface.vertices[v].z - 0.125).abs() < 0.002));
+    }
+    /// Match's `order` and Surface's `continuity` take the continuity words every other command
+    /// takes (`g1`, either case) as well as the numbers the design keeps, and both make the same
+    /// Form; anything else is refused with the words it takes.
+    #[test]
+    fn form_continuity_takes_its_word_or_its_number() {
+        let support = || {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":4,"width":6,"height":1,"corner":[-2,-3,-1],"body_name":"Support"})).unwrap();
+            let body = s.model.state().bodies[0].body.clone();
+            let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+            (s, top)
+        };
+        let matched = |order: Value| {
+            let (mut s, top) = support();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,2],"levels":2})).unwrap();
+            let edge = opening(&s.forms_prototype.as_ref().unwrap().cage);
+            s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":edge,"order":order})).map(|_| {
+                let form = s.forms_prototype.as_ref().unwrap().definition();
+                (form.matching.as_ref().unwrap().config.order, form.cage)
+            })
+        };
+        let by_number = matched(json!(1)).unwrap();
+        assert_eq!(by_number.0, 1);
+        assert_eq!(matched(json!("g1")).unwrap(), by_number);
+        assert_eq!(matched(json!("G1")).unwrap(), by_number);
+        let surfaced = |continuity: Value| {
+            let (mut s, top) = support();
+            s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,2],"continuity":continuity,"partition":false}))
+                .map(|_| s.forms_prototype.as_ref().unwrap().profile.as_ref().unwrap().continuity)
+        };
+        assert_eq!(surfaced(json!("g1")).unwrap(), 1);
+        assert_eq!(surfaced(json!(0)).unwrap(), surfaced(json!("g0")).unwrap());
+        for bad in [json!("tangent"), json!(-1), json!(true)] {
+            let error = matched(bad.clone()).unwrap_err().to_string();
+            assert!(error.contains("g0, g1 or g2"), "{bad}: {error}");
+        }
     }
     #[test]
     fn refining_a_matched_opening_rebinds_its_original_curve_coordinates() {

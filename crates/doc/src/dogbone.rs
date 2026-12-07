@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_feature_fabrication::dogbone_body as db;
 use solidcraft_kernel as kernel;
 

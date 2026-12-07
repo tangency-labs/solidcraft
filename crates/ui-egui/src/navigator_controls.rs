@@ -5,11 +5,11 @@ use crate::icons::navigation::{arrow, curved_arrow};
 pub(super) const SIZE: f32 = 112.0;
 // Paint and picking use the same original coordinate space, scaled as a group.
 pub(super) const DESIGN_SIZE: f32 = 164.0;
-/// Reduction factor for fine rotation steps on the custom Navigation Cube when Shift is held (#26173).
+/// Reduction factor for fine rotation steps on the custom Navigator when Shift is held (#26173).
 const FINE_DIVISOR: f64 = 10.0;
 const FINE_DEGREES: f64 = 90.0 / FINE_DIVISOR;
 
-/// Orbit pivot for the custom Navigation Cube: the world origin when Orbit around is Origin,
+/// Orbit pivot for the custom Navigator: the world origin when Orbit around is Origin,
 /// else the model's visible center (`view_middle`) or bounding-box center so turns don't wobble
 /// around an off-center layout framing target (#26176).
 pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {

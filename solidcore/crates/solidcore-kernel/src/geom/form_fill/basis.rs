@@ -1,271 +1,47 @@
-//! Fixed tensor weights and one-sided rational derivative rows for guided fitting.
-//! Knots and weights are validated once; applying a row visits only local controls.
-use crate::eval::plan::basis::{binomial, local_basis_array, Side};
-use crate::eval::vec::VecExt as _;
-use crate::{Result, SolidError, Vec3};
+//! Fixed tensor weights and one-sided rational derivative rows for guided fitting, moved to
+//! [`cad_nurbs::form_fill::basis`]; the kernel's [`TensorBasis`] wraps it in its vectors.
+use super::error;
+use crate::{Result, Vec3};
+use cad_nurbs::form_fill::basis as moved;
 
-const OP: &str = "geom::form_fill::basis";
-const MAX_AXIS: usize = 2048;
-const MAX_POINTS: usize = 1 << 20;
-const MAX_ORDER: usize = 5;
-type Table = [[f64; MAX_ORDER + 1]; MAX_ORDER + 1];
 /// The U index, V index and scalar coefficient of a tensor derivative row.
-pub type Term = (usize, usize, f64);
-
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: OP,
-        reason,
-    }
-}
-
-/// Validate a clamped guided-fit axis without copying its knots.
-pub(super) fn validate_space(degree: usize, knots: &[f64]) -> Result<usize> {
-    if !(1..=16).contains(&degree)
-        || knots.len() > MAX_AXIS + 17
-        || knots.iter().any(|k| !k.is_finite())
-        || knots.windows(2).any(|w| matches!(w,[a,b] if a>b))
-    {
-        return Err(bad("invalid bounded tensor knot space"));
-    }
-    let count = knots
-        .len()
-        .checked_sub(degree + 1)
-        .filter(|&n| degree < n && n <= MAX_AXIS)
-        .ok_or_else(|| bad("invalid tensor count"))?;
-    let lo = *knots.first().ok_or_else(|| bad("empty tensor knots"))?;
-    let hi = *knots.last().ok_or_else(|| bad("empty tensor knots"))?;
-    if lo >= hi
-        || knots
-            .get(..=degree)
-            .ok_or_else(|| bad("tensor knot prefix"))?
-            .iter()
-            .any(|&k| k != lo)
-        || knots
-            .get(count..)
-            .ok_or_else(|| bad("tensor knot suffix"))?
-            .iter()
-            .any(|&k| k != hi)
-    {
-        return Err(bad("tensor knots must be clamped"));
-    }
-    for run in knots.chunk_by(|a, b| a == b) {
-        let first = *run.first().ok_or_else(|| bad("empty knot run"))?;
-        if run.len() > degree + usize::from(first == lo || first == hi) {
-            return Err(bad("invalid tensor knot multiplicity"));
-        }
-    }
-
-    Ok(count)
-}
-
-#[derive(Clone, Debug)]
-struct Axis {
-    degree: usize,
-    knots: Vec<f64>,
-    count: usize,
-}
-impl Axis {
-    fn new(degree: usize, knots: Vec<f64>) -> Result<Self> {
-        let count = validate_space(degree, &knots)?;
-        Ok(Self {
-            degree,
-            knots,
-            count,
-        })
-    }
-    fn basis(&self, t: f64, order: usize, left: bool) -> Result<(usize, Vec<f64>)> {
-        if !t.is_finite() || order > MAX_ORDER {
-            return Err(bad("invalid tensor differential request"));
-        }
-        let lo = *self
-            .knots
-            .first()
-            .ok_or_else(|| bad("empty tensor knots"))?;
-        let hi = *self.knots.last().ok_or_else(|| bad("empty tensor knots"))?;
-        let t = t.max(lo).min(hi);
-        let from_left = left && t > lo || t >= hi;
-        let span = if from_left {
-            self.knots.partition_point(|&k| k < t).checked_sub(1)
-        } else {
-            self.knots.partition_point(|&k| k <= t).checked_sub(1)
-        }
-        .filter(|&s| s >= self.degree && s < self.count)
-        .ok_or_else(|| bad("no tensor span"))?;
-        let first = span - self.degree;
-        let side = if from_left { Side::Left } else { Side::Right };
-        let values = (first..=span)
-            .map(|i| {
-                let knots = self
-                    .knots
-                    .get(i..i + self.degree + 2)
-                    .ok_or_else(|| bad("incomplete local tensor knots"))?;
-                local_basis_array(knots, t, side, order)
-                    .get(order)
-                    .copied()
-                    .ok_or_else(|| bad("missing tensor derivative"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if values.iter().any(|v| !v.is_finite()) {
-            return Err(bad("nonfinite tensor basis"));
-        }
-        Ok((first, values))
-    }
-}
+pub use cad_nurbs::form_fill::basis::Term;
 
 /// Validated immutable basis shared by a guided patch's repeated coordinate solves.
-#[derive(Clone, Debug)]
-pub struct TensorBasis {
-    axes: [Axis; 2],
-    weights: Vec<f64>,
-    rational: bool,
+#[derive(Clone)]
+pub struct TensorBasis(moved::TensorBasis);
+
+impl std::fmt::Debug for TensorBasis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
+
 impl TensorBasis {
     /// Own bounded clamped axes and positive weights once, independently of coordinates.
     pub fn new(degree: [usize; 2], knots: [Vec<f64>; 2], weights: Vec<f64>) -> Result<Self> {
-        let [u, v] = knots;
-        let axes = [Axis::new(degree[0], u)?, Axis::new(degree[1], v)?];
-        if axes[0]
-            .count
-            .checked_mul(axes[1].count)
-            .filter(|&n| n <= MAX_POINTS)
-            != Some(weights.len())
-            || weights.iter().any(|&w| !w.is_finite() || w <= 0.)
-        {
-            return Err(bad("invalid fixed tensor weights"));
-        }
-        let rational = weights.iter().any(|&w| w != 1.);
-        Ok(Self {
-            axes,
-            weights,
-            rational,
-        })
+        moved::TensorBasis::new(degree, knots, weights)
+            .map(Self)
+            .map_err(error)
+    }
+    /// The fixed weights, U varying fastest.
+    pub fn weights(&self) -> &[f64] {
+        self.0.weights()
     }
     /// One fixed weight at its stable local coefficient identity.
     pub fn weight(&self, i: usize, j: usize) -> Option<f64> {
-        if i >= self.axes[0].count || j >= self.axes[1].count {
-            return None;
-        }
-        self.weights.get(j * self.axes[0].count + i).copied()
+        self.0.weight(i, j)
     }
     /// Tensor derivative row, with exact one-sided knot ownership and total order at most five.
     pub fn row(&self, uv: [f64; 2], orders: [usize; 2], left: [bool; 2]) -> Result<Vec<Term>> {
-        let [du, dv] = orders;
-        if du.checked_add(dv).is_none_or(|n| n > MAX_ORDER) {
-            return Err(bad("tensor derivative order exceeds the guided-fit bound"));
-        }
-        if !self.rational {
-            let (iu, bu) = self.axes[0].basis(uv[0], du, left[0])?;
-            let (iv, bv) = self.axes[1].basis(uv[1], dv, left[1])?;
-            let mut out = Vec::new();
-            for (b, nv) in bv.iter().enumerate() {
-                for (a, nu) in bu.iter().enumerate() {
-                    out.push((iu + a, iv + b, nu * nv));
-                }
-            }
-            return Ok(out);
-        }
-        let ders =
-            |axis: &Axis, t: f64, top: usize, left: bool| -> Result<(usize, Vec<Vec<f64>>)> {
-                let mut first = 0;
-                let mut output = Vec::new();
-                for order in 0..=top {
-                    let (index, row) = axis.basis(t, order, left)?;
-                    first = index;
-                    output.push(row);
-                }
-                Ok((first, output))
-            };
-        let (iu, bu) = ders(&self.axes[0], uv[0], du, left[0])?;
-        let (iv, bv) = ders(&self.axes[1], uv[1], dv, left[1])?;
-        let width = (
-            bu.first().map_or(0, Vec::len),
-            bv.first().map_or(0, Vec::len),
-        );
-        let value = |rows: &[Vec<f64>], order: usize, i: usize| -> Result<f64> {
-            rows.get(order)
-                .and_then(|row| row.get(i))
-                .copied()
-                .ok_or_else(|| bad("incomplete tensor derivative table"))
-        };
-        let mut wd = [[0.; MAX_ORDER + 1]; MAX_ORDER + 1];
-        for b in 0..width.1 {
-            for a in 0..width.0 {
-                let w = self
-                    .weight(iu + a, iv + b)
-                    .ok_or_else(|| bad("missing tensor weight"))?;
-                for (k, row) in wd.iter_mut().enumerate().take(du + 1) {
-                    for (l, out) in row.iter_mut().enumerate().take(dv + 1) {
-                        *out += w * value(&bu, k, a)? * value(&bv, l, b)?;
-                    }
-                }
-            }
-        }
-        let w0 = wd[0][0];
-        if !w0.is_finite() || w0 <= 0. {
-            return Err(bad("a patch's weights vanish"));
-        }
-        let mut out = Vec::new();
-        for b in 0..width.1 {
-            for a in 0..width.0 {
-                let w = self
-                    .weight(iu + a, iv + b)
-                    .ok_or_else(|| bad("missing tensor weight"))?;
-                let mut r = [[0.; MAX_ORDER + 1]; MAX_ORDER + 1];
-                for total in 0..=du + dv {
-                    for k in 0..=du.min(total) {
-                        let l = total - k;
-                        if l > dv {
-                            continue;
-                        }
-                        let mut x = w * value(&bu, k, a)? * value(&bv, l, b)?;
-                        for i in 0..=k {
-                            for j in 0..=l {
-                                if i == 0 && j == 0 {
-                                    continue;
-                                }
-                                x -= binomial(k, i)
-                                    * binomial(l, j)
-                                    * table(&wd, i, j)?
-                                    * table(&r, k - i, l - j)?;
-                            }
-                        }
-                        *r.get_mut(k)
-                            .and_then(|row| row.get_mut(l))
-                            .ok_or_else(|| bad("tensor derivative table index"))? = x / w0;
-                    }
-                }
-                let coefficient = table(&r, du, dv)?;
-                if !coefficient.is_finite() {
-                    return Err(bad("nonfinite tensor derivative row"));
-                }
-                out.push((iu + a, iv + b, coefficient));
-            }
-        }
-        Ok(out)
+        self.0.row(uv, orders, left).map_err(error)
     }
     /// Apply an exact row to mutable Cartesian solve coordinates, without copying their net.
     pub fn apply<C>(&self, points: &[C], row: &[Term], point: impl Fn(&C) -> Vec3) -> Result<Vec3> {
-        if points.len() != self.weights.len() || row.len() > 17 * 17 {
-            return Err(bad("tensor row or net dimensions"));
-        }
-        let mut sum = Vec3::ZERO;
-        for &(i, j, c) in row {
-            if i >= self.axes[0].count || j >= self.axes[1].count || !c.is_finite() {
-                return Err(bad("invalid tensor row identity"));
-            }
-            let p = point(
-                points
-                    .get(j * self.axes[0].count + i)
-                    .ok_or_else(|| bad("missing tensor row control"))?,
-            );
-            sum += p * c;
-        }
-        sum.to_array()
-            .into_iter()
-            .all(f64::is_finite)
-            .then_some(sum)
-            .ok_or_else(|| bad("nonfinite tensor row application"))
+        self.0
+            .apply(points, row, |c| point(c).to_array())
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .map_err(error)
     }
     /// Normal using the guided fitter's existing 1e-9 differential cutoff.
     pub fn normal<C>(
@@ -274,21 +50,10 @@ impl TensorBasis {
         uv: [f64; 2],
         point: impl Fn(&C) -> Vec3,
     ) -> Option<Vec3> {
-        let du = self
-            .apply(points, &self.row(uv, [1, 0], [false; 2]).ok()?, &point)
-            .ok()?;
-        let dv = self
-            .apply(points, &self.row(uv, [0, 1], [false; 2]).ok()?, &point)
-            .ok()?;
-        du.cross(dv).normalized()
+        self.0
+            .normal(points, uv, |c| point(c).to_array())
+            .map(|[x, y, z]| Vec3::new(x, y, z))
     }
-}
-fn table(table: &Table, i: usize, j: usize) -> Result<f64> {
-    table
-        .get(i)
-        .and_then(|row| row.get(j))
-        .copied()
-        .ok_or_else(|| bad("tensor derivative table index"))
 }
 
 #[cfg(test)]
@@ -384,7 +149,7 @@ mod tests {
                 .distance(Vec3::X * 4.)
                 < 1e-14
         );
-        let saved = basis.weights.clone();
+        let saved = basis.weights().to_vec();
         for point in &mut points {
             *point += Vec3::new(7., 8., 9.);
         }
@@ -395,7 +160,7 @@ mod tests {
                 .distance(Vec3::X * 4.)
                 < 1e-12
         );
-        assert_eq!(basis.weights, saved);
+        assert_eq!(basis.weights(), saved);
         assert!(basis.row([0.5, 0.3], [usize::MAX, 0], [false; 2]).is_err());
         assert!(basis.row([f64::NAN, 0.3], [0, 0], [false; 2]).is_err());
         assert!(basis
@@ -408,5 +173,155 @@ mod tests {
             vec![1., 0., 1., 1.]
         )
         .is_err());
+    }
+
+    /// `apply` and `normal` as solidcore had them before the move, on its `Vec3`, kept verbatim
+    /// (over the moved `row`, unchanged) as the oracle the moved ones are pinned to.
+    mod oracle {
+        use super::super::TensorBasis as Wrapped;
+        use super::super::Term;
+        use crate::eval::vec::VecExt as _;
+        use crate::{Result, SolidError, Vec3};
+        pub(super) struct TensorBasis<'a> {
+            pub(super) basis: &'a Wrapped,
+            pub(super) counts: [usize; 2],
+            pub(super) weights: Vec<f64>,
+        }
+        fn bad(reason: &'static str) -> SolidError {
+            SolidError::InvalidInput {
+                operation: "geom::form_fill::basis",
+                reason,
+            }
+        }
+        impl TensorBasis<'_> {
+            fn row(&self, uv: [f64; 2], orders: [usize; 2], left: [bool; 2]) -> Result<Vec<Term>> {
+                self.basis.row(uv, orders, left)
+            }
+            /// Apply an exact row to mutable Cartesian solve coordinates, without copying their net.
+            pub fn apply<C>(
+                &self,
+                points: &[C],
+                row: &[Term],
+                point: impl Fn(&C) -> Vec3,
+            ) -> Result<Vec3> {
+                if points.len() != self.weights.len() || row.len() > 17 * 17 {
+                    return Err(bad("tensor row or net dimensions"));
+                }
+                let mut sum = Vec3::ZERO;
+                for &(i, j, c) in row {
+                    if i >= self.counts[0] || j >= self.counts[1] || !c.is_finite() {
+                        return Err(bad("invalid tensor row identity"));
+                    }
+                    let p = point(
+                        points
+                            .get(j * self.counts[0] + i)
+                            .ok_or_else(|| bad("missing tensor row control"))?,
+                    );
+                    sum += p * c;
+                }
+                sum.to_array()
+                    .into_iter()
+                    .all(f64::is_finite)
+                    .then_some(sum)
+                    .ok_or_else(|| bad("nonfinite tensor row application"))
+            }
+            /// Normal using the guided fitter's existing 1e-9 differential cutoff.
+            pub fn normal<C>(
+                &self,
+                points: &[C],
+                uv: [f64; 2],
+                point: impl Fn(&C) -> Vec3,
+            ) -> Option<Vec3> {
+                let du = self
+                    .apply(points, &self.row(uv, [1, 0], [false; 2]).ok()?, &point)
+                    .ok()?;
+                let dv = self
+                    .apply(points, &self.row(uv, [0, 1], [false; 2]).ok()?, &point)
+                    .ok()?;
+                du.cross(dv).normalized()
+            }
+        }
+    }
+
+    /// The moved `apply` and `normal` give the oracle's bits: rows of every order up to five at
+    /// seeded parameters (one-sided at knots too) over seeded rational and polynomial nets of
+    /// degrees 1 to 3, the sums and normals compared coordinate by coordinate.
+    #[test]
+    fn the_moved_apply_and_normal_match_the_kernel_ones_bit_for_bit() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut compared = 0;
+        for case in 0..300 {
+            let degree = [1 + (next() * 3.0) as usize, 1 + (next() * 3.0) as usize];
+            let knots = degree.map(|p| {
+                let mut k: Vec<f64> = std::iter::repeat_n(0.0, p + 1).collect();
+                if case % 2 == 0 {
+                    k.push(0.5);
+                }
+                k.extend(std::iter::repeat_n(1.0, p + 1));
+                k
+            });
+            let counts = [
+                knots[0].len() - degree[0] - 1,
+                knots[1].len() - degree[1] - 1,
+            ];
+            let n = counts[0] * counts[1];
+            let weights: Vec<f64> = (0..n)
+                .map(|_| {
+                    if case % 3 == 0 {
+                        1.0
+                    } else {
+                        0.25 + 3.75 * next()
+                    }
+                })
+                .collect();
+            let basis = TensorBasis::new(degree, knots, weights.clone()).unwrap();
+            let points: Vec<Vec3> = (0..n)
+                .map(|_| {
+                    Vec3::new(
+                        next() * 20.0 - 10.0,
+                        next() * 20.0 - 10.0,
+                        next() * 20.0 - 10.0,
+                    )
+                })
+                .collect();
+            let old = oracle::TensorBasis {
+                basis: &basis,
+                counts,
+                weights,
+            };
+            for _ in 0..8 {
+                let uv = [next(), next()].map(|t| if next() < 0.2 { 0.5 } else { t });
+                let left = [next() < 0.5, next() < 0.5];
+                for du in 0..=3 {
+                    for dv in 0..=(5 - du).min(2) {
+                        let Ok(row) = basis.row(uv, [du, dv], left) else {
+                            continue;
+                        };
+                        let moved = basis.apply(&points, &row, |p| *p).map(Vec3::to_array);
+                        let kernel = old.apply(&points, &row, |p| *p).map(Vec3::to_array);
+                        assert_eq!(
+                            moved.map(|p| p.map(f64::to_bits)).ok(),
+                            kernel.map(|p| p.map(f64::to_bits)).ok(),
+                            "case {case} {uv:?} {du} {dv}"
+                        );
+                        compared += 1;
+                    }
+                }
+                let moved = basis.normal(&points, uv, |p| *p).map(Vec3::to_array);
+                let kernel = old.normal(&points, uv, |p| *p).map(Vec3::to_array);
+                assert_eq!(
+                    moved.map(|p| p.map(f64::to_bits)),
+                    kernel.map(|p| p.map(f64::to_bits)),
+                    "case {case} normal {uv:?}"
+                );
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
     }
 }

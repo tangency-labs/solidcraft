@@ -13,7 +13,7 @@
 #   Arch Linux x86_64, aarch64  .pkg.tar.zst, repackaged from the .tar.gz         the arch job
 #   FreeBSD x86_64          .tar.gz (built in a FreeBSD VM)                        packaging/freebsd
 #   macOS aarch64, x86_64   .dmg, and the CLI as a .zip; a universal .dmg as well  packaging/macos
-#   Windows x64, x86, arm64 .msi and a portable .zip; x64 also the plain .exe      packaging/windows
+#   Windows x64, x86, arm64 .msi and a portable .zip                               packaging/windows
 #   Web                     a .zip of the static site                              packaging/web
 #   Python                  the client's wheel (python/, no binary) and each platform's released
 #                           solidcraft-cli alone, which the client downloads        packaging/python
@@ -558,7 +558,7 @@ jobs:
       # from this workflow run), signs it, and the action downloads the signed copy. GitHub stores
       # artifacts as zips, so packaging/windows/signpath-artifact-configuration.xml (pasted into the
       # SignPath project) describes a zip holding the files at its top level.
-      # Two rounds: the .exe files first, so the MSI, the portable zip, the plain .exe and the CLI
+      # Two rounds: the .exe files first, so the MSI, the portable zip and the CLI
       # zip all carry signed binaries; then the MSI built from them.
       - name: Build and stage the binaries for signing
         if: env.SIGN_WINDOWS == 'true'

@@ -26,21 +26,18 @@ pub enum Failure {
     /// Bounded storage could not be allocated.
     Allocation,
 }
-fn classify(error: &solidcore::SolidError) -> Failure {
-    use solidcore::error::nurbs::{LinearSolveFailure as F, NurbsFailure};
-    match error.nurbs_failure() {
-        Some(NurbsFailure::LinearSolve(reason)) => match reason {
-            F::InvalidShape => Failure::InvalidShape,
-            F::FitSingular => Failure::FitSingular,
-            F::FitNonFinite => Failure::FitNonFinite,
-            F::PatchSingular => Failure::PatchSingular,
-            F::PatchNonFinite => Failure::PatchNonFinite,
-            F::BlocksNonFinite => Failure::BlocksNonFinite,
-            F::SharedLimit { given } => Failure::SharedLimit { given: *given },
-            F::TooLarge => Failure::TooLarge,
-            F::Allocation => Failure::Allocation,
-        },
-        _ => Failure::InvalidShape,
+fn classify(error: &solidcore::error::nurbs::LinearSolveFailure) -> Failure {
+    use solidcore::error::nurbs::LinearSolveFailure as F;
+    match error {
+        F::InvalidShape => Failure::InvalidShape,
+        F::FitSingular => Failure::FitSingular,
+        F::FitNonFinite => Failure::FitNonFinite,
+        F::PatchSingular => Failure::PatchSingular,
+        F::PatchNonFinite => Failure::PatchNonFinite,
+        F::BlocksNonFinite => Failure::BlocksNonFinite,
+        F::SharedLimit { given } => Failure::SharedLimit { given: *given },
+        F::TooLarge => Failure::TooLarge,
+        F::Allocation => Failure::Allocation,
     }
 }
 /// Opaque symmetric upper-band storage and factor.

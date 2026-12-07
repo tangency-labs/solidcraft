@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::AnalysisColors;
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -346,7 +346,7 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
     let mut b = Aabb3::EMPTY;
     // All four corners: on a tilted plane two opposite ones don't span the rectangle.
     if let Some((lo, hi)) = ss.sketch.bounds() {
-        for p in [lo, hi, solidcore_record::Vec2::new(lo.x, hi.y), solidcore_record::Vec2::new(hi.x, lo.y)] {
+        for p in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
             b.add(ss.plane.to_world(p));
         }
     }

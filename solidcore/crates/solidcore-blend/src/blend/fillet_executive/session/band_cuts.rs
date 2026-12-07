@@ -2382,6 +2382,28 @@ pub(crate) fn band_breaks_through_the_part_cached(
         if !judged.found || judged.keeps {
             continue;
         }
+        // a station whose section at the least radius found so far stays inside the part has
+        // its own largest no less (the radii that stay inside run from 0 up to it), so it
+        // cannot lower that least: its search is skipped
+        if let Some(least) = out.filter(|c| c.radius > 0.0) {
+            let mut probe = near.clone();
+            let s = keeps(
+                k,
+                target,
+                cache,
+                solver,
+                &curve,
+                chord,
+                own,
+                t,
+                least.radius,
+                Judge::StaysInside(&faces),
+                &mut probe,
+            )?;
+            if s.found && s.keeps {
+                continue;
+            }
+        }
         // the largest radius whose section here stays inside the part
         let mut at = near.clone();
         let (mut lo, mut hi, mut lo_setback) = (0.0_f64, own, 0.0);

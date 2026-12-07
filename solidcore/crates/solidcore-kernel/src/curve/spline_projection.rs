@@ -444,13 +444,22 @@ pub fn merge_planar_joints_cost(s: &PlanarSpline) -> usize {
         .saturating_mul(crate::prism::read::JOINT_MERGE_UNITS)
 }
 
+/// Samples per span in [`split_planar_at`]'s nearest point search.
+const NEAREST_SAMPLES: f64 = 16.0;
+/// Gauss-Newton steps on the foot condition in [`split_planar_at`]'s nearest point search.
+const NEAREST_STEPS: usize = 40;
+
 /// Not upstream: `s` cut exactly (the pieces are its own spans: their controls, weights and
 /// parameter), in order along it, at the interior knot nearest each of `at` that passes within
 /// `rel (1 + extent)` of it, `extent` the largest spread of its control points along x or y (its
 /// size, which a move leaves alone); a point that near an end of `s` cuts nothing. A saved sketch can hold a
 /// projected edge as pieces that a fresh projection gives as one spline; its pieces are named
 /// from outside (a profile's loop), and it keeps them cut where they met, or at the knot nearest
-/// that after the edge moved. `None` when no point of `at` cuts it.
+/// that after the edge moved. A point no knot passes that near cuts `s` at its nearest point
+/// when that is within the same distance: the edge re-read on other knots (a round's rail
+/// built compactly, where the saved pieces were cut from its old stations), the same curve
+/// within that distance, cut exactly there (knot insertion). `None` when no point of `at` cuts
+/// it.
 ///
 /// # Errors
 /// `InvalidInput` for a malformed spline or a tolerance not finite and not positive; those of
@@ -500,6 +509,46 @@ pub fn split_planar_at(
             knot_points.push((u, point(end)));
         }
     }
+    let mut distinct: Vec<f64> = s
+        .knots
+        .iter()
+        .copied()
+        .filter(|u| *u >= lo && *u <= hi)
+        .collect();
+    distinct.dedup();
+    let curve = crate::eval::EvalCurve::new(s.degree, s.knots.clone(), ctrl.clone());
+    // the parameter of the point of `s` nearest `q` (samples on every span, then Gauss-Newton
+    // on the foot condition), with its distance
+    let nearest = |q: &crate::math::Vec2| -> Option<(f64, f64)> {
+        let at3 = Vec3::new(q.x, q.y, 0.0);
+        let mut best: Option<(f64, f64, f64)> = None; // (t, distance, step)
+        for (&a, &b) in distinct.iter().zip(distinct.iter().skip(1)) {
+            let step = (b - a) / NEAREST_SAMPLES;
+            for i in 0..=NEAREST_SAMPLES as usize {
+                let t = a + step * i as f64;
+                let d = curve.eval(t)?.0.distance(at3);
+                if best.is_none_or(|(_, bd, _)| d < bd) {
+                    best = Some((t, d, step));
+                }
+            }
+        }
+        let (mut t, _, step) = best?;
+        let (ta, tb) = ((t - step).max(lo), (t + step).min(hi));
+        for _ in 0..NEAREST_STEPS {
+            let (p, d1) = curve.eval(t)?;
+            let den = d1.dot(d1);
+            if den <= 0.0 || den.is_nan() {
+                break;
+            }
+            let next = (t - (p - at3).dot(d1) / den).max(ta).min(tb);
+            let done = next == t;
+            t = next;
+            if done {
+                break;
+            }
+        }
+        Some((t, curve.eval(t)?.0.distance(at3)))
+    };
     let mut cuts: Vec<f64> = at
         .iter()
         .filter(|q| q.distance(first) > tol && q.distance(last) > tol)
@@ -510,6 +559,11 @@ pub fn split_planar_at(
                 .filter(|(_, d)| *d <= tol)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(u, _)| u)
+                .or_else(|| {
+                    nearest(q)
+                        .filter(|(u, d)| *d <= tol && *u > lo && *u < hi)
+                        .map(|(u, _)| u)
+                })
         })
         .collect();
     cuts.sort_by(f64::total_cmp);
@@ -1817,6 +1871,28 @@ mod tests {
         let near = [Vec2::new(joint.x + 1e-4, joint.y)];
         let moved = split_planar_at(&merged, &near, 1e-3).unwrap().unwrap();
         assert_eq!(moved, pieces);
+        // The same curve re-read on other knots (its stations moved): a saved joint no knot
+        // passes cuts it at its nearest point, exactly there.
+        let other = hermite_ellipse(37);
+        let off_knot = split_planar_at(&other, &at, 1e-3).unwrap().unwrap();
+        assert_eq!(off_knot.len(), 2);
+        let (h2, t2) = (&off_knot[0], &off_knot[1]);
+        assert_eq!(h2.points.last(), t2.points.first());
+        let cut = *h2.points.last().unwrap();
+        // the ellipse's pieces lie within about 1e-5 of it at 37 stations: the cut is on the
+        // curve, nearest the saved joint, so within that of it
+        assert!(cut.distance(at[0]) < 1e-4, "{cut:?} against {:?}", at[0]);
+        let u2 = *h2.knots.last().unwrap();
+        assert!(!other.knots.contains(&u2), "cut between knots");
+        let whole2 = eval_planar(&other);
+        assert!(
+            eval_planar(h2)
+                .eval(u2)
+                .unwrap()
+                .0
+                .distance(whole2.eval(u2).unwrap().0)
+                < 1e-12
+        );
         // An end of the spline, or a point away from it, cuts nothing.
         let end = merged.points[0];
         assert!(split_planar_at(&merged, &[end], 1e-9).unwrap().is_none());

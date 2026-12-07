@@ -49,6 +49,7 @@ sphere
 torus
 cone
 cone_references
+wedge
 combine
   remap_bodies: target, tools[0]
 finger_joint

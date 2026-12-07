@@ -1023,7 +1023,7 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert!(parse::<EdgeRef>(json!({"body": "A", "index": 1.0})).is_none());
     assert_eq!(edge_schema["anyOf"][2]["properties"]["index"]["type"], "integer");
     assert_eq!(parse::<EdgeRef>(json!({"body": "A", "index": 4})), Some(EdgeRef::Index { body: "A".into(), index: 4 }));
-    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(solidcore_record::Vec3::new(1.0, 2.0, 3.0))));
+    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
 /// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
@@ -1706,7 +1706,10 @@ fn every_length_and_point_field_is_listed() {
 //
 // `tests/units/recipes/<command>.json` holds one recipe per field: the setup a valid call needs, the
 // call with `"$V"` where the value goes, and one number to read back that grows with the length (a
-// box size or position, or a number from a reply). Each recipe runs in an inch design with the value
+// box size or position, or a number from a reply). A reply is read with a dotted `path` (`reply`, or
+// `query` and `path`): object keys and list indexes, or `[key=value]` for the first list element
+// whose `key` is `value`, such as `faces.[surface_type=cylinder].cylinder.radius` where a boolean's
+// face order can shift with the value. Each recipe runs in an inch design with the value
 // written three ways: `"v in"`, the JSON number `v` and the text `"v"`. What each run read (or that it
 // was refused) is recorded next to the recipe, with the rule it shows: `design` (a bare value is in
 // the design's unit), `mm`, `refused`, or, for fields that take no unit (picks), `taken`/`refused`,
@@ -1787,10 +1790,37 @@ fn fill(node: &Value, v: &Value) -> Value {
     }
 }
 
+/// Follows a dotted path into a reply: a key of an object, an index into a list, or, in a list,
+/// `[key=value]` for the first element whose `key` is `value` (a string, a number or a bool; dots
+/// inside the brackets belong to the value), so a recipe can read "the first cylinder face" where
+/// the face order may move.
 fn dig<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
-    for part in path.split('.').filter(|p| !p.is_empty()) {
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0, 0usize);
+    for (i, c) in path.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                parts.push(&path[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    let is = |got: &Value, want: &str| match got {
+        Value::String(s) => s == want,
+        Value::Number(n) => want.parse::<f64>().is_ok_and(|w| n.as_f64() == Some(w)),
+        Value::Bool(b) => want.parse::<bool>() == Ok(*b),
+        _ => false,
+    };
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
         v = match v {
-            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            Value::Array(a) => match part.strip_prefix('[').and_then(|p| p.strip_suffix(']')).and_then(|p| p.split_once('=')) {
+                Some((key, want)) => a.iter().find(|x| x.get(key).is_some_and(|got| is(got, want)))?,
+                None => a.get(part.parse::<usize>().ok()?)?,
+            },
             Value::Object(o) => o.get(part)?,
             _ => return None,
         };
@@ -2035,6 +2065,26 @@ recipe_shards!(
     units_recipes_14 = 14,
     units_recipes_15 = 15,
 );
+
+/// A recipe's read path takes keys, indexes and `[key=value]` (the first list element whose `key` is
+/// `value`, a string, number or bool, dots and all), and finds nothing where nothing matches.
+#[test]
+fn units_recipe_paths_pick_by_index_or_field() {
+    let reply = json!({"faces": [
+        {"surface_type": "plane", "area": 1.0},
+        {"surface_type": "cylinder", "cylinder": {"radius": 2.0}, "index": 1},
+        {"surface_type": "cylinder", "cylinder": {"radius": 3.0}, "index": 2, "name": "F1.face.2"},
+        {"surface_type": "torus", "radius": 2.5, "area": 7.0, "exact": true},
+    ]});
+    assert_eq!(dig(&reply, "faces.0.area"), Some(&json!(1.0)));
+    assert_eq!(dig(&reply, "faces.[surface_type=cylinder].cylinder.radius"), Some(&json!(2.0)));
+    assert_eq!(dig(&reply, "faces.[index=2].cylinder.radius"), Some(&json!(3.0)));
+    assert_eq!(dig(&reply, "faces.[radius=2.5].area"), Some(&json!(7.0)));
+    assert_eq!(dig(&reply, "faces.[name=F1.face.2].index"), Some(&json!(2)));
+    assert_eq!(dig(&reply, "faces.[exact=true].radius"), Some(&json!(2.5)));
+    assert_eq!(dig(&reply, "faces.[surface_type=sphere].area"), None);
+    assert_eq!(dig(&reply, "faces.[surface_type].area"), None);
+}
 
 /// Every recipe names a command that exists and a field `tests/units/length_fields.txt` lists for
 /// it, and has been recorded.

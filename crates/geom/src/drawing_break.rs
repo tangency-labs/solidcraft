@@ -20,7 +20,7 @@ use crate::EPS;
 use crate::drawing_view::Scale;
 use crate::paper::MAX_COORDINATE_MM;
 use crate::prelude::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 /// Bound work before sorting or producing pieces.
 pub const MAX_BREAKS: usize = 64;

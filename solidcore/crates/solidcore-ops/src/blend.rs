@@ -612,6 +612,7 @@ impl From<Refusal> for Error {
                 at,
                 face,
                 why,
+                builds: false,
             },
             Refusal::SetbackTooShort {
                 vertex,
@@ -1051,6 +1052,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         kind,
         face,
         why,
+        builds,
         ..
     } = e
     else {
@@ -1065,6 +1067,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         at: edge_point(k, b, edge)?,
         face,
         why,
+        builds,
     })
 }
 
@@ -1737,6 +1740,7 @@ fn separated_end_passes(
                 at: edge_point(k, b, edge)?,
                 face: None,
                 why: Some(RoomReason::RailLeavesFace),
+                builds: false,
             })));
         }
         Ok(SeparateEndPlan::Ends(groups)) => groups,
@@ -2067,6 +2071,16 @@ fn overflow_first(
     }
     let mut goes_first = vec![false; edges.len()];
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
+        fresh.add_attribute(
+            EntityRef::Edge(to),
+            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+        )?;
+        // A non-overflowing edge coupled to another edge (e.g., a TightCorner bridge arc whose
+        // radius only builds together with its flanking straight rounds) cannot go first on its
+        // own and must not be probed alone without its coupled neighbours.
+        if !overflowing.contains(&e) && coupled.iter().any(|[a, z]| *a == e || *z == e) {
+            continue;
+        }
         let mut stopped = Stopped::default();
         let alone = Pass {
             edges: &[e],
@@ -2106,10 +2120,6 @@ fn overflow_first(
             Ok(_) => return Ok(Err(Error::Exception)),
             Err(Refused::Error(_)) => {}
         }
-        fresh.add_attribute(
-            EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
-        )?;
         if let Some(flag) = goes_first.get_mut(i) {
             *flag = (unclassified || stopped.overflow.is_some_and(|over| !over.is_empty()))
                 && overflowing.contains(&e);
@@ -2734,7 +2744,10 @@ pub fn blend_with_turns(
 
 /// [`blend`] and [`blend_ordered`]: the edges and setback vertices picked natively or through
 /// `order`, blended with every pass turning and chamfers closing as `options` says (or per-edge
-/// `edge_turns` when non-empty).
+/// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
+/// estimate of the largest that fits only where the blend builds at it, built once with the
+/// same `options` (its contract: the rigor the blend asked is built at); else it names none
+/// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
     body: &Body,
@@ -2747,7 +2760,7 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
-    blend_impl_in(
+    let made = blend_impl_in(
         body,
         order,
         kind,
@@ -2758,7 +2771,115 @@ fn blend_impl(
         corners,
         options,
         InTurn::No,
-    )
+    );
+    let Err(Error::TooLarge {
+        size: estimate,
+        kind: fit,
+        at,
+        face,
+        why,
+        builds: false,
+    }) = made
+    else {
+        return made;
+    };
+    let refused = || Error::TooLarge {
+        size: estimate,
+        kind: fit,
+        at,
+        face,
+        why,
+        builds: false,
+    };
+    // one size for every edge, and a size the blend's own size is (a two-sided chamfer's scale,
+    // a bead's leg, are not)
+    let asked = sizes
+        .first()
+        .copied()
+        .filter(|s| sizes.iter().all(|x| x == s));
+    let sized = matches!(
+        (kind, fit),
+        (Blend::Round | Blend::Curvature, FitKind::Radius)
+            | (Blend::Chord, FitKind::Chord)
+            | (Blend::Chamfer, FitKind::Distance)
+    );
+    let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
+        return Err(refused());
+    };
+    // The kernel's estimate, built once at the rigor of the blend asked (its contract): named
+    // where it builds, else no size at all. One blend more for a refusal, never a search.
+    if !(estimate.is_finite() && estimate > 0.0 && estimate < asked) {
+        return Err(refused());
+    }
+    // on a copy: a blend that builds changes the body it is given
+    let copied = match order {
+        Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
+        None => body.copy().map(|c| (c, None)),
+    };
+    let Ok((copy, mapped)) = copied else {
+        // a copy the kernel could not make: the refusal as the kernel gave it
+        return Err(refused());
+    };
+    let each = vec![estimate; sizes.len()];
+    match blend_impl_in(
+        &copy,
+        mapped.as_ref(),
+        kind,
+        edges,
+        &each,
+        edge_turns,
+        setbacks,
+        corners,
+        options,
+        InTurn::No,
+    ) {
+        Ok(_) => Err(Error::TooLarge {
+            size: estimate,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds: true,
+        }),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        // the estimate does not build: the refusal keeps where and why, and names no size
+        // (0) rather than one not shown to build
+        Err(_) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds: false,
+        }),
+    }
+}
+
+thread_local! {
+    /// [`with_estimated_sizes`] is running on this thread.
+    static ESTIMATED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_estimated_sizes`] is running on this thread.
+fn estimated_sizes() -> bool {
+    ESTIMATED_SIZES.with(std::cell::Cell::get)
+}
+
+/// `f`, with the blends it makes on this thread refused as too large naming the kernel's
+/// estimate of the largest size that fits ([`Error::TooLarge`] with `builds` false), as
+/// before any size is tried: for a caller that searches the sizes itself and reads the
+/// refusals only for where to look next, which would otherwise pay a blend more for each size
+/// it tries.
+pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            ESTIMATED_SIZES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
+    f()
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
@@ -5423,6 +5544,193 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// The solid inside the outside surface a concave chamfer fills up to, within a box (the
+/// kernel's [`solidcore::blend::fill_past_rim::Bound`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RimBound {
+    /// The prism of the square `outline` in the frame (`origin`, `x`, `y`) from `from` to `to`
+    /// along `x` × `y`, the plane's outward normal: what lies behind the plane.
+    Prism {
+        /// A point of the plane, the frame's origin.
+        origin: [f64; 3],
+        /// The frame's first unit direction, in the plane.
+        x: [f64; 3],
+        /// The frame's second unit direction, in the plane.
+        y: [f64; 3],
+        /// The square, in (`x`, `y`) from `origin`.
+        outline: [[f64; 2]; 4],
+        /// Where the prism starts along the outward normal.
+        from: f64,
+        /// Where it ends: the plane.
+        to: f64,
+    },
+    /// The cylinder from `base` along the unit `axis`, `height` long.
+    Cylinder {
+        /// The centre of its start.
+        base: [f64; 3],
+        /// Its unit axis.
+        axis: [f64; 3],
+        /// Its radius.
+        radius: f64,
+        /// Its length.
+        height: f64,
+    },
+}
+
+/// Where a concave chamfer of a chain of edges fills past its walls' rims, and the solids
+/// that build it, clipped at the outside surface (the kernel's
+/// [`solidcore::blend::fill_past_rim::FillPastRim`], its faces by index): the groove's column
+/// (`profile` in `plane`, extruded from `levels[0]` to `levels[1]` along its normal, the
+/// walls' direction) less `below` is the groove carried on past the walls' rims; the body with
+/// the column's part in `inside` and the box (`bounds`) less `inside` joined to it, the groove
+/// cut from that, carries each wall on as one face; the chamfer built on it, of what it adds,
+/// keeps what lies in `inside`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillPastRim {
+    /// The face the edges share.
+    pub floor: usize,
+    /// The chamfered edges' other faces.
+    pub walls: Vec<usize>,
+    /// The faces the walls meet across their rims, on the outside surface.
+    pub outside: Vec<usize>,
+    /// The unit direction the walls are ruled along, out through the outside surface.
+    pub direction: [f64; 3],
+    /// The profile's plane, square to the direction (`x` × `y` is the direction).
+    pub plane: solidcore_record::Plane,
+    /// The floor's outline seen along the direction: the outer loop first (counter-clockwise),
+    /// then the holes (clockwise).
+    pub profile: solidcore_record::Region2,
+    /// The column's extent along the direction from the plane.
+    pub levels: [f64; 2],
+    /// The box's two corners, least and greatest.
+    pub bounds: [[f64; 3]; 2],
+    /// What lies inside the outside surface.
+    pub inside: RimBound,
+    /// What lies below the floor's surface: the column less this is the groove.
+    pub below: RimBound,
+    /// What lies behind each plane the floor meets past the chain's ends: the box is cut back
+    /// to these.
+    pub ends: Vec<RimBound>,
+}
+
+/// Where a concave chamfer of `body`'s edges at indices `edges` (through `order`), reaching
+/// `reach` from them (its larger distance), fills past its walls' rims, for an application that
+/// builds it clipped at the outside surface (the kernel's
+/// [`solidcore::blend::fill_past_rim::plan`]): concave edges sharing the floor, every face
+/// beside the floor's boundary a plane or a cylinder ruled along one direction, and faces
+/// across the walls' rims on one plane or cylinder holding the material. `None` where that
+/// does not apply.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an index past the edges or a reach not finite, positive
+/// and at most [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn fill_past_rim_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    reach: f64,
+) -> Result<Option<FillPastRim>> {
+    use solidcore::blend::fill_past_rim::{plan, Bound, Piece};
+    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    if edges.is_empty() || !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("fill_past_rim", &copy, |k, b| {
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match mapped.edges.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Err(Error::Argument)),
+            }
+        }
+        let Some(p) = plan(k, b, &picked, reach)? else {
+            return Ok(Ok(None));
+        };
+        let index = |f: FaceId| mapped.faces.iter().position(|&g| g == f);
+        let indices =
+            |fs: &[FaceId]| -> Option<Vec<usize>> { fs.iter().map(|&f| index(f)).collect() };
+        let (Some(floor), Some(walls), Some(outside)) =
+            (index(p.floor), indices(&p.walls), indices(&p.outside))
+        else {
+            return Ok(Err(Error::Exception));
+        };
+        let a = |v: Vec3| [v.x, v.y, v.z];
+        let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
+        let v2 = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let seg = |piece: &Piece| match *piece {
+            Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
+            Piece::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Seg2::Arc {
+                center: v2(center),
+                radius,
+                start,
+                sweep,
+            },
+        };
+        let mut loops = p.profile.iter().map(|l| Loop2 {
+            segs: l.iter().map(seg).collect(),
+        });
+        let Some(outer) = loops.next() else {
+            return Ok(Err(Error::Exception));
+        };
+        let profile = Region2 {
+            outer,
+            holes: loops.collect(),
+        };
+        let bound = |b: Bound| match b {
+            Bound::Prism {
+                origin,
+                x,
+                y,
+                outline,
+                from,
+                to,
+            } => RimBound::Prism {
+                origin: a(origin),
+                x: a(x),
+                y: a(y),
+                outline,
+                from,
+                to,
+            },
+            Bound::Cylinder {
+                base,
+                axis,
+                radius,
+                height,
+            } => RimBound::Cylinder {
+                base: a(base),
+                axis: a(axis),
+                radius,
+                height,
+            },
+        };
+        let [origin, x, y] = p.frame;
+        Ok(Ok(Some(FillPastRim {
+            floor,
+            walls,
+            outside,
+            direction: a(p.direction),
+            plane: solidcore_record::Plane {
+                origin: r(origin),
+                x: r(x),
+                y: r(y),
+            },
+            profile,
+            levels: p.levels,
+            bounds: [a(p.bounds[0]), a(p.bounds[1])],
+            inside: bound(p.inside),
+            below: bound(p.below),
+            ends: p.ends.into_iter().map(bound).collect(),
+        })))
+    })?
+}
+
 /// Whether `body` holds a planar face on the plane through `origin` with outward unit normal
 /// along `along` × `across` (the kernel's
 /// [`solidcore::blend::carried_face::plane_face_survives`]).
@@ -5965,18 +6273,42 @@ pub fn tangent_chain(
     passed_over: &[usize],
     angle: f64,
 ) -> Result<Chain> {
+    tangent_chain_with(
+        body,
+        order,
+        edges,
+        passed_over,
+        crate::tangent::ChainAngles::one(angle),
+    )
+}
+
+/// [`tangent_chain`] with its tolerances apart ([`crate::tangent::ChainAngles`]): edges join
+/// within `angles.join`, an edge is smooth (and its convexity decided) within `angles.smooth`,
+/// and with `angles.stop_where_creases_close` the chain does not run on past a vertex where the
+/// crease of two curved faces closes. SolidCraft's fillet picks walk with 2 degrees, half a
+/// degree and the stop.
+///
+/// # Errors
+/// As [`tangent_chain`], for either angle.
+pub fn tangent_chain_with(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    passed_over: &[usize],
+    angles: crate::tangent::ChainAngles,
+) -> Result<Chain> {
     let walk = crate::tangent::edge_walk;
     match order {
         Some(order) => {
             let (copy, mapped) = body.copy_with_order(order)?;
             with_body("tangent_chain", &copy, |k, b| {
-                walk(k, b, &mapped.edges, edges, passed_over, angle)
+                walk(k, b, &mapped.edges, edges, passed_over, angles)
             })?
         }
         None => measure_body("tangent_chain", body, |k, b| {
             // the copy keeps the order: an edge's index in it is its index in the body
             let list = b.edge_list().to_vec();
-            walk(k, b, &list, edges, passed_over, angle)
+            walk(k, b, &list, edges, passed_over, angles)
         })?,
     }
 }
@@ -6338,6 +6670,7 @@ fn chamfer_sides_impl(
                         at,
                         face,
                         why,
+                        builds,
                     },
                 ) => Error::TooLarge {
                     size: solidcore::prism::transform::scale_value(distance, size),
@@ -6345,6 +6678,7 @@ fn chamfer_sides_impl(
                     at,
                     face,
                     why,
+                    builds,
                 },
                 (_, e) => e,
             };

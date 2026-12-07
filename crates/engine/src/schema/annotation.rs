@@ -1,0 +1,372 @@
+//! Contracts and replies for the model annotation commands in `cmd/annotation.rs` (RFC 0025):
+//! annotation planes, and feature control frames and datum features on them. A frame's or a
+//! datum's content takes the same parameters as `drawing.gdt.*` ([`super::drawing_gdt`]), with
+//! `plane` in place of `view` and a model face or edge in place of a view pick.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::drawing_dimension::{EdgeParam, FaceParam};
+use super::drawing_gdt::{CharacteristicParam, ChoiceResult, DatumRefParam, MaterialParam, PickKind, StandardParam};
+
+/// What an annotation plane lies on: `{plane: "XY"}` (an origin plane, XY, XZ or YZ, or a
+/// construction plane by name), `{view: "front"}` (a fixed plane square to a standard view:
+/// front, back, top, bottom, right or left, through the origin), or `{face}` (a planar face by
+/// persistent name, which the plane follows), each moved `offset_mm` along its normal.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlaneOnParam {
+    Plane(String),
+    View(String),
+    Face(FaceParam),
+}
+
+/// What `annotation.plane.add` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneAddParams {
+    /// The component it belongs to (default 0, the design's root).
+    #[serde(default)]
+    pub component: u64,
+    /// Its name (default: what it lies on, such as "Front" or "XY").
+    #[serde(default)]
+    pub name: Option<String>,
+    pub on: PlaneOnParam,
+    /// How far along its normal from what it lies on, in mm (default 0).
+    #[serde(default)]
+    pub offset_mm: f64,
+}
+
+/// An annotation plane's changes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneSet {
+    pub name: Option<String>,
+    /// Kept but not drawn.
+    pub hidden: Option<bool>,
+}
+
+/// What `annotation.plane.edit` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneEditParams {
+    pub plane: u64,
+    pub set: PlaneSet,
+}
+
+/// One annotation plane by id.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneParams {
+    pub plane: u64,
+}
+
+/// What `annotation.plane.list` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneListParams {
+    /// Only this component's planes.
+    #[serde(default)]
+    pub component: Option<u64>,
+}
+
+/// One annotation plane, as the list and the add command give it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaneResult {
+    pub plane: u64,
+    pub component: u64,
+    pub name: String,
+    /// What it lies on, as saved.
+    pub on: Value,
+    /// `ok` or `lost` (its face or named plane is gone; it stays where it was last found).
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub frames: usize,
+    pub datums: usize,
+    pub dimensions: usize,
+    pub hidden: bool,
+}
+
+/// What `annotation.plane.list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaneListResult {
+    pub planes: Vec<PlaneResult>,
+}
+
+/// What a frame controls, or what a datum feature is, on the model: `{face}` a face (the leader
+/// ends where it is picked), `{edge, along?}` an edge (the leader ends `along` it, 0 to 1 from its
+/// start; default its middle), or `{dimension}` a size dimension on the same plane (its constraint
+/// id).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelControlsParam {
+    Face(FaceParam),
+    Edge {
+        edge: EdgeParam,
+        #[serde(default)]
+        along: Option<f64>,
+    },
+    Dimension(String),
+}
+
+/// What `annotation.frame.add` takes: `drawing.gdt.frame.add`'s parameters on a plane.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FrameAddParams {
+    pub plane: u64,
+    pub controls: ModelControlsParam,
+    /// The frame's lower-left corner, in mm on the plane.
+    pub at: [f64; 2],
+    pub characteristic: CharacteristicParam,
+    pub tolerance_mm: f64,
+    /// A diameter (⌀) zone.
+    #[serde(default)]
+    pub diameter: bool,
+    #[serde(default)]
+    pub material: Option<MaterialParam>,
+    /// A projected tolerance zone's height (Ⓟ).
+    #[serde(default)]
+    pub projected_height_mm: Option<f64>,
+    /// Primary, secondary and tertiary, as many as it has: letters of datum features of the
+    /// plane's component.
+    #[serde(default)]
+    pub datums: Vec<DatumRefParam>,
+    /// Check and answer without adding.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A frame's changes: each given field replaces the frame's.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FrameSet {
+    pub controls: Option<ModelControlsParam>,
+    pub at: Option<[f64; 2]>,
+    pub characteristic: Option<CharacteristicParam>,
+    pub tolerance_mm: Option<f64>,
+    pub diameter: Option<bool>,
+    pub material: Option<MaterialParam>,
+    /// A height, or 0 to take the projected zone away.
+    pub projected_height_mm: Option<f64>,
+    pub datums: Option<Vec<DatumRefParam>>,
+}
+
+/// What `annotation.frame.edit` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FrameEditParams {
+    pub frame: u64,
+    pub set: FrameSet,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One frame by id.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FrameParams {
+    pub frame: u64,
+}
+
+/// What `annotation.datum.add` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumAddParams {
+    pub plane: u64,
+    pub controls: ModelControlsParam,
+    /// The middle of the box's lower side, in mm on the plane.
+    pub at: [f64; 2],
+    /// One or two capitals without I, O and Q, not used in the component (default: the next free).
+    #[serde(default)]
+    pub letters: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A datum's changes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumSet {
+    pub controls: Option<ModelControlsParam>,
+    pub at: Option<[f64; 2]>,
+    pub letters: Option<String>,
+}
+
+/// What `annotation.datum.edit` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumEditParams {
+    pub datum: u64,
+    pub set: DatumSet,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One datum by id.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumParams {
+    pub datum: u64,
+}
+
+/// What `annotation.standard` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct StandardParams {
+    #[serde(default)]
+    pub component: u64,
+    pub standard: StandardParam,
+}
+
+/// What `annotation.standard` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StandardResult {
+    pub component: u64,
+    pub standard: String,
+    pub changed: bool,
+    /// Frames the new standard refuses (concentricity and symmetry are ISO only): kept, and they
+    /// need attention.
+    pub needs_attention: Vec<u64>,
+}
+
+/// What `annotation.choices` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ChoicesParams {
+    #[serde(default)]
+    pub component: u64,
+    pub pick: PickKind,
+    pub characteristic: CharacteristicParam,
+}
+
+/// What `annotation.choices` returns: `drawing.gdt.choices`' reply for a component.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChoicesResult {
+    pub standard: String,
+    pub characteristics: Vec<ChoiceResult>,
+    pub options: Vec<ChoiceResult>,
+    pub needs_datum: bool,
+    pub letters: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_letter: Option<String>,
+}
+
+/// A frame or a datum, as add, inspect and the list give it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ItemResult {
+    /// `frame`, `datum` or `dimension`.
+    pub kind: String,
+    /// Its id; a dimension's constraint id.
+    pub id: Value,
+    pub plane: u64,
+    pub component: u64,
+    /// The record as saved.
+    pub record: Value,
+    /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`), a datum's letters, a dimension's tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The persistent names of the faces and edges it references, as `model.faces` gives them.
+    pub references: Vec<ReferenceResult>,
+    /// `ok`, `ambiguous`, `suppressed`, `failed` or `lost`: lost annotations are kept.
+    pub status: String,
+    /// Why it needs attention: a lost reference, a datum letter no datum has, a grammar the standard
+    /// or pick refuses, a repeated letter.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attention: Vec<String>,
+    /// A datum's: the frames that name its letters.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// One face or edge an annotation references.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReferenceResult {
+    /// `face` or `edge`.
+    pub kind: String,
+    pub body: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<u64>,
+}
+
+/// What edit and delete return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangeResult {
+    pub id: u64,
+    pub changed: Vec<String>,
+    /// Frames that now name a letter no datum of their component has: kept, and they need
+    /// attention.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs_attention: Vec<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// What `annotation.list` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ListParams {
+    #[serde(default)]
+    pub component: Option<u64>,
+    #[serde(default)]
+    pub plane: Option<u64>,
+    /// `frame`, `datum` or `dimension`.
+    #[serde(default)]
+    pub kind: Option<KindParam>,
+}
+
+/// An annotation kind.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KindParam {
+    Frame,
+    Datum,
+    Dimension,
+}
+
+/// What `annotation.list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ListResult {
+    pub items: Vec<ItemResult>,
+}
+
+/// What `annotation.begin` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct BeginParams {
+    /// The annotation plane the tools put annotations on (none: the first tool picks one).
+    #[serde(default)]
+    pub plane: Option<u64>,
+}
+
+/// What `annotation.begin`, `annotation.finish` and `annotation.cancel` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModeResult {
+    /// Whether Annotate mode is open now.
+    pub annotating: bool,
+    /// Its active annotation plane.
+    pub plane: Option<u64>,
+    /// The changes made in the mode that Finish kept as one step, or Cancel took back.
+    pub steps: usize,
+}

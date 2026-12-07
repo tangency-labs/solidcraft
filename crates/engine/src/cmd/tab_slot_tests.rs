@@ -352,6 +352,61 @@ fn a_dogbone_relief_cuts_the_slot_corners_and_the_tab_roots() {
     assert!((volume(&s, "Bottom") - 93_745.68).abs() < 1e-3, "{}", volume(&s, "Bottom"));
 }
 
+/// A round on a face that the tab-root reliefs only notch keeps that face when a length changes
+/// (#26957): the divider's round-over survives L going from 360 to 480, so the divider grows by
+/// exactly its added slab, 120 x 12 x 170.
+#[test]
+fn a_round_on_a_relieved_tab_plate_survives_a_length_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "360"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "End A", "body_name": "End A", "corner": [0, 0, 0], "length": 12, "width": 230, "height": 190, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "End B", "body_name": "End B", "corner": ["L-12", 0, 0], "length": 12, "width": 230, "height": 190, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Divider", "body_name": "Divider", "corner": [12, 109, 20], "length": "L-24", "width": 12, "height": 170, "operation": "new_body"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Hand-hole", "corner": ["L/2-43", 100, 132], "length": 86, "width": 30, "height": 34, "operation": "cut", "participants": ["Divider"]}),
+    );
+    run(
+        &mut s,
+        "solid.tab_slot",
+        json!({"name": "Divider into ends", "tab_plates": ["Divider"], "slot_plates": ["End A", "End B"], "count": 1, "relief": "dogbone", "bit_diameter": 6.35}),
+    );
+    run(&mut s, "solid.fillet", json!({"name": "Round-over", "edges": [[180, 109, 132], [180, 121, 132]], "radius": 3}));
+    let before = volume(&s, "Divider");
+    let reply = run(&mut s, "parameters.change", json!({"name": "L", "expression": "480"}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    let grown = volume(&s, "Divider") - before;
+    assert!((grown - 120.0 * 12.0 * 170.0).abs() < 1e-3, "{grown}");
+}
+
+/// A pasted Tab and Slot keeps its original's plate face history (#26957), so a pick on a face of
+/// a copied plate survives a rebuild just as one on the original does.
+#[test]
+fn a_pasted_tab_slot_keeps_its_plate_face_history() {
+    let mut s = fixture_f();
+    tab_slot(&mut s, json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let original = s.doc.features.iter().find(|f| f.name == "Joints").map(|f| f.plate_face_history);
+    assert_eq!(original, Some(true));
+    run(&mut s, "timeline.copy", json!({"features": ["Joints"]}));
+    let reply = run(&mut s, "timeline.paste", json!({}));
+    let pasted = reply["pasted"][0]["name"].as_str().unwrap_or_default().to_string();
+    let copy = s.doc.features.iter().find(|f| f.name == pasted).map(|f| f.plate_face_history);
+    assert_eq!(copy, Some(true), "{reply}");
+}
+
 /// A bit wider than a slot leaves that slot's tab out as `bit_too_wide` (Thin's slots are 3.2 mm
 /// across, the 4 mm bit fits Wall's 6.2 mm ones).
 #[test]

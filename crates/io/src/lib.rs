@@ -58,6 +58,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;
@@ -103,6 +104,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
@@ -315,10 +317,10 @@ pub use vrml_in::VrmlMesh;
 pub use vrml_in::is_vrml_path;
 pub use vrml_in::read_vrml;
 
+use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
 /// Identifies committed source; uncommitted changes are not marked.
@@ -917,7 +919,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             records: Some(records),
             body_index: None,
         },
-        warnings: Vec::new(),
+        warnings: imp.warnings.clone(),
         import: imp,
     })
 }
@@ -1853,7 +1855,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
                 None => {
                     let share = std::sync::Arc::new(PartMesh::new(b.body.clone()));
                     let size = b.body.size();
-                    leaders.insert((name.clone(), key), (share.clone(), b.source_transform, size));
+                    leaders.insert((name.clone(), key), (share.clone(), *b.source_transform, size));
                     (b.body.clone(), size, Some((share, solidcraft_doc::IDENTITY)))
                 }
                 Some((share, first, size)) => {
@@ -2562,8 +2564,8 @@ mod test_unmeshable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
-    use solidcraft_kernel::api::record::Vec3;
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {

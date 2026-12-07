@@ -269,8 +269,12 @@ fn case(name: &str) -> Case {
         "shell_cylinder_open_top" => {
             c(Op::Shell(Shape::Cylinder([0.0; 3], 5.0, 10.0), vec![[0.0, 2.0, 10.0]], -1.0), Expect::Volume(PI * 25.0 * 10.0 - PI * 16.0 * 9.0))
         }
-        // A wall of 15 inside a block 20 wide leaves no cavity.
-        "shell_too_thick" => c(Op::Shell(BLOCK, vec![TOP], -15.0), Expect::Fails(Error::NoRoom)),
+        // A wall of 15 inside a block 20 wide leaves no cavity: a point had to be shown more than
+        // 15 and half the kernel's resolution (five times its tolerance, 1e-5) in.
+        "shell_too_thick" => c(
+            Op::Shell(BLOCK, vec![TOP], -15.0),
+            Expect::Fails(Error::WallLeavesNoRoom { wall: 15.0, needs: 15.0 + 5.0 * 1e-5, deepest: None, unproved: false }),
+        ),
         // The hole's offset (r 3 + 2) is tangent to the front's (y = 2): the walls meet along a
         // line, which bounds no solid.
         "shell_walls_touch" => c(Op::Shell(Shape::Notched, vec![[50.0, 30.0, 0.0]], -2.0), Expect::Fails(Error::WallsTouch)),
@@ -490,10 +494,20 @@ fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6)
 }
 
+/// `e` with a refused wall's deepest point left out.
+fn without_deepest(e: &Error) -> Error {
+    match *e {
+        Error::WallLeavesNoRoom { wall, needs, unproved, .. } => Error::WallLeavesNoRoom { wall, needs, deepest: None, unproved },
+        ref e => e.clone(),
+    }
+}
+
 /// Checks a kernel's result against the case's closed form; what it measured, or its error.
 fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
-        (Expect::Fails(e), Err(g)) => assert_eq!(g, e, "{name}: {who} failed otherwise"),
+        // the deepest point a refused wall's room test reached is the search's, not a closed form
+        // (solidcore-ops' tests bound it): compared without it
+        (Expect::Fails(e), Err(g)) => assert_eq!(&without_deepest(g), e, "{name}: {who} failed otherwise: {g}"),
         (Expect::Fails(e), Ok(m)) => panic!("{name}: {who} gave {m:?}, expected {e:?}"),
         (_, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (Expect::Volume(v), Ok(m)) => assert!(rel(m.size, *v) < 1e-9, "{name}: {who} volume {} vs analytic {v}", m.size),

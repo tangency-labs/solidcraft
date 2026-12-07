@@ -4210,6 +4210,11 @@ pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engi
         info.enabled = info.disabled_reason.is_none();
         return info;
     }
+    // Outside a sketch, Dimension dimensions on an annotation plane (RFC 0025).
+    if command.id == crate::model_gdt::DIMENSION && crate::model_gdt::dimensions_on_a_plane(app) {
+        info.enabled = true;
+        info.disabled_reason = None;
+    }
     // A drawing tool on the SKETCH tab kept shown outside a sketch starts one (#7904).
     if crate::workspace::starts_a_sketch(app, command.id) {
         info.enabled = true;

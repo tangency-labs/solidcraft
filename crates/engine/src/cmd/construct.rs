@@ -6,8 +6,8 @@
 //! `GeoRef` (`{"type": "edge", "at": …}`). Picked faces and edges are stored with their
 //! persistent names.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 

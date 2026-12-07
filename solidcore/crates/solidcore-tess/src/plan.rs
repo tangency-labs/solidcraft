@@ -9,42 +9,9 @@ use solidcore_record::Vec3;
 
 use crate::Mesh;
 
-/// One face's share of a [`TessPlan`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FacePlan {
-    /// The B-rep face (index in the body's face order).
-    pub face: u32,
-    /// Index into [`TessPlan::surfaces`]; `None` when every position and normal is given.
-    pub surface: Option<u32>,
-    /// Parameters of every vertex.
-    pub uv: Vec<[f64; 2]>,
-    /// Positions of the first `fixed.len()` vertices: the shared edge nodes, used exactly as
-    /// they are so the neighbouring face gets bit-identical boundary points.
-    pub fixed: Vec<Vec3>,
-    /// Normals of every vertex, only for faces without an evaluable surface.
-    pub normals: Vec<Vec3>,
-    /// The face is reversed against its surface: normals point the other way.
-    pub flip: bool,
-    /// Counter-clockwise seen from outside (orientation already applied).
-    pub triangles: Vec<[u32; 3]>,
-    /// The face's boundary nodes at a pole of higher order, with the normal each gets.
-    pub poles: Vec<crate::PoleNode>,
-}
-
-impl FacePlan {
-    /// The rule of node `k` if the plan names it a pole of higher order.
-    pub(crate) fn pole(&self, k: usize) -> Option<crate::PoleRule> {
-        self.poles
-            .iter()
-            .find(|p| p.node as usize == k)
-            .map(|p| p.rule)
-    }
-
-    /// Triangle `t` is on this face's own nodes (the evaluated mesh keeps only those).
-    fn has_nodes(&self, t: &[u32; 3]) -> bool {
-        t.iter().all(|&i| (i as usize) < self.uv.len())
-    }
-}
+/// One face's share of a [`TessPlan`]: data a viewport reads too, in `cad-mesh` (re-exported
+/// here under its old path).
+pub use cad_mesh::FacePlan;
 
 /// A body's display tessellation, ready to evaluate.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -57,6 +24,68 @@ pub struct TessPlan {
     pub edges: Vec<Vec<Vec3>>,
     /// Per edge: the faces it bounds.
     pub edge_faces: Vec<Vec<u32>>,
+}
+
+/// The plan as a viewport reads it: its surfaces borrowed in the neutral form a GPU evaluates
+/// ([`cad_mesh::PlanSurface`]), nothing copied.
+impl cad_mesh::DisplayPlan for TessPlan {
+    fn surface_count(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    fn surface(&self, i: usize) -> Option<cad_mesh::PlanSurface<'_>> {
+        use cad_mesh::{PlanCurve, PlanSurface};
+        use solidcore_convert::record_vec3;
+        Some(match self.surfaces.get(i)? {
+            EvalSurface::Plane { origin, du, dv } => PlanSurface::Plane {
+                origin: record_vec3(*origin),
+                du: record_vec3(*du),
+                dv: record_vec3(*dv),
+            },
+            EvalSurface::Nurbs {
+                degree,
+                knots,
+                count,
+                ctrl,
+                closed,
+            } => PlanSurface::Nurbs {
+                degree: *degree,
+                knots: [&knots[0], &knots[1]],
+                count: *count,
+                ctrl,
+                closed: *closed,
+            },
+            EvalSurface::Revolved {
+                profile,
+                origin,
+                axis,
+                transform,
+                swap,
+            } => PlanSurface::Revolved {
+                profile: PlanCurve {
+                    degree: profile.degree,
+                    knots: &profile.knots,
+                    ctrl: &profile.ctrl,
+                },
+                origin: record_vec3(*origin),
+                axis: record_vec3(*axis),
+                transform: *transform,
+                swap: *swap,
+            },
+        })
+    }
+
+    fn faces(&self) -> &[FacePlan] {
+        &self.faces
+    }
+
+    fn edges(&self) -> &[Vec<Vec3>] {
+        &self.edges
+    }
+
+    fn edge_faces(&self) -> &[Vec<u32>] {
+        &self.edge_faces
+    }
 }
 
 /// Minimum total vertices across faces to evaluate faces in parallel (thread wakeup overhead).

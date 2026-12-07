@@ -92,6 +92,9 @@ struct Drag {
 struct Sketch {
     /// The camera, for the shared navigation; none until the sketch is fitted.
     cam: Option<Camera>,
+    /// Its own navigation drag, apart from the model view's (boxed: it would make the dialog
+    /// state much larger than the other dialogs').
+    nav: Box<crate::navigation::ViewDrag>,
     drag: Option<Drag>,
     /// The dimension being typed: its key, its hole (a hole's), its text and whether its box has
     /// had the keyboard.
@@ -407,13 +410,28 @@ fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>], vals: &Vals) ->
     cam
 }
 
-/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. The model view
-/// keeps its own idea of where the pointer is.
-fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera) {
+/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. Only the
+/// sketch's own input moves it: its drag under way, a press that began on it, else the pointer
+/// over it. egui forgets where a press began when any button is let go, so a drag of the sketch's
+/// goes on through another button's click, and has its own release frame. It keeps its own drag
+/// (`drag`), and the model view its drag and its idea of where the pointer is.
+fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera, drag: &mut crate::navigation::ViewDrag) {
+    let shown = rect.intersect(ui.clip_rect());
+    let own = ui
+        .input(|i| {
+            (i.pointer.any_down() || i.pointer.any_released()).then(|| drag.active() || i.pointer.press_origin().is_some_and(|p| shown.contains(p)))
+        })
+        .unwrap_or_else(|| response.contains_pointer());
+    if !own {
+        *drag = Default::default();
+        return;
+    }
     let mouse = app.viewport.mouse;
+    drag.swap(app);
     crate::navigation::with_camera(app, cam, |app| {
         crate::navigation::handle(app, ui, rect, response, crate::navigation::NavCaps { orbit: false, pick: false });
     });
+    drag.swap(app);
     app.viewport.mouse = mouse;
 }
 
@@ -636,7 +654,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         }
     }
     if k.canvas.big.drag.is_none() {
-        navigate(app, ui, rect, &response, &mut cam);
+        navigate(app, ui, rect, &response, &mut cam, &mut k.canvas.big.nav);
         view = View::of(&cam, rect);
     }
     k.canvas.big.cam = Some(cam);

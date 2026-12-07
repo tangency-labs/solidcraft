@@ -488,6 +488,7 @@ fn write_container(
     if let Some(object) = metadata.as_object_mut() {
         object.remove("drawings");
         object.remove("plugin_data");
+        object.remove("markup_images");
         // The parts the drawings' images are, named where a release that can't read the drawings'
         // records (0.45.0) looks before it keeps a part, so its save keeps them.
         let mut parts: Vec<String> = doc
@@ -535,6 +536,9 @@ fn write_container(
     drawing::write(&mut writer, doc)?;
     for (key, data) in &doc.plugin_data {
         writer.part(&format!("{}{key}", solidcraft_doc::plugin_data::PREFIX), data, true)?;
+    }
+    for (name, data) in &doc.markup_images {
+        writer.part(&format!("{}{name}", solidcraft_doc::markup_image::PREFIX), data, false)?;
     }
     // The signature binds every authoritative part written above (never the optional caches), and
     // is written before them so their budget sees its bytes.
@@ -1157,38 +1161,51 @@ pub fn design_stamp_facts_file(path: &str) -> Result<DesignStampFacts> {
     design_stamp_facts(&bytes)
 }
 
+fn hash_container_content<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"container\0");
+    hash.update(provenance::sha256(document));
+    let mut names: Vec<(String, usize)> = reader.indexed_part_names().into_iter().filter(|(name, _)| provenance::is_authoritative(name)).collect();
+    names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, index) in names {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(provenance::sha256(&reader.limited_part_at(index, part_limit(&name))?));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn hash_plain_json_content(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    // Plain designs have no cache entries. Ignore layout of JSON text and object order.
+    let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
+        return Err(invalid("this JSON is not a SolidCraft design"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"json\0");
+    hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// Fingerprint the authored design. A container contributes its document and every other
 /// authoritative part, by name and uncompressed content. Model/display caches, signatures,
 /// container packaging metadata, compression and entry order do not contribute.
 pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
-    let mut hash = Sha256::new();
     if is_design_container(bytes) {
         let mut reader = PackageReader::new(Cursor::new(bytes))?;
         if drawing::container_kind(&mut reader)? == FileKind::Drawing {
             return Err(invalid("this file is a SolidCraft drawing, not a design"));
         }
-        hash.update(b"container\0");
-        hash.update(provenance::sha256(&reader.document(max_design())?));
-        let mut names = reader.part_names();
-        names.sort_unstable();
-        for name in names.into_iter().filter(|name| provenance::is_authoritative(name)) {
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(provenance::sha256(&reader.limited_part(&name, part_limit(&name))?));
-        }
+        let document = reader.document(max_design())?;
+        hash_container_content(&mut reader, &document)
     } else {
-        // Plain designs have no cache entries. Ignore layout of JSON text and object order.
-        let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
-        if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
-            return Err(invalid("this JSON is not a SolidCraft design"));
-        }
-        hash.update(b"json\0");
-        hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+        hash_plain_json_content(bytes)
     }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[derive(serde::Deserialize)]
@@ -1233,6 +1250,45 @@ pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
         serde_json::from_slice(bytes).map_err(invalid)?
     };
     links.paths()
+}
+
+/// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
+/// pass over its bytes.
+///
+/// For `.sc` containers this opens the ZIP archive once and decompresses `document.json` once,
+/// computing both [`read_design_link_paths_bytes`] and [`design_content_sha256`] from the same
+/// buffer while preserving each function's independent success/error semantics.
+pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<String>>, Result<String>) {
+    if let Err(e) = crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64) {
+        let msg = e.to_string();
+        return (Err(invalid(&msg)), Err(invalid(msg)));
+    }
+    if is_design_container(bytes) {
+        let mut reader = match PackageReader::new(Cursor::new(bytes)) {
+            Ok(reader) => reader,
+            Err(e) => {
+                let msg = e.to_string();
+                return (Err(IoError::Invalid(msg)), Err(e));
+            }
+        };
+        let document = reader.document(max_design()).map_err(IoError::from);
+        let link_paths = match &document {
+            Ok(doc) => serde_json::from_slice::<ComponentLinks>(doc).map_err(invalid).and_then(ComponentLinks::paths),
+            Err(e) => Err(IoError::Invalid(e.to_string())),
+        };
+        let content_sha256 = (|| -> Result<String> {
+            if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+                return Err(invalid("this file is a SolidCraft drawing, not a design"));
+            }
+            let doc = document?;
+            hash_container_content(&mut reader, &doc)
+        })();
+        (link_paths, content_sha256)
+    } else {
+        let link_paths = serde_json::from_slice::<ComponentLinks>(bytes).map_err(invalid).and_then(ComponentLinks::paths);
+        let content_sha256 = hash_plain_json_content(bytes);
+        (link_paths, content_sha256)
+    }
 }
 
 /// Read a dependency's component links without buffering its document or reading its other
@@ -1682,6 +1738,25 @@ fn hydrate_plugin_data<R: Read + Seek>(doc: &mut Document, reader: &mut PackageR
     }
 }
 
+/// Review markup pictures: each `markups/<guid>.png` or `.jpg` part, as its bytes. One that does
+/// not read, or is not a picture, is left out; the design opens all the same.
+fn hydrate_markup_images<R: Read + Seek>(doc: &mut Document, reader: &mut PackageReader<R>) {
+    use solidcraft_doc::markup_image::{MAX_BYTES, MAX_FILES, MAX_TOTAL_BYTES, PREFIX, kind, valid_name};
+    let mut total = 0u64;
+    for name in reader.part_names() {
+        let Some(file) = name.strip_prefix(PREFIX).filter(|f| valid_name(f)) else { continue };
+        if doc.markup_images.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(bytes) = reader.limited_part(&name, MAX_BYTES) else { continue };
+        if kind(&bytes).is_none() || total.saturating_add(bytes.len() as u64) > MAX_TOTAL_BYTES {
+            continue;
+        }
+        total = total.saturating_add(bytes.len() as u64);
+        doc.markup_images.insert(file.to_string(), bytes.into());
+    }
+}
+
 /// An optional, self-declared generator label or record.
 fn is_generator_metadata(value: &Value) -> bool {
     value.is_string() || value.is_object()
@@ -1791,6 +1866,7 @@ fn read_known_document<R: Read + Seek>(
     }
     let mut records_parts = RecordsParts::new(false, record_bodies);
     hydrate_plugin_data(&mut doc, reader);
+    hydrate_markup_images(&mut doc, reader);
     for (index, feature) in doc.features.iter_mut().enumerate() {
         let fref = refs.features.get(&index);
         match &mut feature.kind {
@@ -1901,6 +1977,7 @@ fn read_newer_document<R: Read + Seek>(
         hydrate_newer(&mut doc, &metadata, container, reader, &mut records_parts)?;
     }
     hydrate_plugin_data(&mut doc, reader);
+    hydrate_markup_images(&mut doc, reader);
     for (index, feature) in doc.features.iter_mut().enumerate() {
         let value = metadata.get("features").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing feature metadata"))?;
         match &mut feature.kind {
@@ -2829,7 +2906,7 @@ fn hydrate_texture_resources<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
 
     /// A save copies an import's source blob from the container the design came from when the
     /// content has not changed: the file it writes is the one encoding the content writes, and an
@@ -2997,7 +3074,7 @@ mod tests {
             id: 1,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
+            origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0; n * 3].into()),
             colors: Colors(vec![128; n * 3].into()),
             source_points: n as u64,
@@ -3109,10 +3186,7 @@ mod tests {
     }
 
     fn native_geometry() -> solidcraft_doc::SavedModel {
-        saved_model(vec![
-            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))
-                .unwrap(),
-        ])
+        saved_model(vec![solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.)).unwrap()])
     }
 
     #[test]
@@ -3600,7 +3674,7 @@ mod tests {
 
     #[test]
     fn model_cache_stores_repeated_parts_once_and_keeps_placed_copies() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let mut bodies = vec![part.clone(), part.clone()];
@@ -3628,7 +3702,7 @@ mod tests {
 
     #[test]
     fn the_native_cache_carries_a_mesh_bodys_fan_diagonals() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         // A quad as two triangles with its fan diagonal marked, as an OBJ's reader marks it
         // (#26924): a design reopened from its cache shows the same edges as before saving.
         let body = solidcraft_kernel::mesh_body_with_fan_diagonals(
@@ -3650,7 +3724,7 @@ mod tests {
     /// same (sorted) order, the same numbers.
     #[test]
     fn the_model_cache_manifest_is_what_a_json_tree_writes() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let t = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50.5, -0.25, 1e-7, 1.]];
@@ -3668,7 +3742,7 @@ mod tests {
     /// a part of its own and opens with the same records, which build the same body.
     #[test]
     fn an_import_kept_as_records_survives_saving_and_opening() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let body = solidcraft_kernel::RecordBody {
@@ -3732,7 +3806,7 @@ mod tests {
     /// it from that cache: the kernel bodies' own encoding keeps no names, the records do.
     #[test]
     fn model_cache_keeps_the_names_of_imported_colours() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let faces = vec![solidcraft_kernel::FacePaint { face: 0, color: [0., 0., 1.], opacity: 1., name: Some("Accent".into()) }];
         let named = part.with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(solidcraft_kernel::Paint {
@@ -3774,7 +3848,7 @@ mod tests {
 
     #[test]
     fn model_cache_keeps_mesh_bodies_with_the_rest_of_the_model() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let corners = [Vec3::ZERO, Vec3::new(10., 0., 0.), Vec3::new(0., 10., 0.), Vec3::new(0., 0., 10.)];
         let tetra = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
             .unwrap()
@@ -3894,7 +3968,7 @@ mod tests {
     /// the failing body and feature rather than misdiagnosing the refusal as file size budget (#21610).
     #[test]
     fn unencodable_body_refusal_identifies_body_and_feature_name() -> Result<()> {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let broken = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.))?.with_paint(Some(solidcraft_kernel::Paint {
             opacity: 1.0,
             faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
@@ -3928,14 +4002,14 @@ mod tests {
 
     /// A box the cache cannot store exactly (a paint on a face it does not have).
     fn unencodable_box() -> solidcraft_kernel::Body {
-        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 10., 10.))
-            .unwrap()
-            .with_paint(Some(solidcraft_kernel::Paint {
+        solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 10., 10.)).unwrap().with_paint(Some(
+            solidcraft_kernel::Paint {
                 opacity: 1.0,
                 faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
                 name: None,
                 layer: None,
-            }))
+            },
+        ))
     }
 
     /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
@@ -3965,8 +4039,7 @@ mod tests {
     /// and the note names the body, its feature and why, never the design file budget.
     #[test]
     fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
-        let healthy =
-            || solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.));
+        let healthy = || solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.));
         // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
         // it away: the final state is healthy, the state of feature 2 is not.
         let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
@@ -4009,8 +4082,7 @@ mod tests {
     /// and the refusal names the body and the reason, not the design file budget (#21610).
     #[test]
     fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
-        let healthy =
-            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))?;
+        let healthy = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.))?;
         let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
         model.records["model_bodies"][1]["name"] = json!("CoolingFin");
         let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
@@ -4106,7 +4178,7 @@ mod tests {
 
     #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
 
         let base = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
@@ -4159,8 +4231,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_adopts_the_model_with_a_large_point_clouds_properties() {
+        use cad_values::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, On, PointCloud, Points};
-        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("With a scan");
         doc.add_feature(FeatureKind::MeshImport { file: "reference.obj".into(), meshes: vec![mesh()] }, None).unwrap();
@@ -4222,13 +4294,7 @@ mod tests {
     /// document evaluated it.
     fn timeline_model() -> solidcraft_doc::SavedModel {
         let bodies: Vec<_> = (0..40)
-            .map(|i| {
-                solidcraft_kernel::box_solid(
-                    solidcraft_kernel::api::record::Vec3::ZERO,
-                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
-                )
-                .unwrap()
-            })
+            .map(|i| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
             .collect();
         let records: Vec<Value> = (0..40)
             .map(|i| json!({"name": format!("Body{i}"), "feature": 1 + i / 8, "component": 0, "key": "0000000000000001", "names": 0, "body": i}))
@@ -4797,6 +4863,12 @@ mod tests {
         occt_identity.as_array_mut().unwrap().push(json!("occt"));
         assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+        // A route that asks a registered kernel for an operation keeps caches of its own; the
+        // all-solidcore route keeps today's identity.
+        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
+        let routed = native_cache::identity_for_route("solidcore", &route);
+        assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
+        assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 
         let other = if active == "solidcore" { "occt" } else { "solidcore" };
         manifest["kernel"] = json!(other);
@@ -4944,12 +5016,8 @@ mod tests {
         // The payloads (images among them) need a container; a plain design is also a .json one.
         let (mut payloads, mut plain) = (document(), Document::new("Plain"));
         assert!(write_design_container(&payloads).is_ok() && crate::write_design(&plain).is_ok());
-        let far = solidcraft_doc::NamedView {
-            name: "Far".into(),
-            target: solidcraft_kernel::api::record::Vec3::new(1e12, 0.0, 0.0),
-            distance: 1.0,
-            ..Default::default()
-        };
+        let far =
+            solidcraft_doc::NamedView { name: "Far".into(), target: cad_values::Vec3::new(1e12, 0.0, 0.0), distance: 1.0, ..Default::default() };
         payloads.named_views.push(far.clone());
         plain.named_views.push(far);
         for error in [write_design_container(&payloads).unwrap_err(), crate::write_design(&plain).unwrap_err()] {
@@ -5118,7 +5186,7 @@ mod tests {
     /// Records this build wrote read whole.
     #[test]
     fn a_newer_builds_records_this_build_cannot_read_cost_only_their_import() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let face_origin = (0..brep.faces.len() as u64).collect();
@@ -5389,6 +5457,38 @@ mod tests {
         }
     }
 
+    /// Review markup pictures are parts of their own under `markups/`, as bytes, named by the
+    /// markup set; a design without any has none. A part that is not a picture's name, or not a
+    /// PNG or JPEG, is left out. The design's JSON never holds them, and a plain JSON design can't
+    /// carry them and refuses to save.
+    #[test]
+    fn markup_pictures_are_parts_of_the_container() {
+        let doc = document();
+        let without = parts(&write_design_container(&doc).unwrap());
+        assert!(without.keys().all(|name| !name.starts_with("markups/")));
+        let png: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A].into_iter().chain(0..=255).collect();
+        let jpg: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3].to_vec();
+        let mut with = doc.clone();
+        with.markup_images.insert("0123456789abcdef0123456789abcdef.png".into(), png.as_slice().into());
+        with.markup_images.insert("fedcba9876543210fedcba9876543210.jpg".into(), jpg.as_slice().into());
+        let mut entries = parts(&write_design_container(&with).unwrap());
+        assert_eq!(entries["markups/0123456789abcdef0123456789abcdef.png"], png, "the bytes, not text");
+        assert_eq!(entries["markups/fedcba9876543210fedcba9876543210.jpg"], jpg);
+        let metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        assert!(metadata.get("markup_images").is_none(), "the parts stand beside the design's record");
+        assert_eq!(crate::read_design(&package(&entries)).unwrap().markup_images, with.markup_images);
+
+        entries.insert("markups/x.png".into(), png.clone());
+        entries.insert("markups/00000000000000000000000000000000.png".into(), b"GIF89a".to_vec());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.markup_images, with.markup_images, "only pictures under their own names");
+        assert_eq!(opened.features, doc.features);
+
+        let refused = crate::write_design(&opened).unwrap_err().to_string();
+        assert!(refused.contains("review pictures"), "{refused}");
+        assert!(!opened.to_json().contains("markup_images"), "never written as text");
+    }
+
     /// Plugin data under `plugins/<plugin-id>/` opens and saves back byte for byte with no plugin
     /// installed; a design without any has no `plugins/` part, and a part that is not a plugin data
     /// name is not kept. The model holds the bytes, never text; a plain JSON design can't carry
@@ -5487,7 +5587,7 @@ mod tests {
             id: 7,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
+            origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
@@ -5911,7 +6011,7 @@ mod tests {
     /// A valid STEP cube, padded with a comment to `length` bytes. `noisy` padding barely
     /// compresses; otherwise it is repetitive like the text of a real large export.
     fn padded_step(length: usize, noisy: bool) -> String {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let step = solidcraft_kernel::step_export(&[&cube], "padded").unwrap();
         let (head, tail) = step.split_at(step.find("DATA;").unwrap() + 5);
@@ -6062,13 +6162,7 @@ mod tests {
             encoder.finish().unwrap().len() as u64
         };
         let boxes = (1..=24)
-            .map(|i| {
-                solidcraft_kernel::box_solid(
-                    solidcraft_kernel::api::record::Vec3::ZERO,
-                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
-                )
-                .unwrap()
-            })
+            .map(|i| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
             .collect::<Vec<_>>();
         let model = saved_model(boxes);
         let doc = document();
@@ -6257,17 +6351,27 @@ mod tests {
 
     #[test]
     fn a_route_is_saved_without_joints_or_other_assembly_records() {
+        use cad_values::Vec3;
         use solidcraft_doc::routes::{CableRoute, RouteAnchor};
-        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("Static cable");
         let id = doc.allocate_id().unwrap();
-        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            sources: vec![],
+        };
         doc.cable_routes.push(CableRoute {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
+            lengths: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
@@ -6301,7 +6405,7 @@ mod tests {
 
     #[test]
     fn saved_sections_round_trip_and_an_old_design_has_none() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
         let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
@@ -6600,7 +6704,7 @@ mod tests {
     #[test]
     #[ignore = "manual IO performance measurement"]
     fn benchmark_step_storage() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let bodies: Vec<_> = (0..512)
             .map(|i| {
                 let corner = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
@@ -6712,5 +6816,59 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn inspect_design_links_and_content_sha256_matches_separate_calls() {
+        // 1. Packaged `.sc` container with component links and authoritative STEP + mesh blobs.
+        let mut doc = document();
+        doc.links.insert(1, solidcraft_doc::DesignLink { path: "parts/bracket.sc".into(), ..Default::default() });
+        doc.links.insert(2, solidcraft_doc::DesignLink { path: "parts/bolt.sc".into(), ..Default::default() });
+        let container = write_design_container(&doc).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&container);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(&container).unwrap());
+        assert_eq!(sha_single.unwrap(), design_content_sha256(&container).unwrap());
+
+        // 2. Plain JSON design with links.
+        let json_bytes = crate::write_design(&without_images(&doc)).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&json_bytes);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(&json_bytes).unwrap());
+        assert_eq!(sha_single.unwrap(), design_content_sha256(&json_bytes).unwrap());
+
+        // 3. Drawing container: content_sha256 must return the drawing error just like design_content_sha256.
+        let mut ids = solidcraft_doc::ids::IdSource::seeded(27254);
+        let sheet = solidcraft_geom::drawing_sheet::Sheet::standard(
+            solidcraft_geom::drawing_sheet::PaperSize::A3,
+            solidcraft_geom::drawing_sheet::Orientation::Landscape,
+        );
+        let drawing = solidcraft_doc::drawing::Drawing::new(
+            "Sheet",
+            "en-GB",
+            "Sheet 1",
+            sheet,
+            Some(solidcraft_geom::drawing_sheet::DrawingBorderProfile::iso()),
+            &BTreeSet::new(),
+            &mut ids,
+        )
+        .unwrap();
+        let drawing_bytes = write_drawing_container(&drawing).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&drawing_bytes);
+        assert_eq!(links_single.is_ok(), read_design_link_paths_bytes(&drawing_bytes).is_ok());
+        assert!(sha_single.is_err());
+        assert_eq!(sha_single.unwrap_err().to_string(), design_content_sha256(&drawing_bytes).unwrap_err().to_string());
+
+        // 4. Non-ZIP / non-JSON bytes (e.g. STEP payload) and corrupt ZIP bytes.
+        for non_design in [b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;".as_slice(), b"PK\x03\x04truncated".as_slice()] {
+            let (links_single, sha_single) = inspect_design_links_and_content_sha256(non_design);
+            assert_eq!(links_single.is_ok(), read_design_link_paths_bytes(non_design).is_ok());
+            assert_eq!(sha_single.is_ok(), design_content_sha256(non_design).is_ok());
+        }
+
+        // 5. Legacy untagged format-1 plain JSON: link paths succeed while content_sha256 rejects missing format.
+        let untagged = br#"{"links":{"1":{"path":"sub.sc"}}}"#;
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(untagged);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(untagged).unwrap());
+        assert!(sha_single.is_err());
+        assert!(design_content_sha256(untagged).is_err());
     }
 }

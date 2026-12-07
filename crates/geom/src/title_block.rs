@@ -24,7 +24,7 @@ use crate::Aabb2;
 use crate::cell::{self, Content, Fit, Format, HAlign, Part, Source, is_snake_case};
 use crate::drawing_sheet::SheetLayout;
 use crate::paper::{Group, Item, MAX_LINE_MM, ObjectKind};
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 
 /// The most cells a block may have.
 pub const MAX_CELLS: usize = 64;

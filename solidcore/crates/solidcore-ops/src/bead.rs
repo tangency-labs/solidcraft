@@ -12,7 +12,7 @@
 //! indices; [`inside_corners`] and [`pair_angle`] read the corners an edge has and the angle of
 //! one.
 
-use solidcore::blend::foot_blend::FootBlend;
+use solidcore::blend::foot_blend::{foot_end, FootBlend};
 /// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
 pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
@@ -597,6 +597,14 @@ pub struct MeetRead {
     pub angle: f64,
     /// The joints found that are cut short where a part ends, in the joints' order.
     pub cut_short: Vec<CutShort>,
+    /// The first joint's start and end, in the order its spans count from.
+    pub ends: [[f64; 3]; 2],
+    /// The first joint's length along its own curve, between [`MeetRead::ends`]: where a part
+    /// ends first, only the stretch the faces meet along.
+    pub length: f64,
+    /// How many joints the faces meet along: more than one where an edge meets the other face
+    /// along several stretches (an opening in a plate under a web), or along several edges.
+    pub joints: usize,
 }
 
 /// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
@@ -624,11 +632,138 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             return Ok(Ok(None));
         };
         let cut_short = found.iter().filter_map(|(_, cut)| *cut).collect();
-        match angle_of(k, &refs, first) {
-            Ok(angle) => Ok(Ok(Some(MeetRead { angle, cut_short }))),
+        let read = angle_of(k, &refs, first)
+            .and_then(|angle| joint_ends(k, first).map(|(ends, length)| (angle, ends, length)));
+        match read {
+            Ok((angle, ends, length)) => Ok(Ok(Some(MeetRead {
+                angle,
+                cut_short,
+                ends,
+                length,
+                joints: found.len(),
+            }))),
             Err(e) => first_refused(k, &refs, e),
         }
     })?
+}
+
+/// How closely [`meet_read`] reads a joint's length, as the kernel's joints are measured.
+const JOINT_LENGTH_ACCURACY: f64 = 1e-12;
+
+/// The start and the end of the kernel's joint `joint` (a [`BeadJoint::Faces`]) over its own
+/// interval, and its length between them along its curve.
+fn joint_ends(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<([[f64; 3]; 2], f64)> {
+    let BeadJoint::Faces { joint, .. } = joint else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let interval = joint.natural_interval();
+    let a = joint.evaluate_point(k, interval.min())?;
+    let b = joint.evaluate_point(k, interval.max())?;
+    let length = joint.length(k, &interval, JOINT_LENGTH_ACCURACY)?;
+    Ok(([[a.x, a.y, a.z], [b.x, b.y, b.z]], length))
+}
+
+/// How far the T check's probe points stand off the joint's faces at least (mm): well inside any
+/// plate a joint joins, and ten times the bodies' tolerance where that is more ([`is_tee`]).
+pub const TEE_PROBE: f64 = 0.01;
+
+/// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` (record
+/// indices; the parts with their record orders, one part twice for a joint of one body) meet at
+/// `at`, a point of both, as a T joint: one body's foot ends inside the other body's face, either
+/// way round. Past the first body's far side, just under the other face, lies the other body's
+/// material; at a corner joint that body ends there. Read on the bodies' exact faces and
+/// material, no mesh: each face's point at `at` (within `reach`) and its outward normal there, a
+/// probe point in the foot [`TEE_PROBE`] off both faces, the ray from it across the foot to the
+/// far face, and the point just past that face's foot. A point on neither face, faces that meet
+/// flat, or a read with no answer (no material at the probe, no far face) is no T.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past its list or a reach that is not finite and positive;
+/// the kernel's other errors.
+pub fn is_tee(
+    parts: &[(&Body, &Order)],
+    bodies: [usize; 2],
+    faces: [usize; 2],
+    at: [f64; 3],
+    reach: f64,
+) -> Result<bool> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(Error::Argument);
+    }
+    let [ia, ib] = bodies;
+    let [f, g] = faces;
+    let (Some(&(a, oa)), Some(&(b, ob))) = (parts.get(ia), parts.get(ib)) else {
+        return Err(Error::Argument);
+    };
+    let (Some(on_f), Some(on_g)) = (
+        a.point_on_face(oa, f, at, reach)?,
+        b.point_on_face(ob, g, at, reach)?,
+    ) else {
+        return Ok(false);
+    };
+    let (Some(nf), Some(ng)) = (
+        a.face_normal_at_point(oa, f, on_f)?,
+        b.face_normal_at_point(ob, g, on_g)?,
+    ) else {
+        return Ok(false);
+    };
+    let probe = foot_end::probe_distance([a.tolerance()?, b.tolerance()?], TEE_PROBE);
+    Ok(
+        other_past_foot((a, oa), nf.value, b, ng.value, on_g, probe)?
+            || other_past_foot((b, ob), ng.value, a, nf.value, on_g, probe)?,
+    )
+}
+
+/// Whether `other`'s material lies past the far side of `foot`'s body, `probe` under `other`'s
+/// face ([`is_tee`]), `nf` and `no` the faces' outward normals at `p`: the kernel places a point
+/// in the foot `probe` off both faces and the way across it
+/// ([`solidcore::blend::foot_blend::foot_end`]); the ray from it finds the foot's far face, and
+/// the kernel places the point `probe` past that face's foot, under `other`'s face.
+fn other_past_foot(
+    foot: (&Body, &Order),
+    nf: [f64; 3],
+    other: &Body,
+    no: [f64; 3],
+    p: [f64; 3],
+    probe: f64,
+) -> Result<bool> {
+    let (body, order) = foot;
+    let no = vector(no);
+    let Some(across) = foot_end::foot_probe(vector(nf), no, vector(p), probe) else {
+        return Ok(false);
+    };
+    let inside = array_of(across.inside);
+    if !material_at(body, inside)? {
+        return Ok(false);
+    }
+    let Some(hit) = body.face_hit_by_ray(order, inside, array_of(across.away))? else {
+        return Ok(false);
+    };
+    let Some(n) = body.face_normal_at_point(order, hit.face, hit.point)? else {
+        return Ok(false);
+    };
+    let Some(past) = foot_end::past_far_side(across, vector(hit.point), vector(n.value), no, probe)
+    else {
+        return Ok(false);
+    };
+    material_at(other, array_of(past))
+}
+
+/// Whether `p` lies in `body`'s material, off its boundary.
+fn material_at(body: &Body, p: [f64; 3]) -> Result<bool> {
+    let mut class = body.classify_points(&[p])?;
+    Ok(matches!(class.pop(), Some(Ok(crate::PointClass::Inside))))
+}
+
+fn vector([x, y, z]: [f64; 3]) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+fn array_of(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
 }
 
 /// The kernel's joints for `meet` on `parts` (the copies `copies`, with their orders), each with
@@ -830,6 +965,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
                 at: None,
                 face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
                 why: None,
+                builds: false,
             };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }

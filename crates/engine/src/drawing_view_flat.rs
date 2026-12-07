@@ -5,8 +5,8 @@
 //! chain line (long dash, dot), one bent down a double-chain line (long dash, two dots), both narrow
 //! ([`bend_dashes_mm`]). A flat has no hidden lines, so none are worked out and no model is evaluated.
 
+use cad_values::{Seg2, Vec2};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;

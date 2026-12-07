@@ -879,7 +879,9 @@ crates/solidcore-kernel/src/nurbs/srf_tool/p3.rs	RemoveAll::step	int-div	3	prove
 crates/solidcore-kernel/src/nurbs/srf_tool/p3.rs	RemoveAll::step	int-rem	1	proven	(deg + sd) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::deriv_u	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::deriv_v	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	1	proven	chunks_mut(dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	1	proven	chunks(width)	width = other.dv + 1 and other.dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so width is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	2	proven	chunks_mut(dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	with_capacity	1	proven	Vec::with_capacity(other.c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::rows	chunks	1	proven	chunks(self.dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	1	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
 crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	2	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
@@ -917,7 +919,6 @@ crates/solidcore-kernel/src/primitive/api_curves.rs	create_helix	Ord::clamp	1	pr
 crates/solidcore-kernel/src/primitive/api_curves.rs	segments	int-rem	1	proven	(ii + 1) % points.len()	inside iteration over points, so len() > 0
 crates/solidcore-kernel/src/primitive/api_curves.rs	segments	with_capacity	1	proven	Vec::with_capacity(points.len())	points.len() is an in-memory slice length
 crates/solidcore-kernel/src/primitive/api_primitives.rs	create_pyramid	int-rem	1	proven	(ii + 1) % 4	constant non-zero divisor
-crates/solidcore-kernel/src/primitive/api_primitives.rs	create_pyramid	int-rem	2	proven	(ii + 1) % 4	constant non-zero divisor
 crates/solidcore-kernel/src/primitive/primitive_creation/model.rs	PrimitiveModel::unlock_mark	Vec::remove	1	proven	remove(at)	at is rposition() in the same Vec
 crates/solidcore-kernel/src/primitive/primitive_creation/p1/boolean.rs	finish_with	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-kernel/src/primitive/primitive_creation/p1/boolean.rs	finish_with	step_by	2	proven	step_by(2)	constant non-zero step

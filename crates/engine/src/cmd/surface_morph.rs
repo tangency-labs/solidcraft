@@ -41,7 +41,7 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("no body `{control}`")));
     }
 
-    let faces: Vec<solidcore_record::Vec3> = match p.get("faces") {
+    let faces: Vec<cad_values::Vec3> = match p.get("faces") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => {
             a.iter().map(|v| vec3(v).ok_or_else(|| bad(cmd, "`faces` entries must be [x, y, z] points"))).collect::<Result<_>>()?

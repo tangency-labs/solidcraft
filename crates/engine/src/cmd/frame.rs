@@ -10,8 +10,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Seg2, Vec2};
 use solidcraft_doc::construct::{DatumItem, GeoRef};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::frame::sizes::{self, Family};
@@ -194,6 +194,7 @@ fn plate(s: &mut Session, p: &Value) -> Result<Value> {
     // result gives them before creating a durable attachment, also for members later removed
     // by another feature. Preserve reserved names of deleted lines.
     if let Some(anchor) = super::sketch::face::anchor(&plane)
+        && s.model.state().body(&anchor.target.body).is_some_and(|b| b.feature == anchor.target.origin_feature)
         && let Some(pins) = super::browser::member_pins(s, anchor.target.origin_feature)
     {
         let source = s.doc_mut().feature_mut(anchor.target.origin_feature).ok_or_else(|| bad(cmd, "member producer disappeared"))?;

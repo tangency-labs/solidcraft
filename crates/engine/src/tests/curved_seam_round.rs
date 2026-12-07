@@ -9,7 +9,7 @@
 use solidcraft_derive::json;
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::*;
 

@@ -90,6 +90,11 @@ pub fn delete_selection(app: &mut SolveApp) {
         return;
     }
     let mut params = selection_params(app);
+    // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
+    // or datum open in its tool goes as a selected item does.
+    if is_empty(&params) && crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
         && let Some(id) = edited_joint(app)

@@ -89,6 +89,25 @@ pub struct TabSlotCut {
     pub d: Vec2,
     /// The stretches and tabs, made or skipped.
     pub plan: Vec<StretchPlan>,
+    /// The bodies the plates were made from, step by step, so a caller can follow each face of
+    /// T and S through the cut ([`TabSlotSteps`]).
+    pub steps: TabSlotSteps,
+}
+
+/// How [`Body::tab_slot_cut`] made its plates, each step one kernel boolean whose face history
+/// names its operands in the order given here. Bodies only: the geometry is the cut's.
+#[derive(Debug)]
+pub struct TabSlotSteps {
+    /// An overlap joint's T trimmed to P: the slab cut from T, and the trimmed T.
+    pub trim: Option<(Body, Body)>,
+    /// The tab prisms joined to T (or to the trimmed T), in the join's order after it.
+    pub tabs: Vec<Body>,
+    /// T (or the trimmed T) with its tabs joined: the tab plate when no root is relieved.
+    pub joined: Body,
+    /// The union of the root reliefs cut from `joined`, when any.
+    pub roots: Option<Body>,
+    /// The union of the slots cut from S, when any.
+    pub slots: Option<Body>,
 }
 
 /// One tab of a stretch: where it starts along the strip, its slot outline in P's frame, and
@@ -435,22 +454,24 @@ impl PlateBody for Body {
         // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
         // to that trimmed plate, so T keeps no material on S's side of P but its tabs. A joint
         // that makes no tab (every slot skipped) leaves T as it was.
-        let base = if joint.contact == Contact::Overlap && !slots.is_empty() { trim_to(self, p)? } else { self.clone() };
-        tabs.insert(0, base);
-        let joined = union_all(&tabs.iter().collect::<Vec<_>>()).map_err(kernel)?;
-        let tab_plate = if roots.is_empty() {
-            joined
+        let trim = if joint.contact == Contact::Overlap && !slots.is_empty() { Some(trim_to(self, p)?) } else { None };
+        let base = trim.as_ref().map_or_else(|| self.clone(), |(_, trimmed)| trimmed.clone());
+        let operands: Vec<&Body> = core::iter::once(&base).chain(&tabs).collect();
+        let joined = union_all(&operands).map_err(kernel)?;
+        let (tab_plate, roots) = if roots.is_empty() {
+            (joined.clone(), None)
         } else {
             let tool = union_all(&roots.iter().collect::<Vec<_>>()).map_err(kernel)?;
-            boolean(&joined, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?
+            (boolean(&joined, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?, Some(tool))
         };
-        let slot_plate = if slots.is_empty() {
-            slot.clone()
+        let (slot_plate, slots) = if slots.is_empty() {
+            (slot.clone(), None)
         } else {
             let tool = union_all(&slots.iter().collect::<Vec<_>>()).map_err(kernel)?;
-            boolean(slot, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?
+            (boolean(slot, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?, Some(tool))
         };
-        Ok(Ok(TabSlotCut { tab_plate, slot_plate, d, plan }))
+        let steps = TabSlotSteps { trim, tabs, joined, roots, slots };
+        Ok(Ok(TabSlotCut { tab_plate, slot_plate, d, plan, steps }))
     }
 }
 
@@ -492,7 +513,8 @@ const fn level_of(contact: Contact) -> f64 {
 /// Those of [`bounds`], of the slab and of the boolean; the `Empty` refusal when
 /// nothing of `t` lies in front of `p`.
 #[allow(clippy::float_arithmetic, reason = "the slab's size: a bound on the body's reach from p's frame origin")]
-fn trim_to(t: &Body, p: Plane) -> Result<Body> {
+/// `t` trimmed to `p`: the slab cut from it and the trimmed body.
+fn trim_to(t: &Body, p: Plane) -> Result<(Body, Body)> {
     let (lo, hi) = bounds(t)?;
     let reach = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs()));
     // Every point of t is within sqrt(3) * reach of the world origin, so within that plus
@@ -500,7 +522,8 @@ fn trim_to(t: &Body, p: Plane) -> Result<Body> {
     let r = 4.0 * (reach + p.offset.abs() + 1.0);
     let square = ts::slot_outline(-r, 2.0 * r, (-r, r), 0.0)?;
     let slab = slot_prism(p, &square, 2.0 * r, 0.0)?;
-    boolean(t, &slab, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))
+    let trimmed = boolean(t, &slab, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?;
+    Ok((slab, trimmed))
 }
 
 pub use crate::plate_contact::{slot_prism, tab_prism};

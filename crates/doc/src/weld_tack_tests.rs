@@ -12,7 +12,7 @@
 
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::{box_solid, cylinder};
 
 use super::*;

@@ -556,7 +556,7 @@ fn adjacent_profiles_from_slanted_face_use_same_merged_centre_as_geometry() {
     let min_z = mesh.bounds().min.z;
     // The extrude starts on the slanted face, so where it starts under the merged profiles'
     // middle (x = 5, y = 5) is where a ray up through the solid first meets it.
-    let (t, _) = mesh.raycast(solidcore_record::Vec3::new(5.0, 5.0, 0.0), solidcore_record::Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let (t, _) = mesh.raycast(cad_values::Vec3::new(5.0, 5.0, 0.0), cad_values::Vec3::new(0.0, 0.0, 1.0)).unwrap();
     let start_z = t;
     assert!((start_z - (10.0 + 2.0 / angle.cos() - 5.0 * angle.tan())).abs() < 1e-6, "the start follows the face: {start_z}");
     open(&mut h);
@@ -618,7 +618,7 @@ fn the_arrow_from_a_slanted_face_with_to_starts_where_the_build_does() {
         // Where the body starts under the square's middle (y -2, z 5): a ray along +X first
         // meets it there, 3 mm before the start with Two Sides.
         let mesh = h.app.session.world_state().unwrap().body("Fill").unwrap().mesh();
-        let (t, _) = mesh.raycast(solidcore_record::Vec3::new(-20.0, -2.0, 5.0), solidcore_record::Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        let (t, _) = mesh.raycast(cad_values::Vec3::new(-20.0, -2.0, 5.0), cad_values::Vec3::new(1.0, 0.0, 0.0)).unwrap();
         let built = -20.0 + t + if two_sides { 3.0 } else { 0.0 };
         assert!((built - start_x).abs() < 1e-6, "two sides {two_sides}: the build starts at x {built}");
         open(&mut h);
@@ -1627,7 +1627,7 @@ fn surface_extrude_dialog_ends_at_a_picked_face() {
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     h.frames(2);
     assert!(matches!(surf(&h), crate::dialogs_surface::Surf::Extrude { to_object: true, .. }));
-    let lid = crate::dialogs::face_sel(&h.app.session, solidcore_record::Vec3::new(0.0, 0.0, 10.0)).expect("the lid's bottom face");
+    let lid = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(0.0, 0.0, 10.0)).expect("the lid's bottom face");
     {
         let d = h.app.dialog.as_mut().unwrap();
         assert_eq!(d.active_input().unwrap().label, "To Object", "the To Object input takes the next pick");
@@ -1636,7 +1636,7 @@ fn surface_extrude_dialog_ends_at_a_picked_face() {
     }
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-    assert_eq!(extent(&h).to.map(|p| p.0), Some(solidcore_record::Vec3::new(0.0, 0.0, 10.0)));
+    assert_eq!(extent(&h).to.map(|p| p.0), Some(cad_values::Vec3::new(0.0, 0.0, 10.0)));
     assert!((top(&h) - 10.0).abs() < 1e-6, "the surface ends at the lid: {}", top(&h));
 
     // Editing it again shows To Object with the face, and OK keeps it.
@@ -1647,7 +1647,7 @@ fn surface_extrude_dialog_ends_at_a_picked_face() {
     assert_eq!(picked, Some(1));
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-    assert_eq!(extent(&h).to.map(|p| p.0), Some(solidcore_record::Vec3::new(0.0, 0.0, 10.0)));
+    assert_eq!(extent(&h).to.map(|p| p.0), Some(cad_values::Vec3::new(0.0, 0.0, 10.0)));
 }
 
 /// Surface Extrude's Taper Angle (#10129): the row steps by a degree as Extrude's does, OK saves
@@ -1801,7 +1801,7 @@ fn two_boxes_and_a_bridge() -> (Harness, u64) {
     let plane = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane;
     let at = |x: f64, y: f64| {
         use solidcraft_engine::geom::prelude::*;
-        let q = plane.to_local(solidcore_record::Vec3::new(x, y, 10.0));
+        let q = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
         json!([q.x, q.y])
     };
     h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(28.0, 8.0)})).unwrap();
@@ -1848,7 +1848,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
             *direction = 1;
             *all = through_all;
             if !through_all {
-                d.pick(&h.app.session, solidcraft_engine::Sel::Vertex { body: "Right".into(), point: solidcore_record::Vec3::new(35.0, 10.0, 0.0) });
+                d.pick(&h.app.session, solidcraft_engine::Sel::Vertex { body: "Right".into(), point: cad_values::Vec3::new(35.0, 10.0, 0.0) });
             }
         }
         h.frames(2);
@@ -1869,7 +1869,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         let FeatureKind::Extrude { targets, extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
         assert_eq!(targets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), if picked { vec!["Right"] } else { vec![] });
-        assert_eq!(extent.to.as_ref().map(|p| p.0), (!through_all).then_some(solidcore_record::Vec3::new(35.0, 10.0, 0.0)));
+        assert_eq!(extent.to.as_ref().map(|p| p.0), (!through_all).then_some(cad_values::Vec3::new(35.0, 10.0, 0.0)));
         assert_eq!(extent.through_all, through_all);
         assert_eq!(h.app.session.undo.len(), undo + 1);
         h.app.run("edit.undo", json!({})).unwrap();
@@ -2178,8 +2178,8 @@ fn floating_extrude_fields_clear_both_arrow_grips_beside_the_window() {
         h.call("ui.view", json!({"view":"iso"}));
         h.call("ui.view", json!({"view":"fit"}));
         open(&mut h);
-        h.app.cam = h.app.cam.looking_from(solidcore_record::Vec3::new(1.0, -1.0, 0.8));
-        h.app.cam.target += solidcore_record::Vec3::new(3.0, -2.0, 0.0);
+        h.app.cam = h.app.cam.looking_from(cad_values::Vec3::new(1.0, -1.0, 0.8));
+        h.app.cam.target += cad_values::Vec3::new(3.0, -2.0, 0.0);
         h.frames(4);
         let name = if secondary { "arrow2" } else { "arrow" };
         let tip = crate::scenario::handle_at(name).expect("the drawn Extrude arrow");

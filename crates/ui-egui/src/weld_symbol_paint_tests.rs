@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 fn drawing() -> weld::Drawing {
     weld::Drawing {
@@ -141,4 +141,15 @@ fn dashes_follow_the_pattern_start_part_way_through_it_and_refuse_a_bad_one() {
     }
     assert!(dashed(&line, stroke, &pattern(vec![1.0, 1.0], f64::NAN)).is_empty());
     assert_eq!(dashed(&[pos2(0.0, 0.0), pos2(1.0e9, 0.0)], stroke, &pattern(vec![0.001, 0.001], 0.0)).len(), 100_000);
+    // Lengths f32 cannot hold exactly leave rounding remainders too small to move along the line:
+    // such a remainder ends its dash instead of stalling the loop (a 3.5 mm weld symbol spun here).
+    let long = [pos2(0.0, 0.0), pos2(60.0, 0.0), pos2(60.0, 7.3)];
+    for step in 1..200 {
+        let (dash, gap) = (0.013 * f64::from(step), 0.007 * f64::from(step) + 0.011);
+        for phase in [0.0, 0.1, 0.35, 1.7] {
+            let count = dashed(&long, stroke, &pattern(vec![dash, gap], phase)).len() as f64;
+            let most = (67.3 / (dash + gap)).ceil() + 3.0;
+            assert!(count >= 1.0 && count <= most, "{dash} {gap} {phase}: {count} dashes, at most {most}");
+        }
+    }
 }

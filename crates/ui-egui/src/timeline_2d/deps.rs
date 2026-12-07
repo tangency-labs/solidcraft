@@ -600,6 +600,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }

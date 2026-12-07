@@ -4,10 +4,10 @@
 //! `viewBox`; y is flipped so the drawing reads upright in the sketch. A shape the file draws
 //! through a reference (a `use` element) is read where the reference stands (#15538).
 
+use cad_values::Vec2;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::curves::CubicStanding;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1181,7 +1181,7 @@ mod tests {
     /// curved cubics pass the check and stay one curve each.
     #[test]
     fn imported_cubic_outlines_extrude_to_valid_solids() {
-        use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2};
+        use cad_values::{Loop2, Plane, Region2, Seg2};
         let svg = |path: &str| format!(r#"<svg width="2480px" height="3508px" viewBox="0 0 2480 3508"><path d="{path}"/></svg>"#);
         let splines = |g: &[Geom2]| g.iter().filter(|g| matches!(g, Geom2::Spline { .. })).count();
 

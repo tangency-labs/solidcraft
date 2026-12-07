@@ -3014,6 +3014,76 @@ fn a_shell_given_inward_in_the_notch_of_a_concave_one_is_turned_out() {
 }
 
 #[test]
+fn a_shell_crossing_another_gets_one_way_whatever_facet_comes_first() {
+    // #26939: an L-shaped prism (10 x 10 x 10 mm, a 6 x 6 mm notch) looking out, and a cuboid
+    // from [1, 1, 4] to [7, 7, 6] given looking in. Its bounds lie inside the prism's, but it
+    // crosses the prism's notch walls, so some of its probes lie in the prism's material and
+    // some in the notch. The probe that decides used to be the first in the facets' order, so
+    // the cuboid stayed a cavity or was turned out depending on which facet came first. Now the
+    // probes go in the order of their corners' places, so every order gives one answer. The
+    // test runs the cuboid's 12 facets starting at each of them, and each facet's corners
+    // starting at each corner, and asserts the cuboid's signed volume is the same every time.
+    let outline = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let mut points: Vec<V3> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(outline.iter().map(|p| [p[0], p[1], 10.0]));
+    let mut prism = Vec::new();
+    for i in 1..5u32 {
+        prism.push([0, i + 1, i]);
+        prism.push([6, 6 + i, 6 + i + 1]);
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6;
+        prism.push([i, j, 6 + j]);
+        prism.push([i, 6 + j, 6 + i]);
+    }
+    let base = points.len() as u32;
+    let (box_points, box_tris) = cuboid([1.0, 1.0, 4.0], [7.0, 7.0, 6.0]);
+    points.extend(box_points);
+    // given looking in
+    let inward: Vec<Tri> = box_tris
+        .iter()
+        .map(|t| [t[0] + base, t[2] + base, t[1] + base])
+        .collect();
+    let mut ways = Vec::new();
+    for start in 0..inward.len() {
+        for turn in 0..3 {
+            let mut order: Vec<Tri> = inward
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(inward.len())
+                .map(|t| {
+                    let mut t = *t;
+                    t.rotate_left(turn);
+                    t
+                })
+                .collect();
+            let mut given = prism.clone();
+            given.append(&mut order);
+            let mut tris = given.clone();
+            by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+            let cuboid_volume = volume(&points, tris.get(prism.len()..).unwrap_or_default());
+            ways.push((start, turn, cuboid_volume > 0.0));
+        }
+    }
+    let first = ways.first().map(|w| w.2);
+    let differing: Vec<_> = ways.iter().filter(|w| Some(w.2) != first).collect();
+    assert!(
+        differing.is_empty(),
+        "the cuboid's way depends on the facet order: {} of {} orders (start, turn, out) differ from the first: {differing:?}",
+        differing.len(),
+        ways.len()
+    );
+}
+
+#[test]
 fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
     // CodeRabbit's case: the L-shaped prism above, and in its notch a tetrahedron whose corners
     // are such that no facet centre lies in its facet's plane exactly once rounded, so every

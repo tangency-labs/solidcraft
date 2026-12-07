@@ -96,10 +96,12 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> std::result::Result<Brep,
     for (g, sides) in rims.iter().enumerate() {
         let &(normal, _) = planes.get(g).ok_or_else(|| invalid("missing facet plane"))?;
         let loops = face_loops(mesh, sides, &owner, normal)?;
-        let first = loops.first().and_then(|l| l.first()).copied().ok_or_else(|| invalid("empty facet boundary"))?;
+        let outer = loops.first().map_or(&[][..], Vec::as_slice);
+        let first = outer.first().copied().ok_or_else(|| invalid("empty facet boundary"))?;
         let frame = MeshPlane::from_normal(first, normal).ok_or_else(|| invalid("invalid facet plane"))?.frame();
-        let surface = native::plane_surface(&frame, &loops.iter().flatten().copied().collect::<Vec<_>>())?;
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let domain = native::plane_bounds(&frame, loops.iter().flatten().copied())?;
+        let support = solidcore_ops::faceted::plane_support_bounds(k, &frame, domain, outer, topology::ZONE, topology::COINCIDENT);
+        let surface = native::plane_surface(&frame, &support);
         polygons.push(loops.clone());
         let mut wires = Vec::new();
         for lp in loops {
@@ -113,31 +115,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> std::result::Result<Brep,
     }
     let (shells, volumes, triangles) = shells(mesh, &touching, &groups)?;
     let outer: Vec<_> = volumes.iter().enumerate().filter_map(|(i, &v)| (v > 0.).then_some(i)).collect();
-    let mut cavities = vec![Vec::new(); shells.len()];
-    for (i, &v) in volumes.iter().enumerate() {
-        if v >= 0. {
-            continue;
-        }
-        let q = triangles
-            .get(i)
-            .and_then(|ts| ts.first())
-            .and_then(|t| mesh.triangles.get(*t))
-            .and_then(|t| t.first())
-            .copied()
-            .ok_or_else(|| invalid("empty cavity"))?;
-        let q = point(mesh, q)?;
-        let mut best: Option<(f64, usize)> = None;
-        for &o in &outer {
-            k.check_cancelled("reconstruct mesh")?;
-            let contains = if outer.len() == 1 { true } else { winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5 };
-            let size = volumes.get(o).copied().unwrap_or(f64::INFINITY);
-            if contains && best.is_none_or(|(v, _)| size < v) {
-                best = Some((size, o));
-            }
-        }
-        let (_, o) = best.ok_or_else(|| invalid("a cavity lies in no solid"))?;
-        cavities.get_mut(o).ok_or_else(|| invalid("missing cavity shell"))?.push(i);
-    }
+    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles)?;
     let mut regions = vec![Region { void: true, shells: outer.clone() }];
     for &o in &outer {
         let inner = cavities.get(o).ok_or_else(|| invalid("missing shell cavities"))?;
@@ -262,9 +240,114 @@ fn shells(mesh: &TriMesh, touching: &BTreeMap<(u32, u32), Vec<usize>>, groups: &
     Ok((shells, volumes, triangles))
 }
 
+/// Axis-aligned box of a closed shell, with a margin far above the winding sum's rounding noise.
+struct ShellBox {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    margin: f64,
+}
+
+impl ShellBox {
+    /// `None` unless the shell is a closed cycle (every directed edge is matched by its reverse), has
+    /// finite, moderate coordinates and resolves every vertex: only then is its winding number zero
+    /// away from its box, so the filter is certain. Anything else keeps the full winding scan.
+    fn of(mesh: &TriMesh, triangles: &[usize]) -> Option<Self> {
+        let mut forward = Vec::new();
+        let mut backward = Vec::new();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for &i in triangles {
+            let t = mesh.triangles.get(i).copied()?;
+            for (a, b) in sides(t) {
+                forward.push((a, b));
+                backward.push((b, a));
+            }
+            for v in t {
+                let p = mesh.positions.get(v as usize)?;
+                for (axis, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    if !c.is_finite() || c.abs() > 1e150 {
+                        return None;
+                    }
+                    *lo.get_mut(axis)? = lo.get(axis)?.min(c);
+                    *hi.get_mut(axis)? = hi.get(axis)?.max(c);
+                }
+            }
+        }
+        forward.sort_unstable();
+        backward.sort_unstable();
+        if forward.is_empty() || forward != backward {
+            return None;
+        }
+        let scale = lo.iter().zip(&hi).map(|(l, h)| (h - l).max(l.abs()).max(h.abs())).fold(0., f64::max);
+        Some(Self { lo, hi, margin: scale * 1e-3 })
+    }
+
+    /// True only when `q` is certainly outside the shell's box, inflated by the margin.
+    fn excludes(&self, q: Vec3) -> bool {
+        let c = [q.x, q.y, q.z];
+        c.iter().zip(self.lo.iter().zip(&self.hi)).any(|(&v, (&l, &h))| v.is_finite() && (v < l - self.margin || v > h + self.margin))
+    }
+}
+
+/// Put each cavity (negative shell) into the smallest outer shell that winds around its first vertex;
+/// equal volumes keep the earliest outer shell. Outer shells are visited by increasing volume then
+/// index, so the first containing one is the original choice, and shells whose box excludes the
+/// point are skipped: they cannot contain it, so only the winding of the others is evaluated.
+fn assign_cavities(k: &Kernel, mesh: &TriMesh, outer: &[usize], volumes: &[f64], triangles: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
+    let mut cavities = vec![Vec::new(); volumes.len()];
+    let size = |o: usize| volumes.get(o).copied().unwrap_or(f64::INFINITY);
+    let mut order = outer.to_vec();
+    order.sort_by(|&a, &b| size(a).total_cmp(&size(b)).then(a.cmp(&b)));
+    // A lone outer shell takes every cavity without any winding, so it needs no box.
+    let boxes: Vec<Option<ShellBox>> =
+        order.iter().map(|&o| if outer.len() == 1 { None } else { triangles.get(o).and_then(|ts| ShellBox::of(mesh, ts)) }).collect();
+    for (i, &v) in volumes.iter().enumerate() {
+        if v >= 0. {
+            continue;
+        }
+        let q = triangles
+            .get(i)
+            .and_then(|ts| ts.first())
+            .and_then(|t| mesh.triangles.get(*t))
+            .and_then(|t| t.first())
+            .copied()
+            .ok_or_else(|| invalid("empty cavity"))?;
+        let q = point(mesh, q)?;
+        let mut found = None;
+        for (visited, (&o, shell_box)) in order.iter().zip(&boxes).enumerate() {
+            k.check_cancelled("reconstruct mesh")?;
+            if shell_box.as_ref().is_some_and(|b| b.excludes(q)) {
+                continue;
+            }
+            if outer.len() == 1 || winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5 {
+                found = Some((o, visited));
+                break;
+            }
+        }
+        let (o, visited) = found.ok_or_else(|| invalid("a cavity lies in no solid"))?;
+        // The full scan observes cancellation once per outer shell.
+        for _ in order.iter().skip(visited + 1) {
+            k.check_cancelled("reconstruct mesh")?;
+        }
+        cavities.get_mut(o).ok_or_else(|| invalid("missing cavity shell"))?.push(i);
+    }
+    Ok(cavities)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (calls, triangles walked) of `winding` on this thread, for the parity and count tests.
+    static WINDING_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+#[path = "faceted_cavities_tests.rs"]
+mod cavities_tests;
+
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
 fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
+    #[cfg(test)]
+    WINDING_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1 + triangles.len())));
     let mut corners = Vec::new();
     for &i in triangles {
         let [a, b, c] = triangle(mesh, i)?;

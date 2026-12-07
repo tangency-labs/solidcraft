@@ -1019,6 +1019,24 @@ pub fn long_names(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// Whether two paths name the same file, judged from their text alone. It never asks the disk, so it
+/// suits the window thread, a file on a slow network share and a file that is gone. The paths are
+/// equal as written or once made absolute: redundant separators and `.` don't count, nor on Windows
+/// `/` against `\` or the drive letter's case (#27583). It doesn't guess how symlinks resolve `..`,
+/// and it never lowercases other names, because Windows can host case-sensitive folders. In the
+/// browser the in-memory file names are exact strings. A caller that may touch the disk can
+/// `canonicalize` both paths first.
+pub fn same_path_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
+        return a == b;
+    }
+    false
+}
+
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
 /// wasm32-unknown-unknown), so it is a folder of the in-memory files: what is written in it stays
 /// in memory, neither stored nor downloaded (#7192).

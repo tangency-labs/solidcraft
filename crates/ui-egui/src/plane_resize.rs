@@ -3,9 +3,9 @@
 
 use std::cell::RefCell;
 
+use cad_values::{Plane, Vec2, Vec3};
 use egui::{CursorIcon, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;

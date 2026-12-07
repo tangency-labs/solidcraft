@@ -351,15 +351,48 @@ pub struct AppearanceListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A look the design uses, and the bodies, faces and components it is given to.
+/// A look the design shows: the bodies, faces and components it is given to, and the bodies and
+/// faces that show it without being given it (a physical material's look, an imported colour).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LookInDesign {
     #[serde(flatten)]
     pub look: LookReply,
+    /// Where the look comes from, each source once, in this order: `assigned` (given in this
+    /// design: `bodies`, `faces`, `components`), `material`, `imported`.
+    pub sources: Vec<LookSourceReply>,
+    /// Bodies the look is given to.
     pub bodies: Vec<String>,
+    /// Faces the look is given to.
     pub faces: Vec<FaceSpot>,
-    /// Components, by id.
+    /// Components the look is given to, by id.
     pub components: Vec<u64>,
+    /// Bodies with no look of their own, nor their component's, that show their physical
+    /// material's look.
+    pub material_bodies: Vec<String>,
+    /// Bodies with no look in this design that show the colour they were imported with.
+    pub imported_bodies: Vec<String>,
+    /// Faces that show the colour the file gave them.
+    pub imported_faces: Vec<ImportedFace>,
+}
+
+/// Where a look in the design comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LookSourceReply {
+    /// Given to bodies, faces or components in this design.
+    Assigned,
+    /// A body's physical material.
+    Material,
+    /// The file a body was imported from.
+    Imported,
+}
+
+/// A face that shows the colour its file gave it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ImportedFace {
+    pub body: String,
+    /// The face's zero-based index, as `model.faces` counts them.
+    pub face: usize,
 }
 
 /// A face's own look.

@@ -59,6 +59,7 @@ pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
 
 #[derive(Clone)]
 struct CachedBody {
+    name: String,
     path: Vec<u64>,
     offset: Mat,
     /// The body itself, for the exact checks, and its exact box in its own frame.
@@ -186,8 +187,20 @@ struct Stand {
 /// A stretch of a drive's way, from one placement to a later one.
 type Stretch = (Arc<Stand>, Arc<Stand>);
 
-/// A member of a contact set: (occurrence id, name).
-pub(super) type Member = (u64, String);
+/// One member of a checked set: either an occurrence (all bodies placed through it) or a single
+/// body belonging directly to the root component.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MemberKey {
+    Occurrence(u64),
+    RootBody(String),
+}
+
+/// A member of a checked set: (key, display name).
+pub(super) type Member = (MemberKey, String);
+
+pub(super) fn member_pair(a: &MemberKey, b: &MemberKey) -> (MemberKey, MemberKey) {
+    if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+}
 
 /// Two set members whose bodies pass into each other: their names, and the bodies (indices in
 /// [`ContactGeometry`]) that do.
@@ -221,13 +234,33 @@ pub(super) struct ContactGeometry {
     step: f64,
 }
 
-/// The bodies under the occurrences whose placement path `keep` accepts, each with its
+/// The components that place one of `members` (occurrence ids) somewhere inside them, the design
+/// (0) included when any is placed: the way down from the design to the parts a check is given.
+fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let mut placed_in: HashMap<u64, Vec<u64>> = HashMap::new();
+    for o in &doc.occurrences {
+        placed_in.entry(o.component).or_default().push(o.parent);
+    }
+    let mut toward = BTreeSet::new();
+    let mut todo: Vec<u64> = doc.occurrences.iter().filter(|o| members.contains(&o.id)).map(|o| o.parent).collect();
+    while let Some(c) = todo.pop() {
+        if toward.insert(c) {
+            todo.extend(placed_in.get(&c).into_iter().flatten().copied());
+        }
+    }
+    toward
+}
+
+/// The bodies under `members` (occurrence ids, each with everything below it), each with its
 /// tessellation (made once per body content through the session's mesh cache), its offset in
 /// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
 /// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
-fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
+fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
     let state = s.model.state();
     let doc = s.doc.active_assembly();
+    // The budget counts only the placements walked: the members, everything under them and the
+    // way down to them. Parts the design places elsewhere do not use it up (#27045).
+    let toward = components_toward(&doc, members);
     let mut bodies = Vec::new();
     let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
     let mut stack = vec![(0, Vec::<u64>::new())];
@@ -237,7 +270,11 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
         if count > MAX_PLACEMENTS || path.len() > 64 {
             return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
+        let kept = path.iter().any(|id| *id != 0 && members.contains(id));
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+            if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
+                continue;
+            }
             let mut child = path.clone();
             child.push(occurrence.id);
             stack.push((occurrence.component, child));
@@ -245,7 +282,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                 return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
-        if !keep(&path) {
+        if !kept && !(component == 0 && members.contains(&0)) {
             continue;
         }
         for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
@@ -279,6 +316,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                 made
             };
             bodies.push(CachedBody {
+                name: body.name.clone(),
                 path: path.clone(),
                 offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
                 body: body.body.clone(),
@@ -308,7 +346,7 @@ pub(super) struct AgainstBody {
 /// against chosen parts without contact sets: `route.check` measures its tube against these.
 pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
     let mut step = f64::INFINITY;
-    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step, BodySetup::Route)?;
+    let bodies = bodies_under(s, &occurrences.iter().copied().collect(), &mut step, BodySetup::Route)?;
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
@@ -346,22 +384,33 @@ impl ContactGeometry {
             return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
         let mut step = f64::INFINITY;
-        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step, BodySetup::Sweep)?;
+        let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step };
+        let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs = BTreeSet::new();
         for set in sets {
-            let tagged: Vec<(usize, u64)> =
-                out.bodies.iter().enumerate().filter_map(|(i, b)| b.path.iter().rev().find(|id| set.contains(id)).map(|id| (i, *id))).collect();
-            for (i, (a, oa)) in tagged.iter().enumerate() {
-                for (b, ob) in tagged.iter().skip(i + 1) {
-                    if oa != ob {
-                        pairs.insert((*a, *b, *oa, *ob));
+            let has_root = set.contains(&0);
+            let tagged: Vec<(usize, Member)> = out
+                .bodies
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    if b.path.is_empty() {
+                        has_root.then(|| (i, (MemberKey::RootBody(b.name.clone()), b.name.clone())))
+                    } else {
+                        b.path.iter().rev().find(|id| **id != 0 && set.contains(id)).map(|id| (i, (MemberKey::Occurrence(*id), name(*id))))
+                    }
+                })
+                .collect();
+            for (i, (a, ma)) in tagged.iter().enumerate() {
+                for (b, mb) in tagged.iter().skip(i + 1) {
+                    if ma.0 != mb.0 {
+                        pairs.insert((*a, *b, ma.clone(), mb.clone()));
                     }
                 }
             }
         }
-        let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
-        out.pairs = pairs.into_iter().map(|(a, b, oa, ob)| (a, b, (oa, name(oa)), (ob, name(ob)))).collect();
+        out.pairs = pairs.into_iter().collect();
         Ok(out)
     }
 
@@ -369,19 +418,19 @@ impl ContactGeometry {
         !self.pairs.is_empty()
     }
 
-    /// Keeps only the pairs of set members (occurrence ids) `keep` takes.
-    pub(super) fn keep_pairs(&mut self, keep: impl Fn(u64, u64) -> bool) {
-        self.pairs.retain(|(_, _, a, b)| keep(a.0, b.0));
+    /// Keeps only the pairs of set members `keep` takes.
+    pub(super) fn keep_pairs(&mut self, keep: impl Fn(&MemberKey, &MemberKey) -> bool) {
+        self.pairs.retain(|(_, _, a, b)| keep(&a.0, &b.0));
     }
 
     /// Leaves out the pairs of bodies one of `excluded` names: (occurrence, occurrence), each
-    /// side matching a body under that occurrence, either way round.
+    /// side matching a body under that occurrence (0 for root bodies), either way round.
     pub(super) fn exclude(&mut self, excluded: &[(u64, u64)]) {
         if excluded.is_empty() {
             return;
         }
         let bodies = &self.bodies;
-        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| b.path.contains(&o));
+        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) });
         self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
     }
 
@@ -397,8 +446,8 @@ impl ContactGeometry {
 
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
     /// bodies), leaving the rest here.
-    pub(super) fn take_pairs(&mut self, take: impl Fn(u64, u64) -> bool) -> ContactGeometry {
-        let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(a.0, b.0));
+    pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
+        let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(&a.0, &b.0));
         self.pairs = kept;
         ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step }
     }
@@ -416,7 +465,7 @@ impl ContactGeometry {
 
     /// How many pairs of set members are checked against each other.
     pub(super) fn pair_count(&self) -> usize {
-        self.pairs.iter().map(|(_, _, a, b)| (a.0.min(b.0), a.0.max(b.0))).collect::<BTreeSet<_>>().len()
+        self.pairs.iter().map(|(_, _, a, b)| member_pair(&a.0, &b.0)).collect::<BTreeSet<_>>().len()
     }
 
     fn frame(body: &CachedBody, s: &Session) -> Result<Mat> {
@@ -692,18 +741,19 @@ impl ContactGeometry {
     /// adds up the cost, refused past `budget`.
     pub(super) fn hits(&self, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<Vec<(Member, Member, f64)>> {
         let mut out: Vec<(Member, Member, f64)> = Vec::new();
-        // The member pairs found so far (lower id first).
-        let mut found: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // The member pairs found so far (ordered key first).
+        let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
         let meshes = self.placed(s)?;
         // Each mesh's box once, not once per pair it is in.
         let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
-            if found.contains(&(oa.0.min(ob.0), oa.0.max(ob.0))) {
+            let key = member_pair(&oa.0, &ob.0);
+            if found.contains(&key) {
                 continue;
             }
             if let Some(depth) = self.depth(i, &meshes, &boxes, work, budget)? {
-                found.insert((oa.0.min(ob.0), oa.0.max(ob.0)));
+                found.insert(key);
                 out.push((oa.clone(), ob.clone(), depth));
                 if !all {
                     break;
@@ -735,6 +785,61 @@ impl ContactGeometry {
     /// Pair `i` alone (with the same bodies).
     pub(super) fn only(&self, i: usize) -> ContactGeometry {
         ContactGeometry { bodies: self.bodies.clone(), pairs: self.pairs.get(i).cloned().into_iter().collect(), step: self.step }
+    }
+
+    /// Exact shared volume between the checked body pairs belonging to members `a` and `b`,
+    /// placed as in `doc`, or why it was not worked out. Only bodies whose boxes overlap are
+    /// intersected, at most `booleans` of them.
+    pub(super) fn shared_volume(
+        &self,
+        doc: &Document,
+        a: &MemberKey,
+        b: &MemberKey,
+        booleans: &mut usize,
+        max_booleans: usize,
+    ) -> std::result::Result<f64, String> {
+        let target = member_pair(a, b);
+        let world_box = |local: Aabb3, frame: &Mat| {
+            let mut world = Aabb3::EMPTY;
+            for c in 0..8 {
+                let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+                let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
+                world.add(apply_point(frame, corner));
+            }
+            world
+        };
+        let mut total = 0.0;
+        for (ia, ib, ma, mb) in &self.pairs {
+            if member_pair(&ma.0, &mb.0) != target {
+                continue;
+            }
+            let (Some(ba), Some(bb)) = (self.bodies.get(*ia), self.bodies.get(*ib)) else {
+                continue;
+            };
+            let (Ok(fa), Ok(fb)) = (Self::frame_in(ba, doc), Self::frame_in(bb, doc)) else {
+                continue;
+            };
+            let (xa, xb) = (world_box(ba.exact_box, &fa), world_box(bb.exact_box, &fb));
+            if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z
+            {
+                continue;
+            }
+            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
+            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
+            let (pa, pb) = (
+                solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
+                solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
+            );
+            // SMLib's check of the shared part runs here: a part it refuses is not measured.
+            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+            })
+            .0;
+            if let Some(shared) = shared.map_err(|e| failed(&e))? {
+                total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
+            }
+        }
+        Ok(total)
     }
 
     /// How deep the bodies of pair `i` (placed as `meshes`, in `boxes`) pass into each other,
@@ -796,9 +901,9 @@ impl ContactGeometry {
         let tris: Vec<Vec<[Vec3; 3]>> = meshes.iter().map(|m| m.triangles.iter().filter_map(|t| m.tri(t)).collect()).collect();
         let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
         let mut trees: Vec<Option<Bvh>> = vec![None; meshes.len()];
-        let mut nearest: BTreeMap<(u64, u64), Gap> = BTreeMap::new();
+        let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
         for (a, b, oa, ob) in &self.pairs {
-            let key = (oa.0.min(ob.0), oa.0.max(ob.0));
+            let key = member_pair(&oa.0, &ob.0);
             let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
             let (Some(ta), Some(tb), Some(ba), Some(bb)) = (tris.get(*a), tris.get(*b), boxes.get(*a), boxes.get(*b)) else {
                 return Err(limit_error("invalid contact geometry pair"));

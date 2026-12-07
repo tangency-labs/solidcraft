@@ -573,6 +573,79 @@ impl SurfOfRevolution {
         })
     }
 
+    /// Not upstream (#27195): [`Self::step_inversion_with_outputs`]'s parameters, location
+    /// and sweep test for a point the caller built on this surface, without the test
+    /// that it lies on the surface; `None` unless the generator is a planar line (the
+    /// caller then uses the tested inversion). The point is turned onto both half
+    /// planes of the start plane
+    /// ([`Self::start_plane_sides`]) and the line's closed-form inversion
+    /// ([`Curve::step_inversion`]) gives its parameter on each; the half plane whose foot
+    /// is nearer the turned point is taken (the +X one on a tie, as upstream's order).
+    /// The angle and the location are chosen as there (a line generator has no closed
+    /// seam, and no guess is given).
+    ///
+    /// The tested inversion decides membership against `tol_3d`, and a point built on
+    /// the surface far from the origin can miss it by its coordinates' rounding (a
+    /// crossing line of two nearly parallel cylinders 1e5 out turns 1.9e-11 off the
+    /// generator against 1.1e-11). The caller's construction is the proof here.
+    ///
+    /// # Errors
+    ///
+    /// Those of the start-plane transform and of the line's inversion and evaluation.
+    pub(crate) fn step_parameters_built_on(
+        &self,
+        k: &Kernel,
+        point_on_surf: Point3,
+        tol_3d: f64,
+    ) -> Result<Option<StepInversionOutputs>> {
+        if !self.planar_generator {
+            return Ok(None);
+        }
+        let gen = self.gen()?;
+        if !matches!(gen.kind(), CurveKind::Line(_)) {
+            return Ok(None);
+        }
+        let mut nearest: Option<(StartPlanePoint, f64, f64)> = None;
+        for sp in self.start_plane_sides(point_on_surf, tol_3d)? {
+            let v = gen.step_inversion(k, sp.point)?;
+            let gap = gen.evaluate_step_point(k, v)?.distance(sp.point);
+            if nearest.as_ref().is_none_or(|(_, _, best)| gap < *best) {
+                nearest = Some((sp, v, gap));
+            }
+        }
+        let Some((sp, v, _)) = nearest else {
+            return Ok(None);
+        };
+        let num_angles = sp.angles_deg.len();
+        let angle0 = sp.angles_deg.first().copied().unwrap_or(0.0);
+        let angle1 = sp.angles_deg.get(1).copied().unwrap_or(0.0);
+        let u_domain = self.anal_uv_domain.u_interval();
+        let u = if num_angles > 1 && angle1 < u_domain.max() - EFF_ZERO {
+            angle1
+        } else {
+            angle0
+        };
+        let (dist, _) = line_point_distance(
+            self.position.origin(),
+            self.position.z_axis(),
+            point_on_surf,
+        );
+        let location = if dist < tol_3d {
+            LocationType::Pole
+        } else if num_angles == 2 {
+            LocationType::USeam
+        } else if sp.inside {
+            LocationType::Interior
+        } else {
+            LocationType::Exterior
+        };
+        Ok(Some(StepInversionOutputs {
+            uv: Point2::new(u, v),
+            location,
+            inside: sp.inside,
+        }))
+    }
+
     /// The generator's solutions at `point` (the point rotated into the generator's
     /// plane), on a copy of the generator, over its STEP interval or, `beyond`, over
     /// its maximum analytic domain with the copy's out-of-bounds flag on; with the copy

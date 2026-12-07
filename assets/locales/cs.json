@@ -3266,7 +3266,6 @@
   "nav.touchpad.zoom": "Přiblížení (svislé posouvání nebo sevření prstů)",
   "nav.touchscreen.help": "Tažením jedním prstem otáčíte, dvěma prsty posouváte a sevřením přibližujete. Vypnutím použijete pro tažení prsty nastavení myši.",
   "nav.touchscreen.label": "Navigace dotykem",
-  "nav.upright_orbit_unrolls.help": "Když je pohled natočený (Pohled kolmo na nakloněný náčrt nebo šipky natočení na krychli pohledu), otáčení ho při tažení znovu postaví svisle a model se otáčí ve směru ukazatele. Vypnuto: natočený pohled si při otáčení zachová natočení, takže pohled vzhůru nohama zůstane vzhůru nohama.",
   "nav.upright_orbit_unrolls.label": "Otáčení narovná natočený pohled",
   "navbar.agent_chat": "Panel chatu s asistentem",
   "navbar.agent_cursor": "Zobrazit kurzor agenta",

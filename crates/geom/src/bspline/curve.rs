@@ -159,7 +159,7 @@ mod tests {
     use super::super::tests::Lcg;
     use super::*;
     use crate::prelude::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     /// A double-double number: `hi + lo` with `|lo|` at most half an ulp of `hi`, about 106 bits.
     /// The reference the curves are checked against, independent of this module's intervals.

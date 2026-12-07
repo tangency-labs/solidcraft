@@ -2997,7 +2997,6 @@
   "nav.touchpad.zoom": "Powiększanie (przewijanie w pionie lub szczypanie)",
   "nav.touchscreen.help": "Przeciągnij jednym palcem, aby obracać widok, dwoma, aby przesuwać, a szczypnij, aby powiększać. Wyłącz, aby przeciąganie palcem działało według przypisania myszy.",
   "nav.touchscreen.label": "Nawigacja na ekranie dotykowym",
-  "nav.upright_orbit_unrolls.help": "Gdy widok jest przechylony (Patrz na pochylony szkic lub strzałki obrotu kostki widoku), obracanie podczas przeciągania prostuje go z powrotem, a model obraca się w stronę ruchu wskaźnika. Wyłączone: przechylony widok zachowuje przechylenie podczas obracania, więc odwrócony widok pozostaje odwrócony.",
   "nav.upright_orbit_unrolls.label": "Obracanie prostuje przechylony widok",
   "navbar.agent_chat": "Panel czatu Asystenta",
   "navbar.agent_cursor": "Pokaż kursor agenta",

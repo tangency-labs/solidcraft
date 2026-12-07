@@ -31,6 +31,7 @@ pub fn install_tables() {
 
 /// The editable values the examples draw, kept between frames so every example is live.
 pub struct Demo {
+    described: pages::described::Example,
     pub text: String,
     pub empty: String,
     pub long: String,
@@ -64,6 +65,7 @@ pub struct Demo {
 impl Default for Demo {
     fn default() -> Self {
         Self {
+            described: Default::default(),
             text: "Bracket".into(),
             empty: String::new(),
             long: "A note that runs over more than one line,\nas a description does.".into(),
@@ -194,7 +196,12 @@ impl Gallery {
                 ui.add_space(t.space_6);
                 ui_kit::section_heading(ui, group.title());
                 for i in shown {
-                    let row = ui_kit::Row { compact: true, label: PAGES[i].title, selected: self.page == i, ..Default::default() };
+                    let row = ui_kit::Row {
+                        compact: true,
+                        label: solidcraft_ui_text::tr_by_id(PAGES[i].title),
+                        selected: self.page == i,
+                        ..Default::default()
+                    };
                     if ui_kit::tree_row(ui, egui::Id::unique(("gallery_page", PAGES[i].id)), &row).clicked {
                         self.page = i;
                         self.demo.last.clear();
@@ -216,7 +223,7 @@ pub fn show_page(ui: &mut Ui, page: &Page, demo: &mut Demo) {
     let t = Tokens::get();
     ui.set_max_width(ui.available_width().min(860.0));
     ui.label(egui::RichText::new(page.group.title()).size(t.font_small).color(t.text_dim));
-    ui.label(egui::RichText::new(page.title).size(t.font_page_heading).strong().color(t.text));
+    ui.label(egui::RichText::new(solidcraft_ui_text::tr_by_id(page.title)).size(t.font_page_heading).strong().color(t.text));
     ui.add_space(t.space_4);
     ui.label(egui::RichText::new(prose(page.what)).size(t.font_body).color(t.text));
     ui.add_space(t.space_12);
@@ -271,7 +278,7 @@ fn rules(ui: &mut Ui, title: &str, items: &[&str], mark: egui::Color32) {
 
 /// Page prose as shown: code names lose their Markdown backticks.
 fn prose(text: &str) -> String {
-    text.replace('`', "")
+    solidcraft_ui_text::tr_by_id(text).replace('`', "")
 }
 
 /// A labelled state of an example: "Default", "Disabled", "Error", "Empty".
@@ -289,7 +296,7 @@ pub fn disabled(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The page named in the address (`#checkbox`) in the browser; none on the desktop.
+/// The page named by the browser fragment or by the desktop `--page <id>` argument.
 fn page_from_location() -> Option<usize> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -298,7 +305,12 @@ fn page_from_location() -> Option<usize> {
         PAGES.iter().position(|p| p.id == id)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    None
+    {
+        let mut args = std::env::args_os().skip(1);
+        args.find(|arg| arg == "--page")?;
+        let id = args.next()?;
+        PAGES.iter().position(|page| Some(page.id) == id.to_str())
+    }
 }
 
 /// Name the page in the address, so a link opens it.

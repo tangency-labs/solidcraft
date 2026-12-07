@@ -562,6 +562,30 @@ pub fn imprint(body: Body, tool: Body) -> Result<(Body, bool)> {
 /// As [`imprint`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] when a solid body
 /// comes out not proved a solid.
 pub fn imprint_with(body: Body, tool: Body, contract: Contract) -> Result<(Body, bool)> {
+    let (b, before, after) = imprinted(body, tool, contract)?;
+    let changed = match contract {
+        Contract::Closed => after[0] != before[0],
+        Contract::Proved => after != before,
+    };
+    Ok((b, changed))
+}
+
+/// [`imprint`], the flag saying whether the imprint placed anything on `body`: its face, edge
+/// or vertex count moved. Besides a face cut, that is an edge placed inside a face without
+/// cutting it (an intersection curve that ends inside the face, as where a wall swept from a
+/// spline meets a face wider than it) or an edge split where the tool touches it, which
+/// [`imprint`]'s flag (a face cut) leaves out (solidcore#3563). For callers that want where the
+/// tool meets `body`, not only whether it cut a face.
+///
+/// # Errors
+/// As [`imprint`].
+pub fn imprint_edges(body: Body, tool: Body) -> Result<(Body, bool)> {
+    let (b, before, after) = imprinted(body, tool, Contract::Closed)?;
+    Ok((b, after != before))
+}
+
+/// The imprint of [`imprint_with`] and `body`'s face, edge and vertex counts before and after it.
+fn imprinted(body: Body, tool: Body, contract: Contract) -> Result<(Body, [usize; 3], [usize; 3])> {
     let both = [body, tool];
     usable("SmApiBooleanWithOptions", &both)?;
     let mut before = [0; 3];
@@ -583,11 +607,7 @@ pub fn imprint_with(body: Body, tool: Body, contract: Contract) -> Result<(Body,
     match d {
         Done::Body(b, outward) => {
             let after = counts(&b);
-            let changed = match contract {
-                Contract::Closed => after[0] != before[0],
-                Contract::Proved => after != before,
-            };
-            Ok((Body::held(*b, outward), changed))
+            Ok((Body::held(*b, outward), before, after))
         }
         Done::Empty => Err(Error::Empty),
         Done::Refused(e) => Err(e),

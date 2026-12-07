@@ -29,31 +29,9 @@ use solidcore_record::Vec3;
 use crate::FacePlan;
 use crate::vec::VecExt as _;
 
-/// A boundary node of a face where its surface has no normal, with the normal it gets.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoleNode {
-    /// The node's index in [`FacePlan::uv`].
-    pub node: u32,
-    /// What its triangles get there.
-    pub rule: PoleRule,
-}
-
-/// The normal a [`PoleNode`] gets.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PoleRule {
-    /// One copy of the node per incident triangle, with the surface's limit normal along that
-    /// triangle's direction into the pole.
-    Limit {
-        /// The parameter the pole is collapsed along (0: u, 1: v): along it every value is the
-        /// pole point.
-        along: usize,
-        /// How near a pole a point is taken as one: the face's, as the planner classified it.
-        reach: f64,
-    },
-    /// One vertex, with the area-weighted mean of the normals of the face's triangles at the
-    /// pole point: the kernel refused the limit ([`AveragedPole`]).
-    Averaged,
-}
+/// The plan's pole nodes and their rules: data a viewport reads too, in `cad-mesh` (re-exported
+/// here under their old paths).
+pub use cad_mesh::{PoleNode, PoleRule};
 
 /// A pole whose normal is the mean of its triangles' normals, because the kernel refused its
 /// limit normal (see [`crate::PlanStats::averaged_poles`]).

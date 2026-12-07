@@ -1,10 +1,10 @@
 //! The control methods' params as types. What a request leaves out is filled in or refused
 //! here, once, so the methods read plain values instead of testing every field.
 
+use cad_values::{Vec2, Vec3};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 
 /// Most points one `ui.worldToScreen` or `ui.sketchToScreen` answers.
 const MAX_POINTS: usize = 1000;

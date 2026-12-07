@@ -240,7 +240,9 @@
 //! between the pcurves' knots evaluates at most `MAX_POINTS` (one million) points of a cross product of degree at most `MAX_DEGREE` (4096).
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
-use crate::blend::fillet_section::definition_box::{definition_partials_over_box, gn_def_face_of};
+use crate::blend::fillet_section::definition_box::{
+    definition_enclosable, definition_partials_over_box, gn_def_face_of,
+};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
 use crate::error::{Result, SolidError};
@@ -455,9 +457,15 @@ impl Use {
         let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid("an edge use without edge"))?;
         let tolerance = edge::tolerance(b, e)?;
-        let definition = matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
-            .then(|| surface.clone_for_evaluation())
-            .transpose()?;
+        // A blend whose definition the certificate encloses (the ball's circle of one radius
+        // between NURBS faces) is measured against it; any other blend (a curvature-continuous
+        // or chord section, ...) is read by its own net, the surface the face holds, as a face
+        // that is no blend is: its definition is never enclosed, so a margin against it would
+        // leave every edge it bounds undecided, even one whose faces stand square.
+        let definition = (matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+            && definition_enclosable(surface))
+        .then(|| surface.clone_for_evaluation())
+        .transpose()?;
         let bs = as_b_spline(k, surface)?
             .ok_or_else(|| unsupported("a face whose surface has no NURBS form"))?;
         // a net in power-basis form holds its polynomial's coefficients, not control points

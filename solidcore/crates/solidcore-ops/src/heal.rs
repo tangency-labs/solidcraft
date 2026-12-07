@@ -24,8 +24,12 @@
 use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
+use solidcore::heal::curve_cusps::{
+    heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
+};
 use solidcore::heal::tolerance_defects::{heal_short_edges_and_slivers, Healed, Refusal};
 use solidcore::topology::brep::p3::{brep_copy_mapped, edit_brep};
+use solidcore::topology::Brep;
 use solidcore::EntityRef;
 use solidcore_record::brep::Brep as Record;
 
@@ -146,7 +150,40 @@ fn refusal_text(r: &Refusal) -> String {
             "the edge's curve, a piece of no length cut out, has no certified bound to its face"
                 .into()
         }
+        Refusal::TrimFailed { cut } => {
+            if *cut {
+                "remaking a trim after cutting a piece of no length out of the edge's curve failed"
+                    .into()
+            } else {
+                "remaking a trim after the edit failed".into()
+            }
+        }
+        Refusal::TrimWouldGrow { cut } => {
+            if *cut {
+                "cutting a piece of no length out of the edge's curve would grow a tolerance"
+                    .into()
+            } else {
+                "remaking a trim after the edit would grow a tolerance".into()
+            }
+        }
+        Refusal::CheckRegressed { cut } => {
+            if *cut {
+                "cutting a piece of no length out of the edge's curve would fail an additional check"
+                    .into()
+            } else {
+                "the edit would fail an additional check".into()
+            }
+        }
     }
+}
+
+/// Whether the heal took nothing: no edge tightened, squeezed or cut, no face collapsed. Nothing
+/// is then given back.
+fn nothing_healed(healed: &Healed) -> bool {
+    healed.tightened_edges == 0
+        && healed.squeezed.is_empty()
+        && healed.collapsed.is_empty()
+        && healed.cut_pieces.is_empty()
 }
 
 fn summarise(healed: &Healed, report: &mut HealReport) {
@@ -174,6 +211,41 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
                 .map(|(_, r)| format!("sliver face left: {}", refusal_text(r))),
         )
         .collect();
+}
+
+fn count_grown_tolerances(
+    b: &Brep,
+    tolerances: &[(EntityRef, f64)],
+    max_orig_tol: Option<f64>,
+) -> usize {
+    let mut grew = 0usize;
+    for &(x, before) in tolerances {
+        let after = match x {
+            EntityRef::Edge(e) => b.edge(e).ok().map(|r| r.tolerance),
+            EntityRef::Vertex(v) => b.vertex(v).ok().map(|r| r.tolerance),
+            _ => None,
+        };
+        if after.is_some_and(|t| t > before || t.is_nan()) {
+            grew += 1;
+        }
+    }
+    if let Some(max_orig) = max_orig_tol {
+        for &e in b.edge_list() {
+            if b.edge(e)
+                .is_ok_and(|r| r.tolerance > max_orig || r.tolerance.is_nan())
+            {
+                grew += 1;
+            }
+        }
+        for &v in b.vertex_list() {
+            if b.vertex(v)
+                .is_ok_and(|r| r.tolerance > max_orig || r.tolerance.is_nan())
+            {
+                grew += 1;
+            }
+        }
+    }
+    grew
 }
 
 /// `body` (its record faces in `order`, as [`Body::from_record`] gives it) healed of its
@@ -207,12 +279,13 @@ pub fn heal_tolerance_defects(
         why_not: None,
     };
     let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, copies, tolerances) = {
+        let (mut a, mut expect_copy, copies, tolerances, proof) = {
             let g = body.lock();
             if order.faces.iter().any(|&f| g.face(f).is_err()) {
                 return Ok(Err(Error::Argument));
             }
             let (a, map) = brep_copy_mapped(k, &g)?;
+            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
@@ -231,9 +304,8 @@ pub fn heal_tolerance_defects(
                     tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
                 }
             }
-            (a, copies, tolerances)
+            (a, expect_copy, copies, tolerances, g.proof())
         };
-        let expect = Expect::of(k, &mut a)?;
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             heal_short_edges_and_slivers(k, b, scope.env)
         }) {
@@ -242,23 +314,15 @@ pub fn heal_tolerance_defects(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
         };
-        // an entity the heal removed is gone from its arena: nothing to compare
-        let mut grew = 0usize;
-        for (x, before) in tolerances {
-            let after = match x {
-                EntityRef::Edge(e) => a.edge(e).ok().map(|r| r.tolerance),
-                EntityRef::Vertex(v) => a.vertex(v).ok().map(|r| r.tolerance),
-                _ => None,
-            };
-            if after.is_some_and(|t| t > before || t.is_nan()) {
-                grew += 1;
-            }
+        // check-once: a heal that took nothing gives back no body (below), so neither the body
+        // nor the copy is proved out; the body's own proof, where it holds one, stands for its
+        // copy's (the same content). The proof runs on its own copy, so `a` is the same either way.
+        if nothing_healed(&healed) {
+            return Ok(Ok(Ok((a, healed, copies, tolerances))));
         }
-        if grew > 0 {
-            return Ok(Ok(Err(format!("the heal would grow {grew} tolerances"))));
-        }
+        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
         Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies)),
+            Ok(a) => Ok((a, healed, copies, tolerances)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
         }))
     });
@@ -277,7 +341,7 @@ pub fn heal_tolerance_defects(
             return Ok((None, report));
         }
     };
-    let (healed_brep, healed, copies) = match made {
+    let (healed_brep, healed, copies, tolerances) = match made {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
@@ -285,13 +349,17 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
-    if healed.tightened_edges == 0
-        && healed.squeezed.is_empty()
-        && healed.collapsed.is_empty()
-        && healed.cut_pieces.is_empty()
-    {
+    if nothing_healed(&healed) {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
+    }
+    // Check tolerance growth after both `edit_brep` and `finish` (`give_missing_trims`).
+    {
+        let grew = count_grown_tolerances(&healed_brep, &tolerances, None);
+        if grew > 0 {
+            report.why_not = Some(format!("the heal would grow {grew} tolerances"));
+            return Ok((None, report));
+        }
     }
     // An edit was proved: the body's check decides whether the healed copy is better.
     let before = body.check(CheckLevel::All)?;
@@ -325,6 +393,14 @@ pub fn heal_tolerance_defects(
     }
     // each face of the healed record by the record face of `body` it was
     let (record, healed_order) = candidate.to_record()?;
+    let rec_grew = {
+        let g = candidate.lock();
+        count_grown_tolerances(&g, &tolerances, None)
+    };
+    if rec_grew > 0 {
+        report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
+        return Ok((None, report));
+    }
     let face_source = healed_order
         .faces
         .iter()
@@ -572,4 +648,417 @@ pub fn repair_bad_gaps(
         }),
         report,
     ))
+}
+
+/// What [`heal_curve_cusps`] found and did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveCuspReport {
+    /// The full check of the body as it came; `None` when nothing changed (or could not run).
+    pub before: Option<CheckReport>,
+    /// The full check of the healed copy, or `None` if no heal was tried or checked.
+    pub after: Option<CheckReport>,
+    /// Whether the healed copy is the result.
+    pub kept: bool,
+    /// 3D edge curves trimmed to `edge.interval`.
+    pub trimmed_edges: usize,
+    /// 3D edges split at cusps or sharp ends.
+    pub split_edges: usize,
+    /// 3D edge curves refitted within edge tolerance.
+    pub refit_edges: usize,
+    /// 2D UV trim curves smoothly rebuilt and certified within edge tolerance.
+    pub healed_trims: usize,
+    /// Largest certified gap after any refit or UV trim rebuild, mm.
+    pub largest_gap: f64,
+    /// Edges and UV trims that failed `Test #13/#14` and could not be healed safely, each with why.
+    pub refused: Vec<String>,
+    /// Why the healed copy was not kept, when it was not.
+    pub why_not: Option<String>,
+}
+
+fn cusp_refusal_text(r: &CuspRefusal) -> &'static str {
+    match r {
+        CuspRefusal::MissingGeometry => "missing geometry or invalid interval",
+        CuspRefusal::InvalidInterval => "interval could not be trimmed or matched",
+        CuspRefusal::SplitTooShort => "split piece would be shorter than edge tolerance",
+        CuspRefusal::NotCertifiedWithinTolerance => {
+            "replacement could not be certified within tolerance"
+        }
+        CuspRefusal::StillFailsCheck => "replacement curve still fails curve check",
+    }
+}
+
+fn summarise_curve_cusps(healed: &CurveCuspHealed, report: &mut CurveCuspReport) {
+    report.trimmed_edges = healed.trimmed_edges.len();
+    report.split_edges = healed.split_edges.len();
+    report.refit_edges = healed.refit_edges.len();
+    report.healed_trims = healed.healed_trims.len();
+    report.largest_gap = healed
+        .refit_edges
+        .iter()
+        .map(|e| e.certified_gap)
+        .chain(healed.healed_trims.iter().map(|t| t.certified_gap))
+        .fold(0.0, f64::max);
+    report.refused = healed
+        .refused_edges
+        .iter()
+        .map(|(_, r)| format!("3D edge curve left: {}", cusp_refusal_text(r)))
+        .chain(
+            healed
+                .refused_trims
+                .iter()
+                .map(|(_, _, r)| format!("2D UV trim left: {}", cusp_refusal_text(r))),
+        )
+        .collect();
+}
+
+/// Heals `SmBSplineCurve::Test #13` (2D UV trim curves) and `SmBSplineCurve::Test #14` (3D edge
+/// curves) on `body` (its record faces in `order`) without raising any edge, vertex, or face
+/// tolerance (`solidcore::heal::curve_cusps`). Returns `None` (keep `body`) when nothing changed,
+/// when `body` already passes the full check, or when the healed copy is not strictly better with
+/// zero regressed test classes.
+///
+/// # Errors
+/// [`Error::Argument`] for an `order` not of `body`; [`Error::Cancelled`] when stopped; those of
+/// [`Body::check`], copy, or record conversion.
+pub fn heal_curve_cusps(
+    body: &Body,
+    order: &Order,
+) -> Result<(Option<HealedBody>, CurveCuspReport)> {
+    let mut report = CurveCuspReport {
+        before: None,
+        after: None,
+        kept: false,
+        trimmed_edges: 0,
+        split_edges: 0,
+        refit_edges: 0,
+        healed_trims: 0,
+        largest_gap: 0.0,
+        refused: Vec::new(),
+        why_not: None,
+    };
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
+    }
+    let made = run_on("heal_curve_cusps", &[("brep", body)], |k| {
+        let (mut a, mut expect_copy, copies, tolerances, max_orig_tol) = {
+            let g = body.lock();
+            let (a, map) = brep_copy_mapped(k, &g)?;
+            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
+            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                EntityRef::Face(f) => Some(f),
+                _ => None,
+            }) else {
+                return Ok(Err(Error::Exception));
+            };
+            let mut tolerances = Vec::new();
+            let mut max_orig_tol = g.tolerance();
+            for &e in g.edge_list() {
+                let tol = g.edge(e)?.tolerance;
+                max_orig_tol = max_orig_tol.max(tol);
+                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                    tolerances.push((EntityRef::Edge(c), tol));
+                }
+            }
+            for &v in g.vertex_list() {
+                let tol = g.vertex(v)?.tolerance;
+                max_orig_tol = max_orig_tol.max(tol);
+                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
+                    tolerances.push((EntityRef::Vertex(c), tol));
+                }
+            }
+            (a, expect_copy, copies, tolerances, max_orig_tol)
+        };
+        let expect = Expect::of(k, &mut expect_copy)?;
+        let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            kernel_heal_curve_cusps(k, b, scope.env)
+        }) {
+            Ok(h) => h,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+        };
+        if !healed.any_changed() {
+            return Ok(Ok(Ok((a, healed, copies, tolerances, max_orig_tol))));
+        }
+        let grew = count_grown_tolerances(&a, &tolerances, Some(max_orig_tol));
+        if grew > 0 {
+            return Ok(Ok(Err(format!("the heal would grow {grew} tolerances"))));
+        }
+        Ok(Ok(match finish(k, a, expect)? {
+            Ok(a) => {
+                // Verify post-`finish` (including any UV trims added for closed-solid naming)
+                // that no existing or newly created edge/vertex tolerance grew.
+                let grew = count_grown_tolerances(&a, &tolerances, Some(max_orig_tol));
+                if grew > 0 {
+                    Err(format!("the heal would grow {grew} tolerances"))
+                } else {
+                    Ok((a, healed, copies, tolerances, max_orig_tol))
+                }
+            }
+            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
+        }))
+    });
+    let made = match made.and_then(|r| r) {
+        Ok(made) => made,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e) => {
+            let before = body.check(CheckLevel::All)?;
+            if !before.is_valid() {
+                return Err(e);
+            }
+            report.before = Some(before);
+            report.why_not = Some("the body passes the check".into());
+            return Ok((None, report));
+        }
+    };
+    let (healed_brep, healed, copies, tolerances, max_orig_tol) = match made {
+        Ok(made) => made,
+        Err(why) => {
+            report.why_not = Some(why);
+            return Ok((None, report));
+        }
+    };
+    summarise_curve_cusps(&healed, &mut report);
+    if !healed.any_changed() {
+        report.why_not = Some("no curve cusp could be healed".into());
+        return Ok((None, report));
+    }
+    let before = body.check(CheckLevel::All)?;
+    report.before = Some(before.clone());
+    if before.is_valid() {
+        report.why_not = Some("the body passes the check".into());
+        return Ok((None, report));
+    }
+    let candidate = Body::new(healed_brep);
+    let after = candidate.check(CheckLevel::All)?;
+    let was = classes(&before);
+    let new: Vec<String> = classes(&after)
+        .into_iter()
+        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
+        .map(|(class, _)| class)
+        .collect();
+    report.after = Some(after.clone());
+    if !new.is_empty() {
+        report.why_not = Some(format!(
+            "the healed body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        ));
+        return Ok((None, report));
+    }
+    if after.failures >= before.failures {
+        report.why_not = Some(format!(
+            "the healed body fails {} tests, the body {}",
+            after.failures, before.failures
+        ));
+        return Ok((None, report));
+    }
+    let (record, healed_order) = candidate.to_record()?;
+    let rec_grew = {
+        let g = candidate.lock();
+        count_grown_tolerances(&g, &tolerances, Some(max_orig_tol))
+    };
+    if rec_grew > 0 {
+        report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
+        return Ok((None, report));
+    }
+    let face_source = healed_order
+        .faces
+        .iter()
+        .map(|f| copies.iter().position(|c| c == f))
+        .collect::<Option<Vec<usize>>>()
+        .ok_or(Error::Exception)?;
+    report.kept = true;
+    Ok((
+        Some(HealedBody {
+            body: candidate,
+            record,
+            face_source,
+        }),
+        report,
+    ))
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::heal_tolerance_defects;
+    use crate::{Body, Order};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::{Kernel, Point3, Vec3};
+
+    #[test]
+    fn missing_trim_on_unrelated_edge_does_not_reject_heal_as_grown_tolerance() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e0 = b.edge_list()[0];
+        let eu0 = b.edge(e0).unwrap().edgeuses[0];
+        eu1::delete_uv_trim_curve(&mut b, eu0).unwrap();
+        let shift = Axis2Placement::new(
+            Point3::new(2.0e-5, 2.0e-5, 2.0e-5),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        b.edge_mut(e0)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .transform(&k, &shift, None)
+            .unwrap();
+        b.edge_mut(e0).unwrap().tolerance = 1e-6;
+        let order = Order {
+            faces: b.face_list().to_vec(),
+            edges: b.edge_list().to_vec(),
+            vertices: b.vertex_list().to_vec(),
+            split_edges: 0,
+        };
+        let body = Body::new(b);
+        let (healed, report) = heal_tolerance_defects(&body, &order).unwrap();
+        assert!(healed.is_none());
+        assert_eq!(
+            report.why_not.as_deref(),
+            Some("nothing the heal takes could be proved")
+        );
+    }
+
+    #[test]
+    fn missing_trim_with_accepted_squeeze_checks_post_finish_and_to_record_tolerances() {
+        use solidcore::topology::brep::p3::edit_brep;
+        use solidcore::topology::brep::p9::{
+            issue_curve_identity, make_vertex_split_edge_with_curve_identity, CurveIdentity,
+        };
+        use solidcore::topology::edge;
+
+        let make_fixture = |shift_untouched: bool| {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let e_split = b.edge_list()[0];
+            let ivl = edge::interval(&b, e_split).unwrap();
+            let split_p = ivl.min() + 1.0e-5 * (ivl.max() - ivl.min());
+            edit_brep(&mut k, &mut b, |k, b, scope| {
+                let out = make_vertex_split_edge_with_curve_identity(
+                    k,
+                    b,
+                    e_split,
+                    split_p,
+                    scope.env,
+                    CurveIdentity::Actual(&issue_curve_identity),
+                )?;
+                assert!(out.split);
+                Ok(())
+            })
+            .unwrap();
+            // Pick an unrelated edge on the box (disjoint vertices from `e_split`).
+            let (sv0, sv1) = edge::start_end_vertices(&b, e_split).unwrap();
+            let e_untouched = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    edge::start_end_vertices(&b, e)
+                        .is_ok_and(|(a, c)| a != sv0 && a != sv1 && c != sv0 && c != sv1)
+                })
+                .unwrap();
+            let (uv0, uv1) = edge::start_end_vertices(&b, e_untouched).unwrap();
+            for &e in &b.edge_list().to_vec() {
+                b.edge_mut(e).unwrap().tolerance = if e == e_untouched { 1e-5 } else { 5e-4 };
+            }
+            for &v in &b.vertex_list().to_vec() {
+                let tol = if Some(v) == uv0 || Some(v) == uv1 {
+                    1e-5
+                } else {
+                    5e-4
+                };
+                b.vertex_mut(v).unwrap().tolerance = tol;
+            }
+            let eu_untouched = b.edge(e_untouched).unwrap().edgeuses[0];
+            eu1::delete_uv_trim_curve(&mut b, eu_untouched).unwrap();
+            if shift_untouched {
+                let shift = Axis2Placement::new(
+                    Point3::new(2.0e-4, 2.0e-4, 2.0e-4),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                );
+                b.edge_mut(e_untouched)
+                    .unwrap()
+                    .curve
+                    .as_mut()
+                    .unwrap()
+                    .transform(&k, &shift, None)
+                    .unwrap();
+            }
+            let order = Order {
+                faces: b.face_list().to_vec(),
+                edges: b.edge_list().to_vec(),
+                vertices: b.vertex_list().to_vec(),
+                split_edges: 0,
+            };
+            let orig_edge_tols: Vec<(solidcore::topology::EdgeId, f64)> = b
+                .edge_list()
+                .iter()
+                .map(|&e| (e, b.edge(e).unwrap().tolerance))
+                .collect();
+            let orig_vertex_tols: Vec<(solidcore::topology::VertexId, f64)> = b
+                .vertex_list()
+                .iter()
+                .map(|&v| (v, b.vertex(v).unwrap().tolerance))
+                .collect();
+            (Body::new(b), order, orig_edge_tols, orig_vertex_tols)
+        };
+
+        // 1. Untouched edge with missing exact trim: squeeze + trim rebuild succeeds without growth.
+        let (body_ok, order_ok, orig_et, orig_vt) = make_fixture(false);
+        let max_et = orig_et.iter().map(|(_, t)| *t).fold(0.0_f64, f64::max);
+        let max_vt = orig_vt.iter().map(|(_, t)| *t).fold(0.0_f64, f64::max);
+        let (healed_ok, rep_ok) = heal_tolerance_defects(&body_ok, &order_ok).unwrap();
+        let healed_ok = healed_ok.expect("squeeze with exact missing trim should be kept");
+        assert!(rep_ok.kept && rep_ok.squeezed_edges >= 1, "{rep_ok:?}");
+        {
+            let g = healed_ok.body.lock();
+            for &e in g.edge_list() {
+                assert!(g.edge(e).unwrap().tolerance <= max_et);
+            }
+            for &v in g.vertex_list() {
+                assert!(g.vertex(v).unwrap().tolerance <= max_vt);
+            }
+        }
+        let (before_rec, _) = body_ok.to_record().unwrap();
+        let max_rec_et = before_rec
+            .edges
+            .iter()
+            .map(|e| e.tolerance)
+            .fold(0.0_f64, f64::max);
+        let max_rec_vt = before_rec
+            .vertices
+            .iter()
+            .map(|v| v.tolerance)
+            .fold(0.0_f64, f64::max);
+        for e in &healed_ok.record.edges {
+            assert!(e.tolerance <= max_rec_et);
+        }
+        for v in &healed_ok.record.vertices {
+            assert!(v.tolerance <= max_rec_vt);
+        }
+
+        // 2. Untouched edge shifted off face + missing trim: finish raises tolerance -> refused!
+        let (body_bad, order_bad, _, _) = make_fixture(true);
+        let (healed_bad, rep_bad) = heal_tolerance_defects(&body_bad, &order_bad).unwrap();
+        assert!(healed_bad.is_none(), "{rep_bad:?}");
+        assert!(
+            rep_bad
+                .why_not
+                .as_deref()
+                .is_some_and(|w| w.contains("would grow")),
+            "expected post-finish growth refusal, got: {:?}",
+            rep_bad.why_not
+        );
+    }
 }

@@ -367,6 +367,99 @@ test('checkTestChange flags a kernel fix that edits an existing test (#14640)', 
   assert.equal(f.failures.length, 0);
 });
 
+// A pull-file object for SLOWDOWNS_ACCEPTED with the given patch lines.
+const slowdowns = (patch, extra = {}) => ({
+  filename: pc.SLOWDOWNS_FILE, status: 'modified', additions: 1, deletions: 0,
+  patch: ['@@ -1,3 +1,4 @@', ...patch].join('\n'), ...extra,
+});
+
+test('addedSlowdowns reads only the cases a PR newly accepts', () => {
+  // A new line, with tabs and spaces between case and reason; context lines and comments do not count.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\t3x the exact fit, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
+    { case: 'ladder/04-x/012-loft', reason: '3x the exact fit, fixes #25995' },
+  ]);
+  // A reworded reason, a lower limit or a moved line accepts nothing new; a removed line is the list shrinking.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 2x old words', '+areas/a 2x new words', '-areas/b 3x gone'])]), []);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 2x why'])]), []);
+  // A raised limit lets the case get slower: it needs the label like a new line (as the gate counts it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 40x why'])]), [{ case: 'areas/a', reason: '40x why' }]);
+  // A line whose limit can't be read is never covered by the old one: a maintainer looks at it.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a lots why'])]), [{ case: 'areas/a', reason: 'lots why' }]);
+  // The same case twice is one acceptance; a case with no reason is still shown (the gate refuses it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['+areas/c why', '+areas/c why again', '+areas/d'])]), [
+    { case: 'areas/c', reason: 'why' }, { case: 'areas/d', reason: '' },
+  ]);
+  // A new file counts its lines; the file's own +++/--- header never does.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['--- /dev/null', '+++ b/x', '+areas/e why'], { status: 'added' })]), [{ case: 'areas/e', reason: 'why' }]);
+  // No patch (a diff too large): any addition is for a maintainer to look at.
+  assert.equal(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 3 })]).length, 1);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 0 })]), []);
+  // Deleting the list, or another file that only looks like it, accepts nothing.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a x'], { status: 'removed' })]), []);
+  assert.deepEqual(pc.addedSlowdowns([{ ...slowdowns(['+areas/a x']), filename: 'docs/SLOWDOWNS_ACCEPTED' }]), []);
+  assert.deepEqual(pc.addedSlowdowns([]), []);
+});
+
+test('checkSlowdown: the author asks, a maintainer decides with the label', async () => {
+  const pr = mk(26304, 'alice', 'Fix.\n\nChanges a default: no');
+  const files = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }, slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  let f = fakes(pr, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [{ case: 'ladder/04-x/012-loft', reason: '3x exact fit' }], accepted: false });
+  assert.equal(f.failures.length, 1);
+  assert.match(f.failures[0], /ladder\/04-x\/012-loft — 3x exact fit/);
+  assert.match(f.failures[0], /`slowdown-accepted` label/);
+  assert.match(f.failures[0], /cargo xtask perf/);
+  // The author learns the block lifts on its own: the label, or a fix that drops the line.
+  assert.match(f.failures[0], /stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix/);
+  // The label, added by a maintainer, is the decision: the check re-runs on `labeled` and passes.
+  f = fakes({ ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] }, { files });
+  assert.equal((await pc.checkSlowdown(f)).accepted, true);
+  assert.equal(f.failures.length, 0);
+  // Another label, even the owner's, is not this decision.
+  f = fakes({ ...pr, labels: [{ name: 'owner-approved' }, { name: 'ready to merge' }] }, { files });
+  await pc.checkSlowdown(f);
+  assert.equal(f.failures.length, 1);
+  // Nothing accepted: nothing to decide. A bot's PR is not checked.
+  f = fakes(pr, { files: [files[0], slowdowns(['-areas/a fixed now'])] });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [] });
+  assert.equal(f.failures.length, 0);
+  f = fakes({ ...pr, user: { login: 'dependabot[bot]', type: 'Bot' } }, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { skipped: 'bot' });
+});
+
+test('syncSlowdownLabel takes an approval off once the PR accepts no slowdown, and never adds one', async () => {
+  const pr = mk(26304, 'alice', 'Fix.');
+  const labelled = { ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] };
+  const accepting = [slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  const fixed = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }];
+  // Still accepting: the maintainer's label stays.
+  let f = fakes(labelled, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: true });
+  assert.deepEqual(f.calls, []);
+  // The author fixed it instead: the label comes off, so a later line needs a new decision.
+  f = fakes(labelled, { files: fixed });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  assert.deepEqual(f.calls, [['remove', pc.SLOWDOWN_LABEL]]);
+  // A line the PR removes is not one it accepts: the label comes off too.
+  f = fakes(labelled, { files: [slowdowns(['-areas/a 2x fixed now'])] });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  // No label: nothing to do, and the label is never added here.
+  f = fakes(pr, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: false });
+  assert.deepEqual(f.calls, []);
+  // A fork PR's read-only token: a notice, not a failure.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('forbidden'); e.status = 403; throw e; };
+  const notices = [];
+  f.core.notice = (m) => notices.push(m);
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: false });
+  assert.match(notices[0], /could not be taken off/);
+  // Any other error is a real one.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('boom'); e.status = 500; throw e; };
+  await assert.rejects(pc.syncSlowdownLabel(f), /boom/);
+});
+
 test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', async () => {
   const pr = mk(50, 'alice', 'Fix.');
   const added = [

@@ -1,8 +1,8 @@
 //! Display paths embedded in certified rectangular native surface charts.
-use solidcore::math::det;
 use super::*;
 use crate::Mesh;
 use solidcore::eval::{CurveEval, plan::uv as eval_uv};
+use solidcore::math::det;
 
 /// A display station with either intrinsic surface coordinates or an exact
 /// existing CAD edge identity and original parameter. No authored topology.

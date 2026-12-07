@@ -186,7 +186,9 @@ pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationBut
     if pressed || response.clicked_by(egui::PointerButton::Primary) {
         response.surrender_focus();
     }
-    let (mut fill, focus) = navigation_visual(button.kind, button.selected, response.hovered(), pressed, response.has_focus());
+    let other_drag = ui.ctx().dragged_id().is_some_and(|id| id != response.id) || ui.ctx().drag_stopped_id().is_some_and(|id| id != response.id);
+    let hovered = response.hovered() && !other_drag;
+    let (mut fill, focus) = navigation_visual(button.kind, button.selected, hovered, pressed, response.has_focus());
     if fill == NavigationFill::Active && !editing && crate::navigation_bar::strong(button.id) {
         fill = NavigationFill::Strong;
     }
@@ -226,7 +228,7 @@ pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationBut
         );
         icons::paint_ink_flipped(ui.painter(), chevron, "chevron", t.form_dim);
     }
-    if response.hovered() {
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), button.selected, button.label));

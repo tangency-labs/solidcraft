@@ -3,7 +3,7 @@
 //! every body's geometry, which for a large assembly takes far longer and far more memory.
 
 use crate::dialogs::tool_body::ToolBody;
-use crate::dialogs::{Dialog, pick_depth};
+use crate::dialogs::{Dialog, Kind, pick_depth};
 use crate::selection::{BODIES, OCCURRENCES};
 use crate::tool_form::Field;
 use solidcraft_engine::{Sel, Session};
@@ -125,4 +125,41 @@ pub(crate) fn as_placements(s: &Session, objects: &[Sel]) -> Vec<Sel> {
         }
     }
     out
+}
+
+/// A new pattern opened on components selected in the Browser patterns those components: its
+/// Object Type starts as Components with them (#27872). Their bodies are kept for Bodies, so that
+/// switching to it gives what the dialog used to open with. A selection that also holds bodies,
+/// faces, edges or features opens as before, and so do Mirror and an edit, which take no components.
+pub(crate) fn start_with_components(d: &mut Dialog, s: &Session, preselection: &[Sel]) {
+    if !matches!(d.kind, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. }) || d.editing.is_some() {
+        return;
+    }
+    let mixed = |x: &Sel| matches!(x, Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. } | Sel::Feature { .. });
+    if preselection.iter().any(mixed) {
+        return;
+    }
+    let mut placements: Vec<Sel> = Vec::new();
+    let mut bodies: Vec<Sel> = Vec::new();
+    for sel in preselection {
+        let Sel::Occurrence { path } = sel else { continue };
+        if path.is_empty() || placements.contains(sel) {
+            continue;
+        }
+        placements.push(sel.clone());
+        for name in s.occurrence_bodies(path, true).unwrap_or_default() {
+            let body = Sel::Body { name };
+            if !bodies.contains(&body) {
+                bodies.push(body);
+            }
+        }
+    }
+    let Some(inp) = d.inputs.first_mut().filter(|i| i.accept == BODIES && i.items.is_empty()) else { return };
+    if placements.is_empty() {
+        return;
+    }
+    inp.accept = OCCURRENCES;
+    inp.label = "Components";
+    inp.items = placements;
+    d.other_objects[0] = bodies;
 }

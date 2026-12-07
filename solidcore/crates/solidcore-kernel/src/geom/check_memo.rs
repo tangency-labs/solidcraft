@@ -15,8 +15,15 @@
 //! pass again. Its structural tests (links, owners, counts) and the body-wide tests
 //! still run every time.
 //!
-//! A digest is taken under everything else the tests read: the check level and scope and
-//! the kernel's inputs. An entity whose geometry has no digest (a curve or surface holding
+//! A digest is taken under everything else the tests read: the check scope and the kernel's
+//! inputs. The check level is not in the digest but in the key kept for it ([`at_level`]): a
+//! check at a level runs every test a check at a lower level runs, with the same predicate
+//! (each test is gated by `level >= its level`,
+//! [`check_brep`](crate::topology::brep::validation::check_brep)'s levels are 0 to 2, and the
+//! `SM_LEVEL_GIVEN` branches, level 4, never run in it), so a pass with no report at all at a
+//! level is one at every lower level too, and its digests are kept as clean at each of them:
+//! a body checked at level 2 after one feature is clean for the level-0 check that proves it
+//! a solid in the next. An entity whose geometry has no digest (a curve or surface holding
 //! other surfaces or volumes, a blend's definition) is never clean. The memo is off with
 //! [`Kernel::memoize_curve_caches`], which gives the check's full, uncached verify mode
 //! ([`crate::topology::brep::validation::check_brep_full`]).
@@ -119,6 +126,8 @@ impl CheckMemo {
 /// its check began.
 #[derive(Default)]
 pub(crate) struct Stars {
+    /// The level of the check the digests are for (0 to 2): the level their keys are read at.
+    level: u8,
     faces: HashMap<FaceId, ContentId>,
     edges: HashMap<EdgeId, ContentId>,
     vertices: HashMap<VertexId, ContentId>,
@@ -129,10 +138,14 @@ pub(crate) struct Stars {
 }
 
 impl Stars {
-    /// The digests of `b`'s entities under `salt` (what else the tests read). An entity
-    /// whose neighbourhood has no digest, or that a broken link leaves unreadable, has none.
-    pub(crate) fn of(b: &Brep, salt: ContentId) -> Self {
-        let mut out = Self::default();
+    /// The digests of `b`'s entities under `salt` (what else the tests read), for a check at
+    /// `level`. An entity whose neighbourhood has no digest, or that a broken link leaves
+    /// unreadable, has none.
+    pub(crate) fn of(b: &Brep, salt: ContentId, level: u8) -> Self {
+        let mut out = Self {
+            level,
+            ..Self::default()
+        };
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
         for f in b.face_list().iter().copied() {
@@ -158,50 +171,61 @@ impl Stars {
         out
     }
 
-    /// Marks which entities `clean` names.
+    /// Marks which entities `clean` names at this check's level.
     fn mark(&mut self, clean: &HashSet<ContentId>) {
+        let level = self.level;
         self.clean_faces = self
             .faces
             .iter()
-            .filter(|(_, d)| clean.contains(d))
+            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
             .map(|(&f, _)| f)
             .collect();
         self.clean_edges = self
             .edges
             .iter()
-            .filter(|(_, d)| clean.contains(d))
+            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
             .map(|(&e, _)| e)
             .collect();
         self.clean_vertices = self
             .vertices
             .iter()
-            .filter(|(_, d)| clean.contains(d))
+            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
             .map(|(&v, _)| v)
             .collect();
     }
 
+    /// The keys a pass of this check keeps: each digest at this check's level and at every
+    /// lower one (see the module documentation).
     fn all(&self) -> impl Iterator<Item = ContentId> + '_ {
         self.faces
             .values()
             .chain(self.edges.values())
             .chain(self.vertices.values())
-            .copied()
+            .flat_map(move |&d| (0..=self.level).map(move |l| at_level(d, l)))
     }
 }
 
-/// What every digest of one check is taken under: the level, the scope and the kernel's
-/// inputs (tolerances, context scalars, fixes and the blend net tolerance). `None` when the
-/// memo is off.
-pub(crate) fn salt(k: &Kernel, level: u8, stitched: bool) -> Option<ContentId> {
+/// What every digest of one check is taken under: the scope and the kernel's inputs
+/// (tolerances, context scalars, fixes and the blend net tolerance); the level is in the key
+/// ([`at_level`]). `None` when the memo is off.
+pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
-    d.tag(0x5A17);
-    d.hashed(&level);
+    d.tag(0x5A18);
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
     let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
+}
+
+/// The clean-set key of neighbourhood digest `d` for a check at `level`.
+fn at_level(d: ContentId, level: u8) -> ContentId {
+    let mut out = Digest::new();
+    out.tag(0x1E7E);
+    out.hashed(&d);
+    out.hashed(&level);
+    out.finish()
 }
 
 /// `salt` with what the tests read of the body as a whole: its tolerance (the floor of
@@ -273,7 +297,7 @@ pub(crate) fn clean_faces_before_check(
     level: u8,
     stitched: bool,
 ) -> HashSet<FaceId> {
-    let Some(salt) = salt(k, level, stitched) else {
+    let Some(salt) = salt(k, stitched) else {
         return HashSet::new();
     };
     let salt = body_salt(b, salt);
@@ -283,7 +307,9 @@ pub(crate) fn clean_faces_before_check(
     faces
         .iter()
         .copied()
-        .filter(|&f| face_digest(b, f, salt, &parts).is_some_and(|d| clean.contains(&d)))
+        .filter(|&f| {
+            face_digest(b, f, salt, &parts).is_some_and(|d| clean.contains(&at_level(d, level)))
+        })
         .collect()
 }
 
@@ -681,10 +707,12 @@ fn vertex_point(b: &Brep, v: VertexId, d: &mut Digest) -> Option<()> {
 /// kernel's inputs, the update's level and the body's own scalars. `None` when the memo is off
 /// ([`Kernel::memoize_curve_caches`]).
 pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> {
-    let check = salt(k, level, false)?;
+    let check = salt(k, false)?;
     let mut d = Digest::new();
     d.tag(0x0BD7);
     d.hashed(&check);
+    // (the update's own level: its pair digests are level by level, as before)
+    d.hashed(&level);
     Some(body_salt(b, d.finish()))
 }
 

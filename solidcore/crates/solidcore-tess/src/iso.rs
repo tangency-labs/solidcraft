@@ -13,6 +13,7 @@ use solidcore_record::brep::Brep;
 use crate::mesher::comp;
 use crate::mesher::surface::eval_surface;
 use crate::mesher::uv;
+use crate::tolerance::ToleranceRules;
 use crate::{MeshTolerance, Result, TessError, plan};
 
 /// Most isoparms one direction of a face may ask for.

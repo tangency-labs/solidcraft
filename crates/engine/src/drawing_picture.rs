@@ -18,7 +18,7 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;

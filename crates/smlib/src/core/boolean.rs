@@ -263,15 +263,26 @@ pub(crate) fn boolean2d(a: &Body, b: &Body, op: BooleanOp) -> Result<Option<Body
     call::ops_on("SmApiBoolean2d", &operands(&[a, b]), || ops::boolean2d(ca, cb, operation(op)))
 }
 
-/// `tool`'s edges imprinted on a copy of `body`: `None` when the imprint changed nothing of it
-/// (the tool meets no face).
+/// `tool`'s edges imprinted on a copy of `body`: `None` when the imprint cut no face of it.
 pub(crate) fn imprint(body: &Body, tool: &Body) -> Result<Option<Body>> {
+    imprint_by(body, tool, ops::imprint)
+}
+
+/// [`imprint`], `None` only when the imprint placed nothing on `body`: an edge placed inside a
+/// face without cutting it (an intersection curve that ends inside the face) counts, as does an
+/// edge split where the tool touches it.
+pub(crate) fn imprint_edges(body: &Body, tool: &Body) -> Result<Option<Body>> {
+    imprint_by(body, tool, ops::imprint_edges)
+}
+
+/// The imprint `op` gives of copies of `body` and `tool`, `None` where its flag is false.
+fn imprint_by(body: &Body, tool: &Body, op: fn(Body, Body) -> solidcore_ops::Result<(Body, bool)>) -> Result<Option<Body>> {
     if std::ptr::eq(body, tool) {
         return Err(Error::Argument);
     }
     usable("SmApiBooleanWithOptions", &[body, tool])?;
     let mut c = copies(&[body, tool])?.into_iter();
     let (Some(cb), Some(ct)) = (c.next(), c.next()) else { return Err(Error::Argument) };
-    let (imprinted, changed) = call::ops_on("SmApiBooleanWithOptions", &operands(&[body, tool]), || ops::imprint(cb, ct))?;
+    let (imprinted, changed) = call::ops_on("SmApiBooleanWithOptions", &operands(&[body, tool]), || op(cb, ct))?;
     Ok(changed.then_some(imprinted))
 }

@@ -5,7 +5,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::brep::Brep;
+use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
 use super::*;

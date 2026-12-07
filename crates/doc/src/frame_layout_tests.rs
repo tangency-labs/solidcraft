@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::*;
 
@@ -610,4 +610,141 @@ fn without_crossings_each_line_is_one_whole_piece() {
     assert!(p.crossings.is_empty());
     let laid: Vec<usize> = ranks(&segs, &xy(&segs), &in_order(&segs)).iter().map(|r| r.member).collect();
     assert_eq!(p.ranks.iter().map(|r| r.member).collect::<Vec<_>>(), laid);
+}
+
+// ---- #27231: `graph`'s box sweep against the every-pair scan it replaced ----
+
+use crate::frame_corners::probe;
+use crate::frame_corners::tests::{cases, grid3d, truss};
+
+/// [`graph`] as it was before the sweep: every pair (i, j), i < j, goes to the box test.
+fn graph_reference(segments: &[(String, Vec3, Vec3)], ms: &[usize], points: &mut Points) -> Vec<Line> {
+    let ends: Vec<(usize, Vec3, Vec3)> = ms.iter().filter_map(|&m| segments.get(m).map(|(_, a, b)| (m, *a, *b))).collect();
+    let nodes: Vec<(usize, usize)> = ends.iter().map(|&(_, a, b)| (points.node(a), points.node(b))).collect();
+    let mut middles: Vec<Vec<(f64, usize)>> = vec![Vec::new(); ends.len()];
+    let on_middle =
+        |p: Vec3, a: Vec3, b: Vec3| crate::frame_corners::dist_to_seg(p, a, b) <= CORNER_TOL && p.dist(a) > CORNER_TOL && p.dist(b) > CORNER_TOL;
+    let tol = Vec3::new(CORNER_TOL, CORNER_TOL, CORNER_TOL);
+    let apart = |(a, b): (Vec3, Vec3), (c, d): (Vec3, Vec3)| {
+        let (lo, hi, lo2, hi2) = (a.min(b) - tol, a.max(b) + tol, c.min(d), c.max(d));
+        hi2.x < lo.x || hi2.y < lo.y || hi2.z < lo.z || lo2.x > hi.x || lo2.y > hi.y || lo2.z > hi.z
+    };
+    for (i, &(_, a1, b1)) in ends.iter().enumerate() {
+        for (j, &(_, a2, b2)) in ends.iter().enumerate().skip(i + 1) {
+            probe::bump(&probe::PAIRS);
+            if apart((a1, b1), (a2, b2)) {
+                continue;
+            }
+            let (Some(&(na1, nb1)), Some(&(na2, nb2))) = (nodes.get(i), nodes.get(j)) else { continue };
+            let (Some(d1), Some(d2)) = ((b1 - a1).normalized(), (b2 - a2).normalized()) else { continue };
+            for (p, n, on, (a, b, d)) in
+                [(a2, na2, i, (a1, b1, d1)), (b2, nb2, i, (a1, b1, d1)), (a1, na1, j, (a2, b2, d2)), (b1, nb1, j, (a2, b2, d2))]
+            {
+                if on_middle(p, a, b)
+                    && let Some(mid) = middles.get_mut(on)
+                {
+                    mid.push(((p - a).dot(d), n));
+                }
+            }
+            if d1.cross(d2).len() <= PARALLEL {
+                continue;
+            }
+            let (r, c) = (a1 - a2, d1.dot(d2));
+            let (e, f) = (d1.dot(r), d2.dot(r));
+            let (s, t) = ((c * f - e) / (1.0 - c * c), (f - c * e) / (1.0 - c * c));
+            let (p1, p2) = (a1 + d1 * s, a2 + d2 * t);
+            let p = (p1 + p2) * 0.5;
+            if p.is_finite() && p1.dist(p2) <= CORNER_TOL && on_middle(p, a1, b1) && on_middle(p, a2, b2) {
+                let n = points.node(p);
+                for (on, t) in [(i, s), (j, t)] {
+                    if let Some(mid) = middles.get_mut(on) {
+                        mid.push((t, n));
+                    }
+                }
+            }
+        }
+    }
+    ends.iter()
+        .zip(nodes)
+        .zip(middles)
+        .filter_map(|((&(member, a, b), (na, nb)), mut mid)| {
+            mid.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut nodes = vec![na];
+            nodes.extend(mid.into_iter().map(|(_, n)| n).filter(|&n| n != na && n != nb));
+            nodes.push(nb);
+            nodes.dedup();
+            Some(Line { member, nodes, dir: (b - a).normalized()?, length: a.dist(b) })
+        })
+        .collect()
+}
+
+/// The lines and the points found, floats as their bits, points in the order they were inserted.
+fn graph_bits(lines: &[Line], points: &Points) -> Vec<String> {
+    let bits = |v: Vec3| format!("{:016x} {:016x} {:016x}", v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+    let mut out: Vec<String> = lines.iter().map(|l| format!("{} {:?} {} {:016x}", l.member, l.nodes, bits(l.dir), l.length.to_bits())).collect();
+    out.extend(points.at.iter().map(|&p| bits(p)));
+    out
+}
+
+/// Both graphs of `segments` (every member in one plane's list): (reference, new, pairs before, pairs after).
+fn both_graphs(segments: &[(String, Vec3, Vec3)]) -> (Vec<String>, Vec<String>, usize, usize) {
+    let ms: Vec<usize> = (0..segments.len()).collect();
+    probe::take();
+    let mut p1 = Points::default();
+    let before = graph_reference(segments, &ms, &mut p1);
+    let (pairs_before, ..) = probe::take();
+    let mut p2 = Points::default();
+    let after = graph(segments, &ms, &mut p2);
+    let (pairs_after, ..) = probe::take();
+    (graph_bits(&before, &p1), graph_bits(&after, &p2), pairs_before, pairs_after)
+}
+
+#[test]
+fn graph_matches_the_every_pair_scan_bit_for_bit() {
+    for (name, segs) in cases() {
+        let (before, after, pairs_before, pairs_after) = both_graphs(&segs);
+        assert_eq!(after, before, "{name}");
+        assert!(pairs_after <= pairs_before, "{name}: {pairs_after} pairs after, {pairs_before} before");
+        // A subset of the members, out of order, as a plane's group is.
+        let ms: Vec<usize> = (0..segs.len()).rev().step_by(2).collect();
+        let (mut p1, mut p2) = (Points::default(), Points::default());
+        let (a, b) = (graph_reference(&segs, &ms, &mut p1), graph(&segs, &ms, &mut p2));
+        assert_eq!(graph_bits(&b, &p2), graph_bits(&a, &p1), "{name} subset");
+    }
+}
+
+#[test]
+fn graph_looks_at_far_fewer_pairs() {
+    for (name, segs) in [("truss", truss(crate::frame::MAX_MEMBERS, 41)), ("grid3d", grid3d(crate::frame::MAX_MEMBERS, 42))] {
+        let (before, after, pairs_before, pairs_after) = both_graphs(&segs);
+        assert_eq!(after, before, "{name}");
+        assert_eq!(pairs_before, segs.len() * (segs.len() - 1) / 2, "{name}");
+        assert!(pairs_before > 20 * pairs_after.max(1), "{name}: {pairs_before} pairs before, {pairs_after} after");
+    }
+}
+
+/// `cargo test -p solidcraft-doc --lib --profile profiling bench_graph -- --ignored --nocapture`
+#[test]
+#[ignore = "bench: prints counts and times"]
+fn bench_graph() {
+    use std::time::Instant;
+    for n in [512usize, crate::frame::MAX_MEMBERS] {
+        for (kind, segs) in [("truss", truss(n, 51)), ("grid3d", grid3d(n, 52))] {
+            let ms: Vec<usize> = (0..segs.len()).collect();
+            probe::take();
+            let (mut p1, mut p2) = (Points::default(), Points::default());
+            let t = Instant::now();
+            let before = graph_reference(&segs, &ms, &mut p1);
+            let tb = t.elapsed();
+            let (pb, db, _) = probe::take();
+            let t = Instant::now();
+            let after = graph(&segs, &ms, &mut p2);
+            let ta = t.elapsed();
+            let (pa, da, _) = probe::take();
+            println!(
+                "BENCH graph {kind} n={n} pairs {pb} -> {pa}  segment_dists {db} -> {da}  time {tb:?} -> {ta:?}  parity {}",
+                graph_bits(&before, &p1) == graph_bits(&after, &p2)
+            );
+        }
+    }
 }

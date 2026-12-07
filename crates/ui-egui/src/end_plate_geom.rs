@@ -206,7 +206,7 @@ pub(crate) fn through(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bo
 /// kernel's queries ([`solidcraft_kernel::affine::segment_crossings`],
 /// [`solidcraft_kernel::points::polyline_2d_closest_point`]).
 fn closest(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> ([f64; 2], [f64; 2], f64) {
-    use solidcraft_kernel::api::record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     use solidcraft_kernel::{affine, points};
     let near = |p: [f64; 2], s: [[f64; 2]; 2]| points::polyline_2d_closest_point(p, &s).ok().flatten();
     let line = |[s, e]: [[f64; 2]; 2]| Seg2::Line { a: Vec2::new(s[0], s[1]), b: Vec2::new(e[0], e[1]) };

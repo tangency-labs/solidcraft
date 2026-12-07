@@ -473,6 +473,41 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
     assert_eq!(open_one(&s).name, s.doc.name);
 }
 
+/// A new drawing's first sheet documents the design it draws (#19009), so its title block shows the
+/// design's name, material and mass, and the design's name as its number until the drawing has one,
+/// also with standard views, a sheet named or no title block,
+/// and after a template is applied. A template saved from it still documents nothing.
+#[test]
+fn a_new_drawings_title_block_shows_the_design() {
+    let mut s = design();
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let cell = |made: &Value, name: &str| {
+        let cells = made["sheets"][0]["title_block_cells"].as_array().unwrap();
+        cells.iter().find(|cell| cell["name"] == name).map(|cell| cell["text"].clone()).unwrap_or(Value::Null)
+    };
+    let own = |s: &Session| json!({"source": ids::encode(open_one(s).own_source().unwrap()), "component": 0});
+    let made = run(&mut s, "drawing.create", json!({}));
+    assert_eq!(made["sheets"][0]["documents"], own(&s));
+    assert_eq!(cell(&made, "title"), json!(s.doc.name));
+    assert_eq!(cell(&made, "identification_number"), json!(s.doc.name), "the design's name until the drawing has a number");
+    assert_eq!(cell(&made, "material"), json!("Steel"));
+    let mass = cell(&made, "mass");
+    assert!(mass.as_str().is_some_and(|mass| mass.ends_with(" kg") && mass != "0.00 kg"), "{mass}");
+    for p in [json!({"standard_views": true}), json!({"first_sheet_name": "Front", "omit_first_sheet_title_block": true})] {
+        run(&mut s, "drawing.close", json!({}));
+        let made = run(&mut s, "drawing.create", p.clone());
+        assert_eq!(made["sheets"][0]["documents"], own(&s), "{p}");
+    }
+    run(&mut s, "drawing.template.apply", json!({"template": "iso-a2-part"}));
+    let applied = run(&mut s, "drawing.inspect", json!({}));
+    assert_eq!((&applied["sheets"][0]["documents"], cell(&applied, "title")), (&own(&s), json!(s.doc.name)), "kept by a template");
+    let folder = Folder::new("drawing-documents-template");
+    let template = run(&mut s, "drawing.template.save", json!({"path": folder.path("plain.scdwgt")}))["path"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let made = run(&mut s, "drawing.create", json!({"template": template}));
+    assert_eq!(made["sheets"][0]["documents"], own(&s), "a drawing from a saved template documents its own design");
+}
+
 /// A drawing's ids come from the session's id source: two sessions seeded alike make a drawing
 /// with the same ids (where a crash replay starts), another seed other ids. A file change keeps
 /// the source, so the same holds for a drawing made after `file.new`.
@@ -565,6 +600,7 @@ fn a_drawing_of_another_designs_file_is_made_only_of_a_design_there() {
     let made = run(&mut s, "drawing.create", json!({"source": folder.path("plate.sc")}));
     assert_eq!(made["sources"], json!([{"id": made["sources"][0]["id"], "path": "plate.sc"}]), "kept beside the design");
     assert_eq!(open_one(&s).own_source(), None);
+    assert_eq!(made["sheets"][0]["documents"], Value::Null, "a linked design's file can't be read yet, so it documents nothing");
     let drawn = s.doc.clone();
     let e = refused(&mut s, "drawing.view.base", json!({"sheet": made["sheets"][0]["id"]}));
     assert!(e.contains("not supported yet") && e.contains("linked design"), "{e}");
@@ -605,11 +641,9 @@ fn a_linked_source_is_never_read_as_the_design_the_drawing_is_in() {
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     assert_eq!(cells(&mut s), nothing);
-    // Its own source reads the design it is in.
+    // Its own source reads the design it is in, as a new drawing's first sheet does.
     run(&mut s, "drawing.close", json!({}));
-    let made = run(&mut s, "drawing.create", json!({}));
-    let own = json!({"source": made["sources"][0]["id"]});
-    run(&mut s, "drawing.sheet.set", json!({"sheet": made["sheets"][0]["id"], "documents": own}));
+    run(&mut s, "drawing.create", json!({}));
     assert_ne!(cells(&mut s), nothing, "the design's own fields");
 }
 
@@ -1553,7 +1587,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
 #[test]
 fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_doc::drawing::{Owner, SheetSketch};
     use solidcraft_sketch::Sketch;
 
@@ -1599,7 +1633,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
 #[test]
 fn receiver_store_callback_failure_preserves_model_drawings_and_history() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2487,7 +2521,7 @@ fn sheet_editor_owner_deletion_requires_finish_and_explicit_contents() {
 
 #[test]
 fn sheet_editor_existing_tools_make_paper_geometry_without_evaluating_the_model() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let (mut s, d, sk, made) = sheet_editor();
     let source = s.doc.clone();
     let model = s.model.state();
@@ -2916,7 +2950,7 @@ fn sheet_review_publication_revalidates_unchanged_sketch_records() {
     let mut other = (*next.sheet_sketch(sk).unwrap().as_ref()).clone();
     other.id = next.allocate_id(&mut IdSource::seeded(7608)).unwrap();
     other.name = "Unchanged invalid payload".into();
-    other.sketch.add_point(solidcore_record::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
+    other.sketch.add_point(cad_values::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
     other.sketch.points[1].pos.x = solidcraft_sketch::MAX_COORD;
     let invalid = Arc::new(other);
     next.sketches.push(invalid.clone());
@@ -2949,7 +2983,7 @@ fn sheet_review_shared_store_noop_keeps_the_document_and_record_arcs() {
 // W38a R6: existing 2D constructors use the sheet receiver and never its model's snaps.
 #[test]
 fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut s = design();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let model_id = s.active_sketch.unwrap();
@@ -2992,7 +3026,7 @@ fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
 
 #[test]
 fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params) in [
         ("sketch.circle.center", json!({"center":[30,40],"radius":5})),
@@ -3024,7 +3058,7 @@ fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
 
 #[test]
 fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, end, reversed) in [
         ("sketch.arc.center_point", json!({"center":[30,40],"start":[35,40],"sweep":90}), [30.0, 45.0], false),
@@ -3056,7 +3090,7 @@ fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
 
 #[test]
 fn sheet_next_rectangle_variants_keep_their_constraints_and_construction_geometry() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     for (command, params, corners, construction) in [
         ("sketch.rectangle.center", json!({"center":[35,20],"corner":[55,30]}), [[15.0, 10.0], [55.0, 10.0], [55.0, 30.0], [15.0, 30.0]], 2),
         (
@@ -3164,7 +3198,7 @@ fn sheet_next_accept_computed_adopts_the_open_owner_entry_and_cancel_boundary() 
 
 #[test]
 fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_only() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     let mut s = design();
     s.doc_mut().units = "in".into();
@@ -3195,7 +3229,7 @@ fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_o
 // W38a R7: reuse the existing polygon and slot constructors as paper-sketch tools.
 #[test]
 fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{ConstraintKind, CurveKind};
     // Hand-derived vertices. A circumscribed square with apothem 10 has
     // vertices at (+/-10, +/-10); the edge-defined square has centre (40,30).
@@ -3320,7 +3354,7 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 
 #[test]
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, centres) in [
         ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
@@ -3404,7 +3438,7 @@ fn sheet_next_polygon_and_slot_rejections_leave_the_source_and_history_untouched
 // W38a R8: the six point-parser sites not covered by R6's inch drawing.
 #[test]
 fn sheet_reviewer_curved_parser_sites_use_paper_mm_and_keep_expressions() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let cases = [
         (
             "circle through",
@@ -4590,7 +4624,7 @@ fn sheet_batch_command_capability_matrix_refuses_unsafe_record_families() {
 /// while its model path still interprets bare strings in the model's design unit.
 #[test]
 fn sheet_batch_typed_creator_points_use_paper_units_without_changing_model_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     fn typed(value: &mut Value, source: bool) {
         match value {
@@ -5163,7 +5197,7 @@ fn sheet_editor_restore_editor_preserves_ids_consumed_after_its_original() {
 /// Source A puts the inner rectangle wholly outside its former outer boundary;
 /// B returns it to [25,35], while C moves it to [30,40]. The actual source fields
 /// use millimetres even though sheet_editor's display/source units are inches.
-fn w38d_source_history_fixture() -> (Session, u64, u64, solidcore_record::Region2) {
+fn w38d_source_history_fixture() -> (Session, u64, u64, cad_values::Region2) {
     let (mut s, drawing, _, made, boundary) = sheet_fill_fixture(true);
     s.doc_mut().set_param("FillHistoryShift", "40 mm", Some("mm"), None).unwrap();
     let mut owner = (**s.doc.drawing(drawing).unwrap()).clone();

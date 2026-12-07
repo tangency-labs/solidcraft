@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
@@ -610,8 +610,8 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
 
 /// A view's turn on paper about its centre, as its picture is turned
 /// ([`solidcraft_doc::drawing::view::turn_sin_cos`]).
-#[derive(Clone, Copy)]
-struct Turn {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
     sin: f64,
     cos: f64,
 }
@@ -624,7 +624,8 @@ impl Default for Turn {
 }
 
 impl Turn {
-    fn of(degrees: f64) -> Turn {
+    /// The turn of a view turned by `degrees` anticlockwise.
+    pub fn of(degrees: f64) -> Turn {
         let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(degrees);
         Turn { sin, cos }
     }
@@ -638,7 +639,7 @@ impl Turn {
     }
 
     /// A point on paper, on the view's own axes.
-    fn back(self, p: Vec2) -> Vec2 {
+    pub fn back(self, p: Vec2) -> Vec2 {
         Turn { sin: -self.sin, ..self }.on(p)
     }
 

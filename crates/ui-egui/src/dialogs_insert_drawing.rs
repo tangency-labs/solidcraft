@@ -4,8 +4,8 @@
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Field, Numeric};
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_engine::geom::{Seg2Geom as _, Similarity2};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -493,7 +493,7 @@ mod tests {
         )
     }
 
-    fn lines(h: &Harness) -> Vec<(solidcore_record::Vec2, solidcore_record::Vec2)> {
+    fn lines(h: &Harness) -> Vec<(cad_values::Vec2, cad_values::Vec2)> {
         let st = h.app.session.world_state().unwrap();
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         (0..sk.curves.len())
@@ -645,7 +645,7 @@ mod tests {
     /// piece keeps its kind (an arc's sweep, a conic's weight).
     #[test]
     fn the_placement_moves_a_point_and_a_piece_as_the_import_does() {
-        use solidcore_record::Seg2;
+        use cad_values::Seg2;
         let p = Place {
             command: "sketch.insert_svg".into(),
             path: "x.svg".into(),
@@ -663,9 +663,9 @@ mod tests {
             auto: false,
             auto_value: None,
         };
-        let q = placed(solidcore_record::Vec2::new(10.0, 5.0), &p);
+        let q = placed(cad_values::Vec2::new(10.0, 5.0), &p);
         assert!((q.x + 5.0).abs() < 1e-9 && (q.y - 17.0).abs() < 1e-9, "twice, a quarter turn, then moved: {q:?}");
-        let arc = Seg2::Arc { center: solidcore_record::Vec2::new(0.0, 0.0), radius: 3.0, start: 0.0, sweep: 1.5 };
+        let arc = Seg2::Arc { center: cad_values::Vec2::new(0.0, 0.0), radius: 3.0, start: 0.0, sweep: 1.5 };
         match placed_seg(arc, &p) {
             Seg2::Arc { center, radius, start, sweep } => {
                 assert!((center.x - 5.0).abs() < 1e-9 && (center.y + 3.0).abs() < 1e-9);
@@ -673,12 +673,7 @@ mod tests {
             }
             other => panic!("an arc stays an arc: {other:?}"),
         }
-        let conic = Seg2::Conic {
-            a: solidcore_record::Vec2::ZERO,
-            apex: solidcore_record::Vec2::new(1.0, 1.0),
-            b: solidcore_record::Vec2::new(2.0, 0.0),
-            w: 0.5,
-        };
+        let conic = Seg2::Conic { a: cad_values::Vec2::ZERO, apex: cad_values::Vec2::new(1.0, 1.0), b: cad_values::Vec2::new(2.0, 0.0), w: 0.5 };
         match placed_seg(conic, &p) {
             Seg2::Conic { w, .. } => assert!((w - 0.5).abs() < 1e-12, "a conic keeps its weight"),
             other => panic!("a conic stays a conic: {other:?}"),

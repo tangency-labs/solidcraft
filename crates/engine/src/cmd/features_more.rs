@@ -1,7 +1,7 @@
 //! Rib, Web, Emboss, Dome, Replace Face, Align and Remove.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind};
 use solidcraft_doc::{BodyName, Expr, SketchId};
@@ -18,7 +18,7 @@ use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// Rib and Web take the same keys.
 const RIB_CONTRACT: TypedContract<RibParams> = TypedContract::new();
@@ -37,14 +37,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOUNDARY_FILL_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "tools: [bodies]; cells: [[x,y,z] a point inside each cell to fill (a cell: inside some tools, outside the rest)]; operation?: new|join|cut|intersect; remove_tools?: bool",
+            "tools: [bodies]; cells: [[x,y,z] a point inside each cell to fill (a cell: inside some tools, outside the rest)]; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); remove_tools?: bool",
         ),
     CommandSpec::new("solid.coil", "Coil", crate::checked!("solid.coil", coil)).begins_edit().at("SOLID", "CREATE").icon("coil").contract(&COIL_CONTRACT).output(output_schema_for::<FeatureResult>).params(
         "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle (a triangle points at the axis); section_position?: inside|center|outside; \
          base?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z|[x,y,z]|revolve axis reference|{face: [x,y,z]} on a flat end face (the coil starts at the face's centre, or its round outline's, and grows along its outward normal; reversed grows into the body) (default Z; use {type: sketch_axis, axis: x|y} for the profile sketch's axis; picked references supply their base and stay linked); start_angle?; clockwise?: bool; reversed?: bool (grow against the axis; the hand set by clockwise is kept); \
          end_cut?: axial|square (the wire's ends in a plane through the axis, the default, or square to the wire); \
          sketch? (a sketch; its plane is the section plane, so its placement sets the radius and start phase), profiles? (default: all; one closed profile without holes); \
-         operation?, targets?, name?, body_name?",
+         operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), targets?, name?, body_name?",
     ),
     CommandSpec::new("solid.rib", "Rib", crate::checked!("solid.rib", rib)).begins_edit()
         .at("SOLID", "CREATE")
@@ -94,6 +94,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn coil(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.coil", coil_body)
+}
+
+fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.coil";
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let profile_mode = given("sketch");
@@ -297,6 +301,8 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => return Err(bad(cmd, format!("unknown mode `{m}` (emboss or deboss)"))),
     };
     let mut targets = string_list(cmd, p, "targets")?;
+    // Why the round the text lies on refused it, when the picked face is kept instead (#21423).
+    let mut round_refusal = None;
     let face = if let Some(value) = p.get("face") {
         let local = vec3(value).ok_or_else(|| bad(cmd, "`face` must be a finite point [x,y,z]"))?;
         let at = solidcraft_doc::apply_point(&s.active_component_frame(), local);
@@ -356,7 +362,14 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         // Viewport picks lie on tessellated chords: certify their distance and store the point
         // on the exact surface for later replay.
         let at = solidcraft_feature_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
-        let at = ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)?.unwrap_or(at);
+        let at = match ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)? {
+            RingPick::Under(under) => under,
+            RingPick::Keep => at,
+            RingPick::Refused(why) => {
+                round_refusal = Some(why);
+                at
+            }
+        };
         let face = emboss_selection(s, selected, at)?;
         check_emboss_positions(s, sketch, selected, &face)?;
         targets = vec![name.to_owned()];
@@ -369,7 +382,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         inferred
     };
     let EmbossPlacement { offset_x, offset_y, angle } = placement;
-    add_feature(
+    let built = add_feature(
         s,
         p,
         FeatureKind::Emboss {
@@ -383,7 +396,22 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
             offset_y,
             angle,
         },
-    )
+    );
+    built.map_err(|e| with_round_refusal(e, round_refusal))
+}
+
+/// An Emboss the picked face refused, said with the reason the round the text lies on gave
+/// instead (#21423): the picked face's own refusal ("not fitting") hides the change the text
+/// needs. Any other error, a parameter's or the kernel's, is kept as it is.
+fn with_round_refusal(e: EngineError, why: Option<String>) -> EngineError {
+    let by_face =
+        matches!(e, EngineError::Other(_) | EngineError::Feature(_)) && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
+    match why {
+        Some(why) if by_face => {
+            bad("solid.emboss", format!("{why}: the text lies on the round wall its sketch is tangent to, not on the picked face"))
+        }
+        _ => e,
+    }
 }
 
 /// Where an Emboss puts its profiles, apart from where their sketch has them (#20386): a shift
@@ -409,13 +437,13 @@ impl EmbossPlacement {
     /// `regions` as the feature will lay them on its face (`solidcraft_doc::emboss_placement`),
     /// with the values the inputs give now. A bare length reads in the design's unit, as it is
     /// saved.
-    fn place(&self, s: &Session, regions: Vec<solidcore_record::Region2>) -> Result<Vec<solidcore_record::Region2>> {
+    fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
             Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
-        let shift = solidcore_record::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
+        let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
         solidcraft_doc::emboss_placement(regions, shift, now(&self.angle, Kind::Angle)?).map_err(|e| bad(cmd, e.to_string()))
     }
 }
@@ -470,10 +498,11 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth within
 /// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
-/// `None` keeps the pick as it is: the text lies on the picked face, or on a face off its ring, or
-/// on none; the picked face is flat and square to the sketch's normal (the text is projected onto
-/// it, as before); the body is a mesh. A search the kernel refuses keeps the pick too, so the
-/// Emboss is built, or refused, as it was before.
+/// [`RingPick::Keep`] keeps the pick as it is: the text lies on the picked face, or on a face off
+/// its ring, or on none; the picked face is flat and square to the sketch's normal (the text is
+/// projected onto it, as before); the body is a mesh. A round the text lies on that refuses it
+/// keeps the pick too, so the Emboss is built, or refused, as it was before; only the reason the
+/// round gave comes back ([`RingPick::Refused`]), for a refusal on the picked face to say.
 #[allow(clippy::too_many_arguments)]
 fn ring_face_under_text(
     s: &Session,
@@ -484,16 +513,16 @@ fn ring_face_under_text(
     deboss: bool,
     selected: &solidcraft_doc::ModelBody,
     picked: usize,
-) -> Result<Option<Vec3>> {
+) -> Result<RingPick> {
     let cmd = "solid.emboss";
     let body = &selected.body;
     if body.is_mesh() {
-        return Ok(None);
+        return Ok(RingPick::Keep);
     }
     let world = s.world_state()?;
     let plane = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?.plane;
     if matches!(body.face_square_level(picked, plane.normal(), plane.origin), Ok(Some(_))) {
-        return Ok(None);
+        return Ok(RingPick::Keep);
     }
     let original = s.model.state();
     let ss = original.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
@@ -501,11 +530,24 @@ fn ring_face_under_text(
     let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
     let under = match flat_face_holding_profiles(body, &plane, &regions) {
         Some(found) => Some(found),
-        None => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
+        None => match solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }) {
+            Ok(found) => found,
+            Err(why) => return Ok(RingPick::Refused(why.to_string())),
+        },
     };
-    let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(None) };
+    let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(RingPick::Keep) };
     let ring = solidcraft_kernel::tangent_face_chain_of_faces(body, &[picked], solidcraft_geom::TANGENT_CHAIN).unwrap_or_default();
-    Ok(ring.contains(&face).then_some(at))
+    Ok(if ring.contains(&face) { RingPick::Under(at) } else { RingPick::Keep })
+}
+
+/// What [`ring_face_under_text`] makes of an Emboss's picked face.
+enum RingPick {
+    /// The pick stays as it is.
+    Keep,
+    /// A point on the ring's face under the text, taken as if it had been picked.
+    Under(Vec3),
+    /// The pick stays, and the round the text lies on refused the text for this reason.
+    Refused(String),
 }
 
 fn infer_emboss_selection(
@@ -545,7 +587,7 @@ fn infer_emboss_selection(
         let body_frame = face.body_frame(&placed, raw).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = solidcraft_doc::mat_inverse(&body_frame).ok_or_else(|| bad(cmd, "invalid cylinder body frame"))?;
         let displayed = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?;
-        let plane = solidcore_record::Plane::new(
+        let plane = cad_values::Plane::new(
             solidcraft_doc::apply_point(&inverse, displayed.plane.origin),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.x),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.y),
@@ -584,11 +626,7 @@ const FLAT_FACE_POINTS_MAX: usize = 20_000;
 ///
 /// Only the outlines and holes are sampled, not the area inside them: a profile whose outline
 /// lies on the face while its inside crosses a hole in the face is still taken.
-fn flat_face_holding_profiles(
-    body: &solidcraft_kernel::Body,
-    plane: &solidcore_record::Plane,
-    regions: &[solidcore_record::Region2],
-) -> Option<(usize, Vec3)> {
+fn flat_face_holding_profiles(body: &solidcraft_kernel::Body, plane: &cad_values::Plane, regions: &[cad_values::Region2]) -> Option<(usize, Vec3)> {
     use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
     if body.is_mesh() {
         return None;
@@ -642,7 +680,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
-            let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
+            let plane = cad_values::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
             solidcraft_doc::PlaneRef::Custom { plane }
         }
         None => plane_param(s, p.get("target"), cmd)?,
@@ -942,6 +980,10 @@ pub(crate) fn snap_point(st: &solidcraft_doc::ModelState, kind: &str, at: Vec3) 
 }
 
 fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.boundary_fill", boundary_fill_body)
+}
+
+fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.boundary_fill";
     let tools = string_list(cmd, p, "tools")?;
     let st = s.model.state();

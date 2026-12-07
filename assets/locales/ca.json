@@ -3809,7 +3809,6 @@
   "nav.touchpad.zoom": "Zoom (desplaçament vertical o gest de pessic)",
   "nav.touchscreen.help": "Arrossegueu un dit per orbitar, dos dits per desplaçar i feu pessic per fer zoom. Desactiveu-ho per fer servir l'assignació del ratolí en arrossegar amb el dit.",
   "nav.touchscreen.label": "Navegació tàctil",
-  "nav.upright_orbit_unrolls.help": "Quan la vista està girada (Mirar cap a en un bocet inclinat, o les fletxes de gir del cub de vistes), en orbitar es torna a posar dreta mentre arrossegueu, i el model gira cap on va el punter. Desactivat: una vista girada conserva el gir mentre orbiteu, així que una vista capgirada continua capgirada.",
   "nav.upright_orbit_unrolls.label": "En orbitar, una vista girada es posa dreta",
   "navbar.agent_chat": "Panell de xat de l'Assistent",
   "navbar.agent_cursor": "Mostrar el punter de l'agent",

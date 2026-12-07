@@ -7,6 +7,10 @@ use serde_json::Value;
 use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod rebind_tests;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaceAnchor {
@@ -137,12 +141,47 @@ impl Document {
     /// Renew exact import certificates after an explicit linked-source replacement. Match
     /// only the old face's persistent name, as linked joints do; never use its picked point.
     /// Persisting the renewed certificate also keeps the attachment valid after Break Link.
+    /// One source: [`Document::rebind_linked_faces_batch`] of one.
     pub fn rebind_linked_faces(&mut self, feature: u64, before: &ModelState, after: &ModelState) -> Vec<String> {
-        let pick = |target: &ConfigFaceTarget| {
-            (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
-                .then(|| target.name.clone())
+        self.rebind_linked_faces_batch(&[(feature, before, after)]).pop().unwrap_or_default()
+    }
+
+    /// [`Document::rebind_linked_faces`] for several linked sources one after the other, each with
+    /// its own `(feature, before, after)`; the notes come back in the same order. A source no
+    /// attachment names a face of costs nothing, and the design is copied once, for the reads the
+    /// sources share, only when some source has an attachment to renew: the copy is read for
+    /// feature kinds, components and joints, which a rebinding never writes, so what each source
+    /// sees is what it saw when each took its own copy.
+    pub fn rebind_linked_faces_batch(&mut self, links: &[(u64, &ModelState, &ModelState)]) -> Vec<Vec<String>> {
+        let mut notes = vec![Vec::new(); links.len()];
+        let wanted: std::collections::HashSet<u64> = links.iter().map(|link| link.0).collect();
+        let held = std::cell::RefCell::new(std::collections::HashSet::new());
+        let seen = |target: &ConfigFaceTarget| -> Option<String> {
+            if wanted.contains(&target.origin_feature) && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })) {
+                held.borrow_mut().insert(target.origin_feature);
+            }
+            None
         };
-        self.rebind_faces(None, feature, before, after, &pick, &|_| true)
+        // The same walk as the renewal, which renews nothing without a design to read.
+        self.rebind_faces(None, None, 0, &ModelState::default(), &ModelState::default(), &seen, &|_| true);
+        let held = held.into_inner();
+        if held.is_empty() {
+            return notes;
+        }
+        #[cfg(test)]
+        rebind_tests::count(|c| c.clones += 1);
+        let snapshot = self.clone();
+        for (note, &(feature, before, after)) in notes.iter_mut().zip(links) {
+            if !held.contains(&feature) {
+                continue;
+            }
+            let pick = |target: &ConfigFaceTarget| {
+                (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
+                    .then(|| target.name.clone())
+            };
+            *note = self.rebind_faces(Some(&snapshot), None, feature, before, after, &pick, &|_| true);
+        }
+        notes
     }
 
     /// Move the face attachments on `body` to the faces of the base feature `feature` that Remove
@@ -169,15 +208,21 @@ impl Document {
         // made; only those after it are built on the base feature's faces.
         let at = self.feature_index(feature).unwrap_or(usize::MAX);
         let later: std::collections::BTreeSet<u64> = self.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
-        self.rebind_faces(Some(before_doc), feature, before, after, &pick, &|id| later.contains(&id))
+        #[cfg(test)]
+        rebind_tests::count(|c| c.clones += 1);
+        let doc = self.clone();
+        self.rebind_faces(Some(&doc), Some(before_doc), feature, before, after, &pick, &|id| later.contains(&id))
     }
 
     /// The face attachments `pick` names a face of `feature`'s for (by its name there), given that
     /// face's certificate in `after`, with sketches on them kept where they were in `before`.
-    /// `before_doc` is the design `before` was evaluated from, when it is not this one. Only the
-    /// features `moves` takes have their attachments moved.
+    /// `doc` is a copy of this design to read while its attachments are written, `before_doc` the
+    /// design `before` was evaluated from, when it is not this one. Only the features `moves`
+    /// takes have their attachments moved. With no `doc` nothing is renewed: the walk only asks
+    /// `pick` about every attachment.
     fn rebind_faces(
         &mut self,
+        doc: Option<&Document>,
         before_doc: Option<&Document>,
         feature: u64,
         before: &ModelState,
@@ -234,23 +279,37 @@ impl Document {
             }
         }
 
-        let doc = self.clone();
-        let old_doc = before_doc.unwrap_or(&doc);
+        fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
+            #[cfg(test)]
+            rebind_tests::count(|c| c.body_maps += 1);
+            let mut bodies = std::collections::HashMap::new();
+            for body in &state.bodies {
+                bodies.entry(body.definition_name()).or_insert(body);
+            }
+            bodies
+        }
         let linked = before_doc.is_none();
+        // The bodies of each state by the name they are looked up by (the first of a name, as a
+        // search in order finds it), made once for all the attachments, when the first one looks.
+        let (old_bodies, new_bodies) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
         let mut warnings = Vec::new();
         let mut flat_lost: Vec<String> = Vec::new();
         let mut renew = |target: &mut ConfigFaceTarget, label: &str| -> bool {
             let Some(name) = pick(target) else {
                 return false;
             };
+            let Some(doc) = doc else {
+                return false;
+            };
+            let old_doc = before_doc.unwrap_or(doc);
             let certificate = || -> Result<FaceCertificate> {
                 let missing = || {
                     let what = if linked { "linked face" } else { "face" };
                     DocError::Unknown(format!("{what} `{}` on `{}` no longer exists", target.name, target.body))
                 };
-                let old = before.bodies.iter().find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
+                let old = old_bodies.get_or_init(|| by_name(before)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                let new = after.bodies.iter().find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
+                let new = new_bodies.get_or_init(|| by_name(after)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
                 let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);
@@ -303,11 +362,14 @@ impl Document {
             for anchor in targets {
                 // The anchor's coordinates are measured from the face's own plane, whose origin
                 // moves with the source. Keep the sketch where it was when the face stays in its plane.
-                let old = old_doc.anchor_canonical_plane(anchor, f.component, before);
+                let old = match doc {
+                    Some(doc) if pick(&anchor.target).is_some() => before_doc.unwrap_or(doc).anchor_canonical_plane(anchor, f.component, before),
+                    _ => None,
+                };
                 if renew(&mut anchor.target, &format!("feature {}", f.name))
                     && let Some(old) = old
                 {
-                    let Some(new) = doc.anchor_canonical_plane(anchor, f.component, after) else {
+                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(anchor, f.component, after)) else {
                         flat_lost.push(format!(
                             "feature {}: {} `{}` on `{}` no longer exists as a flat face",
                             f.name,
@@ -320,8 +382,8 @@ impl Document {
                     if crate::config::same_oriented_plane(&new, &old, 0.) {
                         // Same plane: carry the point and axis through world space with the
                         // planes' own maps, so no geometry is computed here.
-                        let origin = old.to_world(solidcore_record::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
-                        let x = old.dir_to_world(solidcore_record::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
+                        let origin = old.to_world(cad_values::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
+                        let x = old.dir_to_world(cad_values::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
                         let at = new.to_local(origin);
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
@@ -938,7 +1000,7 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     fn fixture() -> (Document, ModelBody, usize, Plane) {
         let mut doc = Document::default();
         let kind: FeatureKind =
@@ -1065,7 +1127,7 @@ mod tests {
     }
     #[test]
     fn extrude_cap_profile_reordering_never_retargets_an_ordinal_body() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         let mut sketch = solidcraft_sketch::Sketch::new();
         for offset in [0., 30.] {
             let points: Vec<_> = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
@@ -1158,7 +1220,7 @@ mod tests {
     }
     #[test]
     fn warm_root_body_offset_edit_matches_cold_attached_sketch_and_downstream_bounds() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         let (mut doc, _, _, _) = fixture();
         let mut warm = Model::new();
         warm.evaluate(&doc);
