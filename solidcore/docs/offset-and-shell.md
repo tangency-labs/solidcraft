@@ -481,7 +481,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   box raises the edge to its distance from that box's side: upstream's distance is the most
   either raises it by, and a smaller proved distance stands, as for any trim (the trims of
   a plane's neighbours in a local operation run past their boxes and keep their edges'
-  tolerances).
+  tolerances). A stand-in is held to that only where the two offset edges meet at both ends
+  (`offset_edges_meet`). Where the patches share no tangent plane at a vertex (a Form's, fitted
+  each on its own: 2.97° at the corners of the unedited Box) the offsets part there by
+  2 d sin(θ/2), and the stand-in raises its edge to its own proved distance, as any trim does:
+  that edge spans the gap at the vertex, and a thin wall builds (0.2 on that Box).
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never

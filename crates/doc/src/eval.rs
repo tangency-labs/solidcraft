@@ -3060,11 +3060,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
     }
-    // A Form a Shell or Thicken follows is fitted for the offset ([`crate::forms::star_fit`]): a
-    // later feature changes its result. Only then hashed, so other Forms keep their fingerprints.
-    if matches!(f.kind, FeatureKind::Form { .. }) && crate::forms::star_fit(doc, f.id) == crate::forms::StarFit::SharedTangentPlane {
-        "form-shared-star-tangents".hash(&mut h);
-    }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
@@ -16821,8 +16816,7 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     if let Some(matching) = &definition.matching {
         resolved = std::borrow::Cow::Owned(matching.recompute(&resolved, &source, tolerance)?.0);
     }
-    // Fitted for an offset only where a Shell or Thicken follows (#24961).
-    let (body, report) = crate::forms::convert_with(&resolved, tolerance, crate::forms::star_fit(doc, f.id))?;
+    let (body, report) = crate::forms::convert(&resolved, tolerance)?;
     let hierarchy = resolved.hierarchy.as_ref();
     let roles = Some(
         report
@@ -24302,6 +24296,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_form_offset.rs"]
+mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
 #[path = "eval_loft_shape.rs"]
@@ -26280,9 +26276,9 @@ fn eval_feature_kind(
             more::plastic_eval(doc, vals, f, st)
         }
         FeatureKind::Stitch { form_seam: Some(_), .. } => surface::eval_refined_weld(doc, vals, f, st, history.results),
+        FeatureKind::Thicken { .. } => surface::eval_thicken(doc, vals, f, st, history.results),
         FeatureKind::Patch { .. }
         | FeatureKind::Stitch { .. }
-        | FeatureKind::Thicken { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
@@ -26587,10 +26583,15 @@ fn eval_feature_kind(
             } else {
                 picks
             };
+            // A finished Form's body, unchanged since its Form, is fitted again for the offset and
+            // shelled in its place, under its name; a failed offset says why one was not (#24961).
+            let source = form_offset::OffsetSource::of(doc, vals, history.results, &mb, &open)?;
+            let (mb, open) = (source.body(&mb), source.points(&open));
+            let explain = |error: kernel::KernelError| source.explain(error.into());
             let input = mb.traced();
             // The shell, and the operands of the operation that made it.
             let (nb, operands) = match direction.as_str() {
-                "" | "inside" => (kernel::shell(&mb.body, &open, t)?, vec![input]),
+                "" | "inside" => (kernel::shell(&mb.body, open, t).map_err(explain)?, vec![input]),
                 "outside" | "both" => {
                     // Walls grown out of the faces (or half out, half in): an offset body less a
                     // cavity, the open faces pushed out of the way.
@@ -26598,18 +26599,22 @@ fn eval_feature_kind(
                         return Err(DocError::Invalid("shell thickness must be positive".into()));
                     }
                     let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                    let samples = face_samples(&mb);
-                    let opened =
-                        |p: &Vec3| open.iter().any(|q| crate::appearance::face_index_at(&mb, *q) == crate::appearance::face_index_at(&mb, *p));
+                    let samples = face_samples(mb);
+                    let opened = |p: &Vec3| open.iter().any(|q| crate::appearance::face_index_at(mb, *q) == crate::appearance::face_index_at(mb, *p));
                     let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
-                    let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
+                    let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out).map_err(explain)?, &[&input]);
                     // The cavity's faces are the shell's inner walls, named after the faces they offset.
-                    let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                    let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
-                    // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                    let inner = source.before_as(mb, crate::lineage::Operand::Inner(mb.name.clone()));
                     let cavity =
-                        if open.is_empty() { cavity } else { Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity]) };
-                    let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                        if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn).map_err(explain)?, &[&inner]) } else { inner };
+                    // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                    let cavity = if open.is_empty() {
+                        cavity
+                    } else {
+                        Traced::step(kernel::offset_faces(&cavity.body, open, 2.0 * t + 1.0).map_err(explain)?, &[&cavity])
+                    };
+                    let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)
+                        .map_err(explain)?
                         .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
                     (cut, vec![outer, cavity])
                 }

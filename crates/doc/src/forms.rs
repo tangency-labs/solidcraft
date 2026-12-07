@@ -135,26 +135,12 @@ pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel
     convert_with(definition, tolerance, StarFit::Independent)
 }
 /// [`convert`], with the roots at smooth star points fitted as `stars` says. A Form with a
-/// hierarchy or a Match keeps the independent fit (#24961).
+/// hierarchy or a Match keeps the independent fit. The Form feature always converts with
+/// [`StarFit::Independent`]; a Shell or a Surface Thicken of its unchanged body converts it
+/// again with [`StarFit::SharedTangentPlane`] for its offset (#24961).
 pub fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
     let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
     Ok((body, report))
-}
-/// How the Form that feature `form` finishes is fitted at its smooth star points: with one
-/// tangent plane there when a Shell or a Surface Thicken comes after it in the timeline, since
-/// their offset refuses the gap that independently fitted patches leave at a star point
-/// (#24961), and each root on its own otherwise, which costs less. Every later Shell and
-/// Thicken counts, also one rolled back, suppressed or on another body: the Form then stays
-/// the same while the timeline marker moves or a later feature is switched off, and a fit for
-/// an offset is a valid fit of any Form.
-pub fn star_fit(document: &crate::Document, form: u64) -> StarFit {
-    let offset_after = document
-        .features
-        .iter()
-        .skip_while(|feature| feature.id != form)
-        .skip(1)
-        .any(|feature| matches!(feature.kind, crate::FeatureKind::Shell { .. } | crate::FeatureKind::Thicken { .. }));
-    if offset_after { StarFit::SharedTangentPlane } else { StarFit::Independent }
 }
 /// Exact skin and logical guide routes from the very same source fit.
 pub fn convert_with_guides(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides)> {
@@ -3489,20 +3475,28 @@ mod tests {
     }
 
     #[test]
-    fn a_form_is_fitted_for_an_offset_when_a_shell_or_thicken_follows_it() {
-        // #24961 review: Finish keeps the independent fit, as fast as before; the shared tangent
-        // planes an offset needs are fitted for a Form that a Shell or Thicken follows.
+    fn a_form_builds_the_same_whatever_follows_it() {
+        // #24961 review: an earlier feature builds the same whatever comes after it. The Form fits
+        // each root on its own, as Finish did before #24961, also with a Shell or a Surface
+        // Thicken after it, switched off or rolled back; those fit the Form again themselves.
         use crate::{Document, FeatureKind, Operation};
         let parameters = Parameters { dimensions: [40.0; 3], segments: [1; 3], ..Default::default() };
+        let definition = plain_form(parameters.clone(), parameters.build().unwrap());
         let form = FeatureKind::Form {
-            definition: Box::new(plain_form(parameters.clone(), parameters.build().unwrap())),
+            definition: Box::new(definition.clone()),
             tolerance: "0.02 mm".into(),
             operation: Operation::NewBody,
             targets: Vec::new(),
         };
-        let shell = FeatureKind::Shell { faces: Vec::new(), thickness: "0.8 mm".into(), body: None, direction: String::new(), tangent_chain: false };
+        let shell = FeatureKind::Shell {
+            faces: Vec::new(),
+            thickness: "0.8 mm".into(),
+            body: Some("Body1".into()),
+            direction: String::new(),
+            tangent_chain: false,
+        };
         let thicken = FeatureKind::Thicken {
-            bodies: Vec::new(),
+            bodies: vec!["Body1".into()],
             thickness: "0.8 mm".into(),
             symmetric: false,
             form_half_walls: None,
@@ -3510,23 +3504,31 @@ mod tests {
             operation: Operation::NewBody,
             targets: Vec::new(),
         };
-        let mut document = Document::default();
-        let first = document.add_feature(form.clone(), None).unwrap();
-        assert_eq!(star_fit(&document, first), StarFit::Independent);
-        let second = document.add_feature(form.clone(), None).unwrap();
-        let shelled = document.add_feature(shell, None).unwrap();
-        let after = document.add_feature(form, None).unwrap();
-        // Every Form before the Shell, none after it; nor the Shell itself, nor a missing feature.
-        let fits = |document: &Document| [first, second, after, shelled, 0].map(|id| star_fit(document, id));
-        let (independent, shared) = (StarFit::Independent, StarFit::SharedTangentPlane);
-        assert_eq!(fits(&document), [shared, shared, independent, independent, independent]);
-        // Switched off, the Shell still counts: the Form stays as it is.
-        document.features.iter_mut().find(|f| f.id == shelled).unwrap().suppressed = true;
-        assert_eq!(fits(&document), [shared, shared, independent, independent, independent]);
-        // A Surface Thicken in its place does as well.
-        let slot = document.features.iter_mut().find(|f| f.id == shelled).unwrap();
-        slot.kind = thicken;
-        assert_eq!(fits(&document), [shared, shared, independent, independent, independent]);
+        // The Form's fingerprint and body.
+        let built = |document: &Document, form: u64| {
+            let mut model = crate::Model::new();
+            model.evaluate(document);
+            let result = model.result(form).unwrap();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            let body = result.state.bodies.iter().find(|b| b.feature == form).unwrap();
+            (result.fingerprint, body.body.record().clone())
+        };
+        let mut alone = Document::default();
+        let id = alone.add_feature(form, None).unwrap();
+        let (fingerprint, record) = built(&alone, id);
+        let independent = convert(&definition, 0.02).unwrap().0;
+        let shared = convert_with(&definition, 0.02, StarFit::SharedTangentPlane).unwrap().0;
+        assert!(*independent.record() != *shared.record(), "the two fits must differ for this test to tell them apart");
+        assert!(record == *independent.record(), "the Form: each root fitted on its own");
+        // A Shell after it, switched off, and a Surface Thicken after that, rolled back.
+        let mut followed = alone.clone();
+        let shelled = followed.add_feature(shell, None).unwrap();
+        followed.features.iter_mut().find(|f| f.id == shelled).unwrap().suppressed = true;
+        followed.add_feature(thicken, None).unwrap();
+        followed.marker = Some(2);
+        let (followed_fingerprint, followed_record) = built(&followed, id);
+        assert_eq!(followed_fingerprint, fingerprint);
+        assert!(followed_record == record, "the Form builds the same with a Shell and a Thicken after it");
     }
 
     fn seam_rows_with(definition: &Definition, stars: StarFit) -> Vec<seams::SeamKindContinuity> {

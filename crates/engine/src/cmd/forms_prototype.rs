@@ -6999,6 +6999,64 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_finished_box_moved_after_its_form_is_shelled_as_it_is_and_a_refusal_says_why() {
+        // #24961: only a Form's body that reaches the Shell as its Form made it is fitted again;
+        // a moved one is shelled as it is, and the Shell's refusal says so. (A wall of 0 is
+        // refused before any offset is built, so the test stays quick.)
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,0]})).unwrap();
+        let error = s.execute("solid.shell", &json!({"faces":[],"thickness":0,"body":"Body1"})).unwrap_err().to_string();
+        assert!(
+            error.contains("shell thickness must be positive; the body of Form `") && error.contains("a feature after the Form changed it"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_finished_box_moved_after_its_form_still_takes_a_thin_wall() {
+        // #24961: each patch of a moved Form's body is still fitted on its own, with normals
+        // 2.97° apart at the corners. A wall of 0.2 builds on it because a trim that stands in
+        // raises its edge to span the gap at each corner; without that raise it is refused.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,0]})).unwrap();
+        s.execute("solid.shell", &json!({"faces":[],"thickness":0.2,"body":"Body1"})).unwrap();
+        let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        assert_eq!(wall["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
+    }
+
+    #[test]
+    fn a_finished_quadball_takes_a_wall_of_2() {
+        // #24961: fitted again, the quadball's patches share a tangent plane at each star point,
+        // and a trim that only stands in must not raise its edge to its own distance there: the
+        // result's check refuses the wall with the edges raised.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"quadball","size":40})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("solid.shell", &json!({"faces":[],"thickness":2,"body":"Body1"})).unwrap();
+        let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        assert_eq!(wall["kernel"], json!({"faces": 48, "edges": 96, "vertices": 52, "shells": 2}));
+    }
+
+    #[test]
+    fn a_finished_open_box_thickens_into_a_closed_wall() {
+        // #24961: Surface Thicken of an open Form fits it again with one tangent plane at each
+        // star point, as Shell does; with each patch fitted on its own it was refused.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies":["Body1"],"thickness":-0.8})).unwrap();
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
+        // Five patches, their offsets and the four strips round the rim.
+        assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
+    }
+
     fn unchecked_faces(s: &Session) -> usize {
         s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum()
     }
@@ -7009,8 +7067,9 @@ mod tests {
         let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
         let outer = body(s);
         assert_eq!((outer["faces"].as_u64(), outer["edges"].as_u64(), outer["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
-        // Finish fits each patch on its own, as it did before #24961 (and as fast); once a Shell
-        // follows, the Form is fitted again with one tangent plane at each star point.
+        // Finish fits each patch on its own, as it did before #24961 (and as fast), and the Form
+        // stays so with a Shell after it: the Shell fits it again with one tangent plane at each
+        // star point and shells that in the Form body's place, under its names.
         let (form, definition) = s
             .doc
             .features
@@ -7025,8 +7084,20 @@ mod tests {
         let shared = crate::doc::forms::convert_with(&definition, 0.02, crate::doc::forms::StarFit::SharedTangentPlane).unwrap().0;
         assert!(independent.record() != shared.record());
         assert!(made(s).record() == independent.record(), "Finish: the independent fit");
+        let names = |s: &Session| {
+            let state = s.model.state();
+            let b = &state.bodies[0];
+            let exact = (0..b.body.face_count()).all(|face| crate::doc::naming::face_name_exact(b, face));
+            (crate::doc::naming::face_names(b).as_ref().clone(), exact)
+        };
+        let (form_names, exact) = names(s);
+        assert!(exact, "{form_names:?}");
         s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
-        assert!(made(s).record() == shared.record(), "followed by a Shell: the shared tangent planes");
+        assert!(made(s).record() == independent.record(), "followed by a Shell, the Form is as it was");
+        // The outer walls keep the Form's face names, by exact history, as a shell of the Form's
+        // own body would name them.
+        let (shell_names, exact) = names(s);
+        assert!(exact && form_names.iter().all(|n| shell_names.contains(n)), "{form_names:?} {shell_names:?}");
         let shelled = body(s);
         assert_eq!(shelled["closed"], true);
         // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.

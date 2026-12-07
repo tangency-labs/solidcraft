@@ -35,7 +35,8 @@ pub enum StarFit {
     /// filtered to one plane and prescribed (Hermite end conditions), with the roots sampled at
     /// level 5 at least. Offsetting needs it (#24961): an inward offset of independent patches
     /// leaves a gap at each star point that Shell and Surface Thicken refuse. It costs more
-    /// sampling and denser control nets, so only a Form an offset follows is fitted so.
+    /// sampling and denser control nets, so Finish does not fit so: a Shell or a Surface Thicken
+    /// fits the Form it is given again, for its own offset.
     SharedTangentPlane,
 }
 

@@ -108,7 +108,9 @@
 //!   without one, the copy of the original UV curve is a stand-in (`TrimIs::StandIn`,
 //!   [`OffsetBrep::edgeuse_set_stand_in_uv_trim_curve`]) that does not raise the edge to its
 //!   own distance from the lifted curve: the face's trims are made again on its extended
-//!   surface (`extend_result_faces_prefix`). Solidcore-native, no fork commit.
+//!   surface (`extend_result_faces_prefix`). Where the two offset edges part at an end
+//!   (`offset_edges_meet`), the copy raises the edge as any trim does, which spans the gap
+//!   at that vertex. Solidcore-native, no fork commit.
 //! - **A grazing neighbour's end (solidcore#3495).** Where no neighbour's offset cuts an
 //!   offset edge's curve at its vertex but one meets it at a shallow angle (its cut taken
 //!   for a touch), `trim_extended_edge` ends the curve where its two surfaces and that
@@ -2651,6 +2653,38 @@ fn lifted_parameter_at(
         SolverOperation::Minimize,
     )?;
     Ok(nearest.success.then_some(nearest.parameter))
+}
+
+/// Not upstream (#24961): whether the offsets of one edge on its two faces meet at both ends
+/// within `tol`: the points `surface` has at the ends of the UV trim `uv`, and `other` at those
+/// of `other_uv`, in either direction. They do where the faces share a tangent plane at the
+/// edge's vertices (`E + d n_1 = E + d n_2`), and lie `2 d sin(θ / 2)` apart at a vertex where
+/// the normals differ by `θ`. MEASURED at the four ends; it settles only how far a stand-in
+/// trim may raise its edge ([`TrimIs::StandIn`]).
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn offset_edges_meet(
+    k: &Kernel,
+    surface: &Surface,
+    uv: &Curve,
+    other: &Surface,
+    other_uv: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    let ends = |surface: &Surface, uv: &Curve| -> Result<[Point3; 2]> {
+        let over = uv.natural_interval();
+        let at = |t: f64| -> Result<Point3> {
+            let p = uv.evaluate_point(k, t)?;
+            surface.evaluate_point(k, Point2::new(p.x, p.y))
+        };
+        Ok([at(over.min())?, at(over.max())?])
+    };
+    let [a, b] = ends(surface, uv)?;
+    let [c, d] = ends(other, other_uv)?;
+    let within = |p: Point3, q: Point3| (p - q).length() <= tol;
+    Ok((within(a, c) && within(b, d)) || (within(a, d) && within(b, c)))
 }
 
 /// Whether `c` is a line or a conic, the kinds [`exact_piece`] gives (`IsKindOf(SmLine_TYPE)`
@@ -7464,8 +7498,22 @@ impl OffsetGeometryCreation {
                     // that edge is not the lifted curve (up to `2 d sin(θ / 2)` from it), and
                     // the lifted curve runs past the face's box wherever the two offsets
                     // leave a gap: the copy stands in until the face's trims are made again
-                    // on its extended surface.
-                    candidate_is = TrimIs::StandIn;
+                    // on its extended surface. That holds where the two offset edges meet at
+                    // their ends ([`offset_edges_meet`]). Where they part there (patches that
+                    // share no tangent plane at the vertex, as a Form's fitted each on its
+                    // own), the face's outline has a gap at the vertex, which only an edge
+                    // raised to the copy's own distance spans: there the copy is set as any
+                    // other trim, as before #24961.
+                    if offset_edges_meet(
+                        k,
+                        &ext_surface,
+                        curve_of(brep, uv_curve)?,
+                        &other_ext,
+                        curve_of(brep, other)?,
+                        edge_tol,
+                    )? {
+                        candidate_is = TrimIs::StandIn;
+                    }
                     store_curve(brep, copy)?
                 } else {
                     // When Lifted Curve dropped to OtherExtSurf
@@ -10720,6 +10768,43 @@ mod tests {
         let ivl = arc.natural_interval();
         let t = ivl.min() + step / 2.0;
         assert!(!is_first_point_again(&k, &arc, ivl.min(), t, tol, true).unwrap());
+    }
+
+    /// #24961: the offsets of one edge on two faces meet where their ends do, in either
+    /// direction. On the plane `z = 0` and on that plane raised by `h`, the segment from
+    /// `(0, 0)` to `(1, 0)` has ends `h` apart; turned round it is the same edge; and a
+    /// segment that ends at `(1 + h, 0)` meets it at one end only.
+    #[test]
+    fn offset_edges_meet_where_both_their_ends_do() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let plane = |z: f64| {
+            Surface::from(crate::surface::plane::Plane::from_normal(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::Z,
+            ))
+        };
+        let uv = |from: f64, to: f64| {
+            let pw = [from, to].map(|x| CPoint::new(x, 0.0, NOZ, NOW));
+            Curve::from(
+                BSplineCurve::from_data(2, 1, 2, 1, &pw, &[0.0, 0.0, 1.0, 1.0]).expect("a segment"),
+            )
+        };
+        let tol = 1e-3;
+        let meet = |z: f64, from: f64, to: f64| {
+            offset_edges_meet(
+                &k,
+                &plane(0.0),
+                &uv(0.0, 1.0),
+                &plane(z),
+                &uv(from, to),
+                tol,
+            )
+            .expect("evaluated")
+        };
+        assert!(meet(0.0, 0.0, 1.0) && meet(0.0, 1.0, 0.0));
+        assert!(meet(0.5 * tol, 0.0, 1.0) && meet(0.5 * tol, 1.0, 0.0));
+        assert!(!meet(2.0 * tol, 0.0, 1.0) && !meet(2.0 * tol, 1.0, 0.0));
+        assert!(!meet(0.0, 0.0, 1.0 + 2.0 * tol) && !meet(0.0, 1.0 + 2.0 * tol, 0.0));
     }
 
     /// #24961 review (CodeRabbit): a lift keeps its UV curve's interval, not always its
