@@ -1311,7 +1311,9 @@ fn with_stated_pcurves(ir: &mut CadIr) {
     }
 }
 
+// Their models come from export_tests, which needs exact shapes (the `cadir` feature).
 #[cfg(test)]
+#[cfg(feature = "cadir")]
 mod tests {
     use super::*;
     use crate::export_tests::flat;
