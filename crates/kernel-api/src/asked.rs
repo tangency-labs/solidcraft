@@ -131,6 +131,44 @@ pub fn fell_back(what: &str) -> bool {
     *count == 1
 }
 
+/// What a kernel the route asked did with an operation ([`counted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It made the result.
+    Made,
+    /// It does not take the operation (or these operands): solidcore ran it.
+    Declined,
+    /// It failed or panicked: solidcore ran it.
+    Failed,
+}
+
+/// Per operation and kernel, how often it was asked and what came of it ([`counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub made: u64,
+    pub declined: u64,
+    pub failed: u64,
+}
+
+static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::new());
+
+/// Counts one ask of `kernel` for operation `op` and its outcome.
+pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+    match outcome {
+        Outcome::Made => c.made += 1,
+        Outcome::Declined => c.declined += 1,
+        Outcome::Failed => c.failed += 1,
+    }
+}
+
+/// Every ask since the program started, by (operation, kernel): what a run on a route reports,
+/// so the comparison table reads how much of each operation the kernel took.
+pub fn counts() -> Vec<((String, String), Counts)> {
+    COUNTS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, c)| (k.clone(), *c)).collect()
+}
+
 /// Every fallback since the program started ([`fell_back`]), by kind, with how many times: what
 /// a run with another kernel registered reports, so no operation falls back unseen.
 pub fn fallbacks() -> Vec<(String, u64)> {
@@ -208,5 +246,23 @@ mod tests {
         assert_eq!([asked("fillet"), asked("boolean")], [Some("probe"), Some("probe")], "registering one kernel asks it first for all");
         install(Vec::new(), Route::default());
         assert_eq!(asked("fillet"), None);
+    }
+
+    /// Each ask is counted by operation and kernel with its outcome.
+    #[test]
+    fn each_ask_is_counted_by_operation_and_kernel() {
+        let op = "asked::tests::op";
+        counted(op, "probe", Outcome::Made);
+        counted(op, "probe", Outcome::Made);
+        counted(op, "probe", Outcome::Declined);
+        counted(op, "alt", Outcome::Failed);
+        let got: Vec<_> = counts().into_iter().filter(|((o, _), _)| o == op).collect();
+        assert_eq!(
+            got,
+            [
+                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1 }),
+                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0 })
+            ]
+        );
     }
 }

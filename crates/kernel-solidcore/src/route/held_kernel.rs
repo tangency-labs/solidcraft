@@ -33,15 +33,22 @@ pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::Back
 /// fallback is counted ([`fell_back`]).
 pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    use solidcraft_kernel_api::asked::{Outcome, counted};
+    let name = kernel.backend().0;
     match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
-        Ok(Some(made)) => Some(made),
+        Ok(Some(made)) => {
+            counted(what, name, Outcome::Made);
+            Some(made)
+        }
         Ok(None) => {
-            fell_back(&format!("{what}: {} does not take it", kernel.backend()));
+            counted(what, name, Outcome::Declined);
+            fell_back(&format!("{what}: {name} does not take it"));
             None
         }
         Err(e) => {
-            log::warn!("{what}: the kernel {} failed ({e}); solidcore runs it", kernel.backend());
-            fell_back(&format!("{what}: {} failed", kernel.backend()));
+            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
+            counted(what, name, Outcome::Failed);
+            fell_back(&format!("{what}: {name} failed"));
             None
         }
     }

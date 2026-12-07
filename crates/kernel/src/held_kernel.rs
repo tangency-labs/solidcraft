@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
-pub use solidcraft_kernel_api::asked::{bypassed, fallbacks, register, route, with};
+pub use solidcraft_kernel_api::asked::{Counts, bypassed, counts, fallbacks, register, route, with};
 use solidcraft_kernel_api::route::Route;
 
 /// The environment variable that names the kernel a run asks first, as for the loopback and

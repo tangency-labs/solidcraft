@@ -260,6 +260,9 @@ fn report_kernel(kernel: &str) {
     for (what, n) in &fallbacks {
         solidcraft_engine::note!("  {n:>6}  {what}");
     }
+    for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
+        solidcraft_engine::note!("  {op} on {by}: {} made, {} declined, {} failed", c.made, c.declined, c.failed);
+    }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
 }
