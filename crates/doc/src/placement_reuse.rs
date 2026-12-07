@@ -57,7 +57,10 @@ impl Model {
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
+            && self
+                .placement_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
             && !self.is_stale();
         self.refingerprint_from(doc, keep);
         self.mark_fingerprinted(doc);
