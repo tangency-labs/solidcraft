@@ -118,6 +118,10 @@ pub(crate) fn register_no_float_pow(engine: &mut Engine) {
 
 /// The exact helpers every script has: rounding, `sqrt`, `abs`, `min`, `max`, `sum`, the
 /// conversions and the constants.
+/// `PI` and `E`, as constants as well as functions. A script's compile is told about them, so
+/// strict variables accept them.
+pub(crate) const CONSTANTS: &[(&str, FLOAT)] = &[("PI", std::f64::consts::PI), ("E", std::f64::consts::E)];
+
 pub(crate) fn register_exact(engine: &mut Engine) {
     // Unary minus and plus come from Rhai's arithmetic package, which is not loaded.
     engine.register_fn("-", |x: INT| -> Res<INT> { x.checked_neg().ok_or_else(|| fail(format!("Negation overflow: -{x}"))) });
@@ -126,6 +130,12 @@ pub(crate) fn register_exact(engine: &mut Engine) {
     engine.register_fn("+", |x: FLOAT| x);
     engine.register_fn("PI", || std::f64::consts::PI);
     engine.register_fn("E", || std::f64::consts::E);
+    // The same as constants (`2.0 * PI`), readable everywhere, functions included.
+    let mut constants = rhai::Module::new();
+    for (name, value) in CONSTANTS {
+        constants.set_var(*name, *value);
+    }
+    engine.register_global_module(constants.into());
     unary!(engine, "sqrt", f64::sqrt);
     engine.register_fn("floor", |x: FLOAT| x.floor());
     engine.register_fn("ceiling", |x: FLOAT| x.ceil());

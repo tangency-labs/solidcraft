@@ -241,6 +241,28 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::Files,
         ),
+        tool(
+            "run_script",
+            "Run a script",
+            "Run one Rhai script that calls many commands and does its own maths, loops and checks, in one call. \
+             Every engine command is a function: dots become `::` (`solid.box` is `solid::box`, `inspect.measure` is \
+             `inspect::measure`); a segment that is a keyword gets a trailing `_` (`file::export_`); `cmd(\"id\", #{...})` \
+             calls any command by id. Each takes one map, its JSON parameters, and returns its result as a map. A failing \
+             command throws #{command, error}, which `try`/`catch` can catch. `sin`, `cos`, `PI`, `sqrt` and the rest are \
+             there; no files, network or clock. Reply: `value` (the last expression), `output` (print), `commands` (what ran). \
+             An uncaught error puts the design back where it started (`rolled_back`), as a failed batch does, with the \
+             error's line and column and the line quoted. Limits: 10M operations, 60 s, 5000 commands. \
+             Read skill_reference {skill: \"solidcraft-scripting\"} first.",
+            object(
+                json!({
+                    "code": string("The Rhai script"),
+                    "rollback": {"type": "boolean", "description": "Put the design back where it started when the script fails (default true). With it, commands that switch design tabs or change the window layout are refused at the call"},
+                    "report": {"type": "boolean", "description": "Add `report`: what the script changed, measured before and after, as batch's `report` (default false)"},
+                }),
+                &["code"],
+            ),
+            Effect::Files,
+        ),
         inspect_design_tool(opts),
         tool(
             "measure",
@@ -791,6 +813,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
         "call_command"
             | "execute"
             | "batch"
+            | "run_script"
             | "inspect_design"
             | "measure"
             | "body_topology"
@@ -905,7 +928,7 @@ const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\
 
 /// A tool result: content blocks plus the error flag. JSON is pretty-printed, or compact with
 /// compact output.
-fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
+pub(crate) fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
     let text = match v {
         Value::String(s) => s.clone(),
         v => opts.json_text(v),
@@ -1110,7 +1133,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
                 opts,
             );
         }
-        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
     }
@@ -1126,6 +1149,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "screenshot" => return screenshot(b, a),
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
+        "run_script" => return crate::script::run_script(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
@@ -1373,7 +1397,7 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params})).map_err(|error| command_error(command, error))
 }
 
@@ -2041,6 +2065,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
+        "run_script" => Err("`run_script` is a tool, not a command: call it on its own".into()),
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),
@@ -2089,6 +2114,7 @@ const TOOL_STEPS: &[&str] = &[
     "preferences",
     "quit_app",
     "redo",
+    "run_script",
     "running",
     "save",
     "screenshot",
@@ -2298,7 +2324,7 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 }
 
 /// How a failed batch goes back to where it started.
-enum Undo {
+pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
     Checkpoint(u64),
     /// An app without checkpoints: undo as many steps as the batch added (wrong once the undo
@@ -2308,7 +2334,7 @@ enum Undo {
 }
 
 impl Undo {
-    fn begin(b: &mut dyn Backend) -> Undo {
+    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
         match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
@@ -2318,7 +2344,7 @@ impl Undo {
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
     /// for (#3242).
-    fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
             Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
                 Ok(_) => (true, steps as u64),
@@ -2341,7 +2367,7 @@ impl Undo {
     }
 
     /// The batch went through: forget the checkpoint.
-    fn finish(self, b: &mut dyn Backend) {
+    pub(crate) fn finish(self, b: &mut dyn Backend) {
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
         }
@@ -2574,7 +2600,7 @@ fn changes_design(step: &Value) -> bool {
 
 /// Add `failing` to the reply of a batch whose steps all went through: the features that fail now
 /// and did not fail before the batch (`before`), when there are any (#24349).
-fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, reply: &mut Value) {
+pub(crate) fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, reply: &mut Value) {
     let failing = before.newly_failing(&crate::batch_report::Failures::read(b));
     if failing.is_empty() {
         return;
@@ -2590,7 +2616,7 @@ fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, rep
 /// A batch that left features failing (`failing`) is a tool error whose first block names them, as
 /// an unmet `expect` is (#24349): a step such as `parameters.change` goes through when it makes an
 /// earlier feature fail. The design stays as built, as it does for `expect`.
-fn flag_failing(mut result: Value, failing: Option<&Value>, dry_run: bool) -> Value {
+pub(crate) fn flag_failing(mut result: Value, failing: Option<&Value>, dry_run: bool) -> Value {
     let Some(list) = failing.and_then(Value::as_array).filter(|list| !list.is_empty()) else { return result };
     let named: Vec<String> = list
         .iter()

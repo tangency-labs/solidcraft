@@ -20,6 +20,7 @@ mod options;
 mod plugin_tools;
 mod prompts;
 mod resources;
+mod script;
 mod server;
 mod skill_reference;
 mod tools;
