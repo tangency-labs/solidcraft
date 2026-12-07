@@ -21,9 +21,7 @@ pub fn linear_determinant(matrix: &Matrix) -> f64 {
 
 /// Unit direction with the input's sense.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.directed_unit(axis),
-    }
+    cad_geom::affine::directed_unit(axis)
 }
 
 /// Point carried by a displacement in the same frame.
@@ -46,9 +44,7 @@ pub fn translation(by: [f64; 3]) -> Result<Matrix, AffineRefused> {
 /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
 /// line through `point` along it.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rotation(point, axis, angle),
-    }
+    cad_geom::affine::rotation(point, axis, angle).map_err(|_| AffineRefused(cad_geom::Refused.to_string()))
 }
 
 /// The uniform scale by `factor`, keeping `center` in place.
@@ -129,9 +125,7 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2], Affin
 /// `d` and `x = y × unit(d)`, both unit. Refused for numbers not finite, no length, or a `v` whose part
 /// square to `d` is within its own rounding.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.frame_axes(d, v),
-    }
+    cad_geom::affine::frame_axes(d, v).ok_or_else(|| AffineRefused(cad_geom::Refused.to_string()))
 }
 
 /// A plane's axes with the coordinates smaller than `noise` dropped, each unit again. `None`
@@ -452,5 +446,21 @@ pub fn along_own_axes(placement: &Matrix, axis: [f64; 3]) -> Result<bool, AxisRe
 pub fn square_plane_offset(placement: &Matrix, origin: [f64; 3], normal: [f64; 3], axis: [f64; 3]) -> Result<Option<f64>, AxisRefusal> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.square_plane_offset(placement, origin, normal, axis),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The maths from cad-geom refuses in the words the kernel interface always used.
+    #[test]
+    fn cad_geom_refusals_read_as_before() {
+        let words = AffineRefused("invalid argument".into());
+        assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(words.clone()));
+        assert_eq!(rotation([f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0), Err(words.clone()));
+        assert_eq!(frame_axes([0.0, 0.0, 1.0], [0.0, 0.0, 3.0]), Err(words.clone()));
+        assert_eq!(translation([f64::INFINITY, 0.0, 0.0]), Err(words));
+        assert_eq!(frame_axes([0.0, 0.0, 2.0], [0.0, 3.0, 5.0]), Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
     }
 }

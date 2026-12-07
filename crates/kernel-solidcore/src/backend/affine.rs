@@ -23,16 +23,8 @@ fn axis_refused(e: solidcore_ops::Error) -> AxisRefusal {
 }
 
 impl Affine for Solidcore {
-    fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]> {
-        ops::directed_unit(axis)
-    }
-
     fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)> {
         ops::compose_turn(first, radians, world, turn)
-    }
-
-    fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
-        ops::rotation(point, axis, angle).map_err(refused)
     }
 
     fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
@@ -61,10 +53,6 @@ impl Affine for Solidcore {
 
     fn orthonormal_axes(&self, x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused> {
         ops::orthonormal_axes(x, y).map_err(refused)
-    }
-
-    fn frame_axes(&self, d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused> {
-        ops::frame_axes(d, v).map_err(refused)
     }
 
     fn axis_squared_axes(&self, x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]> {
@@ -233,8 +221,7 @@ mod tests {
 
     #[test]
     fn the_adapters_placement_maths_is_solidcores() {
-        let turn = Solidcore.rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap();
-        assert_eq!(turn, ops::rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap());
+        let turn = ops::rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap();
         let back = Solidcore.inverse(&turn).unwrap();
         assert_eq!(back, ops::inverse(&turn).unwrap());
         assert!(Solidcore.is_rigid(&turn, 1e-6, 1e-12));
@@ -243,8 +230,6 @@ mod tests {
         let (c, s, e) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
         assert_eq!(Solidcore.counterclockwise_sweep(c, s, e), prism::counterclockwise_sweep(c, s, e));
         // a refusal carries solidcore's words whole
-        let words = ops::rotation([0.0; 3], [0.0; 3], 1.0).unwrap_err().to_string();
-        assert_eq!(Solidcore.rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
         let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
         assert_eq!(Solidcore.chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
         // a loop's exact area and a segment's point are solidcore's, its refusal in its words

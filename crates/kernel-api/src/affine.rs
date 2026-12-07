@@ -83,13 +83,8 @@ pub struct SquareFaceLevel {
 
 /// The placement maths of one kernel ([`crate::OpKind::Affine`]).
 pub trait Affine: Backend {
-    /// Unit direction with the input sense; none for a zero or non-finite direction.
-    fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]>;
     /// Axis and radians after applying the first turn, then the world-space turn.
     fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)>;
-    /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
-    /// line through `point` along it.
-    fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused>;
     /// The uniform scale by `factor`, keeping `center` in place.
     fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix`.
@@ -114,10 +109,6 @@ pub trait Affine: Backend {
     /// The orthonormal axes along `x` and in the plane of `x` and `y`, on `y`'s side (a direction
     /// the kernel chooses when `y` runs along `x` or has no length).
     fn orthonormal_axes(&self, x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused>;
-    /// The axes `x` and `y` of a frame whose normal runs along `d`: `y` along `v`'s part square
-    /// to `d` and `x = y × unit(d)`, both unit. Refused for numbers not finite, no length, or a `v`
-    /// whose part square to `d` is within its own rounding.
-    fn frame_axes(&self, d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused>;
     /// A plane's axes with the coordinates smaller than `noise` dropped, each unit again. `None`
     /// when nothing sound is left; the caller keeps its own axes.
     fn axis_squared_axes(&self, x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]>;
