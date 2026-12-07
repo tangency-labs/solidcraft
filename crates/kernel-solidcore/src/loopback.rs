@@ -15,6 +15,10 @@
 //! - [`crate::record_reads`] after a run shows which callers still read the record of a body
 //!   another kernel holds: the work the decoupling stages have left.
 //!
+//! With `SOLIDCRAFT_LOOPBACK_OPERATIONS=1` as well, the loopback's operations ([`LoopbackKernel`])
+//! are registered as the kernel the router asks first ([`operations_on`]), so every operation it
+//! takes runs through a registered kernel's path and its results must equal solidcore's too.
+//!
 //! Without the variable, a build with the feature makes the very same bodies as one without it.
 
 use std::sync::{Arc, OnceLock};
@@ -38,6 +42,20 @@ pub fn on() -> bool {
         }
         on
     })
+}
+
+/// The variable that, beside `SOLIDCRAFT_KERNEL=loopback`, also registers the loopback's
+/// operations ([`LoopbackKernel`]) as the kernel the router asks first, as the composition root
+/// registers another kernel: `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`.
+pub const OPERATIONS_ENV: &str = "SOLIDCRAFT_LOOPBACK_OPERATIONS";
+
+/// Whether the loopback's operations are registered ([`OPERATIONS_ENV`], with [`on`]), so a run
+/// (the naming corpus, the kernel rig) takes the whole path a registered kernel's results take:
+/// the router asking it, the result held, its history renumbered and checked. Without it the
+/// loopback holds solidcore's results but no operation asks it first. Read once.
+pub fn operations_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var(OPERATIONS_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `body`, held by the loopback kernel when `SOLIDCRAFT_KERNEL=loopback` asks for it ([`on`]),

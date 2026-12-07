@@ -148,6 +148,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
         "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+        "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; not with rails, an apex, a centerline, connectors or an end angle or strength); ",
         "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -7521,6 +7522,21 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
     Ok([one(0)?, one(1)?])
 }
 
+/// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
+/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// refused it.
+pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
+    use solidcraft_kernel::{Construction, Continuity};
+    match p.get("continuity") {
+        None => Ok([Continuity::G0, Continuity::G0]),
+        Some(v) => {
+            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
+            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
+            Ok([word(list.first())?, word(list.get(1))?])
+        }
+    }
+}
+
 /// A loft's `connectors` and `leave` (#16528), checked against its `count` sections.
 pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(Vec<LoftConnector>, [Option<LoftEndLeave>; 2])> {
     let connectors = match p.get("connectors") {
@@ -7702,7 +7718,8 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         }
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
-    Ok(FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline, connectors, leave })
+    let continuity = loft_continuity_param(p, cmd)?;
+    Ok(FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline, connectors, leave, continuity })
 }
 
 /// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
