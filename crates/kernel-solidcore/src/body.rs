@@ -5209,7 +5209,11 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
-    let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
+    let at = |t: f64| {
+        #[cfg(test)]
+        edge_points_tests::POINTS.with(|n| n.set(n.get() + 1));
+        curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")))
+    };
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
@@ -5217,24 +5221,33 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
     let half_turn = (DISPLAY_ANGLE * 0.5).cos();
-    let mut ts = vec![t0, t1];
-    let mut k = 0;
-    while k + 1 < ts.len() && ts.len() < MAX_POINTS {
-        let (a, b) = (ts[k], ts[k + 1]);
+    // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
+    // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
+    // last of `done` to the last of `ahead`. A split pushes its midpoint onto `ahead` rather than
+    // inserting it in the middle of one list, and each point is evaluated once, when it is made,
+    // and kept with its parameter (the curve gives the same numbers each time it is asked).
+    let mut done = vec![(t0, at(t0)?)];
+    let mut ahead = vec![(t1, at(t1)?)];
+    while done.len() + ahead.len() < MAX_POINTS {
+        let (Some(&(a, pa)), Some(&(b, pb))) = (done.last(), ahead.last()) else { break };
         let m = 0.5 * (a + b);
-        let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
+        let pm = at(m)?;
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
         if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
-            ts.insert(k + 1, m);
-        } else {
-            k += 1;
+            ahead.push((m, pm));
+        } else if let Some(next) = ahead.pop() {
+            done.push(next);
         }
     }
-    ts.into_iter().map(at).collect()
+    Ok(done.into_iter().chain(ahead.into_iter().rev()).map(|(_, p)| p).collect())
 }
+
+#[cfg(test)]
+#[path = "edge_points_tests.rs"]
+mod edge_points_tests;
 
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
 /// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
