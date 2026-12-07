@@ -1597,6 +1597,14 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         Session::default().execute("doc.open", &json!({"path": outside})).unwrap_err().to_string()
     });
     assert!(!refused.contains("file not found"), "{refused}");
+    // Inside them, a folder that is not there is named, with or without a design's extension.
+    for name in ["gone.sc", "gone.f3d"] {
+        let deep = dir.join("no-folder").join(name).to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([dir.clone()]);
+        let error =
+            solidcraft_io::vfs::scoped(Some(scope), || Session::default().execute("doc.open", &json!({"path": deep})).unwrap_err().to_string());
+        assert!(error.contains("its folder does not exist") && !error.contains("export STEP"), "{error}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

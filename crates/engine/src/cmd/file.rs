@@ -2710,6 +2710,15 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
 
+/// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
+/// cannot be reached.
+fn nothing_at(path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    #[cfg(target_arch = "wasm32")]
+    return !solidcraft_io::vfs::exists(path);
+}
+
 /// Why a file read as a design could not be: with a design's own extension, what the reader said;
 /// with any other, that SolidCraft does not open that kind of file (#18465). A file of another
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
@@ -2721,9 +2730,13 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
         return error;
     }
     // A path with nothing at it is not a file of an unknown kind (#28160). Only said of a path
-    // this caller may read: outside its folders the reader's refusal stands.
-    if solidcraft_io::vfs::check(path).is_ok() && !solidcraft_io::vfs::exists(path) {
-        return EngineError::Other(format!("{path}: file not found"));
+    // this caller may read: outside its folders the reader's refusal stands, and inside them a
+    // folder that is not there is named by the check. A file that is there and cannot be
+    // reached (no permission) keeps the reader's words.
+    match solidcraft_io::vfs::check(path) {
+        Ok(()) if nothing_at(path) => return EngineError::Other(format!("{path}: file not found")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EngineError::Other(error.to_string()),
+        _ => {}
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if matches!(extension.to_ascii_lowercase().as_str(), "sc" | "solidcraft" | "json") {
