@@ -39,6 +39,7 @@ pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
+pub mod error;
 pub mod exact;
 pub mod exchange;
 pub mod face_sources;
@@ -72,6 +73,7 @@ pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipp
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
+pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
 pub use foot_blend::FootBlends;
