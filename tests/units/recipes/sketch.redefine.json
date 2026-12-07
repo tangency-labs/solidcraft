@@ -1,0 +1,57 @@
+[
+  {
+    "after": [
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.redefine",
+      "params": {
+        "offset": "$V",
+        "plane": "XY",
+        "sketch": "Sketch1"
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

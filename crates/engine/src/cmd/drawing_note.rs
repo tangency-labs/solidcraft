@@ -14,6 +14,7 @@ use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
+use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
@@ -21,6 +22,7 @@ use solidcraft_sketch::PaperFonts;
 use super::CommandSpec;
 use super::drawing_dimension::{alone_scene, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
+use crate::drawing_dimension_paper::OnPaper;
 use crate::drawing_note_paper::{note_group, note_tips};
 use crate::drawing_scene::sheet_note_line_mm;
 use crate::drawing_view::view_on_sheet;
@@ -307,30 +309,57 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
     })
 }
 
-/// Where `note` of `d`, read as `r` and saying `text`, sits on its sheet now (sheet `at` of `d`), as
-/// the sheet draws it ([`note_group`]): on a view, through the view's frame, its leaders ending where
-/// `r` finds what they point at, moved to the view's centre; on a sheet, from the sheet's corner. Or
-/// none, with why when its status doesn't say it, in the sheet's words: its view isn't drawn, or its
-/// group alone fails the paper scene's checks; or its text still waits for a font. A text that can't
-/// be set has no box, and a leader too near its text none, and say why. It measures the view as the
-/// dimension's inspect does ([`view_on_sheet`]) and reads the model as it is evaluated.
-fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
-    let (tips, centre, size, line_mm) = match note.anchor.view() {
-        Some(view) => match view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT) {
-            Ok(on) => (note_tips(s, d, note, r, &on.frame, INSPECT), on.centre, on.size, LineKind::Thin.width_mm(on.line_group)),
-            Err(why) => return (None, Some(why.to_string())),
-        },
-        None => match d.sheets.get(at).map(|sheet| sheet.sheet.size_mm()) {
-            Some(Ok(size)) => (Vec::new(), Vec2::ZERO, size, sheet_note_line_mm(d, at)),
-            Some(Err(e)) => return (None, Some(e.to_string())),
-            None => return (None, None),
-        },
-    };
+/// `note` of `d`, on view `view`, read as `r` and saying `text`, laid out as the sheet draws it
+/// ([`note_group`]): its group, through the view's frame, its leaders ending where `r` finds what
+/// they point at; its view's centre on the sheet; and the note alone on its sheet, moved there, as a
+/// scene that passes the paper scene's checks. Or why not, in the sheet's words: its view isn't
+/// drawn, its group alone fails the paper scene's checks, or its text still waits for a font.
+/// Inspect's layout ([`layout_on_sheet`]) and the Note tool's preview
+/// ([`crate::drawing_scene::note_preview_scene`]) both read it, so a draft and the note placed from
+/// it are drawn the one way. It measures the view as the dimension's inspect does ([`view_on_sheet`])
+/// and reads the model as it is evaluated.
+pub(crate) fn alone_on_view(
+    s: &Session,
+    d: &Drawing,
+    note: &Note,
+    r: &Resolved,
+    text: &str,
+    view: u64,
+) -> std::result::Result<(OnPaper, Vec2, Scene), String> {
+    let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
+    let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper = note_group(note, text, &tips, line_mm, &PaperFonts::new(&d.font, &d.language, false));
-    if let Err(why) = alone_scene(&paper, centre, size) {
-        return (None, Some(why));
-    }
+    let paper = note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), &PaperFonts::new(&d.font, &d.language, false));
+    let alone = alone_scene(&paper, on.centre, on.size)?;
+    Ok((paper, on.centre, alone))
+}
+
+/// Where `note` of `d`, read as `r` and saying `text`, sits on its sheet now (sheet `at` of `d`), as
+/// the sheet draws it ([`note_group`]): on a view, as [`alone_on_view`] lays it out, moved to the
+/// view's centre; on a sheet, from the sheet's corner. Or none, with why when its status doesn't say
+/// it, in the sheet's words: its view isn't drawn, or its group alone fails the paper scene's checks;
+/// or its text still waits for a font. A text that can't be set has no box, and a leader too near its
+/// text none, and say why.
+fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
+    let (paper, centre) = match note.anchor.view() {
+        Some(view) => match alone_on_view(s, d, note, r, text, view) {
+            Ok((paper, centre, _)) => (paper, centre),
+            Err(why) => return (None, Some(why)),
+        },
+        None => {
+            let (size, line_mm) = match d.sheets.get(at).map(|sheet| sheet.sheet.size_mm()) {
+                Some(Ok(size)) => (size, sheet_note_line_mm(d, at)),
+                Some(Err(e)) => return (None, Some(e.to_string())),
+                None => return (None, None),
+            };
+            // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
+            let paper = note_group(note, text, &[], line_mm, &PaperFonts::new(&d.font, &d.language, false));
+            if let Err(why) = alone_scene(&paper, Vec2::ZERO, size) {
+                return (None, Some(why));
+            }
+            (paper, Vec2::ZERO)
+        }
+    };
     // Each point plus the centre, as the sheet moves the group, so the two are the same numbers.
     let at = |p: &Vec2| {
         let p = *p + centre;

@@ -9,6 +9,10 @@
 
 [layers]
 "cad-values" = 0
+"cad-mesh" = 1
+"cad-geom" = 1
+"cad-nurbs" = 0
+"solidcore-failure" = 0
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
 "solidcore-blend" = 11

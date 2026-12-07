@@ -926,6 +926,12 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         if !form.name.is_empty() {
             params["name"] = json!(form.name);
         }
+        // The new sheet documents what the sheet it follows does, so its title block shows the same
+        // design (#19009). A linked design's file can't be read yet, so as on a new drawing of it the
+        // sheet documents nothing. The command itself leaves a new sheet's documents to the caller.
+        if let Some(documents) = after.documents.filter(|documents| drawing.own_source() == Some(documents.source)) {
+            params["documents"] = json!({"source": ids::encode(documents.source), "component": documents.component});
+        }
         match form.title_block {
             1 => params["title_block"] = json!("built-in"),
             2 => params["title_block"] = Value::Null,
@@ -1166,6 +1172,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
+            tangent_edges_field(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1220,6 +1227,29 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
+/// which a template carries. `drawing.set`, one undo step.
+fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.views_section");
+    let mut shown = usize::from(drawing.tangent_edges.unwrap_or_default() == TangentEdges::Show);
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.tangent"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut shown,
+            &[tr!("ui.drawing_panel.hide"), tr!("ui.drawing_panel.show")],
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:settings:tangent:hide", "drawing:settings:tangent:show"],
+                ..Default::default()
+            },
+        )
+    });
+    if changed {
+        change_drawing(app, "tangent_edges", json!(if shown == 1 { "show" } else { "hide" }));
+    }
+    settings_note(ui, "ui.drawing_settings.tangent_edges_help");
 }
 
 /// One setting of the open drawing, by `drawing.set`: an error is the status line's.
