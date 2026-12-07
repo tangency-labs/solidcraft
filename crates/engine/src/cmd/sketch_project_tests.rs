@@ -5467,7 +5467,7 @@ fn a_revolved_spline_projects_its_outline_as_two_splines() {
             // spline fitted through samples of it.
             let CurveKind::Spline { pts, control, .. } = &c.kind else { unreachable!() };
             assert!(*control, "{refs}: {:?}", c.kind);
-            let mut got: Vec<solidcore_record::Vec2> = pts.iter().map(|k| sketch.points[*k].pos).collect();
+            let mut got: Vec<cad_values::Vec2> = pts.iter().map(|k| sketch.points[*k].pos).collect();
             if got[0].x > got[got.len() - 1].x {
                 got.reverse();
             }
@@ -5722,7 +5722,7 @@ fn a_revolved_fit_spline_projects_its_outline_as_one_lean_spline_per_side() {
         // On the profile (its polyline, so within that polyline's chords) or its mirror image.
         for p in sketch.polyline(i) {
             let (qx, qy) = (p.x, p.y.abs());
-            let to_segment = |a: solidcore_record::Vec2, b: solidcore_record::Vec2| {
+            let to_segment = |a: cad_values::Vec2, b: cad_values::Vec2| {
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let l2 = dx * dx + dy * dy;
                 let t = if l2 > 0. { (((qx - a.x) * dx + (qy - a.y) * dy) / l2).clamp(0., 1.) } else { 0. };
