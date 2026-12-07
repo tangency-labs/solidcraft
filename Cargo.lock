@@ -6180,6 +6180,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-nurbs",
  "serde",
  "solidcore",
  "solidcore-convert",

@@ -12,11 +12,9 @@ pub use solidcore_ops::form_pipe;
 pub use solidcore_ops::form_subdivision;
 pub use solidcore_ops::forms_view_queries;
 pub use solidcore_ops::ordered_solve;
-pub use solidcore_ops::parameter_line;
 pub use solidcore_ops::rational_rim;
 pub use solidcore_ops::ray_spline;
 pub use solidcore_ops::ray_tensor;
-pub use solidcore_ops::spline_space;
 
 /// The record's geometry evaluated (moved from solidcraft-geom, docs/design/kernel-layer.md §12 step 6).
 pub mod brep;

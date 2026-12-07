@@ -54,6 +54,8 @@ path = "tests/round_between_crossing_cylinders.rs"
 solidcore = { path = "../solidcore" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
+# Plain spline maths moved out of the kernel: ops keeps its public paths as re-exports.
+cad-nurbs = { path = "../cad-nurbs" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
 

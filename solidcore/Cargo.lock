@@ -497,6 +497,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-nurbs",
  "flate2",
  "serde",
  "serde_json",
