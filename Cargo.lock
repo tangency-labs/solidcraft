@@ -751,6 +751,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
 name = "cad-nurbs"
 version = "0.1.0"
 
@@ -6209,6 +6217,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "rayon",
  "serde",
  "solidcore",
@@ -6287,6 +6296,7 @@ dependencies = [
 name = "solidcraft-cadmpeg"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
@@ -6305,6 +6315,7 @@ dependencies = [
 name = "solidcraft-cli"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "image",
  "log",
  "serde",
@@ -6480,6 +6491,7 @@ dependencies = [
 name = "solidcraft-exchange"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcraft-doc",
@@ -6713,6 +6725,7 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -6899,6 +6912,7 @@ dependencies = [
 name = "solidcraft-render"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "flate2",
  "image",
  "moxcms",
@@ -6921,6 +6935,7 @@ dependencies = [
 name = "solidcraft-sketch"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "harfrust",
  "serde",
  "serde_json",
