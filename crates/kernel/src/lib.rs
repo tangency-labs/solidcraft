@@ -105,12 +105,18 @@ pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+/// The largest-size-that-fits words a refusal carries, read and written the same in every build.
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+};
 pub use solidcraft_kernel_api::validation::Validation;
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
+/// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
+pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 #[cfg(feature = "solidcore")]
 pub mod nets;
 #[cfg(feature = "solidcore")]
