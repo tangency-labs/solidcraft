@@ -2087,6 +2087,29 @@ fn align_refuses_a_curved_face_and_still_takes_a_mesh_bodys_facet() {
 }
 
 #[test]
+fn align_refuses_a_mesh_bodys_facet_as_the_face_that_moves() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-align-mesh-from-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "body_name": "Cube"}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let features = s.doc.features.len();
+    let e = s
+        .execute("solid.align", &json!({"bodies": ["Cube"], "from_face": [110, 10, 20], "to_face": [10, 10, 5]}))
+        .expect_err("a mesh facet cannot be the face that moves")
+        .to_string();
+    assert!(e.contains("`from_face` must be on a planar face of a solid body"), "{e}");
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+}
+
+#[test]
 fn align_can_keep_the_offset_to_chosen_axes() {
     let aligned = |axes: Option<Value>| {
         let mut s = Session::default();

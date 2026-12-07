@@ -805,7 +805,9 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let world = s.world_state()?;
         let st = &*world;
         if let Some(fp) = p.get(fk).and_then(vec3) {
-            let n = side_face(st, fk, &[fp])?.ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
+            // The target may be a mesh body's facet, which only its triangles give a normal for.
+            let n = side_face(st, fk, &[fp])?.or_else(|| if fk == "to_face" { super::face::face_normal_world(s, fp) } else { None });
+            let n = n.ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
             return Ok((fp, Some(n)));
         }
         let SidePoint::Snap { at: near, kind } = side_point(p.get(pk), pk, fk).map_err(|why| bad(cmd, why))? else {

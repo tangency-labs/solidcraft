@@ -70,6 +70,26 @@ fn near_face(m: &Mesh, d: f64) -> bool {
     d <= tol * 10.0
 }
 
+/// The outward normal of the planar face at the world point `p`: on the model as the view
+/// places it (moved components where they are shown); `None` for a curved face.
+pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
+    let world = s.world_state().ok()?;
+    let (m, f, d, name) = face_at_state(&world, p, None).ok().flatten()?;
+    if !near_face(&m, d) {
+        return None;
+    }
+    if let Some(exact) = exact_plane_normal(&world, &name, f) {
+        return exact;
+    }
+    // A mesh body has no exact faces: its facet's own triangles give the normal.
+    m.triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+}
+
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
 /// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
 /// one way.
