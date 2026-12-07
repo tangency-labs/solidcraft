@@ -92,6 +92,12 @@ pub mod sections;
 #[cfg(not(feature = "solidcore"))]
 pub mod stub;
 #[cfg(feature = "solidcore")]
+mod surfaces;
+#[cfg(feature = "solidcore")]
+pub use surfaces::{
+    blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+};
+#[cfg(feature = "solidcore")]
 pub mod tessellate;
 #[cfg(feature = "solidcore")]
 pub mod threads;

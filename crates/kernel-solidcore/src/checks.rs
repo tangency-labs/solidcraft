@@ -107,3 +107,96 @@ pub fn chamfer_vertices(vertices: &[Vec3]) -> Result<()> {
     }
     Ok(())
 }
+
+/// A patch over the loop of edges picked at `at`: refused unless its inputs are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn patch_edges(at: &[Vec3]) -> Result<()> {
+    if at.is_empty() || at.len() > 10_000 {
+        return Err(KernelError::Invalid("pick the edges of a closed loop".into()));
+    }
+    Ok(())
+}
+
+/// A cap over the rim picked at `at` on a support face, to `tolerance`: refused unless its inputs
+/// are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn patch_edges_on_face(at: &[Vec3], tolerance: f64) -> Result<()> {
+    if at.is_empty() || at.len() > 4096 || at.iter().any(|p| !p.is_finite()) || !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
+        return Err(KernelError::Invalid("a supported cap needs 1..4096 finite edge picks and a bounded tolerance".into()));
+    }
+    Ok(())
+}
+
+/// The faces picked at `at` copied out: refused unless some are picked.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn copy_faces(at: &[Vec3]) -> Result<()> {
+    if at.is_empty() {
+        return Err(KernelError::Invalid("pick the faces to copy".into()));
+    }
+    Ok(())
+}
+
+/// Faces of a body turned over: refused on a solid (`surface` false), whose faces face out.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn reverse_faces(surface: bool) -> Result<()> {
+    if !surface {
+        return Err(KernelError::Invalid("a solid's faces face out: unstitch it into surfaces first".into()));
+    }
+    Ok(())
+}
+
+/// The faces `faces` deleted: refused unless some are given.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn remove_faces(faces: &[usize]) -> Result<()> {
+    if faces.is_empty() {
+        return Err(KernelError::Invalid("no faces given".into()));
+    }
+    Ok(())
+}
+
+/// `bodies` (how many) sewn together: refused when there are none.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn stitch(bodies: usize) -> Result<()> {
+    if bodies == 0 {
+        return Err(KernelError::Invalid("nothing to stitch".into()));
+    }
+    Ok(())
+}
+
+/// Edges of a surface moved out by `distance`: refused unless it is finite and positive.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn extend(distance: f64) -> Result<()> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(KernelError::Invalid("the extension distance must be positive".into()));
+    }
+    Ok(())
+}
+
+/// A blend between two edge chains sampled at `samples` stations, aligned and seamed at the
+/// points given: refused unless its inputs are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn blend_between(samples: usize, align: Option<[Vec3; 2]>, seam: Option<[Vec3; 2]>) -> Result<()> {
+    if !(5..=401).contains(&samples) {
+        return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
+    }
+    if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
+    }
+    Ok(())
+}

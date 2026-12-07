@@ -38,6 +38,39 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     }
 }
 
+/// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
+/// history renumbered and checked over `bodies`.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(bodies)) {
+        Some(Ok(history)) => result.with_history(history, bodies),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
+/// faces it moves (none: every face).
+pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+    solidcraft_kernel_api::HeldMorph {
+        along: match options.projection {
+            MorphProjection::Normal => None,
+            MorphProjection::Direction(d) => Some(d),
+        },
+        translate: matches!(options.map_mode, MorphMapMode::Translate),
+        scale: options.scale,
+        flip_u: options.flip_u,
+        flip_v: options.flip_v,
+        swap_uv: options.swap_uv,
+        tolerance: options.tolerance,
+        faces,
+    }
+}
+
 /// Another kernel's shell of `body` (`open` faces, `thickness`), adopted as [`made_from`], with
 /// what solidcore's shell keeps on its result beside the shape (`polyhedron::shell`), read from
 /// the body and the result's faces: the lines its faces were split along on purpose, and the outer

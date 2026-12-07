@@ -79,33 +79,6 @@ fn refused(may_refuse: bool, what: &str, kernel: &str, why: String) -> Option<cr
     (may_refuse && fallback() == Fallback::Refuse).then(|| crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.to_owned(), why })
 }
 
-/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
-/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
-/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
-/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
-/// ([`fell_back`], [`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the
-/// run refuses solidcore's answer, else `None`.
-pub(crate) fn holds_all(bodies: &[&crate::body::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
-    let kernel = active_backend_for(what)?;
-    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
-    let Some(other) = other else { return Some(Ok(kernel)) };
-    let of = match other {
-        Some(j) => format!("{j}'s"),
-        None => "solidcore's".to_owned(),
-    };
-    solidcraft_kernel_api::asked::counted(what, kernel.0, solidcraft_kernel_api::asked::Outcome::NotHeld);
-    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
-    refused(true, what, kernel.0, format!("does not hold its operand (it is {of})")).map(Err)
-}
-
-/// [`holds_all`] of one body, giving the body as the asked kernel holds it.
-pub(crate) fn holds<'a>(body: &'a crate::body::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
-    match holds_all(&[body], what)? {
-        Ok(_) => body.held_body().map(Ok),
-        Err(e) => Some(Err(e)),
-    }
-}
-
 /// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
 /// take, or solidcore's own operation reading the record of a body another kernel holds
 /// ([`crate::Body`]'s op internals). The first of each kind is logged; the router's
