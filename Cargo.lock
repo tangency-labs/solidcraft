@@ -751,6 +751,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-nurbs",
+ "cad-values",
+]
+
+[[package]]
 name = "cad-mesh"
 version = "0.1.0"
 dependencies = [
@@ -6160,6 +6168,7 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "cad-nurbs",
  "serde",
  "solidcore-failure",
@@ -6180,6 +6189,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6683,7 +6693,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcore-tess",
  "solidcraft-kernel-services",
  "solidcraft-math",
  "thiserror 2.0.21",

@@ -974,12 +974,31 @@ pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> 
 /// [`sweep`] with sweep options. The default options are exactly [`sweep`]; a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::AsDrawn)
+}
+
+/// [`sweep_with`] with each run of lines that carry on one another in a straight line one wall,
+/// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
+/// one spline or ellipse) swept as that curve into one wall, as [`extrude_whole_sides`] makes an
+/// extrusion's sides. A profile placed at stations (a twist, an end scale, rails, a direction) is
+/// swept as [`sweep_with`] sweeps it.
+pub fn sweep_whole_sides(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::Whole(one_curve))
+}
+
+fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, sides: ExtrudeSides<'_>) -> Result<Body> {
     let (path, options) = (crate::sweep_api::spans(path), crate::sweep_api::options(ctl));
     if let Some(made) = held_make(OpKind::Sweep, |k| k.sweep(plane, region, &path, &options)) {
         return made;
     }
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options),
+        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options, sides),
     }
 }
 

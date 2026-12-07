@@ -13,7 +13,6 @@ dep apps/solidcraft-cli solidcore-record
 dep crates/doc solidcore-record
 dep crates/exchange solidcore-record
 dep crates/geom solidcore-record
-dep crates/geom solidcore-tess
 dep crates/io solidcore-record
 dep crates/render solidcore-record
 dep crates/sketch solidcore-record

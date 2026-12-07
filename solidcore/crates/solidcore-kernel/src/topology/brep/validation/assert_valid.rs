@@ -56,6 +56,8 @@ mod shell;
 mod tangent_sections;
 mod vertex;
 
+pub(crate) use edge::edge_ends;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 

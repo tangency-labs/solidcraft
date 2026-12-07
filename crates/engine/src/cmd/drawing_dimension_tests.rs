@@ -4236,6 +4236,37 @@ fn a_dimension_is_refused_on_a_body_its_view_leaves_out() {
     assert!(run(&mut s, INSPECT, json!({"dimension": added["dimension"]}))["warnings"].is_null());
 }
 
+/// A corner two of the design's own bodies share can be dimensioned when the view hides one of
+/// them (#25952). The shared corner is the top front corner of a 20 × 30 × 10 box and the bottom
+/// front corner of a 20 × 30 × 15 box stacked on it. While both are drawn, that point is refused
+/// as a corner of more than one body. After the upper box is hidden, an ordinate from the lower
+/// box's origin to that corner reads 10 mm, the height of the lower box, and the corner is saved
+/// on the lower box. A corner only the hidden box has is still refused because the view does not
+/// draw that box.
+#[test]
+fn a_shared_corner_is_dimensioned_when_the_other_body_is_hidden() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 15, "corner": [0, 0, 10], "body_name": "Upper", "operation": "new"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let kind = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[20, 0, 10]], "direction": "vertical"}});
+    let shared = json!({"view": v, "kind": kind});
+    let e = refused(&mut s, shared.clone());
+    assert!(e.contains("[20, 0, 10] is a corner of more than one body"), "{e}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [], "body": "Upper"}]}}));
+    let added = run(&mut s, ADD, shared);
+    assert_eq!(added["record"]["kind"]["ordinate"]["targets"][0]["body"], json!("Lower"), "{added}");
+    assert_eq!((added["status"].as_str(), added.get("text")), (Some("ok"), None), "{added}");
+    assert!((added["value"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{added}");
+    // Members are the targets. The origin is not one of them; a target in line with it would read 0.
+    let members: Vec<String> = added["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(members, ["10.00"], "{added}");
+    let only_upper = json!({"view": v, "kind": {"linear": {"a": [0, 0, 25], "b": [20, 0, 25], "direction": "horizontal"}}});
+    let e = refused(&mut s, only_upper);
+    assert!(e.contains("doesn't draw that part") && e.contains("Upper"), "{e}");
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.

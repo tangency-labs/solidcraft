@@ -81,8 +81,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
     loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere,
-    sweep, sweep_controlled, torus,
+    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
+    skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -207,6 +207,14 @@ mod imp {
             out.push(joined(run)?);
         }
         Ok(out)
+    }
+
+    /// The curves a sheet sweeps for `pieces` on `plane` ([`curves`]: one B-spline for each run
+    /// of pieces of one curve), each closed run that turns back at its own start broken half-way
+    /// round as an extrusion's is ([`broken_at_seams`]), with the pieces as they are swept.
+    pub(crate) fn sheet_curves(plane: &Plane, pieces: &[Piece]) -> Result<(Vec<Curve>, Vec<Piece>)> {
+        let pieces = broken_at_seams(plane, pieces)?;
+        Ok((curves(plane, &pieces)?, pieces))
     }
 
     /// How sharply a Bézier piece's control polygon may turn back between neighbouring steps

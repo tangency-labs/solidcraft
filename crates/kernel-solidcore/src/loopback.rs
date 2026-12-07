@@ -596,7 +596,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
-        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options, solidcraft_kernel_api::ExtrudeSides::AsDrawn))
     }
 
     fn extrude(

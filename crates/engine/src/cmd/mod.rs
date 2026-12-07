@@ -21,6 +21,7 @@ macro_rules! planned {
 }
 
 pub(crate) mod annotation;
+pub(crate) mod annotation_mode;
 pub mod assembly_stability;
 mod board_import;
 mod board_layers;
@@ -848,6 +849,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_mode::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
