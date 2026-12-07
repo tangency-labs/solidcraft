@@ -866,6 +866,18 @@ pub struct DragPreview {
     pub moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 }
 
+/// What `motion.play` with `preview` shows its steps over: the design, the world placed before
+/// the first previewed step and the moves not captured then. Each previewed step is a
+/// [`DragPreview`] frame over this world, so the view moves the parts on the GPU and places,
+/// builds and uploads no body, as it does for a joint drag. It stands while the design and those
+/// moves are unchanged; a `motion.play` without `preview` ends it.
+#[derive(Clone, Debug)]
+pub struct PlayPreview {
+    pub design: Arc<Document>,
+    pub world: Arc<solidcraft_doc::ModelState>,
+    pub pending: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+}
+
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
 /// the undo history then, so `sketch.cancel` can tell the entry still describes the history.
 #[derive(Clone, Debug)]
@@ -1418,6 +1430,8 @@ pub struct Session {
     pub(crate) row_models: Vec<(u64, Model)>,
     /// A joint drag's frame, drawn before the drag applies it (#6325): see [`DragPreview`].
     pub drag_preview: Option<DragPreview>,
+    /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
+    pub play_preview: Option<PlayPreview>,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -2275,6 +2289,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
+            play_preview: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
@@ -5444,6 +5459,7 @@ impl Session {
             study_model_baseline: None,
             row_models: self.row_models.clone(),
             drag_preview: None,
+            play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
