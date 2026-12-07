@@ -1389,7 +1389,7 @@ mod tests {
         }
     }
 
-    /// A fillet the loopback fails and solidcore's rerun refuses too (a radius past the body) is
+    /// A fillet the loopback fails and solidcore's rerun refuses too (at a point on no edge) is
     /// counted as a refusal both make, not as a fallback to solidcore.
     #[test]
     fn a_failure_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
@@ -1399,7 +1399,7 @@ mod tests {
         let solid = hold(boxed());
         let (refused_before, fell_before) = (refused(), fell());
         crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            assert!(crate::fillet(&solid, &[Vec3::new(5.0, 0.0, 0.0)], 50.0).is_err(), "neither makes it");
+            assert!(crate::fillet(&solid, &[Vec3::new(100.0, 100.0, 100.0)], 2.0).is_err(), "neither makes it");
         });
         assert!(refused() > refused_before, "counted as refused by solidcore too");
         assert_eq!(fell(), fell_before, "and not as a fallback");
