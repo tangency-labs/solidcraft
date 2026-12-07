@@ -27,6 +27,7 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::camera_of as named_view_camera;
 mod cam;
 #[cfg(test)]
 mod cam_tests;
