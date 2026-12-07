@@ -5491,9 +5491,10 @@ fn an_included_3d_point_keeps_its_wire_when_a_joint_carries_it_onto_the_sketch_p
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": arm_wire}));
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": base_wire}));
     run(&mut s, "sketch.finish", json!({}));
-    let cable = run(&mut s, "solid.pipe", json!({"path_sketch": route, "path": [line], "diameter": 2, "operation": "new", "body_name": "Cable"}))["feature"]
-        .as_u64()
-        .unwrap();
+    let cable =
+        run(&mut s, "solid.pipe", json!({"path_sketch": route, "path": [line], "diameter": 2, "operation": "new", "body_name": "Cable"}))["feature"]
+            .as_u64()
+            .unwrap();
 
     // What the route and the feature built on it hold at a pose: no error, the included wire still
     // there under its id at the source's new place, and the cable still a body. `height` is how

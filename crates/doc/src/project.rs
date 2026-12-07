@@ -2517,7 +2517,7 @@ fn resolve_anchored_face_omitting(
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
     let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
-    let mut resolved = resolve_face_indices_in_space(st, plane, kind, &body.name, &indices, skip, None, in_space)?;
+    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None, in_space)?;
     // The link keeps the body it was attached on: a face a join split off with a piece of it is
     // found there again, and back on that body once the piece rejoins it.
     if let LinkSource::Face { body, .. } = &mut resolved.source {
@@ -2529,23 +2529,11 @@ fn resolve_anchored_face_omitting(
 /// Project explicitly selected current face indices, without claiming persistent provenance.
 /// Callers retaining a link must supply their own replay identity policy. The edges in `skip`
 /// (a face link's deleted members) are left out. `pieces`, when given, receives each projected
-/// source edge with the geometry it gives the sketch ([`face_link_edges`]).
-pub fn resolve_face_indices(
-    st: &ModelState,
-    plane: &Plane,
-    kind: LinkKind,
-    body_name: &str,
-    indices: &[usize],
-    skip: &std::collections::BTreeSet<usize>,
-    pieces: Option<&mut Vec<EdgePieces>>,
-) -> Result<Resolved> {
-    resolve_face_indices_in_space(st, plane, kind, body_name, indices, skip, pieces, false)
-}
-
-/// [`resolve_face_indices`] for a link that keeps its source in 3D space (`in_space`): its edges
-/// stay 3D wires even where they lie in the sketch plane (#27440).
+/// source edge with the geometry it gives the sketch ([`face_link_edges`]). `in_space` is a link
+/// that keeps its source in 3D space: its edges stay 3D wires even where they lie in the sketch
+/// plane (#27440).
 #[allow(clippy::too_many_arguments)]
-fn resolve_face_indices_in_space(
+pub fn resolve_face_indices(
     st: &ModelState,
     plane: &Plane,
     kind: LinkKind,
@@ -3136,7 +3124,7 @@ pub fn face_link_edges(
     };
     // The face's edges as the link resolves them, so a member is the same edge both ways.
     let mut out = Vec::new();
-    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
+    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out), false)?;
     Ok(out)
 }
 
@@ -5988,7 +5976,7 @@ mod exact_loop_tests {
         let mut state = crate::ModelState::default();
         state.bodies.push(model);
         let plane = Plane { origin: Vec3::new(0., 0., 10.), ..Plane::XY };
-        let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, "B", &[top as usize], &Default::default(), None).unwrap();
+        let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, "B", &[top as usize], &Default::default(), None, false).unwrap();
         let ends: Vec<Vec2> = resolved
             .geom
             .iter()
@@ -6349,7 +6337,7 @@ mod projection_cache_tests {
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
                 resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
                 resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
-                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None).unwrap(),
+                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
             )
         });
         assert_eq!((inv_hits, inv_misses), (0, 5), "upstream body change must invalidate all 5 cached entries");
@@ -6383,7 +6371,7 @@ mod projection_cache_tests {
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
                 resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
                 resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
-                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None).unwrap(),
+                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
                 resolve_anchored_face(&doc, &updated, &picked, LinkKind::Project, &anchor).unwrap(),
             )
         });
@@ -6511,12 +6499,30 @@ mod projection_cache_tests {
         }
 
         // Insert two live entries: dead entry is pruned so both live entries fit within budget.
-        let lookup_a =
-            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Edge { at: vec3_bits(Vec3::X) } };
-        let lookup_b =
-            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Y) } };
-        let lookup_c =
-            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Z) } };
+        let lookup_a = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::X) },
+        };
+        let lookup_b = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Y) },
+        };
+        let lookup_c = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Z) },
+        };
 
         cache.insert(&lookup_a, make_resolved(128, 1.0));
         cache.insert(&lookup_b, make_resolved(128, 2.0));
@@ -6533,7 +6539,8 @@ mod projection_cache_tests {
         assert!(cache.get(&lookup_c).is_some());
 
         // Oversized entry larger than the entire budget is skipped without evicting live entries.
-        let lookup_huge = CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Body };
+        let lookup_huge =
+            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Body };
         cache.insert(&lookup_huge, make_resolved(4096, 9.0));
         assert!(cache.bytes <= cache.max_bytes);
         assert!(cache.get(&lookup_huge).is_none());

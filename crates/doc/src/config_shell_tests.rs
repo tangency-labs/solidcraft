@@ -224,6 +224,7 @@ fn regularized_shell_keeps_legacy_and_explicit_single_face_projections_closed() 
                 &[index],
                 &Default::default(),
                 None,
+                false,
             )
             .unwrap();
             assert_eq!(legacy.geom, explicit.geom);
