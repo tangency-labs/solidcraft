@@ -2739,7 +2739,7 @@ fn evaluate_normal_section(eval: &[[Vec3; 3]; 3], direction: Vec3) -> Result<f64
 
 /// `crSurface.LocalPointSolve(domain, SM_SO_MINIMIZE, point, guess, ..)`: found flag
 /// and the solution's start parameters.
-fn surface_local_point_solve(
+pub(super) fn surface_local_point_solve(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,

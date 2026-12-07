@@ -33,6 +33,19 @@ Over the control channel or MCP: `diagnostics.profile {"reset": true, "enabled":
 work, then `diagnostics.profile {"top": 30, "trace": "trace.json"}`. A STEP or IGES import's
 reply carries its own profile while recording.
 
+# Keeping main fast: the speed and quality gate (2026-12-04, #26304)
+
+Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, and
+compares them with what main recorded for the same cases on its own rig run (no second build). It
+fails on a case it makes more than 2× and 0.25 s slower (confirmed by 3 more runs of its build), on
+an output that opens up or gets twice as dense, and on twice the calls into the kernel with a
+slower case. See `tests/kernel-cases/README.md` ("The speed and
+quality gate") for the rules, and run `cargo xtask perf` before pushing to see the same comparison.
+The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
+faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a
+call on a small part) stayed under the 0.25 s floor. A case that scales with the model (holes,
+patterns, faces) catches that kind; such cases go to solidcore's corpus.
+
 # Design loading
 
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
@@ -52,7 +65,7 @@ test, and the body says its order is proven. A copy of the part moved to another
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.
 
-`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+`benchmark_declared_void_order` (`crates/kernel-solidcore/src/step_in/tests.rs`) reads a solid with 100
 cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
 of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
 20 threads, `profiling` build):
@@ -432,9 +445,9 @@ Cross-part scheduling, parallel B-rep reconstruction and later display meshes re
 Reproduce after compiling, without other builds running:
 
 ```sh
-cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids --no-run
+cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids --no-run
 SOLIDCRAFT_STEP_BENCH_COUNT=512 SOLIDCRAFT_STEP_BENCH_KIND=cylinder \
-  cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids \
+  cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -1048,7 +1061,7 @@ grew with the fit points of its four outer curves, not with the surface. A canop
 `curve_face_gap_bound`, run 864 times.
 
 After the surface is built, each side's drawn curve is proved to lie within its edges'
-tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+tolerance (#16510, `input_gap` in `crates/kernel-solidcore/src/boundary_network.rs`). The proof took a 3D
 sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
 ran once for every line between two of them. A proof costs the same for a short line as for a
 whole span: 257 nearest-point searches on the surface, the first a global search over its
@@ -1076,7 +1089,7 @@ the `surface.boundary` command:
 The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
 the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
 run, 1,056 proofs to 44 (one run each).
-`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+`benchmark_network_of_drawn_splines` (`crates/kernel-solidcore/src/boundary_network.rs`) builds the
 canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
 5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
 
@@ -1158,7 +1171,7 @@ are numbered again; faces keep their order, and the history maps each edge to it
 body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
 mirror that also scales still goes through SMLib.
 
-`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+`benchmark_mirror_large_sheet` (`crates/kernel-solidcore/src/placement_tests.rs`) imports an open sheet of
 n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
 one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
 
@@ -1848,3 +1861,48 @@ display on):
 
 A change with seven views costs up to about 0.4 s more, as part of the index is made again. The
 sheets the two builds export are the same.
+
+## A public assembly for drawing work (2026-12-06)
+
+The drawing work above was measured on private designs, which a pull request can't show.
+`examples/perf/large-assembly.json` builds a public stand-in: a 60 × 40 × 6 mm plate with a 6 × 4
+grid of 3 mm holes and a lofted spline bump (so its body is drawn from its mesh), made a component
+and placed 22 × 22 × 4 times, 1,936 bodies in all:
+
+```sh
+solidcraft-cli run examples/perf/large-assembly.json --save large-assembly.sc
+```
+
+It takes about 30 s and saves a 250 KB design. Its front, top and iso drawing views were refused
+before #26423 ("the lines take more work than the limit allows", after 2 to 4 s each). On main
+5806b40e63 they are drawn from the meshes in 3.3, 3.8 and 6.6 s (Apple M2 Max, `profiling`
+build). Change the counts in its two patterns to make it smaller or larger.
+
+## A sheet's lines tessellated once for where it is on screen (2026-12-06, #25781)
+
+The drawing page painted every line of the sheet again each frame. Each line was stroked into egui
+shapes, which egui then tessellated into triangles, even when only the pointer had moved. On the
+public assembly's sheet of standard views, a 12 s profile of the window thread spent 844 of its
+1,738 samples in `Marks::paint_some` and 1,345 in egui's `tessellate_shapes`, and 4 in the sheet's
+own work.
+
+Now a sheet whose marks hold no pictures keeps the meshes its lines were tessellated into, with
+what they were made for: the sheet's place and scale on screen, the part of it showing, the ink,
+the pixels per point and the clip. A frame with the same key paints the kept meshes. Panning,
+zooming, a new scene or another ink tessellates once again. A sheet with pictures is painted as
+before, as its pictures sit among its lines.
+
+On the public assembly's sheet (`examples/perf/large-assembly.json`, four standard views) and a
+private design's sheet of 30 views (2 rounds, the builds alternating; main 54cd5f1c3f; Apple M2
+Max, `profiling` builds, display on; a busy machine, load average 119 to 153). Frame times are
+`frame_ms` from `ui.inspect`; a move is `ui.move` then `ui.inspect`, 60 of them over the sheet:
+
+| | Main | With the change |
+|---|---:|---:|
+| public assembly: a frame, pointer over the sheet | 13 to 15 ms | 1.8 to 2.7 ms |
+| public assembly: a frame that lights a line | 24 to 27 ms | 9.3 to 9.8 ms |
+| public assembly: a move, median (p90) | 68 ms (115 to 120 ms) | 34 ms (70 to 73 ms) |
+| 30 views: a frame | 10 to 11 ms | 4.4 to 6.4 ms |
+| 30 views: a move, median | 40 to 47 ms | 33 ms |
+
+Screenshots of the drawn sheet from both builds are the same pixel for pixel.

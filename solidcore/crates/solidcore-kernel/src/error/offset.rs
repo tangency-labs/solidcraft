@@ -521,7 +521,8 @@ pub enum OffsetFailure {
     /// Not upstream (solidcraft#22792): the offset of `face` loses its periodic chart seam
     /// (`seam`, an edge of the operation's input), and the seam meets the face's boundary at
     /// `ends` boundary ends on `rims` rims. The boundary is rebuilt only where the seam meets
-    /// one closed rim at two ends (`offset_executive::periodic_boundary`); any other incidence
+    /// one closed rim (an edge or a closed chain of edges) at two ends
+    /// (`offset_executive::periodic_boundary`); any other incidence
     /// is not built.
     PeriodicSeamIncidence {
         /// The face whose offset loses its seam, of the operation's input.
@@ -1812,7 +1813,7 @@ impl core::fmt::Display for OffsetFailure {
                     f,
                     "the offset of face {} loses its seam (edge {}), which meets the face's \
                      boundary at {ends} {} on {rims} {}: the boundary is rebuilt only where the \
-                     seam meets one closed rim at two ends",
+                     seam meets one closed rim, an edge or a closed chain of edges, at two ends",
                     face.index(),
                     seam.index(),
                     plural(ends, "end", "ends"),
