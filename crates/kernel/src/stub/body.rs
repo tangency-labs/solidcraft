@@ -5,11 +5,12 @@
 //! adapter's `Body` and these operations instead, under the same names, so a caller compiles in
 //! both builds.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
-use solidcraft_kernel_api::{FaceHit, HeldBody, MembersClosest, PlaneDirection, SquareFaceLevel};
+use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
+use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
@@ -22,33 +23,102 @@ fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
-/// A body another kernel holds. The stub makes none itself.
+/// A body another kernel holds. The stub makes none itself. Its faces, edges and vertices are
+/// numbered once, in the record's canonical order, from the topology its kernel gives
+/// ([`solidcraft_kernel_api::topology::canonical`], the solidcore build's walk), so an index means
+/// the same item in both builds.
 #[derive(Clone, Debug)]
-pub struct Body(Arc<dyn HeldBody>);
+pub struct Body {
+    held: Arc<dyn HeldBody>,
+    numbered: Arc<OnceLock<Option<(Topology, Numbering)>>>,
+}
+
+/// The topology of a body whose kernel gives none: no faces, edges or vertices.
+static NO_TOPOLOGY: Topology = Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+
+/// An edge's curve, as the kernel holding its body gives it.
+#[derive(Debug)]
+pub struct EdgeCurve(Box<dyn HeldCurve>);
+
+impl EdgeCurve {
+    /// The edge's parameter interval on its curve.
+    #[must_use]
+    pub fn interval(&self) -> [f64; 2] {
+        self.held.interval()
+    }
+
+    /// The point at parameter `t`.
+    #[must_use]
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        self.held.point(t).map(Vec3::from)
+    }
+
+    /// The unit tangent at parameter `t`.
+    #[must_use]
+    pub fn tangent(&self, t: f64) -> Option<Vec3> {
+        self.held.tangent(t).map(Vec3::from)
+    }
+}
 
 impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body(held)
+        Body { held, numbered: Arc::new(OnceLock::new()) }
+    }
+
+    /// The body's topology in canonical order and the kernel's id of each index, walked once from
+    /// what its kernel gives; `None` when it gives none or one that does not number (logged).
+    fn numbered(&self) -> Option<&(Topology, Numbering)> {
+        self.numbered
+            .get_or_init(|| match self.held.topology()? {
+                Ok(t) => {
+                    canonical(&t).map_err(|e| log::warn!("the body {} holds gives a topology the stub cannot number ({e})", self.held.backend())).ok()
+                }
+                Err(e) => {
+                    log::warn!("the body {} holds gives no topology ({e})", self.held.backend());
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// The body's topology in canonical order; none (counted) where its kernel gives none.
+    #[must_use]
+    pub fn topology(&self) -> BodyTopology<'_> {
+        BodyTopology::Held(self.numbered().map_or_else(|| unanswered("Body::topology", &NO_TOPOLOGY), |(t, _)| t))
+    }
+
+    /// Edge `edge`'s curve (canonical index), as its kernel gives it; `None` past the edges or
+    /// where its kernel gives none.
+    #[must_use]
+    pub fn edge_curve(&self, edge: usize) -> Option<EdgeCurve> {
+        let id = self.numbered()?.1.edge_id(edge)?;
+        match self.held.edge_curve(id)? {
+            Ok(curve) => Some(EdgeCurve(curve)),
+            Err(e) => {
+                log::warn!("the body {} holds gives no curve for edge {edge} ({e})", self.held.backend());
+                None
+            }
+        }
     }
 
     /// The kernel's own body.
     #[must_use]
     pub fn held_body(&self) -> Option<&dyn HeldBody> {
-        Some(&*self.0)
+        Some(&*self.held)
     }
 
     /// Its faces, as its kernel counts them.
     #[must_use]
     pub fn face_count(&self) -> usize {
-        self.0.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
+        self.held.counts().map_or_else(|| unanswered("Body::face_count", 0), |(faces, _)| faces)
     }
 
     /// Its edges, as its kernel counts them.
     #[must_use]
     pub fn edge_count(&self) -> usize {
-        self.0.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
+        self.held.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
     }
 
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
@@ -60,14 +130,14 @@ impl Body {
     /// Whether it is a sheet (open surfaces) rather than a solid, as its kernel says.
     #[must_use]
     pub fn is_surface(&self) -> bool {
-        self.0.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
+        self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
     }
 
     /// Characteristic size for tolerances: the diagonal of its kernel's box, or 1 where the
     /// kernel gives none (the adapter's own fallback).
     #[must_use]
     pub fn size(&self) -> f64 {
-        let d = self.0.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
+        let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
@@ -75,7 +145,7 @@ impl Body {
     /// none (the stub reads no record).
     #[must_use]
     pub fn tolerance(&self) -> f64 {
-        self.0.tolerance().unwrap_or_else(|| unanswered("Body::tolerance", f64::NAN))
+        self.held.tolerance().unwrap_or_else(|| unanswered("Body::tolerance", f64::NAN))
     }
 
     /// A body made from the record `record`.
@@ -117,7 +187,7 @@ impl Body {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(KernelError::Invalid("the point to classify is not finite".into()));
         }
-        match self.0.classify([p.x, p.y, p.z]) {
+        match self.held.classify([p.x, p.y, p.z]) {
             Some(Ok(ClassifiedPoint::Inside)) => Ok(PointClass::Inside),
             Some(Ok(ClassifiedPoint::Outside)) => Ok(PointClass::Outside),
             Some(Ok(ClassifiedPoint::On { .. })) => Ok(PointClass::OnBoundary),
@@ -126,10 +196,12 @@ impl Body {
         }
     }
 
-    /// The point of vertex `vertex`: none, since the stub numbers no vertices.
+    /// The point of vertex `vertex` (canonical index), as its kernel gives it; `None` past the
+    /// vertices or where its kernel gives none.
     #[must_use]
-    pub fn vertex_point(&self, _vertex: usize) -> Option<Vec3> {
-        None
+    pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
+        let id = self.numbered()?.1.vertex_id(vertex)?;
+        self.held.vertex_point(id)?.ok().map(Vec3::from)
     }
 
     /// Its pieces.
@@ -440,7 +512,7 @@ pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel_api::{BackendError, BackendId, Exported};
+    use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// A body another kernel holds that gives its counts, box and kind and classifies points.
     #[derive(Debug)]
@@ -513,5 +585,69 @@ mod tests {
         #[allow(clippy::panic)]
         let caught = guard::<()>("lip", || panic!("boom"));
         assert_eq!(caught, Err(KernelError::Internal("lip: boom".into())));
+    }
+
+    /// A triangle another kernel holds, in its own ids listed out of order.
+    #[derive(Debug)]
+    struct Triangle;
+
+    /// A straight edge from `a` to `b` on `[0, 1]`.
+    #[derive(Debug)]
+    struct Line([f64; 3], [f64; 3]);
+
+    impl HeldCurve for Line {
+        fn interval(&self) -> [f64; 2] {
+            [0.0, 1.0]
+        }
+        fn point(&self, t: f64) -> Option<[f64; 3]> {
+            Some([0, 1, 2].map(|i| self.0[i] + t * (self.1[i] - self.0[i])))
+        }
+        fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
+            None
+        }
+    }
+
+    impl HeldBody for Triangle {
+        fn backend(&self) -> BackendId {
+            BackendId("test")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Unsupported("export".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+            Some(Ok(HeldTopology {
+                regions: vec![HeldRegion { shells: vec![HeldShell::Faces { faces: vec![(70, true)], wires: Vec::new() }], void: false }],
+                faces: vec![HeldFace { id: 70, loops: vec![HeldLoop::Edges(vec![(13, true), (11, false), (12, true)])] }],
+                edges: vec![HeldEdge { id: 11, vertices: [7, 6] }, HeldEdge { id: 12, vertices: [7, 5] }, HeldEdge { id: 13, vertices: [5, 6] }],
+            }))
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], BackendError>> {
+            Some(Ok([vertex as f64, 0.0, 0.0]))
+        }
+        fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
+            Some(Ok(Box::new(Line([0.0; 3], [edge as f64, 0.0, 0.0]))))
+        }
+    }
+
+    /// The stub numbers a held body as the solidcore build does: canonical index to the kernel's
+    /// id through the same walk, so a vertex or edge index means the same item in both builds.
+    #[test]
+    fn a_held_body_is_numbered_in_canonical_order() {
+        let body = Body::held(std::sync::Arc::new(Triangle));
+        let t = body.topology();
+        assert_eq!((t.face_count(), t.edge_count(), t.vertex_count()), (1, 3, 3));
+        assert_eq!(t.edge_vertices(1), Some([2, 1]));
+        // Vertices 0, 1, 2 are the kernel's 5, 6, 7; edges 0, 1, 2 its 13, 11, 12.
+        assert_eq!(body.vertex_point(2), Some(Vec3::new(7.0, 0.0, 0.0)));
+        assert_eq!(body.vertex_point(3), None);
+        let curve = body.edge_curve(1).unwrap();
+        assert_eq!((curve.interval(), curve.point(1.0)), ([0.0, 1.0], Some(Vec3::new(11.0, 0.0, 0.0))));
+        assert!(body.edge_curve(3).is_none());
+        let unnumbered = Body::held(std::sync::Arc::new(Held));
+        assert_eq!(unnumbered.topology().edge_count(), 0);
+        assert!(unnumbered.edge_curve(0).is_none());
     }
 }
