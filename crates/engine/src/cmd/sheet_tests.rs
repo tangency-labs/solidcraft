@@ -6560,10 +6560,10 @@ fn round_cut_outs_cross_a_fold_across_slanted_edges() {
     round_cut_out_crosses_a_fold_across_slanted_edges("circle", ("sketch.circle.center", json!({"center": [80, 0], "radius": 15})), 15.0, 15.0);
 }
 
-/// The same with an ellipse: its extruded B-spline is sectioned on the sheet's two faces as two
-/// fits that cross, which the planar booleans cannot take apart (#19107).
+/// The same with an ellipse, whose cut is an extruded B-spline. The cut once failed (#19107), last
+/// with the sew refusing a wall of the cut-out ("no exact pcurve of a NURBS on a spline surface");
+/// it builds since #23007.
 #[test]
-#[ignore = "#19107: an extruded ellipse is sectioned on the two faces as two fits that cross"]
 fn an_elliptical_cut_out_crosses_a_fold_across_slanted_edges() {
     round_cut_out_crosses_a_fold_across_slanted_edges(
         "ellipse",
