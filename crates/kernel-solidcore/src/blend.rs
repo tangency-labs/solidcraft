@@ -3800,6 +3800,26 @@ mod tests {
     /// the chain is the one the scanning walk gives, edge for edge. Where the number of edges is
     /// known it is checked too (0: not checked). On a flat pyramid, where two edges run on from
     /// one vertex, it is checked from every lateral edge and every pair of them.
+    /// A box's top front edge rounded curvature-continuous r 3, then the top side edge: at the
+    /// corner it runs on tangentially into the round's end curve on the side face, between the
+    /// G2 round and the side face standing square to it. solidcore's walk decides that edge (the
+    /// round's definition is not one the certificate encloses, so the face is read by its net)
+    /// and runs on into it, as the fillet rig's
+    /// every-fillet-after-fillet-curvature-front-then-side-r3-partial-chain needs.
+    #[test]
+    fn a_chain_runs_on_into_a_curvature_rounds_end_curve() {
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let rounded = fillet_g2(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
+        let (_, chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
+        assert_eq!(picked, 1);
+        assert!(chain.len() >= 2, "the side edge runs on into the round's end curve: {chain:?}");
+        let form = rounded.ops_body().unwrap();
+        let (ops, order) = &*form;
+        let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+        let walked = solidcore_ops::tangent_chain_with(ops, Some(order), &chain[..1], &[], angles).unwrap();
+        assert!(walked.undecided.is_empty(), "undecided: {:?}", walked.undecided);
+    }
+
     #[test]
     fn a_tangent_chain_keeps_its_edges_and_their_order() {
         let (prism, pick) = polygon_prism(240);
