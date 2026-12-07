@@ -71,6 +71,29 @@ impl Body {
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
+    /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
+    /// none (the stub reads no record).
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        self.0.tolerance().unwrap_or_else(|| unanswered("Body::tolerance", f64::NAN))
+    }
+
+    /// A body made from the record `record`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no body of its own.
+    pub fn from_record(_record: solidcraft_kernel_api::record::brep::Brep) -> Result<Body> {
+        refused("a body from its record")
+    }
+
+    /// Whether solidcore's operation `what` can run on this body: never, in the stub build.
+    ///
+    /// # Errors
+    /// Always, in the stub build, in `what`'s words.
+    pub fn require_brep(&self, what: &str) -> Result<()> {
+        refused(what)
+    }
+
     /// Where `p` lies against the body, as its kernel classifies it.
     ///
     /// # Errors
@@ -377,6 +400,22 @@ pub mod splitface {
     }
 }
 
+/// The record of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it numbers no body's faces and edges.
+pub fn brep_record(_body: &Body) -> Result<solidcraft_kernel_api::record::brep::Brep> {
+    refused("the body's record")
+}
+
+/// The record of `body`, shared with it.
+///
+/// # Errors
+/// As [`brep_record`].
+pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::record::brep::Brep>> {
+    refused("the body's record")
+}
+
 /// The label of face `face` of `b`: counted, since the stub reads no face's surface.
 #[must_use]
 pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
@@ -450,6 +489,9 @@ mod tests {
         assert_eq!(ops::join_pieces(vec![body.clone()]).ok().flatten().map(|b| b.face_count()), Some(6));
         assert!(ops::join_pieces(vec![body.clone(), body.clone()]).is_err());
         assert!(!splitface::has_cap_at(&body, &Plane::XY, 0.0, 1.0));
+        assert!(body.tolerance().is_nan());
+        assert_eq!(body.require_brep("a lip"), Err(KernelError::Failed(format!("a lip: {NO_KERNEL}"))));
+        assert!(brep_record(&body).is_err() && shared_brep_record(&body).is_err());
         assert_eq!(guard("lip", || Ok(3)), Ok(3));
         #[allow(clippy::panic)]
         let caught = guard::<()>("lip", || panic!("boom"));
