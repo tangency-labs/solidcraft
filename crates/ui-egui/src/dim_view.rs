@@ -32,6 +32,7 @@ use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
 mod gap;
+mod name_prompt;
 pub(crate) mod window;
 
 /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398).
@@ -147,6 +148,9 @@ pub(super) struct Edit {
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
     opened: u64,
+    /// An unnamed driven dimension was clicked: the prompt that names it is open, and the value
+    /// waits under it for the name ([`name_prompt`]).
+    naming: Option<name_prompt::Naming>,
 }
 
 /// A new [`Edit::opened`].
@@ -179,11 +183,23 @@ pub(crate) enum SheetText {
 /// A reference click not yet acted on (see [`Edit::pending`]).
 #[derive(Clone, Debug)]
 struct Pending {
-    /// The parameter whose name is inserted.
-    name: String,
+    /// What is inserted.
+    reference: Reference,
     /// When the click came (egui time), and where the caret and selection were then.
     at: f64,
+    /// Where the click was, on the screen.
+    pos: Pos2,
     selection: Option<egui::text::CCursorRange>,
+}
+
+/// The name a reference click inserts.
+#[derive(Clone, Debug)]
+enum Reference {
+    /// A parameter, or a driven dimension's read-only name.
+    Named(String),
+    /// A driven dimension of the sketch being edited that has no name yet (its constraint id):
+    /// a prompt asks for one, the dimension gets it (`sketch.toggle_driven`), then it goes in.
+    Unnamed(String),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +350,10 @@ pub fn accept_outside_click(app: &mut SolveApp) -> bool {
     if CONSUMED_OUTSIDE_PRESS.replace(false) {
         return true;
     }
+    // The name prompt answers with its own buttons and keys: a click in the view does nothing.
+    if naming() {
+        return true;
+    }
     let ready = EDIT.with(|edit| edit.borrow().as_ref().is_some_and(|e| e.live.is_none()));
     if !ready {
         return false;
@@ -437,6 +457,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -483,6 +504,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -499,7 +521,8 @@ pub fn live() -> Option<bool> {
 pub fn pin(app: &SolveApp, at: Vec2) {
     EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
-        let Some(e) = edit.as_mut() else { return };
+        // A click while the name prompt is open is for the prompt, not to place the text.
+        let Some(e) = edit.as_mut().filter(|e| e.naming.is_none()) else { return };
         let Some(live) = e.live else { return };
         move_text(app, e, at);
         e.live = None;
@@ -1113,6 +1136,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     true
@@ -1230,6 +1254,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
     true
@@ -1260,6 +1285,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             sheet: Some(target),
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
 }
@@ -1664,7 +1690,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let current = e.draft.as_ref()?.at;
         let on_pad =
             PAD_AT.get().is_some_and(|(at, rect)| at == e.opened && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
-        if let Some(live) = e.live.as_mut() {
+        // While the name prompt is open the text stays put: the pointer is on its way to the prompt.
+        if e.naming.is_none()
+            && let Some(live) = e.live.as_mut()
+        {
             // The text follows the pointer once it leaves the pick on the open canvas. Hovering
             // the orientation chip or a covering panel (such as the Sketch Palette) keeps the
             // text where it is rather than snapping it to the stale pick hover (#26398).
@@ -1977,6 +2006,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            naming: None,
         })
     });
 }
@@ -2065,6 +2095,9 @@ pub(super) fn hit_while_editing(pos: Pos2) -> Option<Hit> {
 /// clicked dimension for editing with its value selected. A value that does not apply keeps its
 /// box open with its error, and nothing switches.
 pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double: bool) -> bool {
+    if naming() {
+        return true;
+    }
     let Some(target) = hit_while_editing(pos) else { return false };
     let Hit::Other { param, model, id } = target else {
         EDIT.with(|e| e.borrow_mut().as_mut().map(|e| e.fresh = FRESH - 1));
@@ -2087,26 +2120,44 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
         }
         return true;
     }
+    let unnamed = if param.is_none() { id.filter(|id| unnamed_driven(app, id)) } else { None };
     EDIT.with(|editor| {
         let mut editor = editor.borrow_mut();
         let Some(edit) = editor.as_mut() else { return };
-        // A driven dimension gives its read-only name when it has one (#9913); without one it has
-        // nothing to insert.
-        if let Some(name) = param {
+        // A driven dimension gives its read-only name when it has one (#9913). One of the sketch
+        // being edited without a name gets one when its name goes in; not the one being made
+        // driving in this box, and not from the model view, where the sketch isn't being edited.
+        let reference = match (param, unnamed) {
+            (Some(name), _) => Some(Reference::Named(name)),
+            (None, Some(id)) if edit.sketch.is_none() && edit.driven.as_ref() != Some(&id) => Some(Reference::Unnamed(id)),
+            _ => None,
+        };
+        if let Some(reference) = reference {
             let selection = edit
                 .caret
                 .or(edit.selection)
                 .or_else(|| egui::TextEdit::load_state(ctx, egui::Id::unique("sc_dim_edit")).and_then(|s| s.cursor.char_range()));
-            edit.pending = Some(Pending { name, at: ctx.input(|i| i.time), selection });
+            edit.pending = Some(Pending { reference, at: ctx.input(|i| i.time), pos, selection });
         }
         edit.fresh = FRESH - 1;
     });
     true
 }
 
+/// The prompt naming a clicked driven dimension is open.
+fn naming() -> bool {
+    EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+}
+
+/// `id` is a driven dimension of the sketch being edited that has no read-only name.
+fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
+    app.session.doc.sketch(sketch).ok().is_some_and(|sk| sk.constraints.iter().any(|c| c.id == id && c.driven && c.driven_param.is_none()))
+}
+
 /// Insert the name of a clicked dimension once the double-click window has passed. Called every
 /// frame the editor is open; asks for a frame when the window ends.
-fn flush_pending(app: &SolveApp, ctx: &egui::Context, edit: &mut Edit) {
+fn flush_pending(app: &mut SolveApp, ctx: &egui::Context, edit: &mut Edit) {
     let Some(pending) = edit.pending.as_ref() else { return };
     let delay = ctx.options(|o| o.input_options.max_double_click_delay);
     let waited = ctx.input(|i| i.time) - pending.at;
@@ -2114,7 +2165,14 @@ fn flush_pending(app: &SolveApp, ctx: &egui::Context, edit: &mut Edit) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay - waited).max(0.0) + 0.01));
         return;
     }
-    let Some(Pending { name, selection, .. }) = edit.pending.take() else { return };
+    let Some(Pending { reference, selection, pos, .. }) = edit.pending.take() else { return };
+    let name = match reference {
+        Reference::Named(name) => name,
+        Reference::Unnamed(constraint) => {
+            edit.naming = Some(name_prompt::Naming::new(app, constraint, selection, pos));
+            return;
+        }
+    };
     insert_reference(ctx, edit, &name, selection);
     // Solved now, as a typed value is: the overlays read the preview before the editor runs.
     if let Some(draft) = edit.draft.as_mut() {
@@ -2300,6 +2358,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     };
+    if e.naming.is_some() {
+        name_prompt::show(app, ctx, &mut e);
+        EDIT.with(|x| *x.borrow_mut() = Some(e));
+        return;
+    }
     if e.sheet.is_none() && window::shows_window(app, &e) {
         let (done, escaped) = window::show(app, ctx, &mut e, at);
         return settle(app, e, done, escaped);
