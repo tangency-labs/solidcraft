@@ -58,7 +58,11 @@ const TOUCH: f64 = 1e-3;
 /// same colour at the other angle, then the next colours. Parts are taken in the order of their
 /// seeds, so the hatches depend only on which parts are cut and which of them touch.
 pub fn hatches(parts: &[CutPart], normal: Vec3) -> Vec<Hatch> {
-    let neighbours = touching(parts, normal);
+    assign(parts, &touching(parts, normal))
+}
+
+/// The hatches once the touching parts are known.
+fn assign(parts: &[CutPart], neighbours: &HashMap<usize, Vec<usize>>) -> Vec<Hatch> {
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by_key(|&i| (parts.get(i).map_or(0, |p| p.seed), i));
     let mut out: Vec<Option<Hatch>> = vec![None; parts.len()];
@@ -132,6 +136,17 @@ fn touching(parts: &[CutPart], normal: Vec3) -> HashMap<usize, Vec<usize>> {
             }
         }
     }
+    // Only a pre-filter: two segments closer than `eps` have boxes closer than `eps` on each axis
+    // (the margin covers the rounding of the distance); the distance itself still decides.
+    let spread = lo.x.abs().max(lo.y.abs()).max(hi.x.abs()).max(hi.y.abs());
+    let margin = eps + (extent + spread) * 1e-12;
+    let filter = margin.is_finite();
+    let apart = |x: (Vec2, Vec2), y: (Vec2, Vec2)| {
+        let (xl, xh, yl, yh) = (min2(x.0, x.1), max2(x.0, x.1), min2(y.0, y.1), max2(y.0, y.1));
+        xl.x - yh.x > margin || yl.x - xh.x > margin || xl.y - yh.y > margin || yl.y - xh.y > margin
+    };
+    // A pair of segments sharing several cells is measured once.
+    let mut measured: HashSet<((usize, usize), (usize, usize))> = HashSet::new();
     for list in grid.values() {
         for (k, &(pa, sa)) in list.iter().enumerate() {
             for &(pb, sb) in list.iter().skip(k + 1) {
@@ -139,34 +154,59 @@ fn touching(parts: &[CutPart], normal: Vec3) -> HashMap<usize, Vec<usize>> {
                 if pa == pb || pairs.contains(&pair) {
                     continue;
                 }
+                #[cfg(test)]
+                bump(|c| c.grid_pairs += 1);
                 let seg = |p: usize, s: usize| cuts.get(p).and_then(|c| c.get(s)).copied();
-                if let (Some(x), Some(y)) = (seg(pa, sa), seg(pb, sb))
-                    && segment_distance(x, y) <= eps
-                {
-                    pairs.insert(pair);
+                if let (Some(x), Some(y)) = (seg(pa, sa), seg(pb, sb)) {
+                    if filter && apart(x, y) {
+                        continue;
+                    }
+                    if !measured.insert(((pa, sa).min((pb, sb)), (pa, sa).max((pb, sb)))) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    bump(|c| c.distance += 1);
+                    if segment_distance(x, y) <= eps {
+                        pairs.insert(pair);
+                    }
                 }
             }
         }
     }
     // Overlap without outlines that meet: one part's cut lies inside the other's material.
     let mut rows: HashMap<usize, Rows> = HashMap::new();
-    for a in 0..cuts.len() {
-        for b in a + 1..cuts.len() {
-            if pairs.contains(&(a, b)) {
+    // The parts whose boxes overlap, found by a sweep along the first axis (the same test as
+    // comparing every two), then taken in the order of the pairs.
+    let mut sorted: Vec<(usize, (Vec2, Vec2))> = boxes.iter().enumerate().filter_map(|(i, b)| b.map(|b| (i, b))).collect();
+    sorted.sort_by(|x, y| x.1.0.x.total_cmp(&y.1.0.x).then(x.0.cmp(&y.0)));
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for (k, &(i, bi)) in sorted.iter().enumerate() {
+        for &(j, bj) in sorted.iter().skip(k + 1) {
+            if bj.0.x > bi.1.x {
+                break;
+            }
+            if bi.1.y < bj.0.y || bj.1.y < bi.0.y {
                 continue;
             }
-            let (Some(Some(ba)), Some(Some(bb))) = (boxes.get(a), boxes.get(b)) else { continue };
-            if ba.1.x < bb.0.x || bb.1.x < ba.0.x || ba.1.y < bb.0.y || bb.1.y < ba.0.y {
-                continue;
-            }
-            let inside = |outer: usize, inner: usize, rows: &mut HashMap<usize, Rows>| {
-                let (Some(o), Some(Some(first))) = (cuts.get(outer), cuts.get(inner).map(|c| c.first())) else { return false };
-                let r = rows.entry(outer).or_insert_with(|| Rows::new(o));
-                r.contains(o, first.0.lerp(first.1, 0.5))
-            };
-            if inside(a, b, &mut rows) || inside(b, a, &mut rows) {
-                pairs.insert((a, b));
-            }
+            candidates.push((i.min(j), i.max(j)));
+        }
+    }
+    candidates.sort_unstable();
+    for (a, b) in candidates {
+        if pairs.contains(&(a, b)) {
+            continue;
+        }
+        #[cfg(test)]
+        bump(|c| c.overlap_pairs += 1);
+        let inside = |outer: usize, inner: usize, rows: &mut HashMap<usize, Rows>| {
+            let (Some(o), Some(Some(first))) = (cuts.get(outer), cuts.get(inner).map(|c| c.first())) else { return false };
+            let r = rows.entry(outer).or_insert_with(|| Rows::new(o));
+            #[cfg(test)]
+            bump(|c| c.contains += 1);
+            r.contains(o, first.0.lerp(first.1, 0.5))
+        };
+        if inside(a, b, &mut rows) || inside(b, a, &mut rows) {
+            pairs.insert((a, b));
         }
     }
     let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -244,3 +284,32 @@ fn segment_distance((a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)) -> f64 {
     };
     to(a, c, d).min(to(b, c, d)).min(to(c, a, b)).min(to(d, a, b))
 }
+
+/// What `touching` did, to prove a gain by counts: pairs of segments met in the grid, distances
+/// measured, pairs of parts whose boxes were compared, point-in-material tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub grid_pairs: usize,
+    pub distance: usize,
+    pub overlap_pairs: usize,
+    pub contains: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTS: std::cell::Cell<Counts> = std::cell::Cell::new(Counts::default());
+}
+
+#[cfg(test)]
+fn bump(f: impl FnOnce(&mut Counts)) {
+    COUNTS.with(|c| {
+        let mut v = c.get();
+        f(&mut v);
+        c.set(v);
+    });
+}
+
+#[cfg(test)]
+#[path = "hatch_tests.rs"]
+mod tests;
