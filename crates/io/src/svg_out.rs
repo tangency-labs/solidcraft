@@ -220,7 +220,8 @@ impl Page {
         }
         let shapes = crate::path_shapes(crate::DxfPath::Open(std::slice::from_ref(s)), crate::DxfPathStyle::Exact).ok()?;
         let [crate::DxfShape::Ellipse { c, major, ratio, t0, t1 }] = shapes.as_slice() else { return None };
-        let (rx, sweep) = (major.len(), t1 - t0);
+        // The end parameter may be given past a turn (or before it): the sweep is t0 to t1 counter-clockwise.
+        let (rx, sweep) = (major.len(), (t1 - t0).rem_euclid(TAU));
         if !(rx > 0.0 && sweep > 0.0 && sweep < TAU) {
             return None;
         }
