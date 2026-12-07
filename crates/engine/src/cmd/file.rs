@@ -2714,10 +2714,16 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
 /// with any other, that SolidCraft does not open that kind of file (#18465). A file of another
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
-/// support for the format (Preferences › Plugins) (#19238).
+/// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
+/// be not found, whatever its extension (#28160).
 fn unreadable_design(path: &str, reason: &str) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
+    }
+    // A path with nothing at it is not a file of an unknown kind (#28160). Only said of a path
+    // this caller may read: outside its folders the reader's refusal stands.
+    if solidcraft_io::vfs::check(path).is_ok() && !solidcraft_io::vfs::exists(path) {
+        return EngineError::Other(format!("{path}: file not found"));
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if matches!(extension.to_ascii_lowercase().as_str(), "sc" | "solidcraft" | "json") {
