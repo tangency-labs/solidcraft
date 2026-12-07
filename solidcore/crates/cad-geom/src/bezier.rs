@@ -131,7 +131,7 @@ const DIRECTION_EPS: f64 = 1e-9;
 
 /// The length of `v`, as the square root of its dot product with itself.
 fn len(v: Vec3) -> f64 {
-    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    crate::vector::dot(v.into(), v.into()).sqrt()
 }
 
 /// `v` scaled to length one; `None` for a length at or below [`DIRECTION_EPS`] or not finite.
