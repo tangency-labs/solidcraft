@@ -1984,7 +1984,8 @@ fn starts_a_turn(message: &Value) -> bool {
 }
 
 /// Whether a request's error (from [`http_error`]) says the conversation is too long for the
-/// model: a request too large (413), or a 400 that names the context window or a prompt too long.
+/// model: a request too large (413), or a 400 that names the context window, a prompt too long,
+/// or `max_tokens` needing to be at least 1.
 fn context_full(error: &str) -> bool {
     if error.starts_with("HTTP 413") {
         return true;
@@ -2000,6 +2001,8 @@ fn context_full(error: &str) -> bool {
             "prompt is too long",
             "too many tokens",
             "input is too long",
+            "max_tokens must be at least 1",
+            "max_completion_tokens must be at least 1",
         ]
         .iter()
         .any(|p| e.contains(p))
@@ -3651,6 +3654,11 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "error"), "{events:?}");
         assert!(context_full("HTTP 413: too large") && !context_full("HTTP 400 (unknown model)") && !context_full("HTTP 500 (context window)"));
         assert!(context_full("HTTP 400: input length and `max_tokens` exceed context limit: 198000 + 8192 > 200000"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1)"));
+        assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
+        assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
+        assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
         let thinking = json!({"type": "thinking", "thinking": "plan", "signature": "s"});
         let mut history = vec![
