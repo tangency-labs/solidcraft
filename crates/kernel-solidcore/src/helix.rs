@@ -325,6 +325,65 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_legacy_half_turn_includes_only_the_connected_pieces_of_its_flank() {
+        use solidcore_record::brep::Surface;
+
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]),
+            holes: vec![],
+        };
+        let body = sweep_helix_radial(&plane, &region, Vec3::ZERO, Vec3::Z, 4.0, 2.0, &[], false).unwrap();
+        let check = |b: &Body| {
+            let flanks = b
+                .record()
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, face)| match &face.surface {
+                    Surface::Sweep { definition } => Some((i, &definition.profile)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(flanks.len(), 8, "two flanks of four half turns each");
+            let chosen = flanks[0];
+            let want = flanks.iter().filter_map(|(i, profile)| (*profile == chosen.1).then_some(*i)).collect::<Vec<_>>();
+            assert_eq!(want.len(), 4);
+            let mut given = crate::with_same_surface(b, &[chosen.0]);
+            given.sort_unstable();
+            assert_eq!(given, want);
+
+            // Record the incident seams as Split Face lines and check the same
+            // continuation rule with its deliberate-split boundary in place.
+            let first = crate::offset::face_edges(b.record(), chosen.0);
+            let split_lines = want
+                .iter()
+                .copied()
+                .filter(|&i| i != chosen.0)
+                .flat_map(|i| crate::offset::face_edges(b.record(), i))
+                .filter(|e| first.contains(e))
+                .map(|e| crate::heal::edge_points(b.record(), e))
+                .collect::<Vec<_>>();
+            assert!(!split_lines.is_empty());
+            let split = b.clone().with_split_lines(Some(std::sync::Arc::new(split_lines)));
+            assert_eq!(crate::with_same_surface(&split, &[chosen.0]), vec![chosen.0]);
+            let bytes = crate::native::encode_native_body(&split).unwrap();
+            let reopened = crate::native::decode_native_body(&bytes).unwrap();
+            assert_eq!(crate::with_same_surface(&reopened, &[chosen.0]), vec![chosen.0]);
+        };
+        let bytes = crate::native::encode_native_body(&body).unwrap();
+        let reopened = crate::native::decode_native_body(&bytes).unwrap();
+        assert!(reopened.held_body().is_none());
+        check(&reopened);
+        #[cfg(feature = "backend-loopback")]
+        {
+            let held = crate::loopback::hold(body);
+            assert!(held.held_body().is_some());
+            check(&held);
+        }
+    }
+
+    #[test]
     fn a_coil_of_half_turns_plus_a_sliver_builds_the_same_volume_as_the_half_turns() {
         let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
         let region = Region2 {

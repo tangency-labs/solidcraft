@@ -124,8 +124,22 @@ pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
     out
 }
 
+fn same_support(a: &Surface, a_out: bool, b: &Surface, b_out: bool, tol: f64) -> bool {
+    match (a, b) {
+        (Surface::Sweep { definition: a }, Surface::Sweep { definition: b }) => {
+            // The station interval and the fitted net are local to each half-turn piece.
+            a_out == b_out && a.profile == b.profile && a.motion == b.motion && a.map == b.map
+        }
+        (Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. }, Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. }) => {
+            solidcore_ops::face_surface::same_revolution(a, a_out, b, b_out, tol).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
-/// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.
+/// wall or the half-turn pieces of a screw flank), as face indices. Pieces of a face split on
+/// purpose (Split Face) stay apart.
 pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
     if b.is_mesh() {
         return chosen.to_vec();
@@ -161,33 +175,13 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
         }
         if b.held_body().is_some() {
             match (b.face_exact(i), b.face_exact(j), b.face_sense(i), b.face_sense(j)) {
-                (Some(a), Some(c), Some(sa), Some(sb))
-                    if matches!(
-                        (&a.surface, &c.surface),
-                        (
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                        )
-                    ) =>
-                {
-                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
-                }
+                (Some(a), Some(c), Some(sa), Some(sb)) => same_support(&a.surface, sa, &c.surface, sb, tol),
                 _ => false,
             }
         } else {
             let record = b.record();
             match (record.faces.get(i), record.faces.get(j), record_face_sense(record, i), record_face_sense(record, j)) {
-                (Some(a), Some(c), Some(sa), Some(sb))
-                    if matches!(
-                        (&a.surface, &c.surface),
-                        (
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                        )
-                    ) =>
-                {
-                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
-                }
+                (Some(a), Some(c), Some(sa), Some(sb)) => same_support(&a.surface, sa, &c.surface, sb, tol),
                 _ => false,
             }
         }
