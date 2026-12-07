@@ -1110,6 +1110,7 @@ pub(super) fn cone_net_residual_within(
     net: &Nurbs,
     window: Option<[[f64; 2]; 2]>,
 ) -> Result<Option<f64>> {
+    k.work_counters.add_cone_net_residual();
     let mut cancelled = false;
     let bound = enclose(k, cone, net, window, &mut cancelled);
     if cancelled {
