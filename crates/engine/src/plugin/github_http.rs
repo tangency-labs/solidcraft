@@ -54,9 +54,19 @@ impl ProxyBuilderNoProxyExt for ureq::ProxyBuilder {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn read_scutil_output<R: std::io::Read>(reader: R) -> Option<String> {
+    use std::io::Read;
+    const MAX_OUTPUT: u64 = 4096;
+    let mut output = String::new();
+    // Read one byte past the limit so an oversized configuration is rejected instead of
+    // parsing a truncated prefix (which could end inside a hostname).
+    reader.take(MAX_OUTPUT + 1).read_to_string(&mut output).ok()?;
+    (output.len() as u64 <= MAX_OUTPUT).then_some(output)
+}
+
 #[cfg(target_os = "macos")]
 fn mac_proxy() -> Option<MacProxy> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -75,8 +85,7 @@ fn mac_proxy() -> Option<MacProxy> {
             }
         }
     }
-    let mut output = String::new();
-    child.stdout.take()?.take(4096).read_to_string(&mut output).ok()?;
+    let output = read_scutil_output(child.stdout.take()?)?;
     Some(parse_mac_proxy(&output))
 }
 
@@ -255,6 +264,13 @@ mod tests {
         assert_eq!(parse_mac_proxy(output), MacProxy { http: Some("proxy.example:8079".into()), ..MacProxy::default() });
         let output = "<dictionary> {\n  ExceptionsList : {\n    0 : \"*.corp.example\"\n    1 : \"bad*host\"\n  }\n}";
         assert_eq!(parse_mac_proxy(output).exceptions, vec!["*.corp.example".to_owned()]);
+    }
+
+    #[test]
+    fn rejects_truncated_scutil_output() {
+        let valid = "x".repeat(4096);
+        assert_eq!(read_scutil_output(valid.as_bytes()).as_deref(), Some(valid.as_str()));
+        assert_eq!(read_scutil_output("x".repeat(4097).as_bytes()), None);
     }
 
     #[test]
