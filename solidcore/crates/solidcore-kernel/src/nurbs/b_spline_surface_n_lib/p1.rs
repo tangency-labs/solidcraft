@@ -1749,6 +1749,34 @@ impl BSplineSurface {
         new_u_or_v_param: f64,
         cross_section_surf_param: SurfParamType,
     ) -> Result<()> {
+        self.expand_boundary_impl(
+            new_u_or_v_param,
+            cross_section_surf_param,
+            ExtendContinuity::Cmax,
+            true,
+        )
+    }
+
+    pub(crate) fn expand_boundary_span_ruled(
+        &mut self,
+        new_u_or_v_param: f64,
+        cross_section_surf_param: SurfParamType,
+    ) -> Result<()> {
+        self.expand_boundary_impl(
+            new_u_or_v_param,
+            cross_section_surf_param,
+            ExtendContinuity::G1R,
+            false,
+        )
+    }
+
+    fn expand_boundary_impl(
+        &mut self,
+        new_u_or_v_param: f64,
+        cross_section_surf_param: SurfParamType,
+        cont: ExtendContinuity,
+        require_same_size: bool,
+    ) -> Result<()> {
         const OP: &str = OP_EXPAND;
         let uv_domain = self.natural_uv_domain();
 
@@ -1769,15 +1797,15 @@ impl BSplineSurface {
         };
 
         // pass the call along
-        let sur_q =
-            extend_by_param_dist(sur_p, new_u_or_v_param, dflg, end, ExtendContinuity::Cmax)
-                .map_err(SolidError::nurbs_routine(OP))?;
+        let sur_q = extend_by_param_dist(sur_p, new_u_or_v_param, dflg, end, cont)
+            .map_err(SolidError::nurbs_routine(OP))?;
 
-        // verify that surP is the same size as surQ
-        let same_size = sur_p.n() == sur_q.n()
-            && sur_p.m() == sur_q.m()
-            && sur_p.r() == sur_q.r()
-            && sur_p.s() == sur_q.s();
+        // verify that surP is the same size as surQ when requested
+        let same_size = !require_same_size
+            || (sur_p.n() == sur_q.n()
+                && sur_p.m() == sur_q.m()
+                && sur_p.r() == sur_q.r()
+                && sur_p.s() == sur_q.s());
 
         let rtn = if same_size {
             // copy surQ values into surP

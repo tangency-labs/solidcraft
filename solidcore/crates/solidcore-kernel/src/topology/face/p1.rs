@@ -3065,73 +3065,8 @@ fn complete_face_seams_edit(
             // Nothing replaces the deleted seams: the caller undoes this edit.
             return Ok(Some((faces, false)));
         }
-        for &face in &faces {
-            for eu in super::p4::upward_edgeuses(b, face, false, None)? {
-                end_trim_on_seam(k, b, face, eu)?;
-            }
-        }
-        for &face in &faces {
-            for eu in super::p4::upward_edgeuses(b, face, false, None)? {
-                let mut trim = get_or_create_uv_trim_curve(k, b, eu)?;
-                let Some(shift) = imported_trim_shift(k, b, face, &trim)? else {
-                    if untranslatable_is_none {
-                        return Ok(None);
-                    }
-                    return Err(SolidError::topology(
-                        OP,
-                        TopologyFailure::Defect {
-                            why: "the imported face's seam edit left a trim crossing the base \
-                                  period, though the seam classification split its boundary",
-                        },
-                    ));
-                };
-                if shift != Vec3::ZERO {
-                    let mut axis = Axis2Placement::default();
-                    axis.set_canonical(shift, Vec3::X, Vec3::Y)?;
-                    trim.transform(k, &axis, None)?;
-                    trim.convert_to_2d(k)?;
-                    eu1::set_uv_trim_curve(
-                        b,
-                        eu,
-                        eu1::UvTrimCurveArg::New(Box::new(trim)),
-                        0.0,
-                        true,
-                        None,
-                    )?;
-                }
-            }
-        }
-        // Insertion distributes seam copies against the lifted neighbours. Moving a
-        // boundary piece into the base period can change which copy it meets: e.g.
-        // [4, 4.5] becomes [0, 0.5] and needs the U=0 copy, while [3.5, 4] needs U=4.
-        // Redistribute only after every face's boundary pieces have been translated;
-        // the kernel swaps both mated pairs together, preserving the two seam sides.
-        for &face in &faces {
-            let domain = surface_deref(b, face)?.natural_uv_domain_with_nurb(k)?;
-            for eu in super::p4::upward_edgeuses(b, face, false, None)? {
-                let Some(e) = eu1::edge(b, eu)? else {
-                    continue;
-                };
-                if !seams.contains(&e) {
-                    continue;
-                }
-                let trim = get_or_create_uv_trim_curve(k, b, eu)?;
-                let direction = trim.is_domain_boundary(k, &domain, EFF_ZERO)?;
-                crate::topology::brep::p1::redistribute_seam_uv_trim_curves(
-                    k,
-                    b,
-                    e,
-                    Some(&trim),
-                    direction,
-                    &domain,
-                )?;
-                seams.retain(|&seam| seam != e);
-            }
-        }
-        for &face in &faces {
-            let domain =
-                calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
-            fp2::set_uv_domain(b, face, &domain)?;
+        if !normalize_split_seam_trims(k, b, &faces, &mut seams, untranslatable_is_none)? {
+            return Ok(None);
         }
         #[cfg(test)]
         if untranslatable_is_none && seam_faults::FAULTS.get().retained_cancelled {
@@ -3139,6 +3074,84 @@ fn complete_face_seams_edit(
         }
         Ok(Some((faces, inserted)))
     })
+}
+
+pub(crate) fn normalize_split_seam_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    seams: &mut Vec<EdgeId>,
+    untranslatable_is_none: bool,
+) -> Result<bool> {
+    for &face in faces {
+        for eu in super::p4::upward_edgeuses(b, face, false, None)? {
+            end_trim_on_seam(k, b, face, eu)?;
+        }
+    }
+    for &face in faces {
+        for eu in super::p4::upward_edgeuses(b, face, false, None)? {
+            let mut trim = get_or_create_uv_trim_curve(k, b, eu)?;
+            let Some(shift) = imported_trim_shift(k, b, face, &trim)? else {
+                if untranslatable_is_none {
+                    return Ok(false);
+                }
+                return Err(SolidError::topology(
+                    OP,
+                    TopologyFailure::Defect {
+                        why: "the imported face's seam edit left a trim crossing the base \
+                              period, though the seam classification split its boundary",
+                    },
+                ));
+            };
+            if shift != Vec3::ZERO {
+                let mut axis = Axis2Placement::default();
+                axis.set_canonical(shift, Vec3::X, Vec3::Y)?;
+                trim.transform(k, &axis, None)?;
+                trim.convert_to_2d(k)?;
+                eu1::set_uv_trim_curve(
+                    b,
+                    eu,
+                    eu1::UvTrimCurveArg::New(Box::new(trim)),
+                    0.0,
+                    true,
+                    None,
+                )?;
+            }
+        }
+    }
+    // Insertion distributes seam copies against the lifted neighbours. Moving a
+    // boundary piece into the base period can change which copy it meets: e.g.
+    // [4, 4.5] becomes [0, 0.5] and needs the U=0 copy, while [3.5, 4] needs U=4.
+    // Redistribute only after every face's boundary pieces have been translated;
+    // the kernel swaps both mated pairs together, preserving the two seam sides.
+    for &face in faces {
+        let domain = surface_deref(b, face)?.natural_uv_domain_with_nurb(k)?;
+        for eu in super::p4::upward_edgeuses(b, face, false, None)? {
+            let Some(e) = eu1::edge(b, eu)? else {
+                continue;
+            };
+            if !seams.contains(&e) {
+                continue;
+            }
+            let trim = get_or_create_uv_trim_curve(k, b, eu)?;
+            let direction = trim.is_domain_boundary(k, &domain, EFF_ZERO)?;
+            crate::topology::brep::p1::redistribute_seam_uv_trim_curves(
+                k,
+                b,
+                e,
+                Some(&trim),
+                direction,
+                &domain,
+            )?;
+            seams.retain(|&seam| seam != e);
+        }
+    }
+    for &face in faces {
+        let domain =
+            calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
+        fp2::set_uv_domain(b, face, &domain)?;
+    }
+    Ok(true)
 }
 
 /// The bisection steps [`end_trim_on_seam`] takes at most: a bracket of doubles halves to

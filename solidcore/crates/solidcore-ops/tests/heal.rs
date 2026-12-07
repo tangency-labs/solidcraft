@@ -4608,6 +4608,1319 @@ fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth
     ));
 }
 
+fn full_cylinder_nurbs(frame: &solidcore_record::brep::Frame, r: f64, h: f64) -> Surface {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        ([r, 0.0], 1.0),
+        ([r, r], FRAC_1_SQRT_2),
+        ([0.0, r], 1.0),
+        ([-r, r], FRAC_1_SQRT_2),
+        ([-r, 0.0], 1.0),
+        ([-r, -r], FRAC_1_SQRT_2),
+        ([0.0, -r], 1.0),
+        ([r, -r], FRAC_1_SQRT_2),
+        ([r, 0.0], 1.0),
+    ];
+    let o = frame.origin;
+    let x = frame.x_axis;
+    let y = frame.y_axis;
+    let z = cross(x, y);
+    let pt = |lx: f64, ly: f64, lz: f64, w: f64| -> [f64; 4] {
+        [
+            (o[0] + lx * x[0] + ly * y[0] + lz * z[0]) * w,
+            (o[1] + lx * x[1] + ly * y[1] + lz * z[1]) * w,
+            (o[2] + lx * x[2] + ly * y[2] + lz * z[2]) * w,
+            w,
+        ]
+    };
+    let homogeneous: Vec<Vec<[f64; 4]>> = ring
+        .into_iter()
+        .map(|([lx, ly], w)| vec![pt(lx, ly, 0.0, w), pt(lx, ly, h, w)])
+        .collect();
+    Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous,
+    }
+}
+
+/// Rational Bezier parameter `u in [0, 4]` for angle `delta in [0, TAU]` on `full_cylinder_nurbs`.
+fn quarter_u_for_angle(delta: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, SQRT_2, TAU};
+    let wrapped = delta.rem_euclid(TAU);
+    let q = (wrapped / FRAC_PI_2).floor().min(3.0);
+    let phi = wrapped - q * FRAC_PI_2;
+    if phi < 1e-12 {
+        return q;
+    }
+    if (FRAC_PI_2 - phi) < 1e-12 {
+        return q + 1.0;
+    }
+    let tan_phi = phi.tan();
+    let b = SQRT_2 * (1.0 - tan_phi);
+    let s = 0.5 * (-b + (b * b + 4.0 * tan_phi).sqrt());
+    q + s / (1.0 + s)
+}
+
+fn circle_arc_nurbs(origin: [f64; 3], r: f64, span_angle: f64) -> Curve {
+    // Valid for 0 < span_angle < PI (single quadratic rational Bezier segment on [0, span_angle]).
+    let half = 0.5 * span_angle;
+    let w1 = half.cos();
+    let mid_r = r / w1;
+    let mid_x = mid_r * half.cos();
+    let mid_y = mid_r * half.sin();
+    let p0 = [origin[0] + r, origin[1], origin[2], 1.0];
+    let p1 = [
+        (origin[0] + mid_x) * w1,
+        (origin[1] + mid_y) * w1,
+        origin[2] * w1,
+        w1,
+    ];
+    let p2 = [
+        origin[0] + r * span_angle.cos(),
+        origin[1] + r * span_angle.sin(),
+        origin[2],
+        1.0,
+    ];
+    Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, span_angle, span_angle, span_angle],
+        homogeneous: vec![p0, p1, p2],
+    }
+}
+
+fn near_miss_cylinder_sector_record(seam_angle: f64, span_angle: f64) -> Record {
+    use solidcore_record::brep::Frame;
+    let tol = 1e-4;
+    let r = 4.0;
+    let h = 5.0;
+    let p_at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+    let p00 = p_at(0.0, 0.0);
+    let p10 = p_at(span_angle, 0.0);
+    let p01 = p_at(0.0, h);
+    let p11 = p_at(span_angle, h);
+    let (sa, ca) = seam_angle.sin_cos();
+    let cyl_frame = Frame {
+        origin: [0.0, 0.0, 0.0],
+        x_axis: [ca, sa, 0.0],
+        y_axis: [-sa, ca, 0.0],
+    };
+    let bot_circle = Curve::Circle {
+        frame: Frame {
+            origin: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: r,
+    };
+    let top_circle = Curve::Circle {
+        frame: Frame {
+            origin: [0.0, 0.0, h],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: r,
+    };
+    let n_pc = 16usize;
+    let arc_pcurve = |z: f64| -> Curve2 {
+        let mut knots = vec![0.0, 0.0];
+        for i in 1..n_pc {
+            knots.push(span_angle * (i as f64 / n_pc as f64));
+        }
+        knots.extend([span_angle, span_angle]);
+        let points = (0..=n_pc)
+            .map(|i| {
+                let a = span_angle * (i as f64 / n_pc as f64);
+                [quarter_u_for_angle(a - seam_angle), z]
+            })
+            .collect();
+        Curve2::Spline { knots, points }
+    };
+    let u0 = quarter_u_for_angle(0.0 - seam_angle);
+    let u1 = quarter_u_for_angle(span_angle - seam_angle);
+    let line_pc = |p: [f64; 2], q: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![p, q],
+    };
+    Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex {
+                point: p00,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p10,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p11,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p01,
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, span_angle],
+                tolerance: tol,
+                curve: bot_circle,
+                nurbs: Some(circle_arc_nurbs([0.0, 0.0, 0.0], r, span_angle)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [1, 2],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p10,
+                    end: p11,
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [3, 2],
+                interval: [0.0, span_angle],
+                tolerance: tol,
+                curve: top_circle,
+                nurbs: Some(circle_arc_nurbs([0.0, 0.0, h], r, span_angle)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [0, 3],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p00,
+                    end: p01,
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 3,
+                    upper: true,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Cylinder {
+                frame: cyl_frame.clone(),
+                radius: r,
+            },
+            nurbs: Some(full_cylinder_nurbs(&cyl_frame, r, h)),
+            domain: [[0.0, 4.0], [0.0, h]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: arc_pcurve(0.0),
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: line_pc([u1, 0.0], [u1, h]),
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: false,
+                        pcurve: arc_pcurve(h),
+                    },
+                    OrientedEdge {
+                        edge: 3,
+                        forward: false,
+                        pcurve: line_pc([u0, 0.0], [u0, h]),
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    }
+}
+
+#[test]
+fn heal_seam_defects_rotates_near_miss_partial_cylinder() {
+    use std::f64::consts::FRAC_PI_2;
+
+    // Seam 1e-5 rad (0.04 mm? wait: 4.0 * 1e-5 = 4e-5 mm < 1e-4 edge tol) past the vertical edge -> SmFace::Test #36.
+    let near_miss = near_miss_cylinder_sector_record(-1e-5, FRAC_PI_2);
+    let (body, order) = Body::from_record(&near_miss, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&36),
+        "expected #36, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected seam heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert_eq!(report.rotated_faces, 1);
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "after failures:\n{}", after.text);
+    no_tolerance_grew(&near_miss, &healed.record, 0.0);
+}
+
+fn wound_helix_cylinder_record(n_quarters: usize) -> Record {
+    use solidcore_record::brep::Frame;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, SQRT_2};
+
+    let tol = 1e-4;
+    let r = 3.0;
+    let rise = 0.25;
+    let h = rise * n_quarters as f64 + 1.0;
+    let mut u_knots = vec![0.0; 3];
+    let mut ring = Vec::new();
+    for k in 0..n_quarters {
+        let a0 = k as f64 * FRAC_PI_2;
+        let a1 = (k + 1) as f64 * FRAC_PI_2;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        if k == 0 {
+            ring.push(([r * c0, r * s0], 1.0));
+        }
+        ring.push(([r * (c0 + c1), r * (s0 + s1)], FRAC_1_SQRT_2));
+        ring.push(([r * c1, r * s1], 1.0));
+        u_knots.extend(if k + 1 < n_quarters {
+            vec![(k + 1) as f64; 2]
+        } else {
+            vec![(k + 1) as f64; 3]
+        });
+    }
+    let homogeneous: Vec<Vec<[f64; 4]>> = ring
+        .into_iter()
+        .map(|([x, y], w)| vec![[x * w, y * w, 0.0, w], [x * w, y * w, h * w, w]])
+        .collect();
+    let nurbs = Surface::RationalSpline {
+        u_knots,
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous,
+    };
+    let eval_xy = |u: f64| -> [f64; 2] {
+        let q = (u.floor() as usize).min(n_quarters - 1);
+        let t = (u - q as f64).clamp(0.0, 1.0);
+        let a0 = q as f64 * FRAC_PI_2;
+        let (s0, c0) = a0.sin_cos();
+        let mt = 1.0 - t;
+        let w0 = mt * mt;
+        let w1 = SQRT_2 * t * mt;
+        let w2 = t * t;
+        let denom = w0 + w1 + w2;
+        let lx = (w0 + w1) / denom;
+        let ly = (w1 + w2) / denom;
+        [r * (lx * c0 - ly * s0), r * (lx * s0 + ly * c0)]
+    };
+    let seg_samples = n_quarters * 64;
+    let make_helix_edge = |z0: f64| -> (Curve, Curve2, [f64; 3], [f64; 3]) {
+        let knots: Vec<f64> = {
+            let mut ks = vec![0.0; 2];
+            for i in 1..seg_samples {
+                ks.push(i as f64 / seg_samples as f64);
+            }
+            ks.extend([1.0; 2]);
+            ks
+        };
+        let pts: Vec<[f64; 3]> = (0..=seg_samples)
+            .map(|i| {
+                let u = n_quarters as f64 * (i as f64 / seg_samples as f64);
+                let [x, y] = eval_xy(u);
+                [x, y, z0 + rise * u]
+            })
+            .collect();
+        let p0 = pts[0];
+        let p1 = pts[seg_samples];
+        (
+            Curve::Spline { knots, points: pts },
+            Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![
+                    [0.0, z0],
+                    [n_quarters as f64, z0 + rise * n_quarters as f64],
+                ],
+            },
+            p0,
+            p1,
+        )
+    };
+    let (low_c, low_pc, ls, le) = make_helix_edge(0.0);
+    let (high_c, high_pc, hs, he) = make_helix_edge(0.5);
+    let end_u = n_quarters as f64;
+    let end_z0 = rise * end_u;
+    Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 0.01,
+        vertices: vec![
+            Vertex {
+                point: ls,
+                tolerance: tol,
+            },
+            Vertex {
+                point: le,
+                tolerance: tol,
+            },
+            Vertex {
+                point: he,
+                tolerance: tol,
+            },
+            Vertex {
+                point: hs,
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, 1.0],
+                tolerance: 0.01,
+                curve: low_c,
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [1, 2],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line { start: le, end: he },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [3, 2],
+                interval: [0.0, 1.0],
+                tolerance: 0.01,
+                curve: high_c,
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [0, 3],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line { start: ls, end: hs },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 3,
+                    upper: true,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Cylinder {
+                frame: Frame {
+                    origin: [0.0, 0.0, 0.0],
+                    x_axis: [1.0, 0.0, 0.0],
+                    y_axis: [0.0, 1.0, 0.0],
+                },
+                radius: r,
+            },
+            nurbs: Some(nurbs),
+            domain: [[0.0, end_u], [0.0, h]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: low_pc,
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[end_u, end_z0], [end_u, end_z0 + 0.5]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: false,
+                        pcurve: high_pc,
+                    },
+                    OrientedEdge {
+                        edge: 3,
+                        forward: false,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[0.0, 0.0], [0.0, 0.5]],
+                        },
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    }
+}
+
+#[test]
+fn heal_seam_defects_leaves_clean_cylinder_untouched() {
+    use solidcore_ops::body::make_cylinder;
+    let body = make_cylinder([0.0, 0.0, 0.0], 4.0, 8.0).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(!report.kept);
+    assert!(healed.is_none());
+    assert_eq!(report.rotated_faces, 0);
+    assert_eq!(report.split_faces, 0);
+    assert_eq!(report.extended_wound_faces, 0);
+}
+
+#[test]
+fn heal_seam_defects_extends_integer_turn_wound_cylinder() {
+    // 3-turn (12-quarter) cylindrical helix whose u=0 and u=12 boundaries coincide (#29/#31/#6).
+    let rec = wound_helix_cylinder_record(12);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    let failed_ids = before.failed_tests();
+    assert!(
+        failed_ids.contains(&29) || failed_ids.contains(&31),
+        "expected #29/#31 on 12-quarter wound cylinder, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected seam heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert_eq!(report.extended_wound_faces, 1);
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.failures < before.failures,
+        "before={} after={}\n{}",
+        before.failures,
+        after.failures,
+        after.text
+    );
+    assert!(
+        !after.failed_tests().contains(&29) && !after.failed_tests().contains(&31),
+        "{}",
+        after.text
+    );
+    no_tolerance_grew(&rec, &healed.record, 0.0);
+}
+
+#[test]
+fn heal_seam_defects_rotates_periodic_bspline_surface() {
+    use std::f64::consts::FRAC_PI_2;
+
+    let mut rec = near_miss_cylinder_sector_record(-1e-5, FRAC_PI_2);
+    for f in &mut rec.faces {
+        f.surface = f.nurbs.take().expect("periodic nurbs form");
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&36),
+        "expected #36 on periodic BSpline face, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected seam heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert!(report.refused.is_empty(), "refused={:?}", report.refused);
+    assert_eq!(report.rotated_faces, 1);
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "after failures:\n{}", after.text);
+    no_tolerance_grew(&rec, &healed.record, 0.0);
+}
+
+#[test]
+fn heal_seam_defects_splits_blocked_near_miss_cylinder() {
+    use solidcore_record::brep::Frame;
+    use std::f64::consts::TAU;
+
+    let tol = 0.04;
+    let r = 20.0;
+    let h = 10.0;
+    let seam_angle = -0.0004_f64;
+    let span_angle = TAU - 0.0005;
+    let p_at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+    let (sa, ca) = seam_angle.sin_cos();
+    let cyl_frame = Frame {
+        origin: [0.0, 0.0, 0.0],
+        x_axis: [ca, sa, 0.0],
+        y_axis: [-sa, ca, 0.0],
+    };
+    let quarter_u_for_angle = |a: f64| -> f64 {
+        let mut ang = a.rem_euclid(TAU);
+        if (a - TAU).abs() < 1e-12 {
+            ang = TAU;
+        }
+        let q = (ang / std::f64::consts::FRAC_PI_2).floor().min(3.0);
+        let local = ang - q * std::f64::consts::FRAC_PI_2;
+        q + ((local / 2.0).tan()) / (1.0 + (local / 2.0).tan())
+    };
+    let rot_frame = |z: f64, a0: f64| Frame {
+        origin: [0.0, 0.0, z],
+        x_axis: [a0.cos(), a0.sin(), 0.0],
+        y_axis: [-a0.sin(), a0.cos(), 0.0],
+    };
+    let rot_arc_nurbs = |z: f64, a0: f64, span: f64| {
+        let mut crv = circle_arc_nurbs([0.0, 0.0, z], r, span);
+        let (s0, c0) = a0.sin_cos();
+        if let Curve::RationalSpline { homogeneous, .. } = &mut crv {
+            for pt in homogeneous {
+                let (x, y) = (pt[0], pt[1]);
+                pt[0] = x * c0 - y * s0;
+                pt[1] = x * s0 + y * c0;
+            }
+        }
+        crv
+    };
+    let arc_pcurve = |a0: f64, span: f64, z: f64| -> Curve2 {
+        let n_pc = 16usize;
+        let mut knots = vec![0.0, 0.0];
+        for i in 1..n_pc {
+            knots.push(span * (i as f64 / n_pc as f64));
+        }
+        knots.extend([span, span]);
+        let points = (0..=n_pc)
+            .map(|i| {
+                let a = a0 + span * (i as f64 / n_pc as f64);
+                [quarter_u_for_angle(a - seam_angle), z]
+            })
+            .collect();
+        Curve2::Spline { knots, points }
+    };
+    let line_pc = |p: [f64; 2], q: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![p, q],
+    };
+
+    let a_step = TAU / 3.0;
+    let a1 = a_step;
+    let a2 = 2.0 * a_step;
+    let a3 = span_angle;
+    let u0 = quarter_u_for_angle(0.0 - seam_angle);
+    let u3 = quarter_u_for_angle(a3 - seam_angle);
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex {
+                point: p_at(0.0, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a1, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a2, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a3, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a3, h),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a2, h),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a1, h),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(0.0, h),
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, a_step],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(0.0, 0.0),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(0.0, 0.0, a_step)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [1, 2],
+                interval: [0.0, a_step],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(0.0, a1),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(0.0, a1, a_step)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [2, 3],
+                interval: [0.0, a3 - a2],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(0.0, a2),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(0.0, a2, a3 - a2)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [3, 4],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_at(a3, 0.0),
+                    end: p_at(a3, h),
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 3,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [5, 4],
+                interval: [0.0, a3 - a2],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(h, a2),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(h, a2, a3 - a2)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 4,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [6, 5],
+                interval: [0.0, a_step],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(h, a1),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(h, a1, a_step)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 5,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [7, 6],
+                interval: [0.0, a_step],
+                tolerance: tol,
+                curve: Curve::Circle {
+                    frame: rot_frame(h, 0.0),
+                    radius: r,
+                },
+                nurbs: Some(rot_arc_nurbs(h, 0.0, a_step)),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 6,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [0, 7],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_at(0.0, 0.0),
+                    end: p_at(0.0, h),
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 7,
+                    upper: true,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Cylinder {
+                frame: cyl_frame.clone(),
+                radius: r,
+            },
+            nurbs: Some(full_cylinder_nurbs(&cyl_frame, r, h)),
+            domain: [[0.0, 4.0], [0.0, h]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: arc_pcurve(0.0, a_step, 0.0),
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: arc_pcurve(a1, a_step, 0.0),
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: true,
+                        pcurve: arc_pcurve(a2, a3 - a2, 0.0),
+                    },
+                    OrientedEdge {
+                        edge: 3,
+                        forward: true,
+                        pcurve: line_pc([u3, 0.0], [u3, h]),
+                    },
+                    OrientedEdge {
+                        edge: 4,
+                        forward: false,
+                        pcurve: arc_pcurve(a2, a3 - a2, h),
+                    },
+                    OrientedEdge {
+                        edge: 5,
+                        forward: false,
+                        pcurve: arc_pcurve(a1, a_step, h),
+                    },
+                    OrientedEdge {
+                        edge: 6,
+                        forward: false,
+                        pcurve: arc_pcurve(0.0, a_step, h),
+                    },
+                    OrientedEdge {
+                        edge: 7,
+                        forward: false,
+                        pcurve: line_pc([u0, 0.0], [u0, h]),
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&36),
+        "expected near-miss seam #36 on blocked cylinder, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected seam heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert!(report.refused.is_empty(), "refused={:?}", report.refused);
+    assert!(report.split_faces >= 1);
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        !after.failed_tests().contains(&36)
+            && !after.failed_tests().contains(&29)
+            && !after.failed_tests().contains(&31),
+        "after failures:\n{}",
+        after.text
+    );
+    assert!(after.failures < before.failures);
+    let max_v_tol = rec
+        .vertices
+        .iter()
+        .map(|v| v.tolerance)
+        .fold(0.0_f64, f64::max);
+    let max_e_tol = rec
+        .edges
+        .iter()
+        .map(|e| e.tolerance)
+        .fold(0.0_f64, f64::max);
+    assert!(healed.record.tolerance <= rec.tolerance);
+    for v in &healed.record.vertices {
+        assert!(
+            v.tolerance <= max_v_tol,
+            "vertex tol grew: {} > {max_v_tol}",
+            v.tolerance
+        );
+    }
+    for e in &healed.record.edges {
+        assert!(
+            e.tolerance <= max_e_tol,
+            "edge tol grew: {} > {max_e_tol}",
+            e.tolerance
+        );
+    }
+}
+
+#[test]
+fn heal_seam_defects_extends_non_periodic_near_closed_bspline_patch() {
+    let mut grid = Vec::with_capacity(4);
+    for iu in 0..4 {
+        let u = f64::from(iu) / 3.0;
+        let angle = u * std::f64::consts::FRAC_PI_2;
+        let mut row = Vec::with_capacity(4);
+        for iv in 0..4 {
+            let v = f64::from(iv) / 3.0;
+            let r = 0.004 * v;
+            row.push([r * angle.cos(), r * angle.sin(), 0.08 * v]);
+        }
+        grid.push(row);
+    }
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let p_pole = [0.0, 0.0, 0.0];
+    let p_u0 = [0.004, 0.0, 0.08];
+    let p_u1 = [0.0, 0.004, 0.08];
+    let p_top = [0.002, 0.002, 0.08];
+    let tol = 0.02;
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex {
+                point: p_top,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_pole,
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_u0,
+                    end: p_pole,
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [1, 0],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_pole,
+                    end: p_u1,
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Spline {
+                u_knots: knots.clone(),
+                v_knots: knots,
+                points: grid,
+            },
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[0.0, 1.0], [0.2, 0.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[0.2, 0.0], [1.0, 1.0]],
+                        },
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&5),
+        "expected missing seam vertex #5 before heal, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected seam heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert!(report.refused.is_empty(), "refused={:?}", report.refused);
+    assert_eq!(report.extended_wound_faces, 1);
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        !after.failed_tests().contains(&5),
+        "expected vertexuse #5 cleared, got:\n{}",
+        after.text
+    );
+    assert!(after.failures < before.failures);
+    let max_v_tol = rec
+        .vertices
+        .iter()
+        .map(|v| v.tolerance)
+        .fold(0.0_f64, f64::max);
+    let max_e_tol = rec
+        .edges
+        .iter()
+        .map(|e| e.tolerance)
+        .fold(0.0_f64, f64::max);
+    assert!(healed.record.tolerance <= rec.tolerance);
+    for v in &healed.record.vertices {
+        assert!(
+            v.tolerance <= max_v_tol,
+            "vertex tol grew: {} > {max_v_tol}",
+            v.tolerance
+        );
+    }
+    for e in &healed.record.edges {
+        assert!(
+            e.tolerance <= max_e_tol,
+            "edge tol grew: {} > {max_e_tol}",
+            e.tolerance
+        );
+    }
+}
+
+#[test]
+fn heal_seam_defects_widens_partial_cylinder_with_boundary_overhang() {
+    use solidcore_record::brep::Frame;
+    use std::f64::consts::FRAC_1_SQRT_2;
+
+    let tol = 0.044;
+    let r = 2.0;
+    let h = 5.0;
+    let a0 = -0.004_f64; // slightly before u = 0 deg, well within zone_tol (0.008 < 0.011)
+    let a1 = 0.008_f64; // 3D arc length 0.024 mm > zone_tol (0.022), clamped span 0.016 mm < zone_tol
+    let p_at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+
+    let arc_curve = |z: f64| -> (Curve, Curve) {
+        let mid = 0.5 * (a0 + a1);
+        let half = 0.5 * (a1 - a0);
+        let w = half.cos();
+        let rw = r / w;
+        let span = a1 - a0;
+        let nurbs = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, span, span, span],
+            homogeneous: vec![
+                [r * a0.cos(), r * a0.sin(), z, 1.0],
+                [w * rw * mid.cos(), w * rw * mid.sin(), w * z, w],
+                [r * a1.cos(), r * a1.sin(), z, 1.0],
+            ],
+        };
+        let frame = Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: [a0.cos(), a0.sin(), 0.0],
+            y_axis: [-a0.sin(), a0.cos(), 0.0],
+        };
+        (nurbs, Curve::Circle { frame, radius: r })
+    };
+    let (nurbs_bot, circ_bot) = arc_curve(0.0);
+    let (nurbs_top, circ_top) = arc_curve(h);
+    let angle_to_u = |a: f64| {
+        let t = (a / 2.0).tan();
+        1.0 + t / (1.0 + t)
+    };
+    let u_bot = angle_to_u(a0.max(0.0));
+    let u_top = angle_to_u(a1);
+    let line_pc = |k0: f64, k1: f64, p: [f64; 2], q: [f64; 2]| Curve2::Spline {
+        knots: vec![k0, k0, k1, k1],
+        points: vec![p, q],
+    };
+    let partial_cyl_nurbs = Surface::RationalSpline {
+        u_knots: vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous: vec![
+            vec![[r, 0.0, 0.0, 1.0], [r, 0.0, h, 1.0]],
+            vec![
+                [r * FRAC_1_SQRT_2, r * FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2],
+                [
+                    r * FRAC_1_SQRT_2,
+                    r * FRAC_1_SQRT_2,
+                    h * FRAC_1_SQRT_2,
+                    FRAC_1_SQRT_2,
+                ],
+            ],
+            vec![[0.0, r, 0.0, 1.0], [0.0, r, h, 1.0]],
+        ],
+    };
+    let frame = Frame {
+        origin: [0.0, 0.0, 0.0],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex {
+                point: p_at(a0, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a1, 0.0),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a1, h),
+                tolerance: tol,
+            },
+            Vertex {
+                point: p_at(a0, h),
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                vertices: [0, 1],
+                interval: [0.0, a1 - a0],
+                tolerance: tol,
+                curve: circ_bot,
+                nurbs: Some(nurbs_bot),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [1, 2],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_at(a1, 0.0),
+                    end: p_at(a1, h),
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                vertices: [3, 2],
+                interval: [0.0, a1 - a0],
+                tolerance: tol,
+                curve: circ_top,
+                nurbs: Some(nurbs_top),
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: true,
+                }],
+            },
+            Edge {
+                vertices: [0, 3],
+                interval: [0.0, 1.0],
+                tolerance: tol,
+                curve: Curve::Line {
+                    start: p_at(a0, 0.0),
+                    end: p_at(a0, h),
+                },
+                nurbs: None,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 3,
+                    upper: true,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            surface: Surface::Cylinder { frame, radius: r },
+            nurbs: Some(partial_cyl_nurbs),
+            domain: [[1.0, 2.0], [0.0, h]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: line_pc(0.0, a1 - a0, [u_bot, 0.0], [u_top, 0.0]),
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: line_pc(0.0, 1.0, [u_top, 0.0], [u_top, h]),
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: false,
+                        pcurve: line_pc(0.0, a1 - a0, [u_bot, h], [u_top, h]),
+                    },
+                    OrientedEdge {
+                        edge: 3,
+                        forward: false,
+                        pcurve: line_pc(0.0, 1.0, [u_bot, 0.0], [u_bot, h]),
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.failed_tests().contains(&2),
+        "expected SmLoop::Test #2 before seam heal, got:\n{}",
+        before.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    assert!(
+        report.kept,
+        "expected bounded partial cylinder heal kept: why={:?} refused={:?}",
+        report.why_not, report.refused
+    );
+    assert!(report.rotated_faces >= 1, "{report:?}");
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected valid after seam heal:\n{}",
+        after.text
+    );
+    no_tolerance_grew(&rec, &healed.record, 0.0);
+}
+
 #[test]
 fn short_rational_arc_edge_far_from_origin_squeezes_cleanly() {
     let shift = [110.0, 117.0, 107.0];

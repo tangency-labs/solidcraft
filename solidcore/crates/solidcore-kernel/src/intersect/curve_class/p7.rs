@@ -3393,16 +3393,21 @@ fn same_native_surface(a: &Surface, b: &Surface) -> bool {
 /// controls: `P_i.axis = fixed * w_i`. Positive basis weights then give that same
 /// coordinate for every parameter. No midpoint or fitted curve enters the proof.
 fn same_iso_support(source: &Curve, trim: &Curve) -> bool {
+    same_iso_support_with_fixed(source, trim, None)
+}
+
+fn same_iso_support_with_fixed(source: &Curve, trim: &Curve, override_fixed: Option<f64>) -> bool {
     let CurveKind::Line(line) = source.kind() else {
         return false;
     };
-    let (axis, fixed) = if line.line_vector().x == 0.0 && line.line_vector().y != 0.0 {
+    let (axis, source_fixed) = if line.line_vector().x == 0.0 && line.line_vector().y != 0.0 {
         (0, line.line_point().x)
     } else if line.line_vector().y == 0.0 && line.line_vector().x != 0.0 {
         (1, line.line_point().y)
     } else {
         return false;
     };
+    let fixed = override_fixed.unwrap_or(source_fixed);
     let coordinate = |p: Vec3| if axis == 0 { p.x } else { p.y };
     let varying = |p: Vec3| if axis == 0 { p.y } else { p.x };
     let Some((lo, hi)) = line_coordinate_ends(line, varying) else {
@@ -3565,6 +3570,18 @@ impl SeamCurveDefinition {
         }
     }
 
+    fn is_non_rational_deg_le_3(&self) -> bool {
+        match self {
+            Self::Line(_) => true,
+            Self::Nurbs(n) => {
+                n.p <= 3
+                    && n.pw
+                        .chunks_exact(4)
+                        .all(|c| c.get(3).is_some_and(|&w| w == 1.0))
+            }
+        }
+    }
+
     fn cuts(&self) -> &[f64] {
         match self {
             Self::Line(_) => &[],
@@ -3622,8 +3639,7 @@ struct SeamGapCertificate<'a> {
 }
 
 impl SeamGapCertificate<'_> {
-    fn over(&self, t: Ivl, station: f64) -> Result<(Ivl, Ivl, Ivl)> {
-        let q = self.edge.jets(t, station)?;
+    fn uv_at(&self, t: Ivl, station: f64) -> Result<[[Ivl; 3]; 4]> {
         let mut uv = self.trim.jets(t, station)?;
         // Exact UV identity has proved these coordinates, so retaining a
         // dependency-widened interval here would lose the boundary identity.
@@ -3632,6 +3648,10 @@ impl SeamGapCertificate<'_> {
                 *v = Ivl::from(if order == 0 { self.fixed.1 } else { 0.0 });
             }
         }
+        Ok(uv)
+    }
+
+    fn surface_jets(&self, uv: [[Ivl; 3]; 4]) -> Result<[[Ivl; 3]; 7]> {
         let [[u, v, _], [du, dv, _], [ddu, ddv, _], [dddu, dddv, _]] = uv;
         let n = self.surface;
         let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
@@ -3642,18 +3662,14 @@ impl SeamGapCertificate<'_> {
                 "missing native surface domain",
             ));
         };
+        let ua = u.lo.max(u0);
+        let ub = u.hi.min(u1).max(ua);
+        let va = v.lo.max(v0);
+        let vb = v.hi.min(v1).max(va);
         // Before this call, the complete native trim was proved inside this
         // domain by exact homogeneous comparisons. Clamping only removes
         // interval arithmetic's outward overshoot, never actual trim points.
-        let s = nurbs_partials_over_box(
-            n,
-            u.lo.max(u0),
-            u.hi.min(u1),
-            v.lo.max(v0),
-            v.hi.min(v1),
-            3,
-            2,
-        )?;
+        let s = nurbs_partials_over_box(n, ua, ub, va, vb, 3, 2)?;
         let partial = |i, j| {
             let p = s.at(i, j);
             [p.x, p.y, p.z]
@@ -3713,10 +3729,60 @@ impl SeamGapCertificate<'_> {
             iv_add(interval_cross(normal2, p1), interval_cross(normal, p3)),
             iv_scale(interval_cross(normal1, p2), Ivl::from(2.0)),
         );
-        let [q0, q1, q2, _] = q;
-        let d = iv_sub(q0, partial(0, 0));
-        let d1 = iv_sub(q1, p1);
-        let d2 = iv_sub(q2, p2);
+        Ok([partial(0, 0), p1, p2, p3, a, a1, a2])
+    }
+
+    fn over(&self, t: Ivl, station: f64) -> Result<(Ivl, Ivl, Ivl)> {
+        let q = self.edge.jets(t, station)?;
+        let uv = self.uv_at(t, station)?;
+        let [p0, p1, p2, p3, a, a1, a2] = self.surface_jets(uv)?;
+        let [q0, q1, q2, q3] = q;
+        let (d, d1, d2) = if t.lo < t.hi {
+            let [qm0, qm1, qm2, qm3] = self.edge.jets(Ivl::from(station), station)?;
+            let uv_mid = self.uv_at(Ivl::from(station), station)?;
+            let [pm0, pm1, pm2, pm3, _, _, _] = self.surface_jets(uv_mid)?;
+            let d0_mid = iv_sub(qm0, pm0);
+            let d1_mid = iv_sub(qm1, pm1);
+            let d2_mid = iv_sub(qm2, pm2);
+            let d3_mid = iv_sub(qm3, pm3);
+            let n = self.surface;
+            let [[u_cell, v_cell, _], ..] = uv;
+            let var_cell = if self.fixed.0 == 0 { v_cell } else { u_cell };
+            let var_deg = if self.fixed.0 == 0 { n.q } else { n.p };
+            let var_n = if self.fixed.0 == 0 { n.nv } else { n.nu };
+            let var_knots = if self.fixed.0 == 0 { &n.v } else { &n.u };
+            let interior = var_knots.get(var_deg + 1..var_n).unwrap_or(&[]);
+            let exact_cubic = matches!(self.trim, SeamCurveDefinition::Line(_))
+                && self.edge.is_non_rational_deg_le_3()
+                && var_deg <= 3
+                && n.pw
+                    .chunks_exact(4)
+                    .all(|c| c.get(3).is_some_and(|&w| w == 1.0))
+                && var_cell.lo < var_cell.hi
+                && !interior
+                    .iter()
+                    .any(|&kv| kv > var_cell.lo && kv < var_cell.hi);
+            let d3_rem = if exact_cubic { d3_mid } else { iv_sub(q3, p3) };
+            let dt = t - Ivl::from(station);
+            let dt2 = dt * dt;
+            let dt3 = dt2 * dt;
+            let half = Ivl::from(0.5);
+            let d = iv_add(
+                iv_add(d0_mid, iv_scale(d1_mid, dt)),
+                iv_add(
+                    iv_scale(d2_mid, dt2 * half),
+                    iv_scale(d3_rem, dt3 / Ivl::from(6.0)),
+                ),
+            );
+            let d1 = iv_add(
+                iv_add(d1_mid, iv_scale(d2_mid, dt)),
+                iv_scale(d3_rem, dt2 * half),
+            );
+            let d2 = iv_add(d2_mid, iv_scale(d3_rem, dt));
+            (d, d1, d2)
+        } else {
+            (iv_sub(q0, p0), iv_sub(q1, p1), iv_sub(q2, p2))
+        };
         let g2 = interval_dot(d2, a) + Ivl::from(2.0) * interval_dot(d1, a1) + interval_dot(d, a2);
         Ok((interval_dot(d, a), g2, interval_dot(a, a).sqrt()))
     }
@@ -3787,14 +3853,55 @@ fn native_edge_on_iso(
     domain: Extent1d,
     threshold: f64,
 ) -> Result<bool> {
-    if !same_iso_support(source_uv, trim) || surface.procedural_definition().is_some() {
+    if surface.procedural_definition().is_some() {
         return Ok(false);
     }
+    let surf_ref = surface;
     let (SurfaceKind::BSpline(surface), CurveKind::Line(source)) =
         (surface.kind(), source_uv.kind())
     else {
         return Ok(false);
     };
+    let mut iso_matched = same_iso_support(source_uv, trim);
+    if !iso_matched {
+        let dir_and_fixed = if source.line_vector().x == 0.0 && source.line_vector().y != 0.0 {
+            Some((
+                crate::nurbs::b_spline_surface::SurfParamType::U,
+                source.line_point().x,
+            ))
+        } else if source.line_vector().y == 0.0 && source.line_vector().x != 0.0 {
+            Some((
+                crate::nurbs::b_spline_surface::SurfParamType::V,
+                source.line_point().y,
+            ))
+        } else {
+            None
+        };
+        if let Some((dir, source_fixed)) = dir_and_fixed {
+            let nat = surf_ref.natural_uv_domain_with_nurb(k)?;
+            if surf_ref.is_closed(k, &nat, dir, None, false)?.0 {
+                let ivl = if dir == crate::nurbs::b_spline_surface::SurfParamType::U {
+                    nat.u_interval()
+                } else {
+                    nat.v_interval()
+                };
+                let tol = 1e-12 * ivl.length().max(1.0);
+                let opposite = if (source_fixed - ivl.min()).abs() <= tol {
+                    Some(ivl.max())
+                } else if (source_fixed - ivl.max()).abs() <= tol {
+                    Some(ivl.min())
+                } else {
+                    None
+                };
+                if let Some(alt_fixed) = opposite {
+                    iso_matched = same_iso_support_with_fixed(source_uv, trim, Some(alt_fixed));
+                }
+            }
+        }
+    }
+    if !iso_matched {
+        return Ok(false);
+    }
     if surface.is_out_of_bounds_enabled() {
         return Ok(false);
     }
@@ -3836,6 +3943,27 @@ fn native_edge_on_iso(
             .copied()
             .filter(|t| *t > domain.min() && *t < domain.max()),
     );
+    if let SeamCurveDefinition::Line(line) = &trim_def {
+        let var_idx = 1 - fixed.0;
+        let knots = if fixed.0 == 0 { &n.v } else { &n.u };
+        let deg = if fixed.0 == 0 { n.q } else { n.p };
+        let n_len = if fixed.0 == 0 { n.nv } else { n.nu };
+        let (p_ivl, d_ivl) = line.jet_over(Ivl::from(domain.min()));
+        if let (Some(pv), Some(dv)) = (p_ivl.get(var_idx), d_ivl.get(var_idx)) {
+            let p_var = (pv.lo + pv.hi) * 0.5;
+            let d_var = (dv.lo + dv.hi) * 0.5;
+            if d_var.is_finite() && d_var != 0.0 {
+                if let Some(interior) = knots.get(deg + 1..n_len) {
+                    for &kv in interior {
+                        let tk = domain.min() + (kv - p_var) / d_var;
+                        if tk > domain.min() && tk < domain.max() && tk.is_finite() {
+                            cuts.push(tk);
+                        }
+                    }
+                }
+            }
+        }
+    }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
     if cuts.len() > 4096 {
@@ -3986,9 +4114,25 @@ fn ruling_frame(
     if !(length > 0.0 && length.is_finite()) {
         return Ok(None);
     }
-    let direction = line / length;
+    // Short intervals at large coordinates lose digits in `(p2 - p0) / length`; take the unit
+    // direction from the analytic derivative at the midpoint (which cancels the surface origin
+    // before subtracting) when available, and check collinearity against it.
+    let direction = match ignored(seam.evaluate(k, domain.mid(), 1, false, false))?
+        .and_then(|d| d.get(1).copied())
+        .and_then(|t| t.unitize().ok())
+    {
+        Some(t) => {
+            if t.dot(line) >= 0.0 {
+                t
+            } else {
+                -t
+            }
+        }
+        None => line / length,
+    };
     let scale = 1.0 + length;
-    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale;
+    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale
+        && line.cross(direction).length() <= MARGIN * scale;
     let same_normal = (n1 - n0).length() <= MARGIN && (n2 - n0).length() <= MARGIN;
     let normal_length = n0.length();
     if !(straight
@@ -5545,5 +5689,144 @@ mod tests {
                 (2, Extent1d::from_min_max(at(0.0), at(10.0)))
             ]
         );
+    }
+
+    #[test]
+    fn short_cone_seam_at_large_offset_gets_ruling_frame() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(10.0, 20.0, 30.0);
+        let mut cone = Cone::new_bounded(
+            origin,
+            Vec3::X,
+            Vec3::Y,
+            1.5,
+            2.5,
+            0.0,
+            360.0,
+            4.0,
+            false,
+            false,
+            false,
+        );
+        cone.make_nurb(&k).unwrap();
+        let surface = Surface::from(cone);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+        let uv = seam.uv_curve().clone();
+        let full = seam.natural_interval();
+        let curve = Curve::from(seam);
+        // Short 4e-3 sub-interval on the cone seam at offset coordinates: chord (p2 - p0)
+        // loses origin precision, while analytic derivative direction preserves orthogonality.
+        let mid = full.mid();
+        let domain = Extent1d::from_min_max(mid, mid + 0.004);
+        assert!(ruling_frame(&k, &curve, &uv, &surface, domain)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn cubic_bspline_seam_edge_on_opposite_closed_side_proves_coincidence() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::nurbs::crv_basic::Curve as NurbsCrv;
+        use crate::nurbs::srf_basic::Surface as NurbsSrf;
+
+        let k = Kernel::default();
+        // Closed non-rational cubic B-spline surface in U over [0, 1] x [0, 1] with curved V rulings.
+        let deg = 3;
+        let n_u = 4;
+        let n_v = 4;
+        let mut net = Vec::with_capacity(n_u);
+        let seam_col = |iv: usize| {
+            let v = iv as f64 / 3.0;
+            Point3::new(10.0 + 0.5 * v * v, 0.0, 6.0 * v)
+        };
+        for iu in 0..n_u {
+            let angle = (iu as f64) * std::f64::consts::TAU / 3.0;
+            let mut col = Vec::with_capacity(n_v);
+            for iv in 0..n_v {
+                let p = if iu == 0 || iu == 3 {
+                    seam_col(iv)
+                } else {
+                    let base = seam_col(iv);
+                    Point3::new(
+                        base.x - (1.0 - crate::math::det::cos(angle)) * 2.0,
+                        base.y + crate::math::det::sin(angle) * 2.0,
+                        base.z,
+                    )
+                };
+                col.push(crate::nurbs::math::CPoint::new(p.x, p.y, p.z, 1.0));
+            }
+            net.push(col);
+        }
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let srf = NurbsSrf::new(net, deg, deg, knots.clone(), knots.clone()).unwrap();
+        let bss = crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(srf, false);
+        let surface = Surface::from(bss);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+
+        // Stored 3D B-spline edge matching S(0, v) = S(1, v) for v in [0, 1], with trim at u = 1.0.
+        let edge_cpts: Vec<_> = (0..n_v)
+            .map(|iv| {
+                let p = seam_col(iv);
+                crate::nurbs::math::CPoint::new(p.x, p.y, p.z, 1.0)
+            })
+            .collect();
+        let edge_crv = Curve::from(BSplineCurve::from_nurb(
+            NurbsCrv::new(edge_cpts, deg, knots).unwrap(),
+            3,
+            false,
+        ));
+        let trim_u1 = Curve::from(Line::from_points(
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            2,
+        ));
+        assert!(native_edge_on_iso(
+            &k,
+            &surface,
+            seam.uv_curve(),
+            &edge_crv,
+            &trim_u1,
+            Extent1d::from_min_max(0.0, 1.0),
+            1e-9,
+        )
+        .unwrap());
+
+        // Negative control: bowing an interior control point past threshold refuses coincidence.
+        let mut bowed_cpts: Vec<_> = (0..n_v)
+            .map(|iv| {
+                let p = seam_col(iv);
+                crate::nurbs::math::CPoint::new(p.x, p.y, p.z, 1.0)
+            })
+            .collect();
+        bowed_cpts[1].y += 1e-4;
+        let bowed_crv = Curve::from(BSplineCurve::from_nurb(
+            NurbsCrv::new(
+                bowed_cpts,
+                deg,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        assert!(!native_edge_on_iso(
+            &k,
+            &surface,
+            seam.uv_curve(),
+            &bowed_crv,
+            &trim_u1,
+            Extent1d::from_min_max(0.0, 1.0),
+            1e-9,
+        )
+        .unwrap());
     }
 }
