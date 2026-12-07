@@ -1081,10 +1081,45 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     h.frames(3);
     click(&mut h, "eye:Deburr all edges…");
     assert!(!h.app.session.doc.notes[0].hidden, "its row's eye shows it again");
-    assert!(crate::model_annotations::notes_shown(&h.app));
+    assert!(crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]));
     click(&mut h, "eye:Notes");
-    assert!(!crate::model_annotations::notes_shown(&h.app), "the Notes eye hides them all");
+    assert!(!crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]), "the Notes eye hides them all");
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
+/// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
+/// plane, not in Notes; hiding the plane hides it; deleting the plane deletes it, one undo step.
+#[test]
+fn a_note_written_in_annotate_mode_lies_on_its_plane() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}, "name": "Front notes"})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.begin", json!({"plane": plane})).unwrap();
+    let draft = crate::model_notes::Draft { anchor: Some([40.0, 0.0, 15.0]), text: "Break sharp edges".into(), ..Default::default() };
+    let cmds = crate::model_notes::commands(&h.app, &draft, &[]).unwrap();
+    assert_eq!(cmds[0].1["plane"], json!(plane), "on the mode's plane");
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let loose = h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"].as_u64().unwrap();
+    let note = &h.app.session.doc.notes[0];
+    assert_eq!((note.component, note.plane), (0, Some(plane)));
+    h.frames(3);
+    let rows = crate::browser::drawn_rows();
+    let at = |label: &str| rows.iter().find(|r| r.0 == label).map(|r| r.1.min.y).unwrap_or_else(|| panic!("{label} in {rows:?}"));
+    assert!(at("Front notes") < at("Break sharp edges") && at("Break sharp edges") < at("Notes"), "under its plane, before Notes: {rows:?}");
+    assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
+    // Hiding the plane hides its note; the loose one stays.
+    h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
+    let shown =
+        |h: &Harness, id: u64| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let first = h.app.session.doc.notes[0].id;
+    assert!(!shown(&h, first) && shown(&h, loose));
+    // Deleting the plane takes its note, one step that Undo brings back.
+    h.app.run("annotation.plane.delete", json!({"plane": plane})).unwrap();
+    assert_eq!(h.app.session.doc.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [loose]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.notes.len(), 2);
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
