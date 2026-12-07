@@ -10685,6 +10685,7 @@ mod tests {
         assert_eq!(warm, cold);
         assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0);
         assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "expected 1 stat per unique file");
+        drop(_digest_guard);
 
         // 2. Left-out links (present and missing) skip reading/hashing even with a cold digest cache
         // while preserving bit-exact JSON fields. Place the assembly in a sibling folder so
@@ -10701,6 +10702,7 @@ mod tests {
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": &assembly, "linked_bodies": "folder"}));
         assert!(opened.doc.links.iter().all(|(&c, l)| left_out(&opened.doc, c, l)), "both links must be left out");
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_file_digests();
         let calls_before = solidcraft_io::vfs::file_calls();
         FILE_HASH_COMPUTED.with(|n| n.replace(0));
