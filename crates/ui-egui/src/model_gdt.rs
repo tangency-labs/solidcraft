@@ -54,9 +54,6 @@ const MEASURE: selection::Accept = selection::EDGES | selection::VERTICES;
 /// The standard views a new plane can be square to, as `annotation.plane.add {on: {view}}` names them.
 const VIEWS: [(&str, &str); 6] = [("front", "Front"), ("top", "Top"), ("right", "Right"), ("back", "Back"), ("bottom", "Bottom"), ("left", "Left")];
 
-/// The root component: the tools annotate the design's own planes.
-const COMPONENT: u64 = 0;
-
 /// The plane a frame or datum goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum On {
@@ -92,11 +89,14 @@ pub struct Tool {
     pub(crate) moving: bool,
     /// The point clicked for Feature's pick, with that pick: a face's leader ends there.
     pub(crate) clicked: Option<(Sel, [f64; 3])>,
+    /// The component its fields were last set for ([`component`]): a new pick on another
+    /// component's face gives a new datum that component's next free letter.
+    pub(crate) component: u64,
 }
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None }
+        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -156,8 +156,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
     };
     let mut tool = Tool::new(kind);
     tool.on = mode_plane(app);
+    tool.component = component(app, &tool, &[]);
     if kind == Kind::Datum {
-        tool.fields.letters = next_letter(app).unwrap_or_default();
+        tool.fields.letters = next_letter(app, tool.component).unwrap_or_default();
     }
     let feature = SelInput::new("ui.model_gdt.feature", FEATURE, false).tip(match kind {
         Kind::Frame => "ui.model_gdt.feature_frame_tip",
@@ -189,7 +190,7 @@ pub(crate) fn enter_mode_for(app: &mut SolveApp, id: &str) {
     if app.session.annotating() || !enters_mode(app, id) {
         return;
     }
-    let offered = planes(app);
+    let offered = planes(app, app.session.active_component);
     let plane = match facing(app, &offered) {
         Some(On::Plane(plane)) => Some(plane),
         _ => None,
@@ -223,6 +224,7 @@ pub(crate) fn start_dimension(app: &mut SolveApp) {
     let mut tool = Tool::new(Kind::Frame);
     tool.what = What::Dimension;
     tool.on = mode_plane(app);
+    tool.component = component(app, &tool, &[]);
     let mut measure = SelInput::new("ui.model_gdt.measure", MEASURE, true).tip("ui.model_gdt.measure_tip");
     // Edges or vertices selected before it started are what it measures.
     measure.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Edge { .. } | Sel::Vertex { .. })).take(2).cloned().collect();
@@ -239,19 +241,44 @@ pub(crate) fn annotate_on(app: &mut SolveApp, plane: u64) {
     }
 }
 
-/// The datum letters the component's datum features have.
-fn letters(app: &SolveApp) -> Vec<String> {
-    app.session.doc.annotations.planes.iter().filter(|p| p.component == COMPONENT).flat_map(|p| p.datums.iter().map(|d| d.letters.clone())).collect()
+/// The datum letters component `component`'s datum features have.
+fn letters(app: &SolveApp, component: u64) -> Vec<String> {
+    app.session.doc.annotations.datums_of(component).map(|d| d.letters.clone()).collect()
 }
 
-/// The next datum letter the component has free.
-fn next_letter(app: &SolveApp) -> Option<String> {
-    let taken = letters(app);
-    solidcraft_engine::doc::drawing::gdt::next_letter(taken.iter().map(String::as_str))
+/// The next datum letter component `component` has free.
+fn next_letter(app: &SolveApp, component: u64) -> Option<String> {
+    app.session.doc.annotations.next_datum_letter(component)
 }
 
-fn standard(app: &SolveApp) -> Standard {
-    app.session.doc.annotations.standard_in_use(COMPONENT, &app.session.doc.units)
+/// The GD&T standard component `component`'s annotations read in.
+fn standard(app: &SolveApp, component: u64) -> Standard {
+    app.session.doc.annotations.standard_in_use(component, &app.session.doc.units)
+}
+
+/// The component body `body` belongs to now.
+fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
+    let state = app.session.model.state();
+    state.body(body).map(|b| app.session.doc.model_body_component(b))
+}
+
+/// The component the tool annotates, whose planes, datum letters and standard it uses, as each
+/// component has its own: a placed one's plane's; else the component of the body picked (an
+/// annotation on a sub-component's face or edge is that component's); else the chosen plane's;
+/// else the active component's.
+fn component(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> u64 {
+    if let Some(plane) = k.editing.and_then(|id| plane_with(app, id)) {
+        return plane.component;
+    }
+    let picked = selection::items(inputs, 0).iter().find_map(|sel| match sel {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body_component(app, body),
+        _ => None,
+    });
+    let chosen = match k.on {
+        Some(On::Plane(id)) => app.session.doc.annotations.plane(id).map(|p| p.component),
+        _ => None,
+    };
+    picked.or(chosen).unwrap_or(app.session.active_component)
 }
 
 /// The plane placed frame or datum `id` is on.
@@ -277,6 +304,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
     tool.editing = Some(id);
     tool.on = Some(On::Plane(plane.id));
+    tool.component = plane.component;
     let start = tool.tool();
     if !app.session.selection.is_empty() {
         let _ = app.run("select.clear", json!({}));
@@ -324,16 +352,16 @@ pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
     }
 }
 
-/// Every plane Plane offers: the component's annotation planes, then each standard view's plane the
-/// design doesn't have yet. Each with its name.
-fn planes(app: &SolveApp) -> Vec<(On, String, Plane)> {
+/// Every plane Plane offers: component `component`'s annotation planes, then each standard view's
+/// plane it doesn't have yet. Each with its name.
+fn planes(app: &SolveApp, component: u64) -> Vec<(On, String, Plane)> {
     let mut out: Vec<(On, String, Plane)> = app
         .session
         .doc
         .annotations
         .planes
         .iter()
-        .filter(|p| p.component == COMPONENT)
+        .filter(|p| p.component == component)
         .filter_map(|p| Some((On::Plane(p.id), p.name.clone(), model_annotations::plane_of(app, p.id)?)))
         .collect();
     for (view, name) in VIEWS {
@@ -362,13 +390,20 @@ fn facing(app: &SolveApp, offered: &[(On, String, Plane)]) -> Option<On> {
     best.map(|(on, _)| on)
 }
 
-/// The plane it goes on now: the one chosen, else the one the view looks at.
-fn on(app: &SolveApp, k: &Tool) -> Option<(On, Plane)> {
-    match k.on {
+/// The plane it goes on now: the one chosen, else the one the view looks at; always one of its
+/// component's ([`component`]), so a plane chosen before a pick on another component's face
+/// gives way to that component's.
+fn on(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<(On, Plane)> {
+    let component = component(app, k, inputs);
+    let chosen = k.on.filter(|on| match on {
+        On::Plane(id) => app.session.doc.annotations.plane(*id).is_some_and(|p| p.component == component),
+        On::View(_) => true,
+    });
+    match chosen {
         Some(On::Plane(id)) => Some((On::Plane(id), model_annotations::plane_of(app, id)?)),
         Some(On::View(view)) => Some((On::View(view), solidcraft_engine::annotation_view_plane(view)?)),
         None => {
-            let offered = planes(app);
+            let offered = planes(app, component);
             let on = facing(app, &offered)?;
             offered.into_iter().find(|(o, ..)| *o == on).map(|(o, _, p)| (o, p))
         }
@@ -418,10 +453,24 @@ fn controls(k: &Tool, inputs: &[SelInput]) -> Option<Value> {
 
 /// The tool's panel: Plane, what to do next, Move, then the drawing's GD&T fields.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[SelInput]) -> bool {
-    let standard = standard(app);
+    // A pick on another component's face or edge: a new one is that component's, on its plane,
+    // with its next free datum letter.
+    let component = component(app, k, inputs);
+    if k.component != component && k.editing.is_none() {
+        k.component = component;
+        if let Some(On::Plane(id)) = k.on
+            && app.session.doc.annotations.plane(id).is_none_or(|p| p.component != component)
+        {
+            k.on = None;
+        }
+        if k.what == What::Gdt && k.fields.kind == Kind::Datum {
+            k.fields.letters = next_letter(app, component).unwrap_or_default();
+        }
+    }
+    let standard = standard(app, component);
     // Plane: chosen from the list, or following the screen until it is placed.
-    let offered = planes(app);
-    let now = on(app, k).map(|(on, _)| on);
+    let offered = planes(app, component);
+    let now = on(app, k, inputs).map(|(on, _)| on);
     let names: Vec<&str> = offered.iter().map(|(_, name, _)| name.as_str()).collect();
     let before = offered.iter().position(|(o, ..)| Some(*o) == now);
     if k.editing.is_some() {
@@ -468,26 +517,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         return false;
     }
     // The fields: the drawing's own editor.
-    let letters = letters(app);
+    let letters = letters(app, component);
     let own = match (k.fields.kind, k.editing) {
         (Kind::Datum, Some(id)) => plane_with(app, id).and_then(|p| p.datums.iter().find(|d| d.id == id)).map(|d| d.letters.clone()),
         _ => None,
     };
-    let naming = own.as_ref().map_or(0, |old| {
-        app.session
-            .doc
-            .annotations
-            .planes
-            .iter()
-            .filter(|p| p.component == COMPONENT)
-            .flat_map(|p| &p.frames)
-            .filter(|f| f.datums.iter().any(|d| &d.identifier == old))
-            .count()
-    });
+    let naming = own
+        .as_ref()
+        .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
     let given = Given { standard, letters: &letters, own, naming, on_model: true };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
-        && let Err(error) = app.run("annotation.standard", json!({"component": COMPONENT, "standard": chosen}))
+        && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
     {
         app.set_status(error, true);
     }
@@ -505,11 +546,13 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
         return Err(tr!(app, "ui.model_gdt.pick_first").into());
     }
     let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
-    if let Some(problem) = k.fields.problem(standard(app)) {
+    let component = component(app, k, inputs);
+    let standard = standard(app, component);
+    if let Some(problem) = k.fields.problem(standard) {
         return Err(problem);
     }
     let mut set = match k.fields.kind {
-        Kind::Frame => gdt::frame_values(&k.fields.frame(standard(app))?),
+        Kind::Frame => gdt::frame_values(&k.fields.frame(standard)?),
         Kind::Datum => json!({"letters": k.fields.letters}),
     };
     set["at"] = json!(at);
@@ -530,10 +573,10 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
         o.remove("projected_height_mm");
     }
     let mut out = Vec::new();
-    match on(app, k).map(|(on, _)| on) {
+    match on(app, k, inputs).map(|(on, _)| on) {
         Some(On::Plane(plane)) => set["plane"] = json!(plane),
         Some(On::View(view)) => {
-            out.push(("annotation.plane.add".to_string(), json!({"component": COMPONENT, "on": {"view": view}})));
+            out.push(("annotation.plane.add".to_string(), json!({"component": component, "on": {"view": view}})));
             set["plane"] = Value::Null;
         }
         None => return Err(tr!(app, "ui.model_gdt.place_first").into()),
@@ -559,10 +602,10 @@ fn dimension_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<V
     }
     let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
     let mut out = Vec::new();
-    let sketch = match on(app, k).map(|(on, _)| on) {
+    let sketch = match on(app, k, inputs).map(|(on, _)| on) {
         Some(On::Plane(plane)) => json!(plane),
         Some(On::View(view)) => {
-            out.push(("annotation.plane.add".to_string(), json!({"component": COMPONENT, "on": {"view": view}})));
+            out.push(("annotation.plane.add".to_string(), json!({"component": component(app, k, inputs), "on": {"view": view}})));
             Value::Null
         }
         None => return Err(tr!(app, "ui.model_gdt.place_first").into()),
@@ -605,7 +648,7 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
         // The first change's step goes back to the design from before them all.
         app.session.undo.extend(pushed.into_iter().take(1));
         // In Annotate mode, the plane it went on is the active one now.
-        let plane = match (made, on(app, k).map(|(on, _)| on)) {
+        let plane = match (made, on(app, k, inputs).map(|(on, _)| on)) {
             (Some(plane), _) | (None, Some(On::Plane(plane))) => Some(plane),
             _ => None,
         };
@@ -638,7 +681,7 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             if second {
                 return false;
             }
-            let Some((on, plane)) = on(app, k) else { return false };
+            let Some((on, plane)) = on(app, k, &d.inputs) else { return false };
             let Some(local) = crate::dim_view::on_plane(proj, &plane, p) else { return true };
             if let Some(DialogKind::ModelGdt(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
                 k.at = Some([local.x, local.y]);
@@ -662,7 +705,7 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
     let Some(d) = app.dialog.as_ref() else { return };
     let DialogKind::ModelGdt(k) = &d.kind else { return };
-    let Some((_, plane)) = on(app, k) else { return };
+    let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
         (true, Some(p), _) => crate::dim_view::on_plane(proj, &plane, p),
         (false, _, Some([x, y])) => Some(Vec2::new(x, y)),
@@ -686,7 +729,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
         return;
     }
-    let standard = standard(app);
+    let standard = standard(app, component(app, k, &d.inputs));
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let (layout, kind) = match k.fields.kind {
         Kind::Frame => (k.fields.frame(standard).ok().and_then(|f| drawing_scene::gdt::frame_items(&f).ok()), model_annotations::Kind::Frame),
@@ -848,7 +891,7 @@ mod tests {
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
         h.frames(2);
         let (mut k, mut inputs) = tool(&h, FRAME);
-        assert!(planes(&h.app).iter().all(|(on, ..)| *on != On::View("front")), "the design's Front stands for the view's");
+        assert!(planes(&h.app, 0).iter().all(|(on, ..)| *on != On::View("front")), "the design's Front stands for the view's");
         inputs[0].items = vec![face(40.0, 0.0, 15.0)];
         k.on = Some(On::Plane(plane));
         k.at = Some([90.0, 20.0]);
@@ -869,5 +912,59 @@ mod tests {
         assert!(cmds[0].1["set"].get("controls").is_none(), "what it controls stays until picked again");
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
+    }
+    /// In an assembly, an annotation on a sub-component's face is that component's, not the root's:
+    /// it goes on that component's plane, takes that component's next datum letter and standard,
+    /// and its editor sets that component's standard.
+    #[test]
+    fn an_annotation_on_a_sub_components_face_keeps_its_component() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plate = h.app.run("component.create", json!({"name": "Plate"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        assert_ne!(plate, 0);
+        // The root has datum A on its Front plane and reads ASME; the plate reads ISO.
+        let root_plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": root_plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap();
+        h.app.run("annotation.standard", json!({"component": 0, "standard": "asme"})).unwrap();
+        h.app.run("annotation.standard", json!({"component": plate, "standard": "iso"})).unwrap();
+        // A new datum, started on the root's plane: the root's next letter.
+        h.app.start(DATUM);
+        let plate_face = Sel::Face { body: "Plate".into(), index: 0, point: Vec3::new(120.0, 0.0, 5.0) };
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the datum tool opens") };
+        assert_eq!((k.component, k.fields.letters.as_str()), (0, "B"));
+        // Its Feature picks the plate's face: the datum is the plate's, with the plate's first letter.
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plate_face];
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        let DialogKind::ModelGdt(k) = &d.kind else { panic!("the datum tool stays open") };
+        let (mut k, inputs) = ((**k).clone(), d.inputs.clone());
+        assert_eq!(component(&h.app, &k, &inputs), plate);
+        assert_eq!((k.component, k.fields.letters.as_str()), (plate, "A"), "the root's A is the root's");
+        assert_eq!(standard(&h.app, k.component), Standard::Iso1101_2017Iso5459_2024, "the plate's standard, not the root's");
+        assert!(planes(&h.app, plate).iter().all(|(on, ..)| *on != On::Plane(root_plane)), "the root's planes aren't offered");
+        assert_ne!(on(&h.app, &k, &inputs).map(|(on, _)| on), Some(On::Plane(root_plane)), "nor used");
+        k.on = Some(On::Plane(root_plane));
+        assert_ne!(on(&h.app, &k, &inputs).map(|(on, _)| on), Some(On::Plane(root_plane)), "even when chosen before the pick");
+        // OK makes the plate's own Front plane, with the datum on it.
+        k.on = Some(On::View("front"));
+        k.at = Some([120.0, -10.0]);
+        let cmds = commands(&h.app, &k, &inputs).unwrap();
+        assert_eq!(cmds[0], ("annotation.plane.add".to_string(), json!({"component": plate, "on": {"view": "front"}})));
+        run(&mut h.app, &k, &inputs).unwrap();
+        h.app.dialog = None;
+        let annotations = &h.app.session.doc.annotations;
+        let theirs = annotations.planes.iter().find(|p| p.component == plate).expect("the plate's own plane");
+        assert_eq!(theirs.datums.iter().map(|d| d.letters.as_str()).collect::<Vec<_>>(), ["A"]);
+        let id = theirs.datums[0].id;
+        assert_eq!(annotations.datums_of(0).count(), 1, "the root keeps only its own A");
+        // Its editor reads the plate's standard and keeps its component.
+        edit(&mut h.app, id);
+        let d = h.app.dialog.as_ref().unwrap();
+        let DialogKind::ModelGdt(k) = &d.kind else { panic!("the tool opens on it") };
+        assert_eq!((k.component, component(&h.app, k, &d.inputs)), (plate, plate));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.annotations.standard_in_use(0, "mm"), Standard::AsmeY14_5_2018, "the root's standard is untouched");
     }
 }
