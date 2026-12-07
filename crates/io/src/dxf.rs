@@ -1474,6 +1474,13 @@ pub fn read_dxf(text: &str) -> Result<Vec<Geom2>> {
     read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?.sketch_geometry()
 }
 
+/// [`read_dxf`], with a SPLINE past the sketch's point cap thinned to the cap instead of split
+/// (how Insert DXF read it before #10875): what a drawing falls back to when its split splines
+/// would not fit the sketch's size limit.
+pub fn read_dxf_thinned(text: &str) -> Result<Vec<Geom2>> {
+    read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?.sketch_geometry_thinned()
+}
+
 /// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
 /// its ASCII groups, any other file as text.
 pub use binary::dxf_text_from_bytes;
