@@ -1,6 +1,7 @@
 //! Design-owned physical materials, edited inside the existing assignment panel.
 //! Drafts never mutate the document; Save is one ordinary material command.
 use serde_json::{Value, json};
+use solidcraft_engine::doc::material_templates::{MATERIAL_TEMPLATES, MaterialTemplate};
 use solidcraft_engine::doc::physical_material::{
     Conditions, Elasticity, Family, MaterialAxes, MaterialCard, Property, PropertyData, Source, SourceKind,
 };
@@ -90,6 +91,9 @@ impl Editor {
     pub(crate) fn save(&mut self, app: &mut SolveApp, index: &mut usize) -> Result<(), String> {
         let draft = self.draft.as_ref().ok_or_else(|| tr!("material.editor.no_draft").to_string())?;
         let name = draft.name.trim().to_string();
+        if draft.from_reference && app.personal_materials.iter().any(|material| material.name.eq_ignore_ascii_case(&name)) {
+            return Err(tr!("material.editor.reference_name_taken").to_string());
+        }
         if let Some((command, params)) = draft.command(&app.session.doc)? {
             app.run(command, params)?;
         }
@@ -107,6 +111,7 @@ impl Editor {
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     original: Option<UserMaterial>,
+    from_reference: bool,
     copied_appearance: Option<Look>,
     pub(crate) name: String,
     pub(crate) density: String,
@@ -126,12 +131,33 @@ impl Draft {
         let saved = user.as_ref().and_then(|m| m.physical_card.as_ref()).map(|card| card.card());
         Self {
             original,
+            from_reference: false,
             copied_appearance: source.and_then(|name| doc.material_look(name)),
             density: source.and_then(|name| doc.material_density(name)).map(|n| n.to_string()).unwrap_or_default(),
             card_enabled: saved.is_some(),
             card: saved.map(CardDraft::from_card).unwrap_or_else(|| CardDraft::empty(&name)),
             name,
         }
+    }
+
+    fn from_template(doc: &Document, personal: &[UserMaterial], template: &MaterialTemplate) -> Result<Self, String> {
+        let card = template.card().map_err(|error| error.to_string())?;
+        let taken = |name: &str| doc.material_name(name).is_some() || personal.iter().any(|m| m.name.eq_ignore_ascii_case(name));
+        let mut name = template.name.to_string();
+        let mut suffix = 2;
+        while taken(&name) {
+            name = format!("{} ({suffix})", template.name);
+            suffix += 1;
+        }
+        Ok(Self {
+            original: None,
+            from_reference: true,
+            copied_appearance: Some(template.look().map_err(|error| error.to_string())?),
+            name,
+            density: template.density_g_cm3.to_string(),
+            card_enabled: true,
+            card: CardDraft::from_card(card.card()),
+        })
     }
 
     /// Omit unchanged fields on edit. Appearance is never reconstructed or reset.
@@ -618,6 +644,33 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
                 Field::action("material:edit", tr!("Edit"), can_edit, &mut edit).target("material:edit"),
             ],
         );
+        let mut template = None;
+        let preset_button = crate::ui_kit::compact_dropdown_menu(ui, "material_reference_presets", tr!("material.editor.reference_presets"), |ui| {
+            for reference in MATERIAL_TEMPLATES {
+                let target = format!("material:reference:{}", reference.id);
+                let row = crate::ui_kit::list_picker(ui, &target, reference.name, false);
+                crate::scenario::publish_target(&target, row.rect);
+                if row.clicked() {
+                    template = Some(reference);
+                }
+            }
+        });
+        crate::scenario::publish_target("material:reference_presets", preset_button.rect);
+        if let Some(template) = template {
+            match Draft::from_template(&app.session.doc, &app.personal_materials, template) {
+                Ok(draft) => {
+                    editor.draft = Some(draft);
+                    editor.error = None;
+                    editor.refused = None;
+                    editor.note = None;
+                }
+                Err(error) => {
+                    editor.error = Some(error);
+                    editor.refused = None;
+                    editor.note = None;
+                }
+            }
+        }
         if new {
             editor.begin(&app.session.doc, None, false);
         }

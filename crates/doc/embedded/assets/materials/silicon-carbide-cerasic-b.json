@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "designation": "Silicon Carbide (CeraSiC-B)",
+  "family": "other",
+  "sources": [
+    {
+      "id": "coorstek-cerasic-b",
+      "title": "CoorsTek, Silicon Carbides: direct-sintered CeraSiC-B, page 2",
+      "kind": "public_reference",
+      "reference": "https://www.coorstek.com/media/4249/silicon-carbides.pdf"
+    }
+  ],
+  "properties": [
+    {
+      "data": {
+        "kind": "density",
+        "kg_m3": 3100.0
+      },
+      "source_id": "coorstek-cerasic-b",
+      "conditions": {
+        "state": "Direct-sintered CeraSiC-B."
+      }
+    },
+    {
+      "data": {
+        "kind": "elasticity",
+        "model": {
+          "symmetry": "isotropic",
+          "young_modulus_pa": 420000000000.0,
+          "poisson_ratio": 0.18
+        }
+      },
+      "source_id": "coorstek-cerasic-b",
+      "conditions": {
+        "state": "Direct-sintered CeraSiC-B; listed bulk values, isotropic reference model.",
+        "temperature_k": 293.15
+      }
+    },
+    {
+      "data": {
+        "kind": "thermal_conductivity",
+        "w_m_k": [
+          170.0,
+          170.0,
+          170.0
+        ],
+        "axes": "material123"
+      },
+      "source_id": "coorstek-cerasic-b",
+      "conditions": {
+        "state": "Direct-sintered CeraSiC-B; listed bulk value replicated on all axes.",
+        "temperature_k": 293.15
+      }
+    },
+    {
+      "data": {
+        "kind": "thermal_expansion",
+        "per_k": [
+          4.5e-06,
+          4.5e-06,
+          4.5e-06
+        ],
+        "axes": "material123"
+      },
+      "source_id": "coorstek-cerasic-b",
+      "conditions": {
+        "state": "Direct-sintered CeraSiC-B; bulk average from 25 to 1000 °C, replicated on all axes."
+      }
+    }
+  ]
+}

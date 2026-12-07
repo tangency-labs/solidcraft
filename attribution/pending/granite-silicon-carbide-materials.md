@@ -1,0 +1,3 @@
+| assets/locales/pending/granite-silicon-carbide-materials.json | SolidCraft contributors | Original material reference picker text and translations | MIT OR Apache-2.0 |
+| crates/doc/embedded/assets/materials/granite-sierra-white.json | SolidCraft contributors | Original reference record with selected factual values converted to SI; supplier source cited inside; no supplier assets redistributed | MIT OR Apache-2.0 |
+| crates/doc/embedded/assets/materials/silicon-carbide-cerasic-b.json | SolidCraft contributors | Original reference record with selected factual values recorded in SI; supplier source cited inside; no supplier assets redistributed | MIT OR Apache-2.0 |

@@ -349,7 +349,7 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     );
     // Written out, not read from the starter pack: renaming a preset there must fail here.
     assert_eq!(
-        ids.get(40..).unwrap(),
+        ids.get(40..74).unwrap(),
         [
             "solidcraft.builtin/starter.wood.oak-honey",
             "solidcraft.builtin/starter.wood.oak-smoked",
@@ -438,9 +438,22 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     assert_eq!(glass.len(), 6);
     assert!(glass.iter().all(|l| matches!(l.entry(), Err(Reason::Unsupported(why)) if why.contains("refraction"))));
 
+    assert_eq!(&ids[74..], ["solidcraft.builtin/material-granite-sierra-white", "solidcraft.builtin/material-silicon-carbide-cerasic-b"]);
+    for entry in &usable[74..] {
+        let Definition::Material(material) = &entry.definition else { panic!("expected a material") };
+        let card = material.physical_card.as_ref().unwrap().card();
+        assert_eq!(material.name, card.designation);
+        assert!(card.properties.iter().any(|property| matches!(
+            property.data, solidcraft_doc::physical_material::PropertyData::Density { kg_m3 }
+                if (kg_m3 / 1000.0 - material.density_g_cm3).abs() < 1e-12
+        )));
+        assert!(material.appearance.as_ref().unwrap().pbr.is_some());
+    }
+
     // Today's values for the 14 old names, exactly.
     let materials: Vec<(&str, f64, Option<([u8; 3], f64)>)> = usable
         .iter()
+        .filter(|e| e.provenance.source_url.as_deref() == Some("crates/doc/embedded/assets/materials/library.rs"))
         .filter_map(|e| match &e.definition {
             Definition::Material(m) => Some((m.name.as_str(), m.density_g_cm3, m.appearance.as_ref().map(|a| (a.color, a.opacity)))),
             Definition::Appearance(_) => None,

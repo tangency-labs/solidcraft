@@ -29,6 +29,29 @@ density, appearance or undo history. Renaming, optical edits and density-only
 edits retain an omitted card. Undo/redo, native save and cold reopening preserve
 source claims, per-property conditions and SI values.
 
+### Bundled reference materials
+
+Use **Physical Material → Material presets**, select a reference, and **Save**
+to create an editable design-owned copy. You can rename the draft; the proposed
+name leaves existing design and personal materials intact. Save does not assign
+the material to a body. The read-only built-in library contains the same cards
+and looks, under stable entry IDs rather than reserved assignment names.
+
+| Reference | Assigned density | Sourced card values | Illustrative default appearance |
+| --- | --- | --- | --- |
+| [Granite (Sierra White)][sierra-white] | 2.68 g/cm³ | ASTM C97 density and ASTM C170 compressive strength (118.45 MPa), rounded SI conversions | Pale, polished opaque dielectric |
+| [Silicon Carbide (CeraSiC-B)][cerasic-b] | 3.10 g/cm³ | At 20 °C: Young's modulus 420 GPa, Poisson's ratio 0.18, thermal conductivity 170 W/(m·K). Mean thermal expansion 4.5 × 10⁻⁶ K⁻¹ from 25 to 1000 °C. | Dark matte opaque dielectric |
+
+The supplier values identify only the named references, not every granite or SiC.
+Both datasheets include flexural strength; the native card has no flexural field
+and does not substitute these figures for tensile strength. Sierra White's
+flexural modulus is not entered as Young's modulus. The previews use separate,
+unmeasured color and PBR values. The granite preview is uniform, not a mineral
+grain texture. Neither card supplies optical constants or certified design values.
+
+[sierra-white]: https://precisiongraniteusa.com/images/physicalproperty_values.pdf
+[cerasic-b]: https://www.coorstek.com/media/4249/silicon-carbides.pdf
+
 Mass continues to use the material's `density_g_cm3`, including the existing
 generic built-ins. A card density in `kg_m3` never changes assigned density
 implicitly. When both exist, inspection reports their values in kg/m³, their

@@ -880,6 +880,37 @@ fn physical_material_clicked_save_then_cancel_persists_without_assigning_or_chan
 }
 
 #[test]
+fn material_reference_chooser_copies_card_and_look_without_colliding_or_assigning() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    // This name is saved in app preferences, but no longer present in the open design.
+    h.app.run("material.create", json!({"name":"granite (sierra white)","density_g_cm3":2.55})).unwrap();
+    h.app.run("material.delete", json!({"material":"granite (sierra white)"})).unwrap();
+    let history = h.app.session.undo.len();
+    let assignments = h.app.session.doc.materials.clone();
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:reference_presets"}})).unwrap();
+    h.step(&json!({"click":{"handle":"material:reference:material-granite-sierra-white"}})).unwrap();
+    assert_eq!(h.app.session.undo.len(), history, "choosing a reference changes only the draft");
+    let name = "Granite (Sierra White) (2)";
+    assert_eq!(physical_editor(&mut h).draft.as_ref().unwrap().name, name);
+    h.step(&json!({"click":{"handle":"material:save"}})).unwrap();
+    let material = h.app.session.doc.user_material(name).unwrap().clone();
+    assert_eq!(material.density, 2.68);
+    assert!(material.appearance.as_ref().unwrap().pbr.is_some());
+    assert_eq!(material.physical_card.as_ref().unwrap().card().properties.len(), 2);
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    assert_eq!(h.app.session.doc.materials, assignments);
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(reopened.user_material(name), Some(&material));
+    assert_eq!(h.app.personal_materials.iter().find(|m| m.name == "granite (sierra white)").unwrap().density, 2.55);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.user_material(name), Some(&material));
+}
+
+#[test]
 fn physical_material_discard_and_invalid_save_leave_document_and_history_unchanged() {
     let mut h = fixture();
     let doc = h.app.session.doc.clone();
