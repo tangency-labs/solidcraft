@@ -43,6 +43,7 @@ pub mod exact;
 pub mod exchange;
 pub mod face_sources;
 pub mod faces;
+pub mod fit;
 pub mod foot_blend;
 pub mod hatch;
 pub mod held;
