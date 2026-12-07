@@ -131,7 +131,8 @@ impl<'a> Chain<'a> {
         let [ba, bb, ta, tb, ra, rb] = v;
         let f = *self.flat(k)?;
         let (below, above) = (self.plane(k, 0.0)?, self.plane(k, self.depth)?);
-        let curve = |p: &Plane| solidcraft_kernel::point_path::sketch_record_curve(p, seg).ok_or_else(|| fail("a profile curve on a tangent plane"));
+        let curve =
+            |p: &Plane| solidcraft_kernel::api::brep_values::sketch_record_curve(p, seg).ok_or_else(|| fail("a profile curve on a tangent plane"));
         let ((cb, ib), (ct, it)) = (curve(&below)?, curve(&above)?);
         let eb = asm.edge(cb.clone(), ib, ba, bb)?;
         let et = asm.edge(ct, it, ta, tb)?;
@@ -373,7 +374,7 @@ impl<'a> Chain<'a> {
                     f.loops = f.loops.iter().map(|l| super::reversed(l)).collect();
                 }
             }
-            let solid = Body::from_record(a.finish().map_err(|_| refusal(raised))?.record).map_err(|_| refusal(raised))?;
+            let solid = solidcraft_kernel::assemble::body(&a).map_err(|_| refusal(raised))?;
             if !solid.validity().is_empty() || meets(body, &solid, raised)? {
                 return Err(refusal(raised));
             }

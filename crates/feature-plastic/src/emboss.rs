@@ -27,8 +27,9 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::history::Change;
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
-use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
+use solidcraft_kernel::api::brep_values::face_edges;
+use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::offset::{Surf, surf_of};
 use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel::services::brep::form;
 use solidcraft_kernel::{KernelError, Result, guard};
@@ -98,7 +99,7 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
 
 /// The body's record, for the queries below (a mesh body has none).
 fn record(body: &Body) -> Result<Brep> {
-    solidcraft_kernel::native::brep_record(body)
+    solidcraft_kernel::brep_record(body)
 }
 
 /// Certify a tessellated pick and project it onto the cylinder used by emboss.
@@ -820,8 +821,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 asm.face(f);
                 history.push(h);
             }
-            let finished = asm.finish()?;
-            let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+            let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
             if !result.validity().is_empty() {
                 return Err(fail("rebuilt cylinder is not a closed manifold"));
             }
@@ -923,8 +923,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         for f in added {
             asm.face(f);
         }
-        let finished = asm.finish()?;
-        let result = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+        let result = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
         if !result.validity().is_empty() {
             return Err(fail("rebuilt cylinder is not a closed manifold"));
         }
@@ -1413,7 +1412,7 @@ fn swept(asm: &Assembly, selected: &AFace, footprint: Vec<Vec<AUse>>, faces: &[A
             f.loops = f.loops.iter().map(|l| reversed(l)).collect();
         }
     }
-    let solid = Body::from_record(a.finish()?.record)?;
+    let solid = solidcraft_kernel::assemble::body(&a)?;
     if !solid.validity().is_empty() {
         return Err(fail("a profile's solid is not closed"));
     }
@@ -1713,9 +1712,9 @@ impl Wrap {
     /// ([`Wrap::fitted`]).
     fn wrapped_loop(&self, asm: &mut Assembly, lp: &Loop2, rr: f64, shell: usize) -> Result<(Vec<AUse>, Vec<AUse>, Vec<AFace>)> {
         let corners: Vec<Vec2> = lp.segs.iter().map(Seg2::start).collect();
-        let base: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, self.r))).collect::<Result<_>>()?;
-        let top: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, rr))).collect::<Result<_>>()?;
-        let radial: Vec<u32> = base.iter().zip(&top).map(|(a, b)| asm.line(*a, *b)).collect::<Result<_>>()?;
+        let base: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, self.r))).collect::<std::result::Result<_, AssemblyError>>()?;
+        let top: Vec<u32> = corners.iter().map(|p| asm.vertex(self.at(*p, rr))).collect::<std::result::Result<_, AssemblyError>>()?;
+        let radial: Vec<u32> = base.iter().zip(&top).map(|(a, b)| asm.line(*a, *b)).collect::<std::result::Result<_, AssemblyError>>()?;
         let n = corners.len();
         let (mut be, mut te, mut walls) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
         for (i, seg) in lp.segs.iter().enumerate() {

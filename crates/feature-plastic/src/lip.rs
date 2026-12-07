@@ -13,7 +13,7 @@ use solidcraft_math::prelude::*;
 use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
-use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
+use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::{Surf, surf_of};
 use solidcraft_kernel::{KernelError, Result, guard};
 
@@ -220,7 +220,7 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
         return Err(KernelError::Invalid("invalid rim band width".into()));
     }
     // Solidcore's operation, on its own form of the body.
-    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
+    let rec = solidcraft_kernel::shared_brep_record(body)?;
     let (fi, n) = face_at(body, &rec, at)?;
     guard("rim band", || {
         let asm = Assembly::from_record(&rec)?;
@@ -341,7 +341,7 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
     // Solidcore's operation, on its own form of the body.
-    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
+    let rec = solidcraft_kernel::shared_brep_record(body)?;
     if rec.shells.len() != 1 {
         return Err(fail("a body in one piece"));
     }
@@ -376,10 +376,10 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         let k = moved.len();
         let up = n * height;
         // The band's other edge, on the face, and the band's top edges above both.
-        let cverts: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a)).collect::<Result<_>>()?;
+        let cverts: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a)).collect::<std::result::Result<_, AssemblyError>>()?;
         let averts: Vec<u32> = along.iter().map(|u| asm.ends(u).map(|e| e.0).ok_or_else(|| fail("edge"))).collect::<Result<_>>()?;
-        let atop: Vec<u32> = below.iter().map(|p| asm.vertex(p.a + up)).collect::<Result<_>>()?;
-        let ctop: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a + up)).collect::<Result<_>>()?;
+        let atop: Vec<u32> = below.iter().map(|p| asm.vertex(p.a + up)).collect::<std::result::Result<_, AssemblyError>>()?;
+        let ctop: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a + up)).collect::<std::result::Result<_, AssemblyError>>()?;
         let lift = |p: &Piece| p.moved(up);
         let (mut cedges, mut aup, mut cup, mut atops, mut ctops) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         // The NURBS forms of the walls on arcs of the face's loop that have their own: the wall on
@@ -468,8 +468,7 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
             asm.face(w);
         }
         asm.face(top);
-        let finished = asm.finish()?;
-        let b = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+        let b = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
         let problems = b.validity();
         if !problems.is_empty() {
             return Err(fail(&problems.join("; ")));
