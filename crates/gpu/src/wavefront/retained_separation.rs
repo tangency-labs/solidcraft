@@ -1,7 +1,7 @@
 //! Conservative clearance and containment for the opt-in optical-array host.
 //! The caller has already certified each dielectric shell and supplies the
 //! exact camera-relative f32 coordinates that the GPU will traverse.
-use super::optical_components::{Triangle, component_membership};
+use super::optical_components::{MembershipBudget, Triangle, component_membership};
 use super::{OpticalVolume, Triangle as PackedTriangle, scene_error};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel_api::Vec3;
@@ -10,7 +10,7 @@ use solidcraft_render::{
     optical_boundary::{ContactIndex, forbidden_contact},
 };
 
-pub(super) const MAX_QUERY_STEPS: usize = 8_000_000;
+const MAX_QUERY_STEPS: usize = 8_000_000;
 const MIN_CLEARANCE: f64 = 0.001;
 
 fn v(p: [f64; 3]) -> Vec3 {
@@ -66,8 +66,34 @@ fn proven_gap(a: [Vec3; 3], b: [Vec3; 3], clearance: f64) -> bool {
         || be.iter().any(|e| separated(bn.cross(*e)))
 }
 
-fn outside(shell: &[Triangle], subject: &[Triangle], cancel: &CancelToken) -> Result<()> {
-    let result = component_membership(shell, subject, cancel)?;
+pub(super) struct SeparationBudget {
+    queries: usize,
+    membership: MembershipBudget,
+}
+
+impl Default for SeparationBudget {
+    fn default() -> Self {
+        Self {
+            queries: MAX_QUERY_STEPS,
+            membership: MembershipBudget::default(),
+        }
+    }
+}
+
+impl SeparationBudget {
+    #[allow(dead_code, reason = "used by the standalone retained-clearance audit")]
+    pub(super) fn remaining(&self) -> (usize, usize) {
+        (self.queries, self.membership.remaining())
+    }
+}
+
+fn outside(
+    shell: &[Triangle],
+    subject: &[Triangle],
+    budget: &mut MembershipBudget,
+    cancel: &CancelToken,
+) -> Result<()> {
+    let result = component_membership(shell, subject, budget, cancel)?;
     if result.outside == 0 || result.inside != 0 || result.unresolved != 0 {
         return Err(scene_error(
             "Penumbra optical separation cannot certify exterior-only components",
@@ -81,7 +107,7 @@ pub(super) fn certify_pair(
     b: &[Triangle],
     both_shells: bool,
     clearance: f64,
-    steps: &mut usize,
+    budget: &mut SeparationBudget,
     cancel: &CancelToken,
 ) -> Result<()> {
     let load = |i: usize| b.get(i).map(|t| t.map(v));
@@ -105,13 +131,13 @@ pub(super) fn certify_pair(
         ])?;
         let source = tri.map(v);
         while let Some(entry) = index.query_step(&mut query, cancel)? {
-            if *steps == 0 {
+            if budget.queries == 0 {
                 return Err(JobError::new(
                     ErrorCode::LimitExceeded,
                     "Penumbra retained optical contact query budget exceeded",
                 ));
             }
-            *steps -= 1;
+            budget.queries -= 1;
             if let Some(i) = entry {
                 let target =
                     load(i).ok_or_else(|| scene_error("invalid retained contact index"))?;
@@ -128,9 +154,9 @@ pub(super) fn certify_pair(
             }
         }
     }
-    outside(a, b, cancel)?;
+    outside(a, b, &mut budget.membership, cancel)?;
     if both_shells {
-        outside(b, a, cancel)?;
+        outside(b, a, &mut budget.membership, cancel)?;
     }
     Ok(())
 }
@@ -147,6 +173,18 @@ pub(super) fn clearance_if_close(
     let clearance = MIN_CLEARANCE.max(32.0 * f64::from(f32::EPSILON) * scale);
     (!(0..3).any(|axis| blo[axis] - ahi[axis] > clearance || alo[axis] - bhi[axis] > clearance))
         .then_some(clearance)
+}
+
+fn pair_context(mut error: JobError, optical: usize, other: usize) -> JobError {
+    // The pair is meaningful for scene rejection; keep resource and
+    // cancellation dispositions unchanged for the job supervisor.
+    if error.code == ErrorCode::InvalidScene {
+        error.message = format!(
+            "{} (render.scene indices: optical body {optical}, other body {other})",
+            error.message
+        );
+    }
+    error
 }
 
 pub(super) fn validate(
@@ -169,7 +207,7 @@ pub(super) fn validate(
             }
         }
     }
-    let mut steps = MAX_QUERY_STEPS;
+    let mut budget = SeparationBudget::default();
     for shell in glass.iter().filter(|s| s.mesh) {
         for (i, body) in bodies.iter().enumerate() {
             cancel.check()?;
@@ -193,21 +231,11 @@ pub(super) fn validate(
                     body,
                     other.is_some(),
                     clearance,
-                    &mut steps,
+                    &mut budget,
                     cancel,
                 )
             };
-            checked.map_err(|mut error| {
-                // Both are the captured zero-based body order used by render.scene.
-                // Keep cancellation/resource semantics, and do not weaken the test.
-                if error.code == ErrorCode::InvalidScene {
-                    error.message = format!(
-                        "{} (render.scene indices: optical body {}, other body {i})",
-                        error.message, shell.body
-                    );
-                }
-                error
-            })?;
+            checked.map_err(|error| pair_context(error, shell.body, i))?;
         }
     }
     Ok(())
@@ -216,6 +244,21 @@ pub(super) fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_context_preserves_resource_and_cancellation_errors() {
+        let rejected = pair_context(JobError::new(ErrorCode::InvalidScene, "contact"), 1, 7);
+        assert_eq!(rejected.code, ErrorCode::InvalidScene);
+        assert_eq!(
+            rejected.message,
+            "contact (render.scene indices: optical body 1, other body 7)"
+        );
+        for code in [ErrorCode::LimitExceeded, ErrorCode::Cancelled] {
+            let error = pair_context(JobError::new(code, "stopped"), 1, 7);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, "stopped");
+        }
+    }
+
     fn tetra(offset: f64, scale: f64) -> [Triangle; 4] {
         let vertices = [[0., 0., 0.], [8., 0., 0.], [0., 8., 0.], [0., 0., 8.]]
             .map(|p| p.map(|x| x * scale + offset));
@@ -231,7 +274,7 @@ mod tests {
                 &tetra(3.0, 0.1),
                 both,
                 MIN_CLEARANCE,
-                &mut MAX_QUERY_STEPS.clone(),
+                &mut SeparationBudget::default(),
                 &c,
             )
             .unwrap();
@@ -241,7 +284,7 @@ mod tests {
                     &tetra(1.0, 0.01),
                     both,
                     MIN_CLEARANCE,
-                    &mut MAX_QUERY_STEPS.clone(),
+                    &mut SeparationBudget::default(),
                     &c
                 )
                 .is_err()
@@ -253,7 +296,7 @@ mod tests {
                 &a,
                 true,
                 MIN_CLEARANCE,
-                &mut MAX_QUERY_STEPS.clone(),
+                &mut SeparationBudget::default(),
                 &c
             )
             .is_err()
@@ -265,11 +308,44 @@ mod tests {
             &a,
             false,
             MIN_CLEARANCE,
-            &mut MAX_QUERY_STEPS.clone(),
+            &mut SeparationBudget::default(),
             &c,
         )
         .unwrap();
     }
+    #[test]
+    fn membership_budget_is_shared_across_disjoint_pairs_and_shell_directions() {
+        let a = tetra(0.0, 1.0);
+        let b = tetra(3.0, 0.1);
+        let c = CancelToken::default();
+        let mut measured = SeparationBudget::default();
+        let initial_membership = measured.remaining().1;
+        certify_pair(&a, &b, false, MIN_CLEARANCE, &mut measured, &c).unwrap();
+        let pair_cost = initial_membership - measured.remaining().1;
+        // The probe lies inside the shell bounds but outside its slanted
+        // face: contact checks pass, and membership really scans the shell.
+        assert!(pair_cost > 3 * (a.len() + b.len()));
+        let mut budget = SeparationBudget {
+            membership: MembershipBudget::new(pair_cost),
+            ..Default::default()
+        };
+        certify_pair(&a, &b, false, MIN_CLEARANCE, &mut budget, &c).unwrap();
+        assert_eq!(budget.remaining().1, 0);
+        let err =
+            certify_pair(&a, &tetra(4.0, 0.1), false, MIN_CLEARANCE, &mut budget, &c).unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded);
+        assert!(err.message.contains("membership"));
+        assert!(budget.remaining().0 > 0);
+
+        let mut two_shells = SeparationBudget {
+            membership: MembershipBudget::new(pair_cost),
+            ..Default::default()
+        };
+        let err = certify_pair(&a, &b, true, MIN_CLEARANCE, &mut two_shells, &c).unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded);
+        assert!(err.message.contains("membership"));
+    }
+
     #[test]
     fn contact_near_contact_and_query_budget_fail_closed() {
         let a = tetra(0.0, 1.0);
@@ -281,13 +357,24 @@ mod tests {
                     &tetra(p, 0.1),
                     true,
                     MIN_CLEARANCE,
-                    &mut MAX_QUERY_STEPS.clone(),
+                    &mut SeparationBudget::default(),
                     &c
                 )
                 .is_err()
             );
         }
-        let e = certify_pair(&a, &tetra(3.0, 0.1), true, MIN_CLEARANCE, &mut 0, &c).unwrap_err();
+        let e = certify_pair(
+            &a,
+            &tetra(3.0, 0.1),
+            true,
+            MIN_CLEARANCE,
+            &mut SeparationBudget {
+                queries: 0,
+                ..Default::default()
+            },
+            &c,
+        )
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::LimitExceeded);
         c.cancel();
         assert!(
@@ -296,7 +383,7 @@ mod tests {
                 &tetra(3.0, 0.1),
                 true,
                 MIN_CLEARANCE,
-                &mut MAX_QUERY_STEPS.clone(),
+                &mut SeparationBudget::default(),
                 &c
             )
             .is_err()

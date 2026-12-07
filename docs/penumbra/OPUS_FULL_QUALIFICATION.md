@@ -210,6 +210,20 @@ python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json S
 cargo run -p solidcraft-gpu --example penumbra_retained_clearance_audit -- NEW_PRIVATE_DIRECTORY
 ```
 
+The retained audit now charges all candidate pairs to one 8,000,000-step
+contact-query budget and one 96,000,000-unit membership budget. A membership
+unit pays for one shell-face parity visit or one triangle in a preparation
+pass; both shell directions share the same limit. Exhaustion refuses the
+scene, without changing its clearance or exact-predicate rules.
+
+On the read-only Opus IV connectivity-repair copy (511 bodies, 729,874
+triangles), all 136 pair verdicts and contact-query counts matched the
+pre-budget audit of the same copy. Work used 6,004,849 contact queries and
+9,056,681 membership units. A separate exact 65,536-face tetrahedron with two
+batches of 100 disconnected exterior triangles reached the membership limit
+during the second pair, after only 131,072 contact-query steps. This is a CPU
+admission audit, not a render qualification.
+
 ### Native orthographic optical placement
 
 A hidden single-shell host now admits retained points within ±512 mm, including
