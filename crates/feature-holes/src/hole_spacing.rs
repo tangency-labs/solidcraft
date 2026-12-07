@@ -75,6 +75,13 @@ pub struct Spacing {
     pub circle: Option<PitchCircle>,
 }
 
+/// How far apart two centres of a pattern `size` across may be and still be one place, and how
+/// far a centre may sit off the pattern's line or circle and still be on it: the kernel's zone
+/// tolerance for a model of that size, as [`spacing`] takes it. It never falls as `size` grows.
+pub fn tolerance(size: f64) -> f64 {
+    solidcraft_kernel::affine::zone_tolerance_for_size(size)
+}
+
 fn refused(reason: &'static str) -> Refused {
     Refused { operation: "geom::hole_spacing::spacing", reason }
 }
@@ -178,7 +185,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     // its zone tolerance (1e-5 for sizes from 0.5 to 500, growing with the square root of the
     // size, not with the size). Centres that close share one centre, and a centre that far from
     // a line or a circle is off it.
-    let tol = solidcraft_kernel::affine::zone_tolerance_for_size(size);
+    let tol = tolerance(size);
     let shared = points.iter().enumerate().any(|(k, a)| points.iter().skip(k + 1).any(|b| a.distance(*b) <= tol));
     if shared {
         return Err(refused("two of the round items share one centre"));

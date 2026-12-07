@@ -946,7 +946,7 @@ fn linked_design_properties_update_density_without_geometry_and_keep_edited_card
 
 #[test]
 fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-optics");
     let file = dir.join("source.solidcraft");
@@ -989,7 +989,7 @@ fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
 
 #[test]
 fn linked_face_overrides_update_independently_and_preserve_local_edits_and_removals() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-faces");
     let file = dir.join("source.solidcraft");
@@ -1084,7 +1084,7 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
     part.doc_mut().appearances.bodies.clear();
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1105,6 +1105,116 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
 }
 
 #[test]
+fn linked_split_face_strips_keep_distinct_colours_through_link_reopen_update_and_local_edits() {
+    use solidcraft_doc::appearance::Look;
+    use solidcraft_kernel::api::record::Vec3;
+
+    let dir = folder("split-face-strip-colours");
+    let part_path = dir.join("cp.sc");
+    let asm_path = dir.join("ca.sc");
+    let legacy_path = dir.join("ca-legacy.sc");
+
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 30, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(&mut part, "solid.split_face", json!({"faces": [[15, 5, 10]], "body": "Bar", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "solid.split_face", json!({"faces": [[20, 5, 10]], "body": "Bar", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Bar", "color": "#ff0000"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[15, 5, 10]], "body": "Bar", "color": "#00ff00"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[25, 5, 10]], "body": "Bar", "color": "#0000ff"}));
+    run(&mut part, "file.save", json!({"path": part_path}));
+
+    let chain_color = |s: &mut Session, pt: [f64; 3]| -> Option<String> {
+        let idx = {
+            let state = s.model.state();
+            let b = state.body("Bar")?;
+            solidcraft_doc::appearance::face_index_at(b, Vec3::new(pt[0], pt[1], pt[2]))?
+        };
+        let out = run(s, "appearance.chain", json!({"target": {"body": "Bar", "face": idx}}));
+        out["steps"][0]["look"]["color"].as_str().map(String::from)
+    };
+    let rgb = |s: &Session, pt: [f64; 3]| -> Option<[u8; 3]> {
+        let state = s.model.state();
+        let b = state.body("Bar")?;
+        let p = Vec3::new(pt[0], pt[1], pt[2]);
+        let idx = solidcraft_doc::appearance::face_index_at(b, p)?;
+        s.doc.face_colors(b).into_iter().find(|(i, _)| *i == idx).map(|(_, l)| l.color)
+    };
+
+    assert_eq!(chain_color(&mut part, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut part, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut part, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Linking the part into an assembly must keep each strip's own colour (#26115).
+    let mut asm = Session::default();
+    let comp = run(&mut asm, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    assert_eq!(chain_color(&mut asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+    assert!(
+        asm.doc.appearances.faces.iter().all(|f| f.name.as_deref().is_some_and(solidcraft_doc::naming::names_split_piece)),
+        "linked split strip face overrides should carry piece-role qualifiers: {:?}",
+        asm.doc.appearances.faces
+    );
+
+    // Save and reopen preserves all three strip colours.
+    run(&mut asm, "file.save", json!({"path": asm_path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut reopened, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut reopened, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut reopened, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Nested link (subassembly linked into a top-level assembly) keeps all three strip colours.
+    let mut top_asm = Session::default();
+    run(&mut top_asm, "component.insert_design", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut top_asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut top_asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut top_asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Legacy saved assembly (plain `F<fid>:link:…` qualifiers without `split:`) shows distinct
+    // strip colours immediately upon reopening without rewriting the file.
+    for face in &mut reopened.doc_mut().appearances.faces {
+        if let Some(name) = &mut face.name {
+            *name = name.replace(":split:link:", ":link:");
+        }
+    }
+    if let Some(link) = reopened.doc_mut().links.get_mut(&comp) {
+        for snap in &mut link.inherited {
+            if let Some(faces) = &mut snap.faces {
+                for face in faces {
+                    if let Some(name) = &mut face.name {
+                        *name = name.replace(":split:link:", ":link:");
+                    }
+                }
+            }
+        }
+    }
+    run(&mut reopened, "file.save", json!({"path": legacy_path}));
+    let mut from_legacy = Session::default();
+    run(&mut from_legacy, "doc.open", json!({"path": legacy_path}));
+    assert_eq!(chain_color(&mut from_legacy, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut from_legacy, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut from_legacy, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Locally removing one strip's inherited colour must NOT block sibling strips on Update Links.
+    let red_pos = asm.doc.appearances.faces.iter().position(|f| f.look.color == [255, 0, 0]).unwrap();
+    asm.doc_mut().appearances.faces.remove(red_pos);
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None);
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([0, 255, 0]));
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]));
+
+    let green_pos = part.doc.appearances.faces.iter().position(|f| f.look.color == [0, 255, 0]).unwrap();
+    part.doc_mut().appearances.faces[green_pos].look = Look::custom([255, 255, 0], 1.0);
+    run(&mut part, "file.save", json!({}));
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None, "locally removed strip must stay removed");
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([255, 255, 0]), "sibling strip must still update from source");
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]), "untouched sibling strip must keep its colour");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates() {
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-face-cache");
@@ -1112,7 +1222,7 @@ fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates(
     let mut part = properties_part(&file, "Steel", None, [12, 34, 56]);
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1434,8 +1544,7 @@ fn relink_keeps_joint_definitions_and_reports_solver_diagnostics() {
     // A deliberately lost named face exercises the ordinary solver diagnostics, without
     // requiring relink to guess which face of a different design was intended.
     let joint = s.doc_mut().assembly.joints.first_mut().unwrap();
-    joint.b.snap =
-        solidcraft_doc::joints::Snap::FaceCenter { pick: solidcore_record::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
+    joint.b.snap = solidcraft_doc::joints::Snap::FaceCenter { pick: cad_values::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
     s.refresh();
     let result = run(&mut s, "component.relink", json!({"component": component, "path": replacement}));
     assert!(result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat"));
@@ -1940,6 +2049,70 @@ fn linked_configurations_reject_invalid_or_deleted_rows_without_retargeting() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A configured part written again by the same steps keeps its links (#24267): the rows get the
+/// identities they had, so Update Links follows the rebuilt file and its changed values.
+#[test]
+fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
+    let dir = folder("configuration-rebuilt");
+    let file = dir.join("family.sc");
+    let (source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "Long"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert_eq!(identity, source.doc.configs.row_identity(long));
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // The same steps again, in a new session, over the same file.
+    let (mut rebuilt, _, long_again) = configured_part(&file);
+    assert_eq!(long_again, long);
+    assert_eq!(rebuilt.doc.configs.row_identity(long), identity);
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // And the link follows a value the rebuilt design changes afterwards.
+    run(&mut rebuilt, "config.row", json!({"name": "Long", "values": {"L": "42 mm"}}));
+    run(&mut rebuilt, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 42.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A row undone and made again under the same name lands on the same id and gets the same
+/// identity, as it does when the design is built again by the same steps (#24267): Update Links
+/// follows it and its values.
+#[test]
+fn linked_configurations_follow_a_row_made_again_under_the_same_name_after_undo() {
+    let dir = folder("configuration-undo-same-name");
+    let file = dir.join("family.sc");
+    let (mut source, _, _) = configured_part(&file);
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "35 mm"}}));
+    let row = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 35.0);
+
+    run(&mut source, "edit.undo", json!({}));
+    assert!(source.doc.configs.rows.iter().all(|r| r.name != "Extra"));
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "40 mm"}}));
+    let again = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    assert_eq!(again, row, "the source counter rewound with undo");
+    assert_eq!(source.doc.configs.row_identity(row), identity);
+    run(&mut source, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 40.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
@@ -1950,7 +2123,7 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
         let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
         }
         run(&mut source, "file.save", json!({"path": file}));
         let mut s = Session::default();
@@ -3065,7 +3238,7 @@ fn a_save_without_linked_bodies_keeps_a_mesh_inserted_in_a_linked_component() {
 fn step_board(path: &Path, second: f64) {
     use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
-    let pin = box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let pin = box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
         ExportProduct { name: "Board".into(), bodies: Vec::new(), children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())] },
         ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
@@ -3474,7 +3647,7 @@ fn between_faces_midplane_origin_survives_component_relink() {
 
     let pin_mid = |s: &Session| {
         let t = solidcraft_doc::joints::occurrence_world(&s.doc, pin_occ);
-        solidcraft_doc::apply_point(&t, solidcore_record::Vec3::new(0.0, 0.0, 8.0))
+        solidcraft_doc::apply_point(&t, cad_values::Vec3::new(0.0, 0.0, 8.0))
     };
     let before = pin_mid(&asm);
     assert!((before.x - 16.0).abs() < 1e-6 && (before.y - 20.0).abs() < 1e-6 && (before.z - 15.0).abs() < 1e-6, "{before:?}");
@@ -4089,5 +4262,34 @@ fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
     assert!(!original.exists());
     assert!(run(&mut fresh, "doc.open", json!({"path": destination}))["link_warning"].is_null());
     assert!((volume(&mut fresh) - 2000.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn save_as_says_when_the_link_check_stops_at_its_limit_as_opening_the_copy_does() {
+    let dir = folder("save-as-link-check-limit");
+    let source = dir.join("assembly.sc");
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": source}));
+
+    for (command, filename) in [("file.save_as", "copy.sc"), ("file.save", "other.sc")] {
+        let copy = dir.join(filename);
+        let saved = run(&mut s, command, json!({"path": copy}));
+        let warning = saved["link_warning"].as_str().unwrap_or_else(|| panic!("{command}: {saved}"));
+        assert_eq!(
+            warning,
+            format!("The link check for {filename} reached its limit. No cycle was found in the links checked. You can continue using the design.")
+        );
+        assert_eq!(saved["warnings"].as_array().and_then(|w| w.last()), Some(&saved["link_warning"]), "{saved}");
+        let reopened = run(&mut Session::default(), "doc.open", json!({"path": copy}));
+        assert_eq!(reopened["link_warning"], saved["link_warning"], "{reopened}");
+    }
+    // The file it is already on was checked when it was opened or saved there.
+    let again = run(&mut s, "file.save", json!({}));
+    assert!(again.get("link_warning").is_none() && again.get("warnings").is_none(), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }

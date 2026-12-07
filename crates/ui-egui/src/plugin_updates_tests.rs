@@ -3,6 +3,7 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 const API: &str = "https://api.github.com/repos/maker/gears/releases/latest";
 const ASSET: &str = "https://github.com/maker/gears/releases/download/v1.1.0/gears.zip";
 
@@ -18,6 +19,7 @@ fn package(id: &str, version: &str) -> Vec<u8> {
     package_with_repository(id, version, Some("maker/gears"))
 }
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 fn package_without_repository(id: &str, version: &str) -> Vec<u8> {
     package_with_repository(id, version, None)
 }
@@ -111,6 +113,7 @@ fn page(h: &mut crate::scenario::Harness, size: egui::Vec2, evidence: Option<&st
     }
 }
 
+#[cfg_attr(feature = "mas", allow(dead_code))] // only the GitHub tests use it, and the store build leaves them out
 fn review_dialog(h: &mut crate::scenario::Harness, evidence: &str) -> String {
     let ctx = crate::fonts::test_context();
     let mut textures = std::collections::HashMap::new();
@@ -170,6 +173,8 @@ fn a_rate_limit_ends_the_round_and_a_failure_skips_one_plugin() {
     assert_eq!(asked.lock().unwrap().len(), 2, "nothing more is asked after the rate limit");
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn a_url_package_uses_the_existing_review_before_installing_with_approved_folders() {
     crate::i18n::install();
@@ -257,6 +262,8 @@ fn a_url_package_uses_the_existing_review_before_installing_with_approved_folder
     assert_eq!(subscribed(&inventory), [("gears".into(), "maker/gears".into())], "later updates remain subscribed");
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn a_newer_release_puts_update_beside_the_toggle_and_updates_keeping_the_folders() {
     crate::i18n::install();
@@ -299,6 +306,8 @@ fn a_newer_release_puts_update_beside_the_toggle_and_updates_keeping_the_folders
     assert_eq!(calls.lock().unwrap().len(), 1, "no second check until tomorrow");
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn a_release_from_another_repository_is_not_offered() {
     crate::i18n::install();
@@ -313,6 +322,8 @@ fn a_release_from_another_repository_is_not_offered() {
     assert!(offered(&h.app, &plugin).is_some(), "the owner's case may differ");
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn a_download_that_is_not_the_offered_package_is_refused() {
     crate::i18n::install();
@@ -343,6 +354,8 @@ fn a_download_that_is_not_the_offered_package_is_refused() {
     assert_eq!(manifest["version"], "1.0.0");
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn an_update_cannot_change_the_recorded_repository() {
     crate::i18n::install();
@@ -362,6 +375,8 @@ fn an_update_cannot_change_the_recorded_repository() {
     assert_eq!(h.app.preferences.plugin_grants, grants);
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn offline_or_with_automatic_checks_off_nothing_shows() {
     crate::i18n::install();
@@ -390,6 +405,8 @@ fn a_release_without_a_digest_is_not_offered() {
     }
 }
 
+// Checks and installs from GitHub: every build but the Mac App Store one (`mas`).
+#[cfg(not(feature = "mas"))]
 #[test]
 fn a_rate_limit_holds_the_app_check_too() {
     crate::i18n::install();
@@ -397,4 +414,29 @@ fn a_rate_limit_holds_the_app_check_too() {
     settle(&mut h);
     let until = h.app.preferences.update.rate_limited_until;
     assert!(until > unix_now() + 500.0 && until <= unix_now() + 600.0, "{until}");
+}
+
+/// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: it never asks
+/// GitHub about a plugin's updates, offers one or downloads one, even for a plugin that names its
+/// repository and has a newer release that every other build would offer.
+#[cfg(feature = "mas")]
+#[test]
+fn the_store_build_never_checks_offers_or_downloads_plugin_updates() {
+    crate::i18n::install();
+    let new = package("gears", "1.1.0");
+    let (mut h, calls) = installed(Ok(release(Some(&sha256(&new)))), new);
+    settle(&mut h);
+    assert!(calls.lock().unwrap().is_empty(), "no request at all");
+    assert!(h.app.plugin_updates.offers.is_empty());
+    // An offer that got there anyway shows no Update button and downloads nothing.
+    let offer = parse_release(&release(Some(&"ab".repeat(32))), "maker/gears", "gears").unwrap();
+    h.app.plugin_updates.offers.insert("gears".into(), offer);
+    page(&mut h, egui::vec2(1280.0, 720.0), None);
+    assert!(crate::scenario::handle_at("prefs:plugin:gears").is_some(), "the card shows");
+    assert!(crate::scenario::handle_at("prefs:plugin:gears:update").is_none());
+    let dir = plugins_dir(&h);
+    let plugin = crate::plugin_slots::preferences_inventory(&mut h.app, &dir).into_iter().find(|p| p.id == "gears").unwrap();
+    start(&mut h.app, &h.ctx, &plugin);
+    assert!(h.app.plugin_updates.download.is_none() && h.app.plugin_updates.pending.is_none());
+    assert!(h.app.plugin_install.ask.is_none());
 }

@@ -1,8 +1,8 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
@@ -199,7 +199,7 @@ fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKin
     let saved = sk.clone();
     let param = if dim {
         let Some(v) = k.value() else { return Ok(None) };
-        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
+        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.measured_length(v) };
         Some(doc.new_model_param(&e, &unit)?)
     } else {
         None
@@ -568,6 +568,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
             c.driven = true;
         }
+        sk.refresh_offsets()?;
         before = Some(dof_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
         if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {
@@ -689,6 +690,7 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
     let pt = |p: usize| sk.point(p);
     match *k {
         OffsetDistance { ref output, .. } => sk.offset_dimension_points(output).map(|(a, b)| (a + b) * 0.5),
+        PatternSpacing { ref pattern, second, .. } => sk.pattern_spacing_points(pattern, second).map(|(a, b)| (a + b) * 0.5),
         PatternPoint { q, center, .. } => pt(center.unwrap_or(q)),
         PatternRadius { b, .. } => mid(b),
         Coincident { p, .. } | Fix { p } | Midpoint { p, .. } => pt(p),

@@ -1,5 +1,5 @@
-//! Planar helpers ([`Planar`]): the arcs a sketch tool draws from its picks, the side of a sketch
-//! curve a region lies on, the turn between two path directions, a frame section's corners, paper
+//! Planar helpers ([`Planar`]): the arcs a sketch tool draws from its picks, the circle a curve
+//! drawn as short lines lies on, the side of a sketch curve a region lies on, the turn between two path directions, a frame section's corners, paper
 //! strokes and the runs a round-joined line is stroked in, where a board's drilled hole reaches,
 //! whether a path runs through a profile's inside, and a sketch plane's normal and points as a sketch solver holds them. Plain numbers and the
 //! record's values in, plain numbers out.
@@ -34,6 +34,12 @@ pub trait Planar: Backend {
     fn on_line(&self, p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool;
     /// The centre of the circle through `a`, `b` and `c`; `None` for points on one line.
     fn circumcentre(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]>;
+    /// The circle the short lines `lines` (each its two ends) all lie on, as a curve drawn as its
+    /// chords does, such as a spline edge on paper: its centre and radius. `None` unless there are
+    /// at least three lines, every end lies on one circle within `tol` times one more than the
+    /// lines' span, and no line is longer than the radius, so that a few lines meeting at corners
+    /// on one circle are no arc.
+    fn lines_on_circle(&self, lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)>;
     /// The circle through `s`, `e` and `t`: its centre, radius and the sweep (radians) of the arc
     /// from `s` to `e` that passes through `t`; `None` for points on one line.
     fn three_point_circle(&self, s: [f64; 2], e: [f64; 2], t: [f64; 2]) -> Option<([f64; 2], f64, f64)>;

@@ -408,6 +408,11 @@ pub trait PluginHost {
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 
+    /// What a command entry that finished used of its budgets. Called once, after the entry
+    /// returned valid JSON and before the transaction commits. Not a guest capability; hosts
+    /// that do not report it need not implement it.
+    fn run_usage(&mut self, _usage: RunUsage) {}
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -590,6 +595,29 @@ impl HostLimits {
         }
         Ok(())
     }
+}
+
+/// What one finished run used of its budgets, each beside the limit the run had.
+/// Every budget of `runtime.limits` has its pair of figures here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RunUsage {
+    /// Fuel the guest's code used.
+    pub fuel_consumed: u64,
+    /// The run's fuel budget (`runtime.limits.fuel`, under the user's ceiling).
+    pub fuel_limit: u64,
+    /// Host calls the guest made.
+    pub host_calls: u64,
+    /// The run's host-call budget.
+    pub host_calls_limit: u64,
+    /// The largest size the guest's memory reached, in bytes.
+    pub memory_peak_bytes: u64,
+    /// The run's memory budget (`runtime.limits.memory_mib`), in bytes.
+    pub memory_limit_bytes: u64,
+    /// The time the guest's own code ran, in whole milliseconds. Time inside host calls does
+    /// not count, as for the deadline.
+    pub running_ms: u64,
+    /// The run's deadline for that time, in milliseconds.
+    pub deadline_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

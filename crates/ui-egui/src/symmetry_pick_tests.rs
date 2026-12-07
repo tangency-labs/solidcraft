@@ -6,8 +6,8 @@
 //! A constraint tool's pick may be a body's edge, a mirrored copy's too (#6348), and Collinear's or
 //! Tangent's an origin axis (#15461).
 
+use cad_values::Vec2;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
@@ -279,7 +279,7 @@ fn collinear_with_an_edge_of_a_mirrored_body_projects_the_edge() {
     h.app.run("solid.mirror", json!({"bodies":["Body1"],"plane":"YZ"})).unwrap();
     h.app.run("sketch.create", json!({"plane":{"face":[70,25,20]},"name":"Top"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[-100,10],[-100,40]],"ids":["side"]})).unwrap();
-    h.app.cam.target = solidcore_record::Vec3::new(-60.0, 25.0, 20.0);
+    h.app.cam.target = cad_values::Vec3::new(-60.0, 25.0, 20.0);
     h.app.cam.distance = 300.0;
     h.settle();
     let sketch = h.app.session.active_sketch.unwrap();
@@ -329,7 +329,7 @@ fn coincident_with_a_body_edge_at_its_middle_takes_the_middle() {
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY","offset":"30 mm"})).unwrap();
         h.app.run("sketch.point", json!({"point":[20,45],"id":"q"})).unwrap();
-        h.app.cam.target = solidcore_record::Vec3::new(20.0, 20.0, 20.0);
+        h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 20.0);
         h.app.cam.distance = 200.0;
         h.settle();
         h.app.start("sketch.constraint.coincident");

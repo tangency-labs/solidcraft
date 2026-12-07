@@ -273,6 +273,12 @@ impl Motion {
         ]
     }
 
+    /// How far the motion's end moves `p`: `at(p, 1) - p`.
+    #[must_use]
+    pub fn shift(&self, p: V) -> V {
+        sub(self.at(p, 1.0), p)
+    }
+
     /// `p` moved by the fraction `t` of the motion.
     #[must_use]
     pub fn at(&self, p: V, t: f64) -> V {
@@ -1076,6 +1082,52 @@ fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[C
         }
         _ => false,
     }
+}
+
+/// Whether a solid with faces on `surfaces` is a solid of revolution about one line parallel to
+/// `axis`: planes square to it, and cylinders, cones, spheres and tori about a common line along
+/// it. Such a solid slid without turning round an arc about a line along `axis` (its own line
+/// carried round the arc) fills, at every instant, the same set as the solid turned about the
+/// arc's centre: the turn differs from the slide only by a turn about its own line, which leaves
+/// it as it is. So its swept volume along the arc is its swept volume under that turn.
+///
+/// Returns a point on that line, or `None` when the solid is not such a solid of revolution.
+#[must_use]
+pub fn slides_round_as_turned(surfaces: &[Surface], axis: V) -> Option<V> {
+    let a = unit(axis)?;
+    let mut line: Option<(V, V)> = None;
+    for s in surfaces {
+        let ok = match s {
+            Surface::Plane { u_axis, v_axis, .. } => {
+                unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, a)) <= 1e-9)
+            }
+            Surface::Cylinder { frame, .. }
+            | Surface::Cone { frame, .. }
+            | Surface::Torus { frame, .. }
+            | Surface::Sphere { frame, .. } => {
+                let own = z_of(frame);
+                if !matches!(s, Surface::Sphere { .. }) && norm(cross(own, a)) > 1e-9 {
+                    false
+                } else {
+                    match line {
+                        None => {
+                            line = Some((frame.origin, a));
+                            true
+                        }
+                        Some((o, d)) => {
+                            let r = sub(frame.origin, o);
+                            norm(cross(r, d)) <= 1e-9 * (1.0 + norm(r))
+                        }
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    line.map(|(o, _)| o)
 }
 
 /// Whether every circle a turn moves points on meets a convex solid in one arc, and the turn

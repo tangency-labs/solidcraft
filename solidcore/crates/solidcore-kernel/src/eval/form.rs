@@ -406,6 +406,39 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
     }
 }
 
+/// A cone face's height range `v` with the end that lies within `tolerance` (mm) of the apex put
+/// on the apex itself; any other surface's, or a range neither or both of whose ends are that
+/// near, as it is. A face that reaches its apex has its box end where its boundary's points
+/// project, which rounding leaves a little short of the apex or past it, onto the other nappe: a
+/// form over that box has its end row a circle of a radius of rounding, not the apex point (and
+/// a negative one turns its control net back on itself). The end circle's points lie `|radius|
+/// / sin(half angle)` from the apex, so an end within `tolerance` of it is the apex to the face's
+/// tolerance, as a quarter's end within its reach is that quarter's ([`face_quarters`]). With the
+/// range comes which of its ends is now the apex.
+fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool; 2]) {
+    let as_is = ([lo, hi], [false, false]);
+    let Surface::Cone {
+        radius_at_origin,
+        half_angle,
+        ..
+    } = s
+    else {
+        return as_is;
+    };
+    let slope = det::tan(*half_angle);
+    let apex = -radius_at_origin / slope;
+    let sine = det::sin(*half_angle).abs();
+    if !(tolerance > 0.0 && sine > 0.0 && apex.is_finite()) {
+        return as_is;
+    }
+    let near = |h: f64| (radius_at_origin + h * slope).abs() <= tolerance * sine;
+    match (near(lo), near(hi)) {
+        (true, false) if apex < hi => ([apex, hi], [true, false]),
+        (false, true) if apex > lo => ([lo, apex], [false, true]),
+        _ => as_is,
+    }
+}
+
 /// How many quarters a cylinder, cone, sphere or torus face over `[u, v]` (its box on the label,
 /// as for [`surface_within`]) spans about the axis on its frame's quarter grid: five when the face
 /// does not start on a quarter line and more than three quarters are left to it. A face of less
@@ -530,7 +563,8 @@ pub fn tube_turned(s: &Surface, angle: f64) -> Option<Surface> {
 /// of the face in that direction), the form ends there too. A face's box is the extent of its
 /// boundary's points ([`extent`]), which may run past a quarter's end by as much as its edges lie
 /// off the surface; the form then covers no quarter for that alone (a torus face of half a tube
-/// would otherwise go round the whole tube).
+/// would otherwise go round the whole tube). A cone face's height range that ends within
+/// `tolerance` of the apex ends on the apex, its end row the apex point.
 pub fn surface_within(
     s: &Surface,
     domain: [[f64; 2]; 2],
@@ -673,6 +707,7 @@ fn surface_on(
             ))
         };
     }
+    let (v, apex_end) = on_apex(s, v, tolerance);
     let (reach_u, reach_v) = reaches(s, v, tolerance);
     let ((u_knots, ring), fu) = face_arcs(u, reach_u, own, wound)?;
     // The ring of arcs times a profile `(control, weight)` mapped to (radial, axial) about the
@@ -716,7 +751,17 @@ fn surface_on(
             half_angle,
         } => {
             let slope = det::tan(*half_angle);
-            let homogeneous = net(frame, &line, &|[h, _]| (radius_at_origin + h * slope, h))?;
+            // An end on the apex ([`on_apex`]) has its row the apex point itself: its radial
+            // exactly zero, not the rounding `radius_at_origin + apex * slope` leaves.
+            let [lo, hi] = [(v[0], apex_end[0]), (v[1], apex_end[1])].map(|(h, on)| {
+                if on {
+                    0.0
+                } else {
+                    radius_at_origin + h * slope
+                }
+            });
+            let ends = [([v[0], lo], 1.0), ([v[1], hi], 1.0)];
+            let homogeneous = net(frame, &ends, &|[h, radial]| (radial, h))?;
             Some((
                 Surface::RationalSpline {
                     u_knots,
@@ -1128,6 +1173,11 @@ fn extent_raw(
     // Where the face's turn round each periodic direction starts: the lower use of its seam, or
     // the lower of the two rulings it goes once round between.
     let mut seam: [Option<f64>; 2] = [None; 2];
+    // Whether the face is bounded in u by a 1-turn seam whose endpoints share one ruling angle
+    // (within rounding) while only the seam edge's interior bows across it and every other edge
+    // stays within that single turn. Distinguishes a slightly bowed internal seam from a genuine
+    // helical/winding seam whose endpoints advance around the axis.
+    let mut bowed_ruling_seam = false;
     for l in loops {
         // A loop is unwrapped from its own first point, so it can come out whole periods away
         // from the loops before it (a hole beside the seam projects to the seam's other side),
@@ -1477,19 +1527,53 @@ fn extent_raw(
                         (low <= high).then_some((low, high))
                     })
                     .collect();
-                let range = |k: usize| ranges.get(k).copied().flatten();
+                let first_of = |k: usize| {
+                    let from = starts.get(k).copied()?;
+                    let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                    bounds
+                        .get(from..to)?
+                        .iter()
+                        .find(|b| b.1 == d)
+                        .map(|b| placed(b.0, b.2))
+                };
+                let last_of = |k: usize| {
+                    let from = starts.get(k).copied()?;
+                    let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                    bounds
+                        .get(from..to)?
+                        .iter()
+                        .rev()
+                        .find(|b| b.1 == d)
+                        .map(|b| placed(b.0, b.2))
+                };
                 let mut start: Option<f64> = None;
                 for (i, (c, t, f)) in l.iter().enumerate() {
                     for (j, (c2, t2, f2)) in l.iter().enumerate().skip(i + 1) {
                         if !(f != f2 && t == t2 && c == c2) {
                             continue;
                         }
-                        let (Some((a, _)), Some((b, _))) = (range(i), range(j)) else {
+                        let (Some(a), Some(b)) = (first_of(i), first_of(j)) else {
                             continue;
                         };
                         if ((b - a) / per).round().abs() == 1.0 {
                             let low = a.min(b);
                             start = Some(start.map_or(low, |s| s.min(low)));
+                            if d == 0 {
+                                let rounding = per * TURN_ROUNDING;
+                                let ends_aligned = last_of(i)
+                                    .is_some_and(|la| (la - a).abs() <= rounding)
+                                    && last_of(j).is_some_and(|lb| (lb - b).abs() <= rounding);
+                                let others_in_turn = ranges.iter().enumerate().all(|(k, r)| {
+                                    k == i
+                                        || k == j
+                                        || r.is_none_or(|(r0, r1)| {
+                                            r0 >= low - rounding && r1 <= low + per + rounding
+                                        })
+                                });
+                                if ends_aligned && others_in_turn {
+                                    bowed_ruling_seam = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1567,7 +1651,12 @@ fn extent_raw(
             let room = per * TURN_ROUNDING + 2.0 * reach_angle;
             *ixm(&mut hi, d) = if span <= 1e-9 * per {
                 ix(&lo, d) + per
-            } else if !may_wind || d != 0 || span <= per + room || back <= per + room {
+            } else if !may_wind
+                || d != 0
+                || span <= per + room
+                || back <= per + room
+                || (bowed_ruling_seam && ix(&seam, d).is_some() && span < 1.5 * per)
+            {
                 // More than a turn wide, the box is the turn between the two edges that bound
                 // it (its seam's two uses, or the two rulings it goes round between): the other
                 // edges' ends lie within their tolerance of those, on either side, and an end a

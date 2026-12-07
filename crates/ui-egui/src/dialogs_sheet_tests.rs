@@ -1832,8 +1832,8 @@ fn convert_takes_the_faces_picked_and_the_bend_edges() {
 }
 
 /// Convert (#6748) fixes no face: it takes the body, the edges that bend and the faces it skips,
-/// and the material's side; a solid tray converts with its top skipped. Edit Feature brings all
-/// of it back.
+/// the material's side and whether the body is kept; a solid tray converts with its top skipped,
+/// beside the block it was made from. Edit Feature brings all of it back.
 #[test]
 fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let mut s = Session::default();
@@ -1865,7 +1865,16 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     }
     let c = apply_commands(&app, &d).unwrap();
     assert!(c[0].1.get("direction").is_none());
+    // Replacing the body is the default, and goes unsaid; Keep Original Body sends it.
+    assert!(c[0].1.get("keep_body").is_none(), "{}", c[0].1);
+    if let Kind::Sheet(Sm::Convert { keep_body, .. }) = &mut d.kind {
+        *keep_body = true;
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["keep_body"], json!(true), "{}", c[0].1);
     run_all(&mut app, c);
+    let names: Vec<String> = app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block (2)", "Block"], "the block stays beside its sheet");
     let flat = app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
     assert_eq!(flat["bends"].as_array().map(Vec::len), Some(4), "{flat}");
     // Edit Feature as the app opens it: rolled back to before the conversion, where the skipped
@@ -1873,7 +1882,7 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let f = app.session.doc.features.last().unwrap().clone();
     app.edit_feature(f.id);
     let e = app.dialog.clone().unwrap();
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, .. })));
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, keep_body: true, .. })));
     assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 1, 0, 0]);
 }
 
@@ -1991,14 +2000,14 @@ fn tab_dialog_joins_the_profile_to_the_sheet() {
         // From (30, 50) to (70, 90) on the top face: over its y = 60 edge by 30 mm.
         use solidcraft_engine::geom::prelude::*;
         let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-        let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+        let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
         app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
         app.run("sketch.finish", json!({})).unwrap();
         let ear = app.session.model.state().sketches.last().map(|ss| ss.feature).unwrap();
         // The face's projected outline parts the profile: the region past the y = 60 edge.
-        let past = plane.to_local(solidcore_record::Vec3::new(50.0, 80.0, 2.5));
+        let past = plane.to_local(cad_values::Vec3::new(50.0, 80.0, 2.5));
         let ss = crate::open_meshing::session_world(&app.session).sketch(ear).unwrap().clone();
-        let index = ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(past.x, past.y))).unwrap();
+        let index = ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(past.x, past.y))).unwrap();
         app.start("sheet.tab");
         let mut d = app.dialog.clone().unwrap();
         assert!(matches!(&d.kind, Kind::Sheet(Sm::Tab {})));
@@ -2028,7 +2037,7 @@ fn an_unchanged_tab_edit_keeps_every_profile() {
     app.run("sketch.create", json!({"plane": {"face": [50, 30, 2.5]}, "name": "Ear"})).unwrap();
     use solidcraft_engine::geom::prelude::*;
     let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-    let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+    let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
     app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
     app.run("sheet.tab", json!({"sketch": "Ear"})).unwrap();
@@ -2224,6 +2233,28 @@ fn design_camera_is_unchanged_while_the_flat_pattern_has_focus() {
     }
 }
 
+/// A plain drag in the flat pattern that ends over a panel draws no selection box and selects
+/// nothing of the design hidden under the flat pattern (#25872).
+#[test]
+fn a_flat_pattern_drag_into_a_panel_selects_nothing_underneath() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = crate::fonts::test_context();
+    let mut app = flat_app("fusion", crate::ui_kit::LayoutMode::Floating);
+    app.shell.workspace_panels.insert("test:panel", Rect::from_min_size(pos2(20.0, 60.0), vec2(160.0, 200.0)));
+    let (mut t, none) = (0.0, Modifiers::NONE);
+    let (a, b) = (pos2(760.0, 560.0), pos2(100.0, 160.0));
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a)]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: none }]);
+    for k in 1..=8 {
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
+    }
+    assert!(app.viewport.boxsel.is_none(), "no selection box in the flat pattern");
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: none }]);
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    assert!(app.session.selection.is_empty(), "nothing underneath is selected");
+}
+
 /// Fit and Home frame the flat pattern (not the model), and leave the Design camera alone.
 #[test]
 fn fit_and_home_frame_the_flat_pattern() {
@@ -2337,6 +2368,76 @@ fn flat_perforations_cull_offscreen_and_subpixel_holes() {
     assert!(flat_circles(&mut app, &dialog, rect).is_empty());
 }
 
+/// The Jog dialog builds `sheet.jog` from the picked sketch line and its rows; Edit Feature brings
+/// the line, the offset, what it is measured between and the line's position back.
+#[test]
+fn jog_dialog_builds_the_command_and_edit_feature_restores_it() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut app = plate(mode);
+        let sk = app.session.doc.features[0].id;
+        app.session.selection = vec![Sel::Profile { sketch: sk, index: 0 }];
+        app.start("sheet.flange");
+        let c = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        run_all(&mut app, c);
+        app.dialog = None;
+        let t = app.session.model.state().surface_sheets[0].thickness;
+        app.session.execute("sketch.create", &json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.session.selection = vec![Sel::SketchCurve { id: "jl".into(), sketch: None }];
+        app.start("sheet.jog");
+        let mut d = app.dialog.clone().unwrap();
+        assert_eq!(d.primary().map(|p| p.0), Some("Offset"));
+        if let Kind::Sheet(Sm::Jog { offset, measure, position, flip, .. }) = &mut d.kind {
+            *offset = "15 mm".into();
+            *measure = 1;
+            *position = 2;
+            *flip = true;
+        } else {
+            panic!("the Jog dialog");
+        }
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].0, "sheet.jog");
+        assert_eq!(c[0].1["offset"], "15 mm");
+        assert_eq!(c[0].1["measure"], "inside");
+        assert_eq!(c[0].1["position"], "end");
+        assert_eq!(c[0].1["flip"], true);
+        assert_eq!(c[0].1["curve"], "jl");
+        run_all(&mut app, c);
+        assert_eq!(app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].as_array().map(Vec::len), Some(2));
+        let f = app.session.doc.features.last().unwrap().clone();
+        let e = edit_dialog(&app, f.id, None).unwrap();
+        assert!(matches!(&e.kind, Kind::Sheet(Sm::Jog { measure: 1, position: 2, flip: true, .. })));
+        assert!(matches!(e.inputs[0].items.first(), Some(Sel::SketchCurve { id, .. }) if id == "jl"));
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].0, "timeline.redefine");
+        assert_eq!(c[0].1["params"]["offset"], "15 mm");
+        assert_eq!(c[0].1["params"]["measure"], "inside");
+    }
+}
+
+/// An edited jog made from two points, given a sketch line instead, follows the line: the points
+/// it kept are not sent with it (the engine reads `points` before `sketch` and `curve`).
+#[test]
+fn an_edited_jog_from_points_follows_a_sketch_line_picked_instead() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let t = app.session.model.state().surface_sheets[0].thickness;
+    app.session.execute("sketch.create", &json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
+    app.session.execute("sketch.line", &json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+    app.session.execute("sketch.finish", &json!({})).unwrap();
+    app.run("sheet.jog", json!({"points": [[60, 0, t], [60, 60, t]], "offset": 15})).unwrap();
+    let f = app.session.doc.features.last().unwrap().clone();
+    let mut e = edit_dialog(&app, f.id, None).unwrap();
+    let kept = apply_commands(&app, &e).unwrap();
+    assert!(kept[0].1["params"].get("points").is_some(), "{}", kept[0].1);
+    e.inputs[0].items = vec![Sel::SketchCurve { id: "jl".into(), sketch: None }];
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["curve"], "jl");
+    assert!(c[0].1["params"].get("points").is_none(), "{}", c[0].1);
+}
+
 /// The hem's handle sits on the centre line of the hem layer, at the outer face of its fold, and
 /// points along the hem toward its tip (#5828): dragging it changes the Length, which is measured
 /// from the fold's outer face to the tip, so the handle's start plus Length lands on the tip.
@@ -2365,6 +2466,60 @@ fn hem_handle_runs_along_the_hem_to_its_tip() {
         assert!(dir.dist(Vec3::Y) < 1e-6, "flip={flipped}: the handle points along the hem to its tip, got {dir:?}");
         assert!((at.z - centre_z).abs() < 0.05, "flip={flipped}: the handle starts on the hem's centre line: {at:?} vs z={centre_z}");
         assert!((at.y + 5.0 - tip_y).abs() < 0.05, "flip={flipped}: start plus Length reaches the tip: {at:?} vs y={tip_y}");
+    }
+}
+
+/// An edge flange's Height arrow lies along the flange at its angle and points at its far edge
+/// (#26178): at 45° it leans out over the edge, not straight up out of the sheet. Checked against
+/// the flange built: past the bend, the leg's faces are either along the arrow (its two sides and
+/// its inner and outer faces) or square to it (its far edge, which lies ahead of the pick).
+#[test]
+fn flange_height_arrow_lies_along_the_flange_at_its_angle() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (deg, flipped, want) in [
+        (45.0, false, Vec3::new(0.0, -h, h)),
+        (45.0, true, Vec3::new(0.0, -h, -h)),
+        (90.0, false, Vec3::Z),
+        (90.0, true, -Vec3::Z),
+        (135.0, false, Vec3::new(0.0, h, h)),
+    ] {
+        let case = format!("{deg}° flip={flipped}");
+        let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+        app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+        let body = app.session.model.state().surface_sheets[0].body.clone();
+        let pick = Vec3::new(50.0, 0.0, 2.5);
+        app.session.selection = vec![edge_sel(&app.session, pick).unwrap()];
+        app.start("sheet.flange");
+        let mut d = app.dialog.clone().unwrap();
+        let Kind::Sheet(Sm::Flange { height, angle, flip, .. }) = &mut d.kind else { panic!("flange dialog") };
+        *height = "40 mm".into();
+        *angle = format!("{deg} deg");
+        *flip = flipped;
+        // As each frame does: the picks make it an edge flange, whose Height the arrow drives.
+        assert_eq!(d.primary().map(|p| p.0), Some("Height"), "{case}");
+        let dir = arrow(&app, &d).unwrap_or_else(|| panic!("{case}: an edge flange has an arrow"));
+        assert!(dir.dist(want) < 1e-6, "{case}: the arrow lies along the flange, got {dir:?}");
+        let (_, drawn) = crate::canvas::anchor(&app, &d).unwrap();
+        assert!(drawn.is_some_and(|v| v.dist(dir) < 1e-9), "{case}: the viewport draws that arrow");
+        let commands = apply_commands(&app, &d).unwrap();
+        run_all(&mut app, commands);
+        let m = crate::open_meshing::session_world(&app.session).body(&body).unwrap().mesh();
+        // The leg past the bend: more than 15 mm along the arrow from the pick and clear of the
+        // plate's thickness (at 135° the arrow leans back over the plate, whose far end is ahead).
+        let in_leg = |v: &Vec3| (*v - pick).dot(dir) > 15.0 && (v.z - 1.25).abs() > 5.0;
+        let leg: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).filter(|tri| tri.iter().all(in_leg)).collect();
+        assert!(!leg.is_empty(), "{case}: the flange reaches 15 mm along the arrow");
+        let mut ahead = 0;
+        for [a, b, c] in &leg {
+            let Some(n) = (*b - *a).cross(*c - *a).normalized() else { continue };
+            let along = n.dot(dir).abs();
+            assert!(along < 1e-6 || along > 1.0 - 1e-6, "{case}: a leg face slants across the arrow: normal {n:?}");
+            if along > 1.0 - 1e-6 {
+                ahead += 1;
+                assert!((*a - pick).dot(dir) > 30.0, "{case}: the face square to the arrow is the far edge, ahead of the pick");
+            }
+        }
+        assert!(ahead > 0, "{case}: the far edge stands square to the arrow");
     }
 }
 

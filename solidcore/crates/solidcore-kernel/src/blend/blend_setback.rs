@@ -146,7 +146,11 @@ pub use scale::{certified_scale, CertifiedScale};
 const OP: &str = "blend::blend_setback";
 
 /// An index or size past a table of the setback fill ([`WHY_TABLE`], status `SM_ERR`): one
-/// condition at every index helper and size step of the fill and its child modules.
+/// condition at every index helper and size step of the fill and its child modules. Cold
+/// and out of line, so that the helpers ([`el`], [`el_ref`], [`el_mut`]) stay small enough to
+/// inline into the fill's coefficient loops.
+#[cold]
+#[inline(never)]
 #[track_caller]
 fn past_table() -> SolidError {
     defect(WHY_TABLE)
@@ -841,16 +845,19 @@ fn smin(a: f64, b: f64) -> f64 {
 }
 
 /// An element of a slice, [`past_table`] past its end.
+#[inline]
 fn el<T: Copy>(v: &[T], i: usize) -> Result<T> {
     v.get(i).copied().ok_or_else(past_table)
 }
 
 /// A reference to an element of a slice, [`past_table`] past its end.
+#[inline]
 fn el_ref<T>(v: &[T], i: usize) -> Result<&T> {
     v.get(i).ok_or_else(past_table)
 }
 
 /// A mutable reference to an element of a slice, [`past_table`] past its end.
+#[inline]
 fn el_mut<T>(v: &mut [T], i: usize) -> Result<&mut T> {
     v.get_mut(i).ok_or_else(past_table)
 }

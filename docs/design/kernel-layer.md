@@ -279,6 +279,9 @@ Each comes later as its own `OpKind`, once v1 is measured:
 - **Direct edit and repair:** delete, remove, copy and reverse faces; `repair` and
   `heal_tolerance_defects`.
 - **Record services that measure slow:** classification, distance and rays.
+- **Swept volume of a solid:** `Modelling::swept_volume`, a body carried along a slide, a turn
+  or a screw (`SolidMotion`). It is in the interface already; solidcore builds it and the other
+  backends refuse it until they do, so it is not routed yet.
 
 ### The trait
 
@@ -497,6 +500,11 @@ What moves, one landable pull request each, with no path change for any caller:
 5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
    geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
    kernel-api may depend on no `solidcore*` crate.
+6. **kernel-api drops the shipped kernel's continuity table.** `continuity::shipped_levels` is
+   solidcore's data, kept in kernel-api only so an order check written as `g.built_by(..)`
+   compiles on both sides of #27577. It is the fallback when no registered kernel answers. Once
+   the router always answers (solidcore registered like any other kernel), the table moves to
+   solidcore's adapter, and kernel-api holds no single kernel's data.
 
 Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
 naming corpus on solidcore and through the loopback, the app tests of the crates touched).
@@ -1657,6 +1665,11 @@ others matter only if someone brings another kernel.
    and use `solidcore-tess` display types: `TessPlan`, `Mesh`, and the display-only plan
    evaluator. Keep them as a listed display-format exception, or route them through a
    display-data crate? Phase 1 keeps them as the listed exception, and changes nothing there.
+   Answered for the mesh and the plan (2026-12): the neutral crate `cad-mesh` holds `Mesh` and the
+   plan as data a viewport reads (`FacePlan`, `PoleNode`, `PoleRule`, the `DisplayPlan` trait with
+   its borrowed `PlanSurface` views); solidcore-tess re-exports them and implements `DisplayPlan`
+   for its `TessPlan`, so viewport and viewport-gpu name no solidcore crate. A registered kernel
+   gives a plan through `HeldBody::display_plan`; one that gives none is drawn from its mesh.
 3. **Licence review for third-party kernels.** Each kernel gets a licence and provenance review
    before its adapter, covering its test kits and generated test suites. SolidCraft takes no
    GPL/LGPL code and doesn't read it, and a test kit derived from an LGPL kernel's suites

@@ -1918,7 +1918,7 @@ fn tool_body_source(path: &str) -> bool {
             || TOOL_HELPERS.split_ascii_whitespace().any(|prefix| stem.starts_with(prefix)))
 }
 
-const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch cut_bodies hole_presets personal_sheet_rules sheet_rule_library op_auto
+const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch hole_presets personal_sheet_rules sheet_rule_library op_auto
     pattern_components primitive_placement sketch_modify_ui sketch_text sketch_attachment_ui material_editor material_card_review rule_editor weld_panel_sections";
 const KIT_FIELDS: &str = "form_row row expr_row expr_row_positive text_row hint_row hint_row_positive checkbox_grid choice_row count_row step_row
     checked_row checked_expr_row dropdown checkbox segmented segmented_icons slider number_field action_row value_row range_track text_field hint_field

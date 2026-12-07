@@ -139,7 +139,11 @@ fn params_with_axes(
         // align with its projected midpoint (Horizontal/Vertical picks the nearer axis after
         // projection).
         ("sketch.constraint.horizontal_vertical", [a, b]) => {
-            if let Some((pt, line)) =
+            // A fit spline selected together with one of its own tangent handle lines (#25717):
+            // the spline cannot be horizontal or vertical itself, so constrain the handle line.
+            if let Some(id) = sketch.and_then(|sketch| own_spline_handle_line(selection, sketch, active)) {
+                Some(json!({"line": id}))
+            } else if let Some((pt, line)) =
                 point_operand(a, active).zip(own_curve(b, active)).or_else(|| point_operand(b, active).zip(own_curve(a, active)))
             {
                 point_line_alignment(sketch?, &pt, line)
@@ -384,6 +388,30 @@ takes! {
     symmetry => "sketch.constraint.symmetry",
     tangent => "sketch.constraint.tangent",
     vertical => "sketch.constraint.vertical",
+}
+
+/// When `selection` holds a fit-point spline together with one of its own tangent handle lines
+/// (in either order), return the handle line's id (#25717).
+fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch, active: Option<u64>) -> Option<&'a str> {
+    let [a, b] = selection else { return None };
+    let (a, b) = (own_curve(a, active)?, own_curve(b, active)?);
+    if a == b {
+        return None;
+    }
+    let is_handle_of = |line_id: &str, spline_id: &str| {
+        let Some(line) = sketch.curve_index(line_id).and_then(|i| sketch.curves.get(i)) else { return false };
+        let Some(spline) = sketch.curve_index(spline_id).and_then(|i| sketch.curves.get(i)) else { return false };
+        matches!(line.kind, crate::sketch::CurveKind::Line { .. })
+            && line.spline_handle_of.as_deref() == Some(spline_id)
+            && matches!(spline.kind, crate::sketch::CurveKind::Spline { control: false, .. })
+    };
+    if is_handle_of(a, b) {
+        Some(a)
+    } else if is_handle_of(b, a) {
+        Some(b)
+    } else {
+        None
+    }
 }
 
 /// Two distinct point intents for the alignment command, without creating sketch points.
