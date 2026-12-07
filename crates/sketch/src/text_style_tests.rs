@@ -180,6 +180,7 @@ fn a_sketch_sets_its_text_on_one_of_its_curves() {
         height: 10.0,
         angle: 0.7,
         font: None,
+        color: None,
         style: TextStyle { path: Some(path.into()), ..TextStyle::default() },
         exprs: Default::default(),
     };
@@ -203,6 +204,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
         height: 5.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: TextStyle::default(),
         exprs: Default::default(),
     };
@@ -214,6 +216,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
         height: 5.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: TextStyle {
             bold: true,
             italic: true,
