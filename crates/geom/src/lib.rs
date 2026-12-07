@@ -139,3 +139,6 @@ pub fn finite_or(x: f64, fallback: f64) -> f64 {
 
 #[cfg(test)]
 mod tests;
+
+// Shared deterministic maths, also used by the kernel.
+pub use solidcraft_math::det;

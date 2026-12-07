@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cad-geom = { workspace = true }
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
 serde = { workspace = true }

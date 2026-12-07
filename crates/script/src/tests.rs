@@ -348,6 +348,8 @@ fn number_parsing_works_with_and_without_host_maths() {
 #[test]
 fn without_host_maths_nothing_falls_back_to_libm() {
     let rt = Runtime::new(Profile::new(Limits::generator())).unwrap();
+    let error = rt.run("cos(1.0)", &quiet()).unwrap_err().to_string();
+    assert!(error.contains("no function") && error.contains("cos"), "{error}");
     assert!(matches!(rt.run("sin(1.0)", &quiet()), Err(ScriptError::Runtime { .. })));
     assert!(matches!(rt.run("2.0 ** 0.5", &quiet()), Err(ScriptError::Runtime { .. })));
     assert!(matches!(rt.run("let x = 2.0; x **= 0.5; x", &quiet()), Err(ScriptError::Runtime { .. })));

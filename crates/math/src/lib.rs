@@ -54,3 +54,6 @@ pub mod prelude {
     pub use crate::Vec2Geom as _;
     pub use crate::Vec3Geom as _;
 }
+
+/// The deterministic maths shared with the kernel.
+pub use cad_geom::det;

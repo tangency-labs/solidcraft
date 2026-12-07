@@ -41,7 +41,7 @@ impl Class {
 /// The layering table. Names are package names without the `solidcraft-`
 /// prefix.
 pub const TABLE: &[(&str, Class)] = &[
-    // SolidCraft's shared maths on plain values: every feature crate's, and no kernel's (cad-values only)
+    // SolidCraft's shared maths on plain values: every feature crate's, and no kernel's (plain values and kernel-neutral maths)
     ("math", Class::Layer(0)),
     ("geom", Class::Layer(0)),
     ("kernel-services", Class::Layer(0)),
@@ -632,10 +632,10 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 
 /// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
 /// "The neutral crate"): plain values and the display mesh a kernel and the app both name, and the
-/// B-spline basis both run (`cad-nurbs`). They live there only so
+/// B-spline basis and deterministic maths both run (`cad-nurbs`, `cad-geom`). They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
