@@ -1105,6 +1105,64 @@ pub(crate) fn gn_enclose_over_using(
     }
 }
 
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
+/// face whose part of the box crosses such a line taken on the one polynomial piece the
+/// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
+/// [`gn_enclose_over_using`] takes it, the hull of its parts. One solve, no cells: the
+/// continued piece is smooth, so Krawczyk's operator is exact on its system at any order.
+///
+/// Only for a caller that knows every foot over `at.s` lies in that piece's closed span,
+/// where the continued piece is the face: the definition box's net piece, between two of
+/// its stations (`partials_on` in [`super::definition_box`] states why). `None` where no
+/// face's first box crosses such a line (not this case), where Krawczyk's test fails, or
+/// where the root it proves does not meet the piece's closed span (not on the face).
+///
+/// # Errors
+///
+/// As [`gn_enclose_over`]; a box past a face's end its kind does not continue is refused
+/// by name (`FootPastDomainEnd`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gn_enclose_on_held_pieces(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    at: &SpanAt,
+    r: [f64; 2],
+    side: [f64; 2],
+    order_s: usize,
+    ends: [EndContinuation; 2],
+    held: [[f64; 2]; 2],
+) -> Result<Option<Enclosure>> {
+    let (_, x0) = guess_box(at);
+    let low = low_lines_in(faces_n, &x0);
+    if !low.iter().any(|&l| l) {
+        return Ok(None);
+    }
+    let [n0, n1] = faces_n;
+    let [[u0, v0], [u1, v1]] = held;
+    let cell = |n: &Nurbs, low: bool, u: f64, v: f64| {
+        if low {
+            FaceCell::Piece(span(&n.u, n.p, n.nu, u), span(&n.v, n.q, n.nv, v))
+        } else {
+            FaceCell::Hull
+        }
+    };
+    let [l0, l1] = low;
+    let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
+    match enclose_over_cells(
+        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+    )? {
+        Inner::Proved(e) => {
+            let (enc, b) = *e;
+            let [c0, c1] = cells;
+            let on = meets_own_cell(n0, c0, &b, 0) && meets_own_cell(n1, c1, &b, 1);
+            Ok(on.then_some(enc))
+        }
+        Inner::Excluded | Inner::Straddles(_) | Inner::Crosses(_) | Inner::Unproved => Ok(None),
+    }
+}
+
 /// Whether each face's part of the box `x` crosses one of its knot lines below
 /// [`FEET_BOX_CONTINUITY`].
 fn low_lines_in(faces_n: [&Nurbs; 2], x: &[Ivl; 4]) -> [bool; 2] {
@@ -6976,6 +7034,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// T-4812: a span whose feet end on a face's knot line below `C^2` (a station there, as a
+    /// definition's net has one where a foot crosses a line), enclosed to order 2 in s, which
+    /// the cell path does not take. The face is a floor folded at x = 0 (degree 1, a simple
+    /// knot: `C^0` by count), flat for x <= 0 and falling for x >= 0; the other the wall
+    /// y = -r. The ball's centre runs along `(x, 0, r)`, x from -0.004 to 0, its feet
+    /// `(x, -r, r)` and `(x, 0, 0)`, all on the flat piece. The one solve is not proved (its
+    /// box crosses the fold); on the piece the feet at the span's middle are in, continued,
+    /// it is proved and holds the feet. Held on the falling piece the continued root is off
+    /// that piece and nothing is proved; a span whose box crosses no such line is not this
+    /// case.
+    #[test]
+    fn feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let net = |u: Vec<f64>, rows: &[[f64; 3]]| {
+            let mut pw = Vec::new();
+            for row in rows {
+                pw.extend([row[0], row[1], row[2], 1.0]);
+            }
+            Nurbs {
+                p: 1,
+                q: 1,
+                nu: rows.len() / 2,
+                nv: 2,
+                u,
+                v: vec![-3.0, -3.0, 3.0, 3.0],
+                pw,
+            }
+        };
+        let wall = net(
+            vec![-3.0, -3.0, 3.0, 3.0],
+            &[
+                [-3.0, -r, -3.0],
+                [-3.0, -r, 3.0],
+                [3.0, -r, -3.0],
+                [3.0, -r, 3.0],
+            ],
+        );
+        let floor = net(
+            vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            &[
+                [-1.0, -3.0, 0.0],
+                [-1.0, 3.0, 0.0],
+                [0.0, -3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, -3.0, -0.5],
+                [1.0, 3.0, -0.5],
+            ],
+        );
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let (rr, side) = ([r, r], [-1.0, 1.0]);
+        let ends = [EndContinuation::default(); 2];
+        let piece = |lo: f64, hi: f64| SpanAt {
+            s: Ivl::new(lo, hi),
+            xa: [x(lo), r, x(lo), 0.0],
+            xb: [x(hi), r, x(hi), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let at = piece(0.0, 1.0);
+        let (_, b) = guess_box(&at);
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        // the one solve at order 2: its box crosses the fold, not proved
+        let one = gn_enclose_over_using(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            rr,
+            side,
+            0,
+            2,
+            None,
+            None,
+            ends,
+            2,
+        );
+        assert!(
+            matches!(one, Ok(None)),
+            "{:?}",
+            one.map(|e| e.map(|e| e.x[2].at(0, 0)))
+        );
+        let held = |u: f64| {
+            gn_enclose_on_held_pieces(
+                &k,
+                [&wall, &floor],
+                &ln,
+                &at,
+                rr,
+                side,
+                2,
+                ends,
+                [[x(0.5), r], [u, 0.0]],
+            )
+        };
+        // on the flat piece, the feet at the span's middle there
+        let e = held(x(0.5)).unwrap().expect("proved on the held piece");
+        for s in [0.0, 1.0] {
+            let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
+            for (f, w) in want.into_iter().enumerate() {
+                let xs = &e.f[f];
+                let got = V3 {
+                    x: xs.a[0].c[0][0],
+                    y: xs.a[1].c[0][0],
+                    z: xs.a[2].c[0][0],
+                };
+                assert!(holds(got, w), "foot {f} at s {s}: {w:?} not in {got:?}");
+            }
+        }
+        let u = e.x[2].at(0, 0);
+        assert!(u.lo <= x0 && 0.0 <= u.hi && u.hi < 1.0e-6, "floor u {u:?}");
+        // held on the falling piece: its continued root is off that piece
+        assert!(matches!(held(0.5), Ok(None)));
+        // a span whose box stays on the flat piece: not this case
+        let away = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &piece(0.0, 0.25),
+            rr,
+            side,
+            2,
+            ends,
+            [[x(0.1), r], [x(0.1), 0.0]],
+        );
+        assert!(matches!(away, Ok(None)));
     }
 
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and

@@ -857,6 +857,28 @@ fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
     assert!(cuts.is_empty(), "{cuts:?}");
 }
 
+/// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
+/// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
+/// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
+/// and the rim's crossing station sits there; the definition's enclosure over a box across that
+/// line was refused at the order the certificate needs, at every budget, so both rounds failed
+/// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
+/// builds and every body passes the check.
+#[test]
+fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let names: Vec<&str> = s.model.results.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"Fillet3") && names.contains(&"Fillet4"), "{names:?}");
+    let state = s.model.state();
+    for b in &state.bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+    }
+}
+
 /// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
 /// arc's top edge and the front upright at the arc) rounded R1000: no corner where the rounds
 /// meet is found ("Unable to Compute Geometry"), which solidcore refuses as too large naming no
