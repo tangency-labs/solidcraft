@@ -1277,7 +1277,8 @@ mod tests {
         let top = [Vec3::new(5.0, 10.0, 30.0)];
         let solid = boxed();
         assert!(solid.held_body().is_none());
-        let want = [crate::fillet(&solid, &edge, 2.0).unwrap(), crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid, &top, 1.0).unwrap()];
+        let want =
+            [crate::fillet(&solid, &edge, 2.0).unwrap(), crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid, &top, 1.0).unwrap()];
         let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             let first = crate::fillet(&solid, &edge, 2.0).unwrap();
             let kept = solid.imports.get(NAME, &solid.record).and_then(Result::ok).flatten().expect("imported");

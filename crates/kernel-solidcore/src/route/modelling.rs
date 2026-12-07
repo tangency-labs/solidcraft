@@ -487,7 +487,9 @@ pub(crate) fn held_one_with<T>(
         Ok(operand) => operand,
         Err(e) => return Some(Err(e)),
     };
-    Some(super::held_kernel::ask(op.name(), |k| ask(k, operand.held()))?.and_then(|(made, extra)| made_from(made, body, &operand).map(|b| (b, extra))))
+    Some(
+        super::held_kernel::ask(op.name(), |k| ask(k, operand.held()))?.and_then(|(made, extra)| made_from(made, body, &operand).map(|b| (b, extra))),
+    )
 }
 
 /// A body the registered kernel made from `body` (`operand`, as it holds it), held, with its
@@ -516,7 +518,10 @@ fn held_parts(
         Ok(operand) => operand,
         Err(e) => return Some(Err(e)),
     };
-    Some(super::held_kernel::ask(op.name(), |k| ask(k, operand.held()))?.and_then(|made| made.into_iter().map(|m| made_from(m, body, &operand)).collect()))
+    Some(
+        super::held_kernel::ask(op.name(), |k| ask(k, operand.held()))?
+            .and_then(|made| made.into_iter().map(|m| made_from(m, body, &operand)).collect()),
+    )
 }
 
 /// `tool` as the kernel holding `held` names it ([`solidcraft_kernel_api::HeldSplitTool`]):

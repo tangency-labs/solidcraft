@@ -1360,7 +1360,9 @@ impl Body {
             RecordCell::Held(cell) => cell.numbering()?,
             // A solidcore body imported into the one kernel asked for an operation on it: that
             // kernel's ids of its record's faces (none when no kernel, or two, imported it).
-            RecordCell::Ready(_) | RecordCell::Moved(_) => return self.imports.only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect()),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => {
+                return self.imports.only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
+            }
         };
         faces.iter().map(|&f| numbering.face_id(f)).collect()
     }
