@@ -685,7 +685,7 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result
     let lettering = Lettering::of(s, drawing);
     let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
-    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, true);
+    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
     let (images, logos) = (crate::drawing_pictures::groups(drawing, sheet), crate::drawing_pictures::logo_items(drawing, sheet));
     let mut assembly =
@@ -1796,6 +1796,18 @@ const MARK_GAP_MM: f64 = 2.0;
 /// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
 /// paper millimetres.
 const CUT_GAP_MM: f64 = 2.0;
+
+/// Whether `view` contributes to sheet `sheet`'s labels: it stands on the sheet, or it is a detail
+/// or a section whose mark or cutting line draws on its parent there. A child moved to a sheet of
+/// its own keeps its label text there, but ISO 128 puts its mark and cut on the parent wherever
+/// that stands (#26730).
+fn labels_on(d: &Drawing, view: &View, sheet: u64) -> bool {
+    view.sheet == sheet
+        || match &view.kind {
+            ViewKind::Detail { parent, .. } | ViewKind::Section { parent, .. } => d.view(*parent).is_some_and(|p| p.sheet == sheet),
+            _ => false,
+        }
+}
 
 /// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
@@ -3267,7 +3279,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
             let record = sheet_of(&d, sheet)?;
             let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
-            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, false);
+            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
             let pending = block_pending || notes_pending || labels_pending || tables.pending;
             (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending)
