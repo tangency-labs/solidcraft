@@ -3513,14 +3513,23 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        // Configuration alternatives needing body-name restoration trigger `refresh()` inside
-        // `located_with`; fall back to full validation so intermediates are not left unkept.
-        let opened = if final_only && !Self::doc_needs_configuration_body_name_restoration(&doc) {
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
+        // fall back to full validation when the document statically needs either, or when the
+        // adopted final state reveals unpinned/unreserved body names.
+        let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
             let mut session = Self::opened_validating_final_only(doc, saved, validation);
             if session.model.has_unkept() {
-                session.path = path.map(str::to_owned);
-                session.saved = session.doc.clone();
-                session
+                if session.final_state_needs_body_name_pinning() {
+                    let fallback = Self::opened_validating((*session.doc).clone(), saved, validation);
+                    if read_provenance { fallback.located(path) } else { fallback.located_with(path, None) }
+                } else {
+                    session.path = path.map(str::to_owned);
+                    // `follow_design_token` reads only `Arc::downgrade(&self.doc)` (no intermediate
+                    // feature results); pinning checks already ran above or fell back.
+                    session.follow_design_token();
+                    session.saved = session.doc.clone();
+                    session
+                }
             } else if read_provenance {
                 session.located(path)
             } else {

@@ -10752,6 +10752,7 @@ mod tests {
         let (fast_part, fast_repairs) =
             Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some(&shown), validation);
         assert_eq!(fast_part.model.last_recomputed, 0, "final-only adopt must execute 0 feature re-evaluations");
+        assert!(fast_part.design_token_is_current(), "final-only adopt must arm the design revision token");
         assert_eq!(fast_repairs, full_repairs);
 
         let ((full_name, full_feat, full_faces, full_meta, full_props, full_meshes, _), full_tree) =
@@ -10859,6 +10860,81 @@ mod tests {
         assert_eq!(fast_feat.kind, full_feat.kind);
         assert_eq!(fast_faces, full_faces);
         assert_eq!(fast_tree, full_tree);
+    }
+
+    #[test]
+    fn thinned_cache_final_only_pins_dropped_link_names_like_full_path() {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+        run(&mut source, "sketch.create", json!({"plane": "XY"}));
+        let sk_id = source.doc.features.last().unwrap().id;
+        run(&mut source, "sketch.project", json!({"refs": [{"edge": [10, 0, 0], "body": "Body1"}]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"}));
+
+        {
+            let sk = source.doc_mut().sketch_mut(sk_id).expect("sketch");
+            assert!(!sk.links.is_empty(), "projected edge creates sketch link");
+            for l in &mut sk.links {
+                l.vertex_name = None;
+                l.edge_name = None;
+                l.name_dropped = true;
+            }
+        }
+        source.refresh();
+
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+        assert!(Session::doc_has_dropped_link_names(&parsed_doc));
+
+        let shown = "dropped_link_thinned.sc";
+        let validation = solidcraft_kernel::Validation::default();
+        let (full_part, full_repairs) = Session::opened_at_validating_with_repairs(parsed_doc.clone(), Some(&parsed_saved), Some(shown), validation);
+        let (fast_part, fast_repairs) =
+            Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some(shown), validation);
+
+        assert_eq!(fast_repairs, full_repairs);
+        assert!(!fast_part.model.has_unkept());
+        assert!(fast_part.design_token_is_current());
+        let full_links = &full_part.doc.sketch(sk_id).unwrap().links;
+        let fast_links = &fast_part.doc.sketch(sk_id).unwrap().links;
+        assert_eq!(fast_links, full_links);
+        assert!(fast_links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
+    }
+
+    #[test]
+    fn thinned_cache_final_only_pins_legacy_unpinned_body_names_like_full_path() {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+        run(&mut source, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"}));
+        {
+            let doc = source.doc_mut();
+            doc.reserved_body_names.clear();
+            for f in &mut doc.features {
+                f.body_names.clear();
+            }
+        }
+        source.refresh();
+
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+        assert!(Session::doc_needs_body_name_pinning(&parsed_doc));
+
+        let shown = "legacy_unpinned_thinned.sc";
+        let validation = solidcraft_kernel::Validation::default();
+        let (full_part, full_repairs) = Session::opened_at_validating_with_repairs(parsed_doc.clone(), Some(&parsed_saved), Some(shown), validation);
+        let (fast_part, fast_repairs) =
+            Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some(shown), validation);
+
+        assert_eq!(fast_repairs, full_repairs);
+        assert!(!fast_part.model.has_unkept());
+        assert!(fast_part.design_token_is_current());
+        assert_eq!(fast_part.doc.reserved_body_names, full_part.doc.reserved_body_names);
+        let full_names: Vec<_> = full_part.doc.features.iter().map(|f| f.body_names.clone()).collect();
+        let fast_names: Vec<_> = fast_part.doc.features.iter().map(|f| f.body_names.clone()).collect();
+        assert_eq!(fast_names, full_names);
     }
 
     #[test]

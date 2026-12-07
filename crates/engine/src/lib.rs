@@ -2974,7 +2974,7 @@ impl Session {
         craft_plugin::DesignToken { document_id: self.document_id.clone(), revision: self.design_revision.clone() }
     }
 
-    fn design_token_is_current(&self) -> bool {
+    pub(crate) fn design_token_is_current(&self) -> bool {
         std::ptr::eq(self.design_state.as_ptr(), Arc::as_ptr(&self.doc))
     }
 
@@ -3948,6 +3948,46 @@ impl Session {
     /// [`Self::restore_configuration_body_names`] and refresh the model.
     pub(crate) fn doc_needs_configuration_body_name_restoration(doc: &Document) -> bool {
         !Self::doc_configuration_body_name_restorations(doc).is_empty()
+    }
+
+    /// Whether `doc` has any sketch link saved with a dropped guessed name (`#17229`) that
+    /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
+    pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
+        doc.features.iter().any(|f| doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+    }
+
+    /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
+    /// restoration, legacy pre-#6403 files saved unpinned, `#12114` ordered patterns, or rolled-back
+    /// designs with a timeline marker).
+    pub(crate) fn doc_needs_body_name_pinning(doc: &Document) -> bool {
+        Self::doc_needs_configuration_body_name_restoration(doc)
+            || (doc.reserved_body_names.is_empty() && !doc.features.is_empty() && doc.features.iter().all(|f| f.body_names.is_empty()))
+            || doc.features.iter().any(|f| !f.suppressed && f.pattern_names_in_order)
+            || doc.marker.is_some_and(|m| m < doc.features.len())
+    }
+
+    /// Whether the final adopted model state shows any unpinned or unreserved body name that
+    /// `pin_body_names` on the full validation path would rewrite.
+    pub(crate) fn final_state_needs_body_name_pinning(&self) -> bool {
+        let state = self.model.state();
+        if !self.doc.reserved_body_names.is_empty()
+            && state.bodies.is_empty()
+            && self.doc.features.iter().all(|f| f.body_names.iter().all(|n| n.trim().is_empty()))
+        {
+            return true;
+        }
+        for b in &state.bodies {
+            let Some(f) = self.doc.feature(b.feature) else { continue };
+            if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
+                continue;
+            }
+            if !f.body_names.iter().any(|n| n == &b.name)
+                || (solidcraft_doc::is_counted_body_name(&b.name) && !self.doc.reserved_body_names.contains(b.name.as_str()))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
