@@ -2338,6 +2338,9 @@ fn component_rows_inner(
     let d = depth + 1;
     let render = crate::render_workspace::active(app);
     if id == 0 && !render {
+        // The design's joints head the tree: in a hybrid design part and assembly features share
+        // one history, so the folder can't sit between them.
+        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -2362,9 +2365,6 @@ fn component_rows_inner(
         if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
             acts.menu = Some(menu);
         }
-    }
-    if id == 0 && !render {
-        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
     }
     for path in &root.children {
         occurrence_rows(app, rows, path, d, acts, cache);
@@ -2610,6 +2610,14 @@ fn occurrence_rows_inner(
     }
     let render = crate::render_workspace::active(app);
     if !render {
+        // The joints that attach this placement come first, above its Origin (#9130).
+        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
+        // Then a subassembly's own joints, those between the parts inside it.
+        if let Some(joint) = crate::dialogs_assembly::assembly_joints(app, rows, path, placement.component, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
         origin_rows_at(app, rows, depth + 1, acts, path);
     }
     for (slot, folder) in placement.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
@@ -2621,10 +2629,6 @@ fn occurrence_rows_inner(
     }
     if !render {
         features::rows(app, rows, placement.component, path, depth + 1, acts);
-        // The joints that attach this placement, as the root's Joints folder lists them (#9130).
-        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
-            acts.hover_joint = Some(joint);
-        }
     }
     if path.len() < 64 {
         for child in &placement.children {

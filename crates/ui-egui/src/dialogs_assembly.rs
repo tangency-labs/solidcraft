@@ -4759,20 +4759,27 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
     }
 }
 
-/// The Joints folder at the end of the Browser: a row per joint (double-click edits, the menu
+/// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
         app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
-    // A search keeps the joints that match (the folder's eye stays the folder's own).
+    // A search keeps the joints that match (the folder's eye stays the folder's own), from every
+    // level: the subassemblies' Joints rows aren't drawn while searching.
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         joints.retain(|j| hits.joint(j.0));
     }
     if joints.is_empty() {
         return None;
+    }
+    // Otherwise it lists the design's own joints; a subassembly lists the joints inside it. The
+    // row stays while any joint has a glyph, for its eye, which hides them all.
+    if !searching {
+        let doc = app.session.doc.clone();
+        joints.retain(|j| design_owns_joint(&doc, j.0));
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -4790,7 +4797,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             depth,
             fold: Some(open),
             eye: Some(folder_shown),
-            icon: "folder",
+            // The design's own joints show the joint icon alone; a placement's folders of the
+            // joints that attach it keep the folder (`component_joints`).
+            icon: "joint",
             label: "Joints",
             dim: !folder_shown || searching,
             status,
@@ -5010,33 +5019,94 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
-/// A placement's Joints folder (#9130): the design's joints that attach this placement (it is
-/// one of the two they join), each beside the placement it joins this one to. The rows are the
-/// same joints as the root Joints folder's and act the same: a click picks the joint, a
-/// double-click edits it, the eye shows or hides its glyph and the menu is the joint's menu.
-/// The folder starts closed and has no eye of its own (the root folder's eye hides every joint
-/// glyph); it isn't drawn for a placement no joint attaches. `key` is the placement's row key.
-/// Returns the joint whose row is under the pointer.
+/// A placement's Joints folders (#9130), above its Origin: the joints that attach this placement
+/// (it is one of the two they join), each beside the placement it joins this one to, in a folder
+/// per assembly they belong to, named after it: "Joints in <the open design>" for the design's
+/// own, "Joints in <subassembly>" for a subassembly's. The rows are the same joints as the root
+/// Joints row's and act the same: a click picks the joint, a double-click edits it, the eye
+/// shows or hides its glyph and the menu is the joint's menu. A folder starts closed and has no
+/// eye of its own (the root row's eye hides every joint glyph); none is drawn for a placement no
+/// joint attaches. `key` is the placement's row key. Returns the joint whose row is under the
+/// pointer.
 pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, path: &[u64], key: &str, depth: usize) -> Option<u64> {
-    use crate::browser::{Row, Spec, is_open, node_row, toggle};
     // A search lists the joints it finds in the root folder.
     if app.tree.search.on() {
         return None;
     }
     let joints = placement_joints(&app.session.doc, path);
+    let mut owners: Vec<u64> = Vec::new();
+    for j in joints.iter() {
+        if !owners.contains(&j.owner) {
+            owners.push(j.owner);
+        }
+    }
+    let mut hovered = None;
+    for owner in owners {
+        let list: Vec<PlacementJoint> = joints.iter().filter(|j| j.owner == owner).cloned().collect();
+        let assembly = if owner == 0 {
+            crate::documents::tab_name(app, &app.session)
+        } else {
+            let doc = &app.session.doc;
+            let component = doc.occurrences.iter().find(|o| o.id == owner).map(|o| o.component);
+            doc.components.iter().find(|c| Some(c.id) == component).map(|c| c.name.clone()).unwrap_or_default()
+        };
+        let label = tr!("browser.joints_in", assembly = &assembly).to_string();
+        // The design's folder keeps the key it always had, so whether it is open carries over.
+        let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
+        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth) {
+            hovered = Some(joint);
+        }
+    }
+    hovered
+}
+
+/// A subassembly's own Joints row, below the folders of the joints that attach it and above its
+/// Origin: the joints between the parts inside it, which no part outside it takes part in. A
+/// flexible occurrence of a linked subassembly lists the linked design's joints it has for
+/// itself; a subassembly made in this design lists its joints at each of its placements. It
+/// shows the joint icon alone, as the design's own Joints row does, and starts closed.
+/// `component` is what the placement places. Returns the joint whose row is under the pointer.
+pub fn assembly_joints(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    path: &[u64],
+    component: u64,
+    key: &str,
+    depth: usize,
+) -> Option<u64> {
+    if app.tree.search.on() {
+        return None;
+    }
+    let joints = owned_joints(&app.session.doc, path, component);
+    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth)
+}
+
+/// A closed-at-first group row of `joints` under `key` with `icon` and `label`, and a row per
+/// joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
+/// the pointer.
+fn joint_group(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    joints: &[PlacementJoint],
+    key: &str,
+    icon: &str,
+    label: &str,
+    depth: usize,
+) -> Option<u64> {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if joints.is_empty() {
         return None;
     }
-    let key = format!("{key}/joints");
-    let open = is_open(app, &key, false);
+    let open = is_open(app, key, false);
+    // A closed group shows the worst state of the joints in it (#27039).
     let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
         rows,
-        Spec { key: &key, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "folder", label: "Joints", status, status_tip: status_tip.as_ref(), ..Default::default() },
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon, label, status, status_tip: status_tip.as_ref(), ..Default::default() },
     );
     if r.fold || r.clicked {
-        toggle(app, &key, false);
+        toggle(app, key, false);
     }
     if !open {
         return None;
@@ -5113,51 +5183,139 @@ pub(crate) struct PlacementJoint {
     pub suppressed: bool,
     /// The name of the placement the joint joins this one to (empty when there is none).
     pub other: String,
+    /// The placement of the subassembly the joint belongs to, 0 for the design's own.
+    pub owner: u64,
 }
 
 /// The joints that attach the placement at `path` (its last occurrence is one of the two a
-/// joint joins), in the design's joint order.
-/// Made once per design version for every placement (see [`placement_joints`]): the Browser asks
+/// joint joins) and that it doesn't own itself, in the design's joint order.
+/// Made once per design version for every placement (see [`with_joint_index`]): the Browser asks
 /// for each expanded placement's joints at every frame, and each ask went through every joint of
 /// the design, naming the other placement by a search of every occurrence.
 pub(crate) fn placement_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, path: &[u64]) -> std::sync::Arc<[PlacementJoint]> {
     let Some(&occ) = path.last() else { return std::sync::Arc::from([]) };
+    with_joint_index(doc, |index| index.attach.get(&occ).cloned()).unwrap_or_else(|| std::sync::Arc::from([]))
+}
+
+/// The joints a subassembly placed at `path` (placing `component`) owns: those whose two sides
+/// are both inside it and not both inside one placement within it, in the design's joint order.
+pub(crate) fn owned_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, path: &[u64], component: u64) -> Vec<PlacementJoint> {
+    let Some(&occ) = path.last() else { return Vec::new() };
+    with_joint_index(doc, |index| {
+        let mut list: Vec<(usize, PlacementJoint)> = Vec::new();
+        list.extend(index.owned_by_occurrence.get(&occ).into_iter().flatten().cloned());
+        list.extend(index.owned_by_component.get(&component).into_iter().flatten().cloned());
+        list.sort_by_key(|(order, _)| *order);
+        list.dedup_by_key(|(_, j)| j.id);
+        Some(list.into_iter().map(|(_, j)| j).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Whether joint `id` belongs to the design itself rather than to a subassembly inside it
+/// (one of its sides is a placement of the design's own, or a part reached through one).
+pub(crate) fn design_owns_joint(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> bool {
+    with_joint_index(doc, |index| Some(index.design.contains(&id))).unwrap_or(true)
+}
+
+/// `f` with the joint index of `doc`, made once per design version.
+fn with_joint_index<T>(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, f: impl FnOnce(&JointIndex) -> Option<T>) -> Option<T> {
     PLACEMENT_JOINTS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.as_ref().is_some_and(|(held, _)| std::sync::Arc::ptr_eq(held, doc)) {
             *cache = Some((doc.clone(), placement_joint_index(doc)));
         }
-        cache.as_ref().and_then(|(_, by)| by.get(&occ).cloned()).unwrap_or_else(|| std::sync::Arc::from([]))
+        cache.as_ref().and_then(|(_, index)| f(index))
     })
 }
 
 thread_local! {
     /// [`placement_joint_index`] of the document it holds.
-    #[allow(clippy::type_complexity)]
-    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::Document>, std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>)>> =
+    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::Document>, JointIndex)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Each occurrence's joints, in the design's joint order, in one pass over the joints.
-fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>> {
-    let names: std::collections::HashMap<u64, &str> = doc.occurrences.iter().rev().map(|o| (o.id, o.name.as_str())).collect();
+/// Where the Browser lists each joint.
+#[derive(Default)]
+struct JointIndex {
+    /// Per occurrence: the joints that attach it and that it doesn't own itself.
+    attach: std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>,
+    /// Per flexible occurrence of a linked subassembly: the linked design's joints it has for
+    /// itself, with their place in the design's joint order.
+    owned_by_occurrence: std::collections::HashMap<u64, Vec<(usize, PlacementJoint)>>,
+    /// Per subassembly made in this design: the joints between the parts inside it, listed at
+    /// every placement of it.
+    owned_by_component: std::collections::HashMap<u64, Vec<(usize, PlacementJoint)>>,
+    /// The joints the design owns itself.
+    design: std::collections::HashSet<u64>,
+}
+
+/// Where each joint is listed, in the design's joint order, in one pass over the joints.
+///
+/// A joint is owned by the deepest placement both its sides are inside. A side's way down is
+/// the placements from the design to the one it is on: up through each occurrence's parent
+/// component (by the first placement of it, as `solidcraft_doc::joints::placed` finds a part
+/// named alone), then on down through the occurrences its `inside` names. When the two ways
+/// are one, the side's own placement holds both ends and the owner is the one above it.
+fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
+    use std::collections::{HashMap, HashSet};
+    let names: HashMap<u64, &str> = doc.occurrences.iter().rev().map(|o| (o.id, o.name.as_str())).collect();
     let name_of = |o: u64| names.get(&o).map(|n| (*n).to_string()).unwrap_or_default();
-    let mut by: std::collections::HashMap<u64, Vec<PlacementJoint>> = std::collections::HashMap::new();
-    for j in &doc.assembly.joints {
-        let joint = |other: u64| PlacementJoint {
+    let at: HashMap<u64, (u64, u64)> = doc.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
+    let mut first: HashMap<u64, u64> = HashMap::new();
+    for o in &doc.occurrences {
+        first.entry(o.component).or_insert(o.id);
+    }
+    // The flexible occurrences' own joints (`LinkTree::flexible`): owned by that occurrence,
+    // not by every placement of the linked component.
+    let linked: HashSet<u64> =
+        doc.links.values().filter_map(|l| l.tree.as_ref()).flat_map(|t| t.flexible.values().flat_map(|joints| joints.values().copied())).collect();
+    let way_down = |side: &solidcraft_engine::doc::joints::JointOrigin| -> Vec<u64> {
+        let mut up = Vec::new();
+        let mut at_occ = side.occurrence;
+        while at_occ != 0 && up.len() < 64 && !up.contains(&at_occ) {
+            up.push(at_occ);
+            at_occ = at.get(&at_occ).and_then(|(_, parent)| if *parent == 0 { None } else { first.get(parent).copied() }).unwrap_or(0);
+        }
+        up.reverse();
+        up.extend(side.inside.iter().copied());
+        up
+    };
+    let mut index = JointIndex::default();
+    let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
+    for (order, j) in doc.assembly.joints.iter().enumerate() {
+        let (a, b) = (way_down(&j.a), way_down(&j.b));
+        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if shared == a.len() && shared == b.len() {
+            shared = shared.saturating_sub(1);
+        }
+        let owner = shared.checked_sub(1).and_then(|i| a.get(i).copied()).unwrap_or(0);
+        let joint = |other: &str| PlacementJoint {
             id: j.id,
             name: j.name.clone(),
             kind: j.kind,
             constraint: j.constraint,
             suppressed: j.suppressed,
-            other: name_of(other),
+            other: other.to_string(),
+            owner,
         };
-        by.entry(j.a.occurrence).or_default().push(joint(j.b.occurrence));
-        if j.b.occurrence != j.a.occurrence {
-            by.entry(j.b.occurrence).or_default().push(joint(j.a.occurrence));
+        if owner == 0 {
+            index.design.insert(j.id);
+        } else if linked.contains(&j.id) {
+            index.owned_by_occurrence.entry(owner).or_default().push((order, joint("")));
+        } else if let Some((component, _)) = at.get(&owner) {
+            index.owned_by_component.entry(*component).or_default().push((order, joint("")));
+        }
+        // The folders of the joints that attach a placement leave out those it owns itself.
+        if j.a.occurrence != owner {
+            attach.entry(j.a.occurrence).or_default().push(joint(&name_of(j.b.occurrence)));
+        }
+        if j.b.occurrence != j.a.occurrence && j.b.occurrence != owner {
+            attach.entry(j.b.occurrence).or_default().push(joint(&name_of(j.a.occurrence)));
         }
     }
-    by.into_iter().map(|(o, list)| (o, list.into())).collect()
+    index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
+    index
 }
 
 #[cfg(test)]
