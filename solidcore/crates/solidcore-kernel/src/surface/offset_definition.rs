@@ -213,6 +213,31 @@ pub struct OffsetDefinition {
     uncertified: bool,
 }
 
+/// Not upstream (check-once): the content digest ([`crate::geom::content`]) of everything an
+/// offset sheet's definition evaluates and states: its base, distance, bound and parameter map,
+/// and whether the bound was proved. So the faces of a shell are tested once by the body check,
+/// and a later feature that leaves them as they were finds them clean.
+impl crate::geom::content::Content for OffsetDefinition {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            base,
+            distance,
+            bound,
+            map: OffsetMap { a, b, swapped },
+            uncertified,
+        } = self;
+        d.tag(0x0FFD);
+        base.content(d)?;
+        d.f64(*distance);
+        d.f64(*bound);
+        d.f64s(a);
+        d.f64s(b);
+        d.bool(*swapped);
+        d.bool(*uncertified);
+        Some(())
+    }
+}
+
 impl OffsetDefinition {
     /// The offset of `base` by `distance`, its net certified within `bound`, at the base's
     /// own parameters.
@@ -910,6 +935,39 @@ mod tests {
         let bound = sheet_bound(k, &base, &net, 2.0).unwrap();
         let s = certified_sheet_surface(made.surface, base, 2.0, bound).unwrap();
         (s, bound)
+    }
+
+    /// check-once: a certified offset sheet has a content digest (the body check keeps its faces
+    /// clean): the same for its copy, another for an offset by another distance, and its net
+    /// alone (no definition) another again.
+    #[test]
+    fn an_offset_sheet_has_a_digest_of_its_definition_and_net() {
+        use crate::geom::content::{Content, Digest};
+        let k = Kernel::default();
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let (s, _) = sheet(&k);
+        let a = digest(&s);
+        assert!(a.is_some(), "a certified sheet has a digest");
+        assert_eq!(a, digest(&s.clone()), "its copy has the same");
+        let base = parabola();
+        let made = certified_offset(&k, &base, 2.5, 1e-6).unwrap();
+        let base_s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let bound = sheet_bound(&k, &base_s, &net, 2.5).unwrap();
+        let other = certified_sheet_surface(made.surface, base_s, 2.5, bound).unwrap();
+        assert!(digest(&other).is_some());
+        assert_ne!(a, digest(&other), "another distance, another digest");
+        let SurfaceKind::BSpline(bare) = s.kind() else {
+            panic!("a certified sheet is a B-spline net");
+        };
+        assert_ne!(
+            a,
+            digest(&Surface::from(bare.clone())),
+            "the net without its definition is another content"
+        );
     }
 
     /// 35 parameters off any grid the certificate used: the largest `|net - definition|`.

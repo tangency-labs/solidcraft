@@ -1834,26 +1834,6 @@ fn replace_sketch_item(app: &SolveApp, id: u64) -> Item {
     item
 }
 
-/// Replace Sketch from a file: the design file's sketches to choose from, in a menu at `at`;
-/// a file with one sketch replaces at once.
-fn replace_sketch_from_file(app: &mut SolveApp, sketch: u64, at: Pos2) {
-    app.pick_open_for(&solidcraft_engine::io::DESIGN_EXTS, move |app, path| {
-        let Some(path) = path else { return };
-        let sketches: Vec<(u64, String)> = match solidcraft_engine::io::read_design_file(&path, None::<fn(solidcraft_engine::io::DesignPreview)>) {
-            Ok((doc, _)) => doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| (f.id, f.name.clone())).collect(),
-            Err(e) => {
-                app.set_localized_status(format!("{}: {}", crate::display_user_path(&path), crate::i18n::tr_diagnostic(&e.to_string())), true);
-                return;
-            }
-        };
-        match sketches.as_slice() {
-            [] => app.set_status(tr!(app, "ui.replace_sketch.no_sketches").to_string(), true),
-            [(from, _)] => drop(app.run("sketch.replace", json!({ "sketch": sketch, "from": from, "file": path }))),
-            _ => open_for(app, at, Target::ReplaceSketchFile { sketch, path, sketches }),
-        }
-    });
-}
-
 /// Construction geometry's row: edit, delete, rename, show or hide; sketch on planes.
 fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(f) = app.session.doc.feature(id) else { return Vec::new() };
@@ -2892,25 +2872,15 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     if !item.enabled || item.is_sep() || item.is_heading() {
         return;
     }
-    let p = item.params.clone().unwrap_or(Value::Null);
-    let bodies = strs(&p, "bodies");
+    let p = item.params.as_ref().unwrap_or(&Value::Null);
+    let bodies = strs(p, "bodies");
+    if crate::context_menu_view::run(app, item, p, &bodies, at) || crate::context_menu_browser::run(app, item, p, &bodies, at) {
+        return;
+    }
+    let p = p.clone();
     match item.id.as_str() {
         "appearance.library" if crate::render_workspace::active(app) => {
             app.start("appearance.library");
-        }
-        "parts.resize" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::dialogs_part_size::open(app, component);
-            } else {
-                app.start("parts.resize");
-            }
-        }
-        "gear.edit" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::dialogs_gear::open(app, component);
-            } else {
-                app.start("gear.edit");
-            }
         }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
         "ui.addNoteHere" => {
@@ -2944,7 +2914,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             let held = app.menu.opened.filter(|(opened, _)| *opened == at).map(|(_, held)| held).unwrap_or_default();
             crate::select_other::open(app, at, held);
         }
-        "ui.delete" if item.params.is_some() => crate::delete::request(app, p),
         "ui.delete" => delete(app),
         "ui.removeTubes" => {
             crate::dialogs_frame::remove_picked(app);
@@ -2982,79 +2951,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.finishSketch" => app.finish_sketch(),
         "ui.cancelSketch" => app.cancel_sketch(),
-        "ui.relinkSource" | "ui.relinkPlacement" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::linked_source::start(app, component, id_of(&p, "occurrence"));
-            }
-        }
-        "ui.relinkSourceNames" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::linked_source::start_with(app, component, None, true);
-            }
-        }
-        "ui.extractComponent" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::linked_source::extract(app, component);
-            }
-        }
-        "ui.savePartFile" => {
-            if let Some(component) = id_of(&p, "component") {
-                crate::linked_source::save_part(app, component);
-            }
-        }
-        "ui.splitPartFiles" => crate::linked_source::split_all(app),
-        "ui.copy" => drop(crate::edit_clipboard::copy(app)),
-        "ui.copyDesign" => drop(crate::edit_clipboard::copy_design(app)),
-        "ui.cut" => drop(crate::edit_clipboard::cut(app)),
         "ui.pasteInPlace" => drop(crate::edit_clipboard::paste_sketch(app, None, crate::edit_clipboard::SketchPaste::InPlace)),
-        "ui.paste" | "ui.pasteNew" => {
-            // A component's menu pastes into it (that placement); the others into the active one.
-            let into = id_of(&p, "component").map(|c| {
-                let path = p.get("path").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect());
-                (c, path.unwrap_or_else(|| app.session.doc.first_path(c)))
-            });
-            match id_of(&p, "group") {
-                // A Bodies group's menu: into the group too.
-                Some(group) => {
-                    let folder = p.get("folder").and_then(Value::as_str).unwrap_or("bodies");
-                    let _ = crate::edit_clipboard::paste_into_group(app, Some(at), into, Some(group), folder);
-                }
-                None => drop(crate::edit_clipboard::paste_into(app, Some(at), item.id == "ui.pasteNew", into)),
-            }
-        }
         "ui.editEquationCurve" => {
             if let Some(id) = p.get("curve").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_equation(app, id);
-            }
-        }
-        "ui.groupProperties" => {
-            if let (Some(sketch), Some(group)) = (p.get("sketch").and_then(Value::as_u64), p.get("group").and_then(Value::as_str)) {
-                if app.session.active_sketch != Some(sketch) {
-                    app.edit_sketch(sketch);
-                }
-                if app.session.active_sketch == Some(sketch) {
-                    crate::sketch_modify_ui::edit_group(app, group);
-                }
-            }
-        }
-        "ui.editContents" => {
-            if let (Some(sketch), Some(group)) = (p.get("sketch").and_then(Value::as_u64), p.get("group").and_then(Value::as_str)) {
-                if app.session.active_sketch != Some(sketch) {
-                    app.edit_sketch(sketch);
-                }
-                if app.session.active_sketch == Some(sketch) {
-                    crate::sketch_group_tree::edit_contents(app, group);
-                }
-            }
-        }
-        "ui.closeGroup" => {
-            if let Some(group) = p.get("group").and_then(Value::as_str) {
-                crate::sketch_group_tree::close_contents(app, group);
-            }
-        }
-        "ui.selectGroup" => {
-            if let Some(group) = p.get("group").and_then(Value::as_str) {
-                crate::sketch_group_tree::select_members(app, group);
             }
         }
         "ui.editSketchPattern" => {
@@ -3062,71 +2962,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::sketch_modify_ui::edit_pattern(app, id);
             }
         }
-        _ if crate::context_menu_view::run(app, item, &p, &bodies, at) => {}
-        "ui.lock" => {
-            let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
-            if locked {
-                app.session.visibility.locked_bodies.retain(|b| !bodies.contains(b));
-            } else {
-                app.session
-                    .visibility
-                    .locked_bodies
-                    .extend(bodies.into_iter().filter(|b| !app.session.visibility.locked_bodies.contains(b)).collect::<Vec<_>>());
-            }
-        }
-        "ui.moveBodies" => {
-            let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
-            app.start("solid.move");
-        }
-        "ui.rename" => {
-            let several: Option<Vec<String>> =
-                p.get("bodies").and_then(Value::as_array).and_then(|a| a.iter().map(|b| b.as_str().map(str::to_string)).collect());
-            let what = if let Some(mut list) = several.filter(|l| !l.is_empty()) {
-                if list.len() == 1 { RenameWhat::Body(list.remove(0)) } else { RenameWhat::Bodies(list) }
-            } else if let Some(b) = p.get("body").and_then(Value::as_str) {
-                RenameWhat::Body(b.to_string())
-            } else if let Some(f) = id_of(&p, "feature") {
-                // The History bar renames in a dialog.
-                if p.get("dialog").and_then(Value::as_bool) == Some(true) {
-                    if let Some(name) = app.session.doc.feature(f).map(|f| f.name.clone()) {
-                        app.dialog = Some(crate::dialogs::Dialog::rename(f, &name));
-                    }
-                    return;
-                }
-                RenameWhat::Feature(f)
-            } else if let Some(c) = id_of(&p, "component") {
-                RenameWhat::Component(c)
-            } else if let Some(g) = id_of(&p, "group") {
-                RenameWhat::Group(g)
-            } else if let Some(c) = id_of(&p, "canvas") {
-                RenameWhat::Canvas(c)
-            } else if let Some(v) = p.get("view").and_then(Value::as_str) {
-                RenameWhat::View(v.to_string())
-            } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
-                RenameWhat::Selection(v.to_string())
-            } else if let Some(j) = id_of(&p, "joint") {
-                RenameWhat::Joint(j)
-            } else if let Some(s) = p.get("section").and_then(Value::as_str) {
-                RenameWhat::SavedSection(s.to_string())
-            } else {
-                return;
-            };
-            start_rename(app, what, at);
-        }
-        "ui.properties" => {
-            let command = if p.get("occurrence").is_some() {
-                "occurrence.properties"
-            } else if p.get("component").is_some() {
-                "component.properties"
-            } else {
-                "inspect.measure"
-            };
-            let params = if command == "inspect.measure" { json!({ "bodies": bodies }) } else { p.clone() };
-            let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
-            crate::design_properties::open_object(app, command, &params, fallback);
-        }
-        "ui.designProperties" => app.start("document.metadata"),
         "ui.insertOpenDesign" => {
             let (Some(path), name) = (p.get("path").and_then(Value::as_str), p.get("name").and_then(Value::as_str).unwrap_or_default()) else {
                 return;
@@ -3137,34 +2972,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             crate::dialogs_insert_design::open(app, path, note);
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
-        "ui.export" => {
-            let body = bodies.first().map(String::as_str);
-            let default_name = crate::export_name::default_for_bodies(app, &bodies);
-            let name = crate::export_name::offered_for_component(app, body, id_of(&p, "component"), &default_name);
-            // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
-            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
-                .into_iter()
-                .filter(|f| *f != "3dm" || !cfg!(target_arch = "wasm32"))
-                .collect();
-            let bodies = bodies.clone();
-            app.pick_save(&format!("{name}.step"), &formats, move |app, path| {
-                let Some(path) = path else { return };
-                let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
-                crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
-                    crate::toolbar::exported(app, &path, &result);
-                }
-            });
-        }
         "ui.copyMessage" => {
             if let Some(text) = id_of(&p, "feature").and_then(|f| crate::timeline::feature_message(app, f)) {
                 crate::edit_clipboard::leave_text(app, text);
-            }
-        }
-        "ui.groupFeatures" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(Value::as_u64), at);
             }
         }
         "ui.deleteFeatures" | "ui.deleteAfterMarker" => {
@@ -3177,77 +2987,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.clear" => drop(app.run("select.clear", json!({}))),
         // One command for the whole selection: all fixed unless all already are.
         "ui.fix" => drop(app.run("sketch.constraint.fix", json!({ "entities": strs(&p, "entities") }))),
-        "ui.repairLink" => {
-            if let Some(link) = p.get("link").and_then(Value::as_str) {
-                crate::sketch_tools::start_repair(app, link);
-            }
-        }
-        "ui.editSketch" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                app.edit_sketch(id);
-            }
-        }
-        "ui.enterBrush3d" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                app.open_sketch(id, None, None, false);
-                if app.session.active_sketch == Some(id) {
-                    app.start(crate::brush_3d::COMMAND);
-                }
-            }
-        }
-        "ui.redefineSketch" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                crate::browser::redefine_sketch(app, id);
-            }
-        }
-        // Their entries are in their submenus.
-        "ui.replaceSketch" | "ui.sketchUsedBy" => {}
-        "ui.replaceSketchFromFile" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                replace_sketch_from_file(app, id, at);
-            }
-        }
-        "ui.editDimensions" => app.viewport.edit_dimensions = id_of(&p, "sketch"),
-        "ui.activate" => {
-            if id_of(&p, "component").is_some() {
-                let _ = app.run("component.activate", p);
-            }
-        }
-        "ui.editInPlace" => {
-            if let Some(component) = id_of(&p, "component") {
-                let path = p["path"].as_array().map(|path| path.iter().filter_map(Value::as_u64).collect());
-                crate::edit_in_place::open(app, component, path);
-            }
-        }
-        "ui.openLinkedDesign" => {
-            let Some(component) = id_of(&p, "component") else { return };
-            let links = match app.session.execute("component.links", &json!({})) {
-                Ok(links) => links,
-                Err(e) => {
-                    app.set_status(e.to_string(), true);
-                    return;
-                }
-            };
-            let Some(link) = links["links"].as_array().and_then(|links| links.iter().find(|link| link["component"] == component)) else {
-                app.set_status("This component is no longer linked to a design", true);
-                return;
-            };
-            // A link on a network server not allowed yet asks first.
-            crate::network_prompt::open_linked(app, link);
-        }
-        "ui.moveOccurrence" => {
-            if let Some(o) = id_of(&p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return;
-                }
-                // Move/Copy on the component: it moves by its placement, at the placement named.
-                let path: Vec<u64> =
-                    p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-                let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
-                crate::dialogs_move::open_on_occurrence(app, path, false);
-            }
-        }
-        "ui.canvasVisible" | "ui.canvasLocked" => drop(app.run("canvas.edit", p)),
         "ui.toolbarPin"
         | "ui.toolbarRemove"
         | "ui.toolbarSize"
@@ -3297,179 +3036,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
-        "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
-            if let Some(id) = id_of(&p, "joint") {
-                let d = match item.id.as_str() {
-                    "ui.editJoint" => crate::dialogs_assembly::open_joint(app, id),
-                    "ui.editJointLimits" => crate::dialogs_assembly::edit_joint_limits(app, id),
-                    "ui.animateJoint" => crate::dialogs_assembly::animate_joint(app, id),
-                    _ => crate::dialogs_assembly::drive_joint(app, id),
-                };
-                if let Some(d) = d {
-                    app.tool = None;
-                    app.dialog = Some(d);
-                }
-            }
-        }
-        "ui.editLink" => {
-            if let Some(index) = p.get("link").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
-                && let Some(d) = crate::dialogs_assembly::edit_link(app, index)
-            {
-                app.tool = None;
-                app.dialog = Some(d);
-            }
-        }
-        "ui.editFeature" => {
-            if let Some(f) = id_of(&p, "feature") {
-                app.edit_feature(f);
-            }
-        }
-        "ui.appearance" => {
-            if item.params.is_some() {
-                let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-                let _ = app.run("select.set", json!({ "items": items }));
-            }
-            app.start("appearance.assign");
-            if let Some(name) = id_of(&p, "component").and_then(|id| app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()))
-                && let Some(d) = app.dialog.as_mut()
-                && let crate::dialogs::Kind::Appearance(k) = &mut d.kind
-            {
-                if let Some(id) = id_of(&p, "component")
-                    && let Some(look) = app.session.doc.appearances.components.get(&id)
-                {
-                    k.color = look.color;
-                    k.opacity = look.opacity;
-                    k.pbr = look.pbr;
-                    k.look = Some(look.name.clone());
-                }
-                k.component = Some(name);
-            }
-        }
-        "ui.material" => {
-            let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
-            app.start("material.assign");
-        }
-        "ui.saveMesh" | "ui.sendToSlicer" => {
-            let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
-            app.start(if item.id == "ui.saveMesh" { "file.save_mesh" } else { "file.send_to_slicer" });
-        }
-        "ui.exportDxf" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-                app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "sketch.export_dxf", json!({"sketch": id}));
-            }
-        }
-        "ui.exportSvg" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-                app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
-            }
-        }
-        "ui.extrudeSketch" | "ui.revolveSketch" => {
-            if let Some(id) = id_of(&p, "sketch") {
-                let command = if item.id == "ui.revolveSketch" { "solid.revolve" } else { "solid.extrude" };
-                crate::dialogs::start_from_sketch(app, command, id);
-            }
-        }
-        "ui.editPointCloud" => {
-            if let Some(c) = id_of(&p, "cloud") {
-                app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
-            }
-        }
-        "scan.align" if item.params.is_some() => {
-            if let Some(c) = id_of(&p, "cloud") {
-                app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
-            } else {
-                app.start("scan.align");
-            }
-        }
-        "ui.editCanvas" | "ui.calibrateCanvas" => {
-            if let Some(c) = id_of(&p, "canvas") {
-                let calibrate = item.id == "ui.calibrateCanvas";
-                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, c, calibrate));
-                if calibrate {
-                    app.set_status(tr!("browser.calibrate_click_a"), false);
-                }
-            }
-        }
-        "ui.traceCanvasRegion" => {
-            if let Some(c) = id_of(&p, "canvas") {
-                let panel = crate::browser::CanvasPanel::trace(app, c);
-                app.set_status(crate::browser_canvas::hint_text(&panel), false);
-                app.tree.canvas_panel = Some(panel);
-            }
-        }
-        "ui.straightenCanvas" => {
-            if let Some(c) = id_of(&p, "canvas") {
-                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(app, c));
-                app.set_status(tr!("browser.straighten_click_a"), false);
-            }
-        }
-        "ui.newGroup" | "ui.ungroup" | "ui.groupSelected" => crate::browser::group_action(app, &item.id, &p),
-        "mesh.convert" | "mesh.reduce" if item.params.is_some() => {
-            if let Some(body) = p.get("body").and_then(Value::as_str)
-                && app.run("select.set", json!({ "items": [{"type": "body", "name": body}] })).is_ok()
-            {
-                app.start(&item.id);
-            }
-        }
-        // A plane's Create Sketch is the toolbar's with that plane picked first: it replaces a
-        // dialog in progress, and the dialog starts the sketch at once, facing the plane.
-        "sketch.create" if item.params.is_some() => {
-            if app.run("select.set", json!({ "items": [{"type": "plane", "name": p.get("plane")}] })).is_ok() {
-                app.start("sketch.create");
-            }
-        }
-        // They recompute the history from the changed feature on: off the frame, as the timeline does.
-        "timeline.suppress" | "timeline.roll_to" | "form.refined_weld.remove" if item.params.is_some() => drop(app.run_heavy(&item.id, p)),
-        "component.move_sketches.to_parts" => sketches_to_parts(app, p),
-        // What the command says of the linked design (no components to keep, no joints to
-        // carry) goes to the status line: nothing else would show why the menu changed nothing.
-        "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p),
-        "body.remove_history" => remove_history(app, p),
+        "form.refined_weld.remove" if item.params.is_some() => drop(app.run_heavy(&item.id, p)),
         MOVE_TO_SHEET | COPY_TO_SHEET if item.params.is_some() => to_sheet(app, &item.id, p),
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
         id => app.start(id),
-    }
-}
-
-/// Move Sketches to the Part They're On, and say in the status bar how many moved and why the
-/// others stayed (#10218).
-fn sketches_to_parts(app: &mut SolveApp, p: Value) {
-    let out = match app.run("component.move_sketches.to_parts", p) {
-        Ok(out) => out,
-        Err(error) => return app.set_status(crate::friendly_error("component.move_sketches.to_parts", &error), true),
-    };
-    let count = |key: &str| out.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
-    let mut why: Vec<String> = Vec::new();
-    for kept in out.get("kept").and_then(Value::as_array).into_iter().flatten() {
-        let code = kept.get("code").and_then(Value::as_str).unwrap_or_default();
-        let reason = solidcraft_ui_text::tr_by_id(&format!("browser.sketches_to_parts_{code}")).to_string();
-        if !why.contains(&reason) {
-            why.push(reason);
-        }
-    }
-    let message = if why.is_empty() {
-        tr!("browser.sketches_to_parts_moved", moved = &count("moved"))
-    } else {
-        tr!("browser.sketches_to_parts_result", moved = &count("moved"), stayed = &count("stayed"), why = &why.join("; "))
-    };
-    app.set_status(message, false);
-}
-
-/// Remove History on a body, saying what went, what stayed and any feature that now fails.
-/// Remove History on a body, off the window thread when it takes a while (it builds the design
-/// again); [`remove_history_report`] says how it went.
-fn remove_history(app: &mut SolveApp, p: Value) {
-    match app.run_heavy("body.remove_history", p) {
-        // Still computing: the report follows when it is done.
-        Ok(Value::Null) => {}
-        Ok(out) => remove_history_report(app, &out),
-        Err(error) => app.set_status(crate::friendly_error("body.remove_history", &error), true),
     }
 }
 
@@ -4779,6 +4351,16 @@ mod tests {
         let missing = h.call("engine.execute", json!({"command":"view.visual_style","params":{}}));
         assert_eq!(missing["ok"], false);
         assert!(h.app.viewport.context_menu.is_none());
+    }
+
+    #[test]
+    fn browser_component_row_activates_its_component_through_run_item() {
+        let mut h = crate::scenario::Harness::new();
+        let component = h.app.run("component.create", json!({"name": "Bracket", "activate": false})).unwrap()["component"].as_u64().unwrap();
+        assert_ne!(h.app.session.active_component, component);
+        let activate = items(&h.app, &Target::Component { id: component }).into_iter().find(|item| item.id == "ui.activate").unwrap();
+        run_item(&mut h.app, &activate, Pos2::ZERO);
+        assert_eq!(h.app.session.active_component, component);
     }
 
     /// #18263: a Browser row's menu frames that row, whichever bodies were selected before.

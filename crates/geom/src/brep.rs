@@ -5,12 +5,8 @@
 //! in their own parameters ([`label`]) and splitting edges ([`split_edges`]). Rigid and affine
 //! motions of a record are the kernel adapter's (`solidcraft_kernel`). The record itself is data: see SolidCraft's docs/native-brep.md.
 
-// `eval` and `form` name the record's geometry through their parent (`super::Curve`).
-use solidcore_record::brep::{Curve, Frame, Surface};
-
-pub mod eval;
-pub mod form;
-pub mod normal_section;
-pub mod ray;
+/// Evaluation, exact forms and normal sections of the record's geometry: the kernel services' own
+/// (`solidcraft_kernel_services::brep`), under their old paths.
+pub use solidcraft_kernel_services::brep::{eval, form, normal_section};
 mod split;
 pub use split::split_edges;

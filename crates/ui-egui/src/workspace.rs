@@ -1827,6 +1827,17 @@ mod tests {
         plugin.declarations.panels.push(notes);
         plugin.declarations.workspaces[0].panels =
             [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into(), "notes".into()])].into();
+        h.app.plugin_menu.loaded = true;
+        let mut package = solidcraft_engine::plugin::PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("notes".into(), false);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
         crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         h.frames(3);
@@ -1837,6 +1848,15 @@ mod tests {
         let notes = crate::plugin_workspaces::panel_instance(&plugin, "notes").unwrap();
         let remembered = layout.instances.iter().find(|instance| instance.id == notes).unwrap();
         assert_eq!(remembered.memory.preferred_extent, None, "a hidden panel claims its height when it opens, not before");
+        // show-panel(true): the panel opens and claims its declared height.
+        let package = h.app.session.plugin_state.panels.get_mut(&plugin.id).unwrap();
+        package.visible.insert("notes".into(), true);
+        package.visibility_revision.insert("notes".into(), 1);
+        h.frames(3);
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        let section = layout.containing(&notes).unwrap();
+        assert_eq!(section.preferred_extent, Some(200.0), "the opened panel asks for its declared height");
+        assert!(section.extent_priority > 0, "its claim outranks the column's even share");
     }
 
     #[test]
