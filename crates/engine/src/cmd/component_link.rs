@@ -10873,7 +10873,9 @@ mod tests {
         run(&mut source, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"}));
 
         {
-            let sk = source.doc_mut().sketch_mut(sk_id).expect("sketch");
+            let Some(solidcraft_doc::FeatureKind::Sketch { sketch: sk, .. }) = source.doc_mut().feature_mut(sk_id).map(|f| &mut f.kind) else {
+                panic!("sketch");
+            };
             assert!(!sk.links.is_empty(), "projected edge creates sketch link");
             for l in &mut sk.links {
                 l.vertex_name = None;
@@ -10897,8 +10899,14 @@ mod tests {
         assert_eq!(fast_repairs, full_repairs);
         assert!(!fast_part.model.has_unkept());
         assert!(fast_part.design_token_is_current());
-        let full_links = &full_part.doc.sketch(sk_id).unwrap().links;
-        let fast_links = &fast_part.doc.sketch(sk_id).unwrap().links;
+        let full_links = match &full_part.doc.feature(sk_id).expect("sketch feature").kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => &sketch.links,
+            _ => panic!("expected sketch feature"),
+        };
+        let fast_links = match &fast_part.doc.feature(sk_id).expect("sketch feature").kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => &sketch.links,
+            _ => panic!("expected sketch feature"),
+        };
         assert_eq!(fast_links, full_links);
         assert!(fast_links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
     }
