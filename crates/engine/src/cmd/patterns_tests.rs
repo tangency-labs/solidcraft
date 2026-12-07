@@ -874,6 +874,91 @@ fn rectangular_pattern_distance_types_place_the_copies() {
     assert_offsets(&got, &[[0.0, 25.0], [0.0, 50.0], [30.0, 0.0], [30.0, 25.0], [30.0, 50.0]]);
 }
 
+/// Extent measures translation, not the occupied length (#24645). For three 10 mm
+/// cubes occupying 59.74 mm, the last translation is 49.74 mm and the step is
+/// 24.87 mm. This documents the existing expression workaround; automatic seed
+/// width measurement is not provided by count-and-extent.
+#[test]
+fn rectangular_pattern_extent_excludes_the_seed_width() {
+    let (got, _) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_extent", "count1": 3,
+        "extent1": "59.74 mm - 10 mm"
+    }));
+    assert_offsets(&got, &[[24.87, 0.0], [49.74, 0.0]]);
+    // The seed occupies [0, 10]; its last translated copy ends at 59.74.
+    assert!((got.last().unwrap()[0] + 10.0 - 59.74).abs() < 1e-9);
+}
+
+/// Three 10 mm cubes fill 59.74 mm: centres are 5, 29.87 and 54.74 mm.
+/// The original count-and-spacing mode continues to interpret its length as a pitch.
+#[test]
+fn rectangular_pattern_total_length_includes_seed_and_keeps_default_spacing() {
+    let (offsets, mut total) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
+    }));
+    assert_offsets(&offsets, &[[24.87, 0.0], [49.74, 0.0]]);
+    let check = |s: &mut Session, centres: &[f64]| {
+        let boxes = body_boxes(s);
+        assert_eq!(boxes.len(), centres.len());
+        for (bb, centre) in boxes.iter().zip(centres) {
+            assert!(((bb[0][0] + bb[1][0]) / 2.0 - centre).abs() < 1e-6, "{boxes:?}");
+        }
+    };
+    check(&mut total, &[5.0, 29.87, 54.74]);
+    let saved = total.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    check(&mut reopened, &[5.0, 29.87, 54.74]);
+    let (_, mut default) = rectangular_offsets(json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 59.74}));
+    check(&mut default, &[5.0, 64.74, 124.48]);
+    // An incomplete second direction remains omitted when the first uses total length.
+    let (_, mut incomplete) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
+        "dir2": [0, 1, 0], "count2": 2
+    }));
+    check(&mut incomplete, &[5.0, 29.87, 54.74]);
+}
+
+/// A sphere is 10 mm wide in every direction. Its world AABB projected onto
+/// (3/5, 4/5, 0) would incorrectly give 14 mm; measure the rotated geometry instead.
+#[test]
+fn rectangular_pattern_total_length_uses_directional_geometry_bounds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
+    run(&mut s, "solid.pattern.rectangular", json!({
+        "bodies": ["Ball"], "dir1": [3, 4, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
+    }));
+    let solidcraft_doc::FeatureKind::Pattern { pattern, .. } = &s.doc.features.last().unwrap().kind else { panic!("no pattern") };
+    let matrices = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), pattern).unwrap();
+    assert_eq!(matrices.len(), 2);
+    for (matrix, xy) in matrices.iter().zip([[14.922, 19.896], [29.844, 39.792]]) {
+        assert!((matrix[3][0] - xy[0]).abs() < 1e-6 && (matrix[3][1] - xy[1]).abs() < 1e-6, "{matrix:?}");
+    }
+}
+
+/// The saved total remains an expression, not a snapshot of the measured spacing.
+#[test]
+fn rectangular_pattern_total_length_follows_parameters_and_both_directions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "width", "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "solid.pattern.rectangular", json!({
+        "bodies": ["Cube"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
+        "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": "40 mm"
+    }));
+    let reach = |s: &mut Session| {
+        let boxes = body_boxes(s);
+        assert_eq!(boxes.len(), 6);
+        assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 59.74).abs() < 1e-6);
+        assert!((boxes.iter().map(|b| b[1][1]).fold(f64::NEG_INFINITY, f64::max) - 40.0).abs() < 1e-6);
+    };
+    reach(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "14 mm"}));
+    reach(&mut s);
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reach(&mut reopened);
+}
+
 /// The command works a row out with the values the pattern is built with, so an expression's
 /// bare number is read in the design's unit there too (#8523): in an inch design `2 + 0` is a
 /// 2 in extent, not 2 mm that a 1 in spacing would not fit in. The spacings are checked the same
@@ -1059,7 +1144,10 @@ fn rectangular_pattern_refuses_unusable_extents_atomically() {
     let before = s.doc.to_json();
     let undo = s.undo.len();
     let cases = [
-        (json!({"distance1": "pitch", "count1": 3, "spacing1": 10}), "`distance1` must be count_spacing, count_extent, spacing_extent or count_list"),
+        (
+            json!({"distance1": "pitch", "count1": 3, "spacing1": 10}),
+            "`distance1` must be count_spacing, count_extent, spacing_extent, count_list or count_total",
+        ),
         (json!({"distance1": 2, "count1": 3, "spacing1": 10}), "`distance1` must be"),
         (json!({"distance1": "spacing_extent", "spacing1": 10, "extent1": 80, "copy_at_end1": "yes"}), "`copy_at_end1` must be true or false"),
         (json!({"distance1": "count_extent", "count1": 3}), "`extent1`"),

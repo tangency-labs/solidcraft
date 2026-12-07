@@ -288,11 +288,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "count1; ",
             "spacing1; ",
             "dir2?, count2?, spacing2?; ",
-            "distance1?, distance2?: count_spacing|count_extent|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "distance1?, distance2?: count_spacing|count_extent|count_total|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "count_total: count<k> and extent<k>, occupied length including seed width; ",
             "count_extent: count<k> and extent<k>, the distance from the first copy to the last, spacing = extent / (count - 1); ",
             "spacing_extent: spacing<k> and extent<k>, as many copies as fit, none past the extent's end; ",
             "count_list: count<k> and spacing_list<k>); ",
-            "extent1?, extent2?: expr (greater than zero); ",
+            "extent1?, extent2?: expr (greater than zero; count_total includes seed width); ",
             "reference1?, reference2?: To Object for features and bodies (straight edge, planar face or plane) with quantity; ",
             "offset1?, offset2?: length back from the reference along the direction (default zero); ",
             "copy_at_end1?, copy_at_end2?: bool (spacing_extent: one more copy exactly at the extent's end when the spacing doesn't divide it, so only the last gap is shorter); ",
@@ -4918,7 +4919,7 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         Some(v) => v
             .as_str()
             .and_then(PatternDistance::from_word)
-            .ok_or_else(|| bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent or count_list", key("distance"))))?,
+            .ok_or_else(|| bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent, count_list or count_total", key("distance"))))?,
     };
     let copy_at_end = match p.get(key("copy_at_end").as_str()) {
         None | Some(Value::Null) => false,
@@ -4964,7 +4965,8 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         return Ok(direction);
     }
     let given = solidcraft_doc::PatternRowValues {
-        distance,
+        // The evaluator subtracts the measured seed width from the positive total.
+        distance: if distance == PatternDistance::CountTotal { PatternDistance::CountExtent } else { distance },
         count: direction.count.as_deref(),
         spacing: direction.spacing.as_deref(),
         extent: direction.extent.as_deref(),

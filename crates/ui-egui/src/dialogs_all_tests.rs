@@ -3126,6 +3126,37 @@ fn editing_a_coil_in_a_moved_component_uses_the_picked_world_plane() {
     }
 }
 
+/// Total length is a solid pattern choice and keeps its value when reopened.
+#[test]
+fn rectangular_pattern_total_length_sends_and_reopens() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    if let Kind::PatternRect { count, extent, .. } = &mut d.kind {
+        *count = "3".into();
+        *extent = "59.74 mm".into();
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (id, p) = &commands[0];
+    assert_eq!(p["distance1"], "count_total");
+    assert_eq!(p["extent1"], "59.74 mm");
+    assert!(p.get("spacing1").is_none());
+    h.app.dialog = Some(d);
+    h.settle();
+    assert!(scenario::rect_of("dialog:row:ui.pattern_total_length").is_some());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run(id, p.clone()).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.call("ui.editFeature", json!({"feature": name}));
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("distance1"), Some(&json!("count_total")));
+    assert!(matches!(&d.kind, Kind::PatternRect { count, extent, .. } if count == "3" && extent == "59.74 mm"));
+}
+
 /// Each direction's Distance Type (#8523): the dialog shows the rows that type takes and sends
 /// only the values it uses (Quantity and Extent: Quantity and Extent; Spacing and Extent:
 /// Spacing, Extent and Copy at the end), and a pattern made with them opens with them again.

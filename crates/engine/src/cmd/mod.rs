@@ -1033,6 +1033,7 @@ pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<
         Some(value) => value
             .as_str()
             .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .filter(|d| *d != solidcraft_sketch::PatternDistance::CountTotal)
             .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
     }
 }

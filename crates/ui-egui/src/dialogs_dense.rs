@@ -394,14 +394,14 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let distance = pattern_distance(&d.extra, index);
         let references = !d.pattern_uses_components();
         let had_reference = d.pattern_reference_input(index).is_some();
-        let reference_choice = PATTERN_DISTANCES.len();
+        let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
             reference_choice
         } else {
-            PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
+            SOLID_PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
         };
-        let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
-        let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
+        let [first, second, total, third, fourth] = SOLID_PATTERN_DISTANCES.map(|(_, label)| label);
+        let labels = [first, second, total, third, fourth, "ui.pattern_up_to_reference"];
         let options = if references { &labels[..] } else { &labels[..reference_choice] };
         render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
@@ -428,7 +428,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
-        let distance = PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        let distance = SOLID_PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
         } else {
@@ -449,7 +449,8 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [field]);
             }
             if distance.uses_extent() {
-                enter |= render(host, [Field::positive(extent_label, extent_label, extent, "")]);
+                let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
+                enter |= render(host, [Field::positive(label, label, extent, "")]);
             }
             if distance.uses_list() {
                 enter |=

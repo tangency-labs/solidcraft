@@ -20676,6 +20676,23 @@ fn occurrences_from(doc: &Document, from: u64, ids: &[u64]) -> Option<Mat> {
 /// design's unit (#8523).
 pub fn pattern_matrices(doc: &Document, st: &ModelState, p: &crate::PatternKind) -> Result<Vec<[[f64; 4]; 4]>> {
     let vals = doc.evaluation_values();
+    if let crate::PatternKind::Rectangular { distance1, distance2, .. } = p
+        && (*distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)
+    {
+        let direct = doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::Pattern { pattern, .. } if std::ptr::eq(pattern, p)));
+        let f = match direct {
+            Some(f) => f,
+            None => {
+                let mut matches = doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::Pattern { pattern, .. } if pattern == p));
+                let f = matches.next().ok_or_else(|| DocError::Invalid("total length requires a seed body".into()))?;
+                if matches.next().is_some() {
+                    return Err(DocError::Invalid("total length requires an unambiguous seed feature".into()));
+                }
+                f
+            }
+        };
+        return own_copies(doc, &vals, st, f);
+    }
     pattern_transforms(doc, &vals, st, 0, p, None)
 }
 
@@ -20691,7 +20708,7 @@ impl PatternKind {
         else {
             return Ok(1);
         };
-        if reference2.is_some() {
+        if reference2.is_some() || *distance2 == crate::PatternDistance::CountTotal {
             return pattern_count(vals, count2.as_deref().ok_or_else(|| DocError::Invalid("the second reference needs a quantity".into()))?);
         }
         if (distance2.uses_count() && count2.is_none())
@@ -21043,6 +21060,7 @@ pub fn pattern_row(
             let step = val(vals, spacing.ok_or_else(|| missing("spacing"))?, Kind::Length)?;
             Ok(PatternRow { count: n, step, end: None, gaps: Vec::new() })
         }
+        D::CountTotal => Err(DocError::Invalid("total length requires measured seed width".into())),
         D::CountExtent => {
             let n = pattern_count(vals, count.ok_or_else(|| missing("count"))?)?;
             let extent = positive(extent, "extent")?;
@@ -21431,6 +21449,8 @@ fn source_pattern_transforms(
     p: &crate::PatternKind,
     sources: PatternSources<'_>,
 ) -> Result<Vec<Mat>> {
+    let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
+    let p = &resolved;
     let PatternSources { features, bodies, placements, seed } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
@@ -22881,6 +22901,104 @@ fn copy_plan<'a>(
     let mut remaining = max_choices;
     walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining)?;
     Ok(out)
+}
+
+/// Resolve occupied length into travel at rebuild time, so seed edits remain parametric.
+/// Rotate the actual bodies before asking for tight bounds: projecting their original
+/// axis-aligned boxes would overestimate the width of curved or oblique seeds.
+fn pattern_total_extent(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    sources: &PatternSources<'_>,
+    pattern: &crate::PatternKind,
+) -> Result<crate::PatternKind> {
+    use crate::PatternDistance as D;
+    let mut resolved = pattern.clone();
+    let crate::PatternKind::Rectangular {
+        dir1, dir2, distance1, distance2, extent1, extent2, count1, count2, spacing1, spacing2, ..
+    } = &mut resolved
+    else {
+        return Ok(resolved);
+    };
+    if *distance1 != D::CountTotal && *distance2 != D::CountTotal {
+        return Ok(resolved);
+    }
+    let PatternSources { bodies, placements, features, seed } = sources;
+    if seed.is_some() {
+        return Err(DocError::Invalid("total length requires body or feature seeds".into()));
+    }
+    let inverse = crate::mat_inverse(&doc.component_transform(component)).ok_or_else(|| DocError::Invalid("singular pattern frame".into()))?;
+    let mut seeds = Vec::new();
+    if !bodies.is_empty() {
+        for (i, name) in bodies.iter().enumerate() {
+            let path = placements.get(i).map(Vec::as_slice);
+            let mb = body_index_for_placement(doc, st, name, path)
+                .and_then(|i| st.bodies.get(i))
+                .ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            let frame = match mirrored_placement(doc, component, mb, path)? {
+                Some((_, _, source)) => source,
+                None => crate::mat_mul(&inverse, &body_world(doc, mb)),
+            };
+            seeds.push((&mb.body, frame));
+        }
+    } else {
+        let sources = replayed_sources(doc, features);
+        for mb in &st.bodies {
+            if sources.iter().any(|src| src.id == mb.feature) {
+                seeds.push((&mb.body, crate::mat_mul(&inverse, &body_world(doc, mb))));
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return Err(DocError::Invalid("total length requires a seed body".into()));
+    }
+    // Resolving Direction 1 must not complete an otherwise incomplete Direction 2.
+    let mut unused_spacing: crate::Expr = "0 mm".into();
+    let second_spacing = if *distance2 == D::CountTotal { spacing2.get_or_insert_with(|| "0 mm".into()) } else { &mut unused_spacing };
+    for (distance, extent, count, dir, spacing) in [
+        (distance1, extent1, Some(count1.as_str()), Some(*dir1), spacing1),
+        (distance2, extent2, count2.as_deref(), *dir2, second_spacing),
+    ] {
+        if *distance != D::CountTotal {
+            continue;
+        }
+        let dir = dir.ok_or_else(|| DocError::Invalid("total length requires a direction".into()))?;
+        let n = pattern_count(vals, count.ok_or_else(|| DocError::Invalid("pattern count is missing".into()))?)?;
+        let total = val(vals, extent.as_deref().ok_or_else(|| DocError::Invalid("total length is missing".into()))?, Kind::Length)?;
+        let invalid = |e: kernel::api::affine::AffineRefused| DocError::Invalid(e.to_string());
+        let [x, y] = kernel::route::affine::orthonormal_axes(dir.0.into(), [0.0, 1.0, 0.0]).map_err(invalid)?;
+        let [z, _] = kernel::route::affine::frame_axes(y, x).map_err(invalid)?;
+        // Columns are the query axes: this expresses a body in the direction's frame.
+        let query = [
+            [x[0], y[0], z[0], 0.0],
+            [x[1], y[1], z[1], 0.0],
+            [x[2], y[2], z[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut bounds: Option<solidcraft_geom::Aabb3> = None;
+        for (body, frame) in &seeds {
+            let moved = kernel::transform_matrix(body, crate::mat_mul(&query, frame))?;
+            let bb = moved.exact_bounds()?;
+            bounds = Some(match bounds {
+                None => bb,
+                Some(old) => bb.union(&old),
+            });
+        }
+        let bb = bounds.ok_or_else(|| DocError::Invalid("total length requires a seed body".into()))?;
+        let width = kernel::route::affine::extent_along(bb.min.into(), bb.max.into(), &crate::IDENTITY, [1.0, 0.0, 0.0])
+            .map_err(|e| DocError::Invalid(format!("invalid seed bounds: {e:?}")))?;
+        let travel = total - width;
+        if !total.is_finite() || total <= 0.0 || total >= 1e9 || !travel.is_finite() || travel < 0.0 || (n == 1 && travel.abs() > 1e-9) {
+            return Err(DocError::Invalid("total length must fit the seed width (and equal it for one instance)".into()));
+        }
+        // CountSpacing allows zero travel (coincident copies), unlike CountExtent.
+        // Store only in this transient copy: the saved total expression stays unchanged.
+        *distance = D::CountSpacing;
+        *spacing = format!("{} mm", if n > 1 { travel / (n - 1) as f64 } else { 0.0 }).into();
+    }
+    Ok(resolved)
 }
 
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
