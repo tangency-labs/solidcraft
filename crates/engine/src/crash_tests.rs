@@ -404,6 +404,7 @@ fn a_command_panic_is_reported_once_with_the_design_and_the_command() {
     assert_eq!(v["app"]["version"], "9.9.9");
     assert_eq!(v["app"]["commit"], "abc1234");
     assert_eq!(v["system"]["environment"], "Renderer: test");
+    assert_eq!(v["kernel"], serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap(), "the kernel that made the bodies: {v}");
     assert!(v["run"]["pid"].as_u64().is_some() && v["run"]["start"].as_str().is_some(), "the run, for its log: {v}");
     assert!(v["message"].as_str().unwrap().contains("an internal error in a command"), "{v}");
     assert!(v["location"].as_str().unwrap().contains("diagnostics.rs"), "{v}");
@@ -691,6 +692,8 @@ fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     assert_eq!(s.kind, "unclean_exit");
     assert!(s.message.contains("while running `diagnostics.crash_test`"), "{}", s.message);
     assert_eq!(v["app"]["version"], "9.9.9");
+    // The kernel of the run that aborted, from its journal.
+    assert_eq!(v["kernel"], serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap(), "{v}");
     // From a new design: the box, then the command in flight.
     let replay: Value = serde_json::from_slice(&fs::read(v["replay_path"].as_str().unwrap()).unwrap()).unwrap();
     let ids: Vec<&str> = replay["commands"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();

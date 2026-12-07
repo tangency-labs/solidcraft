@@ -1,5 +1,5 @@
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
@@ -1925,6 +1925,12 @@ pub enum FeatureKind {
         /// loft without it.
         #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
         leave: [Option<LoftEndLeave>; 2],
+        /// How smoothly the loft meets the straight extrusion of its first and last section,
+        /// square to the section's plane (#20545; `format/pending/loft-end-continuity.rs`): g0
+        /// passes through the section, as lofts saved before it; g1 tangent, g2 curvature, g3
+        /// change of curvature.
+        #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
+        continuity: [Continuity; 2],
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2084,6 +2090,12 @@ pub enum FeatureKind {
         /// faces at it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// With `sketch`, each curve on its own (no `loops`, no `wires`): its splines, ellipses
+        /// and conics split along the polylines they are drawn with. Only designs saved before
+        /// curves split as their exact shapes set it, so they rebuild as they were saved; new
+        /// splits leave it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drawn_polylines: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
@@ -3577,6 +3589,14 @@ pub enum FeatureKind {
         /// loft's; only where both ends are g0.
         #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
         leave: [Option<LoftEndLeave>; 2],
+        /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+        /// sampled at stations (or, for one g1 end between two closed sections, along the centre
+        /// connector), as designs saved before #20545's square ends built them, so their result
+        /// stays as it was (`format/pending/surface-loft-square-ends.rs`). Off for a new surface
+        /// loft, and for a redefine that changes the continuity: its ends are square to their
+        /// sections' planes, exactly, as a solid loft's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4459,7 +4479,7 @@ impl MeshData {
         let allocation = |_| crate::DocError::Invalid("could not reserve mesh normal generation".into());
         let mut positions = Vec::new();
         positions.try_reserve_exact(self.positions.len() / 3).map_err(allocation)?;
-        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])));
+        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| cad_values::Vec3::new(p[0], p[1], p[2])));
         let mut triangles = Vec::new();
         triangles.try_reserve_exact(self.triangles.len() / 3).map_err(allocation)?;
         triangles.extend_from_slice(self.triangles.as_chunks::<3>().0);
@@ -5978,6 +5998,11 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
+    /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
+    /// (saved before then) names its changed plates' faces from geometry, as older builds did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plate_face_history: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -6653,6 +6678,11 @@ pub struct Document {
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
+    /// Model annotations (RFC 0025): annotation planes with their dimensions, feature control
+    /// frames and datum features, by component, and each component's ISO or ASME choice. Browser
+    /// items, never timeline features.
+    #[serde(default, skip_serializing_if = "crate::annotations::Annotations::is_empty", deserialize_with = "crate::annotations::deserialize")]
+    pub annotations: crate::annotations::Annotations,
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
@@ -6784,7 +6814,7 @@ impl Visibility {
 pub struct NamedView {
     #[serde(default)]
     pub name: String,
-    pub target: solidcore_record::Vec3,
+    pub target: cad_values::Vec3,
     pub yaw: f64,
     pub pitch: f64,
     pub distance: f64,
@@ -6978,6 +7008,7 @@ impl Document {
             .chain(self.canvases.iter().map(|c| c.id))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
@@ -7053,6 +7084,7 @@ impl Document {
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
+            annotations: Default::default(),
             welds: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -7990,6 +8022,7 @@ impl Document {
             kernel_piece_order: false,
             least_face_piece_order: false,
             section_face_order: false,
+            plate_face_history: false,
             pattern_names_in_order: false,
             inserted: false,
             link_faces: Vec::new(),
@@ -8546,8 +8579,12 @@ impl Document {
         }
     }
 
-    /// Mutable access to a sketch feature's sketch.
+    /// Mutable access to a sketch feature's sketch, or an annotation plane's (RFC 0025: a plane's
+    /// id is a sketch id to every sketch command).
     pub fn sketch_mut(&mut self, id: u64) -> Result<&mut Sketch> {
+        if self.feature(id).is_none() {
+            return self.annotations.plane_mut(id).map(|plane| &mut plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}")));
+        }
         match self.feature_mut(id).map(|f| &mut f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
@@ -8558,7 +8595,16 @@ impl Document {
         match self.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
-            None => Err(DocError::Unknown(format!("sketch {id}"))),
+            None => self.annotations.plane(id).map(|plane| &plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}"))),
+        }
+    }
+
+    /// The component sketch `id` belongs to: its feature's, or its annotation plane's; 0 (the
+    /// root) for neither.
+    pub fn sketch_component(&self, id: u64) -> u64 {
+        match self.feature(id) {
+            Some(f) => f.component,
+            None => self.annotations.plane(id).map_or(0, |plane| plane.component),
         }
     }
 
@@ -8585,6 +8631,7 @@ impl Document {
         for c in &sk.constraints {
             sk.validate(&c.kind)?;
         }
+        sk.refresh_pattern_spacings()?;
         self.apply_wire_values(vals, sk)
     }
 
@@ -8610,7 +8657,7 @@ impl Document {
                             None => Ok(keep),
                         }
                     };
-                    *at = solidcore_record::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
+                    *at = cad_values::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
                 }
             }
             Ok(())

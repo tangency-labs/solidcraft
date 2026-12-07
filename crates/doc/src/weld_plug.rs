@@ -42,9 +42,9 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::Loop;
+use cad_values::Vec3;
 use solidcraft_kernel::api::FaceHit;
+use solidcraft_kernel::api::record::brep::Loop;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, DomeRefusal, DomeShape, KernelError, PointClass, affine};
 
