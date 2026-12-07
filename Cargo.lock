@@ -6794,6 +6794,7 @@ name = "solidcraft-kernel-api"
 version = "0.57.0"
 dependencies = [
  "cad-mesh",
+ "cad-refusals",
  "cad-values",
  "serde",
  "serde_json",
