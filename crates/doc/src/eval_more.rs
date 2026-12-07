@@ -1737,7 +1737,7 @@ pub(super) fn sheet_eval(
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
             // their edges (see `SurfaceSheet::slit_inside_corners`).
             let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.3)).fold(0.0, f64::max);
-            let depth = (rr + t) * (steepest / 2.0).tan() + offset.abs() + t;
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
             // How much further out than the sheet unfolded about its sharp each flange lies flat:
             // its bend's allowance less the setbacks either side of the sharp, the bend's outside
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where

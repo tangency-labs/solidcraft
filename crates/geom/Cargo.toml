@@ -17,7 +17,6 @@ cad-geom = { workspace = true }
 cad-nurbs = { workspace = true }
 serde = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-tess = { workspace = true }
 thiserror = { workspace = true }
 unicode-general-category = { workspace = true }
 
