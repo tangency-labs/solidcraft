@@ -11532,6 +11532,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             select(app, sel.clone(), add, allow_toggle);
+                            if !add {
+                                // A click on a face shows the dimensions that made it (#6642).
+                                crate::feature_dims::face_clicked(app, sel.as_ref());
+                            }
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }

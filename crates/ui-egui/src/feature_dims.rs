@@ -278,7 +278,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         }
     }
     let lines = extrude_lines(app, proj, id, &values);
-    let font = FontId::proportional(10.5);
+    let font = FontId::proportional(Tokens::get().font_caption * crate::prefs::dimension_text_scale(&app.preferences));
     let mut out = Vec::new();
     let mut listed = Vec::new();
     for v in values {
@@ -294,7 +294,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let sign = if v.value < 0.0 { -1.0 } else { 1.0 };
         let toward = toward * sign;
         let tip = if a.distance(b) >= STUB_PX { b } else { a + toward * STUB_PX };
-        let galley = painter.layout_no_wrap(shown_text(app, &v, v.value), font.clone(), Color32::WHITE);
+        let galley = painter.layout_no_wrap(shown_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
         let mid = a + (tip - a) * 0.5;
         let across = vec2(-toward.y, toward.x);
         let across = if across.x < 0.0 { -across } else { across };
@@ -306,7 +306,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
     {
         for (row, v) in listed.into_iter().enumerate() {
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
-            let galley = painter.layout_no_wrap(words, font.clone(), Color32::WHITE);
+            let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
             let text = Align2::LEFT_CENTER.anchor_size(at + vec2(LIST_PX, row as f32 * ROW_PX), galley.size()).expand(2.0);
             out.push(Shown { input: v, line: None, tip: None, text });
         }
@@ -389,6 +389,41 @@ pub(crate) fn drag_end(app: &mut SolveApp) {
 pub(crate) fn cancel() {
     DRAG.with(|d| *d.borrow_mut() = None);
     EDIT.with(|e| *e.borrow_mut() = None);
+}
+
+/// A plain click picked `sel` in the view: a face shows the values of the feature that made it
+/// and the dimensions of that feature's sketch, as Edit Dimensions does (#6642); anything else
+/// hides them. Nothing shows while a window, a tool or a sketch is open. In an assembly (two or
+/// more components, `template::is_assembly`) a click on a component picks it to move and join,
+/// so only a face of the active component shows them; Edit Dimensions in a face's menu still
+/// shows any.
+pub(crate) fn face_clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>) {
+    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+        return;
+    }
+    let doc = &app.session.doc;
+    let assembly = solidcraft_engine::doc::drawing::template::is_assembly(doc);
+    let active = app.session.active_component;
+    let shown = match sel {
+        Some(solidcraft_engine::Sel::Face { body, index, .. }) => {
+            let st = crate::open_meshing::still_world(app);
+            let feature = st
+                .body(body)
+                .filter(|b| !assembly || (active != 0 && doc.model_body_component(b) == active))
+                .and_then(|b| crate::context_menu::face_feature(app, b, *index));
+            match crate::context_menu::feature_and_sketch(app, feature) {
+                (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let (feature, sketch) = shown.map_or((None, None), |(f, s)| (Some(f), s));
+    if app.viewport.edit_feature != feature {
+        cancel();
+    }
+    app.viewport.edit_feature = feature;
+    app.viewport.edit_dimensions = sketch;
 }
 
 /// A click while Edit Dimensions shows values (true: it took the click). On a feature value or
@@ -479,7 +514,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         } else {
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
         };
-        let galley = painter.layout_no_wrap(words, FontId::proportional(10.5), colour);
+        let galley = painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
         painter.rect_filled(s.text, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
         painter.galley(s.text.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
@@ -511,11 +546,12 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     }
     let mut apply = false;
     let mut close = false;
-    egui::Area::new(egui::Id::unique("feature_value_edit")).fixed_pos(edit.at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+    let ctx = ui.ctx().clone();
+    crate::ui_kit::Container::new(&ctx, crate::ui_kit::Surface::Canvas).area(egui::Id::unique("feature_value_edit")).fixed_pos(edit.at).order(egui::Order::Foreground).show(&ctx, |ui| {
+        crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
             ui.horizontal(|ui| {
-                ui.label(solidcraft_ui_text::tr_label(edit.input.label));
-                let r = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(120.0).id(egui::Id::unique("feature_value_edit_text")));
+                crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
+                let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
                 solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
                 if !edit.focused {
                     r.request_focus();

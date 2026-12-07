@@ -2560,6 +2560,68 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
+/// A plain click on a face shows the dimensions that made it, with nothing saved and no undo
+/// step: the extrude's Distance and its sketch's dimensions. A click on empty space hides them,
+/// and nothing shows while a command's window is open.
+#[test]
+fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    let saved = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the top face's extrude");
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "and its sketch's dimensions");
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.label == "Distance").unwrap().name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_some(), "the Distance has its arrowhead");
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected as before");
+    assert_eq!(h.app.session.doc.to_json(), saved, "showing them is not saved");
+    assert_eq!(h.app.session.undo.len(), undo, "showing them is no undo step");
+
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a click on empty space hides them");
+    assert!(crate::dim_view::model_drawn().is_empty());
+
+    h.app.start("solid.fillet");
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a click inside a command picks for it");
+}
+
+/// In an assembly a click on a component's face picks it and shows no dimensions: there a click
+/// picks parts to move and join. With the component active, a click on its face shows them.
+#[test]
+fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    for (name, x) in [("Plate", 0), ("Block", 80)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    assert!(solidcraft_engine::doc::drawing::template::is_assembly(&h.app.session.doc));
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert!(!h.app.session.selection.is_empty(), "the click picks");
+    assert_eq!(h.app.viewport.edit_feature, None, "and shows no dimensions");
+
+    h.app.run("component.activate", json!({"component": "Plate"})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert!(h.app.viewport.edit_feature.is_some(), "a face of the active part shows its box's values");
+    h.step(&json!({"click":{"world":[90.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a face of another component does not");
+}
+
 /// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
 /// arrowhead to drag, which would replace the parameter with a number.
 #[test]
