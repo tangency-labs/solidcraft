@@ -3376,22 +3376,22 @@ mod cad_geom_pins {
             };
             let x = g.f();
             assert_eq!(
-                cad_geom::vector::non_negative_sqrt(x).to_bits(),
-                before::sm_sqrt(x).to_bits(),
+                cad_geom::vector::non_negative_sqrt(x).canon(),
+                before::sm_sqrt(x).canon(),
                 "{x}"
             );
             assert_eq!(
-                crate::geom::vector3d::sqrt(x).to_bits(),
-                before::sm_sqrt(x).to_bits(),
+                crate::geom::vector3d::sqrt(x).canon(),
+                before::sm_sqrt(x).canon(),
                 "{x}"
             );
             assert_eq!(
-                cad_geom::vector::length_squared(a).to_bits(),
-                before::length_squared(v(a)).to_bits()
+                cad_geom::vector::length_squared(a).canon(),
+                before::length_squared(v(a)).canon()
             );
             assert_eq!(
-                cad_geom::vector::max_dimension(a).to_bits(),
-                before::max_dimension(v(a)).to_bits()
+                cad_geom::vector::max_dimension(a).canon(),
+                before::max_dimension(v(a)).canon()
             );
             assert_eq!(
                 bits3(cad_geom::vector::cross(a, b)),
@@ -3411,9 +3411,9 @@ mod cad_geom_pins {
                 opt3(before::unitize(v(a))),
                 "{a:?}"
             );
-            let lu = |o: Option<(f64, Vec3)>| o.map(|(l, p)| (l.to_bits(), bits3(p.to_array())));
+            let lu = |o: Option<(f64, Vec3)>| o.map(|(l, p)| (l.canon(), bits3(p.to_array())));
             assert_eq!(
-                cad_geom::vector::length_and_unit(a).map(|(l, p)| (l.to_bits(), bits3(p))),
+                cad_geom::vector::length_and_unit(a).map(|(l, p)| (l.canon(), bits3(p))),
                 lu(before::length_and_unit(v(a))),
                 "{a:?}"
             );
