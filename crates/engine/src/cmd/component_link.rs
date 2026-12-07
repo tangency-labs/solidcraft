@@ -1647,9 +1647,9 @@ struct LinkRead {
     repair_notes: Vec<String>,
     properties: Vec<SourceProperties>,
     metadata: solidcraft_doc::Metadata,
-    /// The mesh bodies it gave. They share their arrays with the link that took them, so the
-    /// check that the link still holds them is cheap.
-    meshes: Vec<MeshData>,
+    /// Deterministic content digest of the mesh bodies it gave, avoiding retaining full mesh
+    /// coordinate/triangle buffers in [`READS`].
+    meshes: u64,
     body_names: Vec<String>,
 }
 
@@ -1741,6 +1741,23 @@ fn digest<T: Hash + ?Sized>(value: &T) -> u64 {
     h.finish()
 }
 
+fn canon_f32(v: f32) -> u32 {
+    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+/// Deterministic content digest of linked [`MeshData`] slices matching [`MeshData::eq`] without
+/// retaining vertex/triangle buffers in [`READS`].
+fn meshes_digest(meshes: &[MeshData]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    meshes.len().hash(&mut h);
+    for mesh in meshes {
+        mesh.name.hash(&mut h);
+        mesh.color.map(|c| c.map(canon_f32)).hash(&mut h);
+        solidcraft_doc::mesh_content_digest(mesh).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Warnings, source properties and design properties of the last read of `file`, when it had these
 /// bytes and gave the STEP text `step`, the face names `faces` and the mesh bodies `meshes`: the
 /// bodies it gives are the ones the link holds.
@@ -1756,6 +1773,7 @@ fn unchanged_read(
     meshes: &[MeshData],
 ) -> Option<(Vec<String>, Vec<SourceProperties>, solidcraft_doc::Metadata, Vec<String>)> {
     let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let meshes = meshes_digest(meshes);
     let mut reads = reads_cache().lock().ok()?;
     let r = reads.get(&key)?;
     if r.bytes == bytes && r.step == step && r.faces == faces && r.meshes == meshes {
@@ -1804,6 +1822,7 @@ fn remember_read_parts(
 ) {
     let FeatureKind::Import { step, records, .. } = kind else { return };
     let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let meshes = meshes_digest(meshes);
     let Ok(mut reads) = reads_cache().lock() else { return };
     reads.insert(
         key,
@@ -1815,7 +1834,7 @@ fn remember_read_parts(
             repair_notes: repair_notes.to_vec(),
             properties: properties.to_vec(),
             metadata: metadata.clone(),
-            meshes: meshes.to_vec(),
+            meshes,
             body_names: body_names.to_vec(),
         },
     );
@@ -2765,7 +2784,7 @@ fn design_bodies_reusing(
 /// follows them; one those points stretch keeps its image's own shape, and is named in the
 /// warnings. Hidden ones come in hidden.
 fn design_images(part: &Session, shown: &str) -> LinkedImages {
-    use solidcore_record::{Plane, Vec2};
+    use cad_values::{Plane, Vec2};
     let (vals, _) = part.doc.param_values();
     let state = part.model.state();
     let (mut images, mut warnings) = (Vec::new(), Vec::new());
@@ -2779,7 +2798,7 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 let (bl, br, tl) = if c.flip { (k[1], k[0], k[2]) } else { (k[0], k[1], k[3]) };
                 let [w, h] = c.pixels;
                 let aspect = if w == 0 { 1.0 } else { f64::from(h) / f64::from(w) };
-                let at = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
+                let at = |p: cad_values::Vec3| [p.x, p.y, p.z];
                 let (Some(plane), Some((width, stretched))) =
                     (Plane::new(bl, br - bl, tl - bl), solidcraft_kernel::affine::fit_aspect(at(bl), at(br), at(tl), aspect))
                 else {
@@ -3728,16 +3747,16 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
     }
 
     let translate = match p.get("translate") {
-        None => solidcore_record::Vec3::ZERO,
+        None => cad_values::Vec3::ZERO,
         Some(v) => move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
     };
-    let axis = super::component::move_vector(p, "axis", solidcore_record::Vec3::Z, false, cmd)?;
+    let axis = super::component::move_vector(p, "axis", cad_values::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {
         Some(Value::String(e)) => s.doc.eval(e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?,
         None => 0.0,
         Some(value) => value.as_f64().ok_or_else(|| bad(cmd, "angle must be a number or angle expression"))?,
     };
-    let origin = super::component::move_vector(p, "origin", solidcore_record::Vec3::ZERO, true, cmd)?;
+    let origin = super::component::move_vector(p, "origin", cad_values::Vec3::ZERO, true, cmd)?;
     if !(translate.is_finite() && axis.is_finite() && angle.is_finite() && origin.is_finite()) {
         return Err(bad(cmd, "non-finite placement"));
     }
@@ -7337,7 +7356,7 @@ mod tests {
         source.doc_mut().name = "Repaired part".into();
         let mut sketch = Sketch::new();
         for n in 1..=15 {
-            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+            sketch.add_point(cad_values::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
         }
         sketch
             .add_curve(
@@ -11478,5 +11497,97 @@ mod tests {
         let speedup = before_ms / after_ms.max(1e-9);
         eprintln!("bench_update_links_single_pass_zip_ab: before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_read_tracks_mesh_digest_without_retaining_mesh_buffers() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-mesh-digest-{}", std::process::id()));
+        let file = dir.join("mesh_part.sc");
+        let kind = FeatureKind::Import {
+            file: "mesh_part.sc".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let bytes_hash = digest(b"synthetic-mesh-part-v1");
+        let step_hash = import_source_digest("", None);
+        let faces_hash = digest::<[Vec<String>]>(&[]);
+        let mode = StepImportMode::default();
+
+        let (pos_weak, tri_weak, norm_weak) = {
+            let positions: std::sync::Arc<[f64]> = std::sync::Arc::from([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]);
+            let triangles: std::sync::Arc<[u32]> = std::sync::Arc::from([0, 1, 2]);
+            let corner_normals: std::sync::Arc<[f64]> = std::sync::Arc::from([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            let pos_weak = std::sync::Arc::downgrade(&positions);
+            let tri_weak = std::sync::Arc::downgrade(&triangles);
+            let norm_weak = std::sync::Arc::downgrade(&corner_normals);
+            let mesh = MeshData {
+                name: "ScanBody".into(),
+                positions,
+                triangles,
+                corner_normals,
+                fan_diagonals: Default::default(),
+                color: Some([0.2, 0.4, 0.6]),
+            };
+
+            remember_read_parts(
+                &file,
+                None,
+                None,
+                mode,
+                bytes_hash,
+                &kind,
+                &["ScanBody".into()],
+                &[],
+                &[],
+                &[],
+                &[],
+                &Default::default(),
+                std::slice::from_ref(&mesh),
+            );
+
+            // Identical mesh hits (including a separately allocated copy with -0.0 canonicalized to 0.0).
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, std::slice::from_ref(&mesh)).is_some());
+            let equivalent = MeshData {
+                name: "ScanBody".into(),
+                positions: std::sync::Arc::from([-0.0, 0.0, -0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]),
+                triangles: std::sync::Arc::from([0, 1, 2]),
+                corner_normals: std::sync::Arc::from([0.0, -0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+                fan_diagonals: Default::default(),
+                color: Some([0.2, 0.4, 0.6]),
+            };
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[equivalent]).is_some());
+
+            // Modifying name, color, positions, triangles, or corner normals must miss.
+            let mut diff_name = mesh.clone();
+            diff_name.name = "RenamedScan".into();
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[diff_name]).is_none());
+
+            let mut diff_color = mesh.clone();
+            diff_color.color = Some([0.2, 0.4, 0.7]);
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[diff_color]).is_none());
+
+            let mut diff_pos = mesh.clone();
+            diff_pos.positions = std::sync::Arc::from([0.0, 0.0, 0.0, 11.0, 0.0, 0.0, 0.0, 10.0, 0.0]);
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[diff_pos]).is_none());
+
+            let mut diff_tri = mesh.clone();
+            diff_tri.triangles = std::sync::Arc::from([0, 2, 1]);
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[diff_tri]).is_none());
+
+            let mut diff_norm = mesh.clone();
+            diff_norm.corner_normals = std::sync::Arc::from([0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]);
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[diff_norm]).is_none());
+
+            assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[]).is_none());
+            (pos_weak, tri_weak, norm_weak)
+        };
+
+        // Once the caller drops its `MeshData`, `READS` must retain zero strong references to its buffers.
+        assert_eq!(pos_weak.strong_count(), 0, "READS must not retain mesh positions");
+        assert_eq!(tri_weak.strong_count(), 0, "READS must not retain mesh triangles");
+        assert_eq!(norm_weak.strong_count(), 0, "READS must not retain mesh corner normals");
     }
 }

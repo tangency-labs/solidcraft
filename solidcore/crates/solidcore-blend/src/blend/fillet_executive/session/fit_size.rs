@@ -435,24 +435,51 @@ fn ball_touching(
         guess: None,
         foot_at: Point3::UNDEF,
     };
+    let (ratio_k, ratio_j) = (
+        ratio.get(lk).copied().unwrap_or(1.0),
+        ratio.get(lj).copied().unwrap_or(1.0),
+    );
+    // Not the fork's (solidcore#3553): a ball of radius rho touching this face at q and the
+    // other face has its contacts at most rho (ratio_k + ratio_j) apart, so q's foot on the
+    // other face (its drop there, as `h` makes it at rho = 0) is no further from q than that.
+    // Where it is more than twice that for the largest rho searched, no ball up to `max`
+    // touches both: none, after this one drop instead of the search's (up to STEPS + 63, on a
+    // free-form face each a global solve; on a part of such faces most boundary points of a
+    // face lie that far from the other, and a refusal sizing the rounds at a failed corner
+    // spent 25 s in them). The factor two keeps the test clear of the other face's extension,
+    // which the search's feet can reach past its natural domain. Nearer, the search runs as
+    // it did, from its own drops.
+    let (Some(base_j), Some(domain_j)) = (st.bases.get(lj), st.domains.get(lj)) else {
+        return Err(null_defect(RAIL_IS_A_FACE));
+    };
+    // each drop of the search polls the kernel: a long search stops when the call is
+    // cancelled, and spends the call's fuel
+    k.check_cancelled(OP)?;
+    let foot = base_j.drop_point::<NoObject>(k, q, domain_j, &DropPointOptions::default())?;
+    if !foot.success {
+        return Ok(None); // as `h` at rho = 0 finds it
+    }
+    let (f, _) = st.toward(k, solver, lj, foot.result_uv)?;
+    let reach = max * (ratio_k.abs() + ratio_j.abs());
+    if q.distance(f) > 2.0 * reach + solver.base().approx_tol_3d {
+        return Ok(None);
+    }
     let (Some(base_k), Some(domain_k)) = (st.bases.get(lk), st.domains.get(lk)) else {
         return Err(null_defect(RAIL_IS_A_FACE));
     };
+    k.check_cancelled(OP)?;
     let drop = base_k.drop_point::<NoObject>(k, q, domain_k, &DropPointOptions::default())?;
     if !drop.success {
         return Ok(None);
     }
     let (_, n) = st.toward(k, solver, lk, drop.result_uv)?;
-    let (ratio_k, ratio_j) = (
-        ratio.get(lk).copied().unwrap_or(1.0),
-        ratio.get(lj).copied().unwrap_or(1.0),
-    );
     // h(rho) = <c - f, n'> - rho: `None` where c drops on no point of the other face
     let h = |st: &mut Through, solver: &mut SolverObject, rho: f64| -> Result<Option<f64>> {
         let c = q + n * (rho * ratio_k);
         let (Some(base_j), Some(domain_j)) = (st.bases.get(lj), st.domains.get(lj)) else {
             return Err(null_defect(RAIL_IS_A_FACE));
         };
+        k.check_cancelled(OP)?;
         let foot = base_j.drop_point::<NoObject>(
             k,
             c,
