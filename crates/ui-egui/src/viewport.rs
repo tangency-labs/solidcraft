@@ -4178,22 +4178,26 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // not: `overlays` draws them every frame (#6502).
     }
     // Sketches on curved faces: their curves are lifted to the body already, so they need no
-    // plane, no placement frames and no profiles, but they follow the same visibility rule.
+    // plane, no placement frames and no profiles. Drawn twice: a faint pass through the body so
+    // the far side still reads, and a solid pass with depth so the near side is unmistakably in
+    // front — 50% visibility either way, rather than all or nothing.
     let surface_colour = sc.color(sketch_color(&tk, colors::SKETCH));
+    let surface_faint = {
+        let mut rgb = sketch_color(&tk, colors::SKETCH);
+        rgb[3] = 110;
+        sc.color(rgb)
+    };
     for surface_sketch in &st.surface_sketches {
         if !solidcraft_engine::view::sketch_shown(&app.session, surface_sketch.feature) {
             continue;
         }
-        // Drawn through the body only while it is being edited, or when the preference asks:
-        // otherwise the body hides it, so what is in front of the face reads as in front.
-        let through = crate::sketch_view::active_sketch(app) == Some(surface_sketch.feature)
-            || app.preferences.reference_geometry_through_bodies;
         for line in &surface_sketch.lines {
             for pair in line.windows(2) {
                 let [a, b] = pair else { continue };
                 let a = Vec3::new(a[0], a[1], a[2]).to_f32();
                 let b = Vec3::new(b[0], b[1], b[2]).to_f32();
-                sc.line(a, b, surface_colour, 2.0, through);
+                sc.line(a, b, surface_faint, 2.0, true);
+                sc.line(a, b, surface_colour, 2.0, false);
             }
         }
     }
