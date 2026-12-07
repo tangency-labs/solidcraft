@@ -9,8 +9,8 @@ pub use solidcraft_kernel_api::nets::{
     RunGap,
 };
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The control net of the B-spline surface face `face` of `body` lies on (its index in the body's
 /// record), at most `max_points` points ([`MAX_NET_POINTS`] for a client to draw).
