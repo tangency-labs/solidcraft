@@ -1768,7 +1768,21 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                extra_segments(
+                    host,
+                    tr!("ui.mirror_copy_as"),
+                    &mut d.extra,
+                    "as",
+                    &[(tr!("ui.mirror_same_part"), "instance"), (tr!("ui.mirror_opposite_hand"), "opposite_hand")],
+                );
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
