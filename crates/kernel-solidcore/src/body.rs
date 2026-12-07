@@ -3458,13 +3458,13 @@ impl Body {
     /// bodies return `None`; drawing measurements must not measure a flattened image.
     ///
     /// The big nets (more than 4096 controls) of all `indices` share one budget
-    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
+    /// ([`solidcore_ops::spline_projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
-        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+        self.planar_edges_within(plane, indices, &mut { solidcore_ops::spline_projection::NET_WORK })
     }
 
     /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
-    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// reads its edges in several calls starts at [`solidcore_ops::spline_projection::NET_WORK`] and passes to
     /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
     /// share).
     pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
@@ -3487,7 +3487,7 @@ impl Body {
 
     /// Edge `edge` (canonical index) projected into `plane` exactly as sketch geometry: a
     /// cylinder's rim read along its axis ([`Body::cylinder_edge_projection`]), else the
-    /// router's projection of the edge's exact curve ([`crate::projection::projected_edge`]).
+    /// kernel's projection of the edge's exact curve ([`solidcraft_kernel_api::Projections::projected_edge`]).
     /// `Ok(None)` for a mesh body, and where the edge is not projected exactly. A body another
     /// kernel holds reads its record (counted) only for an edge its kernel does not give all of
     /// ([`Body::projection_record`]).
@@ -3497,13 +3497,13 @@ impl Body {
         edge: usize,
         limit: usize,
         max_coord: f64,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
         self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
     }
 
     /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
     /// `nets`, the budget a caller that reads many edges of one body starts at
-    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    /// [`solidcore_ops::spline_projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
     pub fn projected_edge_within(
         &self,
         plane: &solidcore_record::Plane,
@@ -3511,7 +3511,8 @@ impl Body {
         limit: usize,
         max_coord: f64,
         nets: &mut usize,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
+        use solidcraft_kernel_api::Projections as _;
         if self.is_mesh() {
             return Ok(None);
         }
@@ -3523,8 +3524,8 @@ impl Body {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
-            Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
+            Some(pieces) => crate::backend::Solidcore.classify_pieces(plane, &pieces, limit, max_coord).map(Some),
+            None => crate::backend::Solidcore.projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 
