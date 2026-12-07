@@ -10832,8 +10832,8 @@ mod tests {
             }
             doc.configs.columns = vec![Column::Suppress(alt1), Column::Suppress(alt2)];
             doc.configs.rows = vec![
-                ConfigRow { id: 9001, name: "Alt1".to_string(), cells: vec!["false".to_string(), "true".to_string()] },
-                ConfigRow { id: 9002, name: "Alt2".to_string(), cells: vec!["true".to_string(), "false".to_string()] },
+                std::sync::Arc::new(ConfigRow { id: 9001, name: "Alt1".to_string(), cells: vec!["false".to_string(), "true".to_string()] }),
+                std::sync::Arc::new(ConfigRow { id: 9002, name: "Alt2".to_string(), cells: vec!["true".to_string(), "false".to_string()] }),
             ];
         }
         source.refresh();
