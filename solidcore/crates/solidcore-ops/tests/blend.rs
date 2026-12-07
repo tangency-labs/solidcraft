@@ -3309,12 +3309,13 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
 /// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back
 /// along it, as the app sends it (#26784), is refused where a face beside the rim narrows to a
 /// point, as before, and the body is left as it was. Before, the round's trace along the rim
-/// stopped advancing after about 600 points and added some 58,000 more within a box a few
-/// micrometres across until it ran out of points, about a minute's work; now it stops once 200
-/// points in a row stay within a hundred times its tolerance. The work is counted in the cancel
-/// token's polls, the same on every machine: the refusal now comes after 236,066 of them, and
-/// before it came after 5,478,085, so a token cancelled after 500,000 polls lets the refusal
-/// through now and stopped the call before.
+/// stopped advancing between its 200th and 400th points and added some 58,000 more within a
+/// box a few micrometres across until it ran out of points, about a minute's work; now it
+/// stops once 200 points in a row walk ten times as far as they get (they walk 119 times as
+/// far by then). The work is counted in the cancel token's polls, the same on every machine:
+/// the refusal now comes after POLLS_NOW of them, and before it came after 5,478,085, so a
+/// token cancelled after 500,000 polls lets the refusal through now and stopped the call
+/// before.
 #[test]
 fn a_variable_round_of_a_rim_narrowing_to_a_point_is_refused_without_a_stalled_trace() {
     use solidcore_ops::cancel::{within, CancelToken};

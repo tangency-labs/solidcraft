@@ -410,12 +410,12 @@ pub enum IntersectFailure {
         /// The number of touches.
         count: usize,
     },
-    /// The trace's last `points` points all lie within a hundred times its tolerance of the
-    /// last point that moved on: the trace no longer advances along the curve, so it stops as
-    /// [`IntersectFailure::TraceTooLong`] would, only sooner. Not upstream (#26784).
-    /// [`ErrorKind::Unsupported`].
+    /// The trace's last `points` points walk at least ten times as far as the farthest of them
+    /// gets from where they began: they go back and forth and the trace no longer advances
+    /// along the curve, so it stops as [`IntersectFailure::TraceTooLong`] would, only sooner.
+    /// Not upstream (#26784). [`ErrorKind::Unsupported`].
     TraceStalled {
-        /// The number of points that stayed within the box.
+        /// The number of points in the window that went back and forth.
         points: usize,
     },
     /// The trace reached `limit` points, more than it builds: the tolerance is too small for
@@ -862,8 +862,8 @@ impl core::fmt::Display for IntersectFailure {
             ),
             Self::TraceStalled { points } => write!(
                 f,
-                "the trace's last {points} points stay within a hundred times its tolerance: it \
-                 no longer advances along the curve"
+                "the trace's last {points} points go back and forth, walking ten times as far as \
+                 they get: it no longer advances along the curve"
             ),
             Self::TraceTooLong { limit } => write!(
                 f,
@@ -1374,8 +1374,8 @@ pub(super) mod tests {
         // one sentence, no run of spaces from a broken line continuation
         assert_eq!(
             F::TraceStalled { points: 200 }.to_string(),
-            "the trace's last 200 points stay within a hundred times its tolerance: it no longer \
-             advances along the curve"
+            "the trace's last 200 points go back and forth, walking ten times as far as they \
+             get: it no longer advances along the curve"
         );
         // a cache build or a through point's evaluation keeps the error it chains as its
         // cause, which decides defect or not, and its own status

@@ -1203,16 +1203,21 @@ pub const MAX_APPROACH_POINTS: usize = 16;
 /// the curve, or a surface is poorly defined.
 pub const MAX_TRACE_POINTS: usize = 5000;
 
-/// Not upstream (#26784): the points in a row that may lie within [`STALL_BOX_TOLERANCES`]
-/// times the trace's 3D tolerance of the last point that moved on before the trace stops as
-/// stalled ([`IntersectFailure::TraceStalled`]). A trace that advances moves on by its step, at least
-/// about the tolerance, at nearly every point; one whose points stay in so small a box for
-/// this many points would reach [`MAX_TRACE_POINTS`] the same way, only much later.
-pub const MAX_STALLED_POINTS: usize = 200;
+/// Not upstream (#26784): the points in each window a trace is judged over for a stall
+/// ([`STALL_PATH_TO_REACH`]). A trace that stalls this way would reach [`MAX_TRACE_POINTS`]
+/// too, only much later.
+pub const STALL_WINDOW_POINTS: usize = 200;
 
-/// Not upstream (#26784): the box a stalled trace's points stay in, as a multiple of its 3D
-/// tolerance (`this_approx_tol_3d`): the trace's own first step size.
-pub const STALL_BOX_TOLERANCES: f64 = 100.0;
+/// Not upstream (#26784): a window of [`STALL_WINDOW_POINTS`] points whose path (the sum of
+/// its steps) is at least this many times its reach (the farthest any of its points lies from
+/// where the window began) stops the trace as stalled ([`IntersectFailure::TraceStalled`]): its
+/// points go back and forth and no longer advance along the curve. The ratio has no tolerance
+/// or step size in it, so a trace whose steps are a small part of its tolerance is never stopped
+/// for being short. A trace that advances walks a little more than it reaches: at most 2.764
+/// times over every window of the fillet goldens' 1151 `blend.fillet_geom_p2` cases. The trace
+/// that stalls on a variable round of a rim narrowing to a point walks 119.1 times its reach
+/// in the window where it stalls. 10 is 3.6 times the first and a twelfth of the second.
+pub const STALL_PATH_TO_REACH: f64 = 10.0;
 
 /// Not upstream (#16669): makes the span from the curve's last point `tsp` to `next` one
 /// whose UV images are certified ([`SurfaceIntersector::span_images_certified`]), by
@@ -1449,10 +1454,12 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         hit_boundary: false,
     };
 
-    // (not upstream, #26784) the last point that moved on, and the points since that stayed
-    // within the stall box of it
+    // (not upstream, #26784) the stall window: where it began, its last point, its path and
+    // reach so far, and its points
     let mut stall_anchor: Option<Point3> = None;
-    let mut stalled_points = 0usize;
+    let mut stall_last: Option<Point3> = None;
+    let (mut stall_path, mut stall_reach) = (0.0f64, 0.0f64);
+    let mut stall_points = 0usize;
 
     // 4. iterate the trace, adding points to the curve
     let mut iterations = 0usize;
@@ -1712,26 +1719,28 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             v.intersector_mut().add_point_to_curve(next)?;
 
-            // (not upstream, #26784) a trace whose points stay within a small box no
-            // longer advances: stop it as the point count below would, only sooner
+            // (not upstream, #26784) a trace whose window walks many times as far as it gets
+            // goes back and forth and no longer advances: stop it as the point count below
+            // would, only sooner
             let pos = v.intersector().point(next)?.crv_pos();
-            let reach = STALL_BOX_TOLERANCES * v.intersector().this_approx_tol_3d;
-            match stall_anchor {
-                Some(anchor) if pos.distance(anchor) <= reach => {
-                    stalled_points += 1;
-                    if stalled_points >= MAX_STALLED_POINTS {
-                        return Err(SolidError::intersect(
-                            OP_TRACE,
-                            IntersectFailure::TraceStalled {
-                                points: stalled_points,
-                            },
-                        ));
-                    }
+            let anchor = *stall_anchor.get_or_insert(pos);
+            if let Some(last) = stall_last {
+                stall_path += pos.distance(last);
+            }
+            stall_reach = stall_reach.max(pos.distance(anchor));
+            stall_last = Some(pos);
+            stall_points += 1;
+            if stall_points >= STALL_WINDOW_POINTS {
+                if stall_path >= STALL_PATH_TO_REACH * stall_reach {
+                    return Err(SolidError::intersect(
+                        OP_TRACE,
+                        IntersectFailure::TraceStalled {
+                            points: stall_points,
+                        },
+                    ));
                 }
-                _ => {
-                    stall_anchor = Some(pos);
-                    stalled_points = 0;
-                }
+                stall_anchor = Some(pos);
+                (stall_path, stall_reach, stall_points) = (0.0, 0.0, 0);
             }
         }
 
