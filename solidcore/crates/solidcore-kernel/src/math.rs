@@ -3704,11 +3704,11 @@ mod cad_geom_pins {
             );
             // and the kernel's entry points, now over cad-geom
             assert_eq!(
-                crate::math::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2)),
+                rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2)),
                 before3::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2))
             );
             assert_eq!(
-                crate::math::plane_onto_line(v(a), v(x), v(y), v(d), v(dir)).map(|(o, p, q)| (
+                plane_onto_line(v(a), v(x), v(y), v(d), v(dir)).map(|(o, p, q)| (
                     b3(o.to_array()),
                     b3(p.to_array()),
                     b3(q.to_array())
