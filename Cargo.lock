@@ -6403,6 +6403,7 @@ dependencies = [
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
@@ -6467,6 +6468,7 @@ dependencies = [
  "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
@@ -6564,6 +6566,17 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-forms"
+version = "0.57.0"
+dependencies = [
+ "cad-values",
+ "serde",
+ "serde_json",
+ "solidcraft-geom",
  "thiserror 2.0.21",
 ]
 
@@ -6763,6 +6776,7 @@ dependencies = [
  "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-feature-forms",
  "solidcraft-feature-holes",
  "solidcraft-feature-weld",
  "solidcraft-format",
@@ -6835,6 +6849,7 @@ dependencies = [
  "solidcore-record",
  "solidcore-step",
  "solidcore-tess",
+ "solidcraft-feature-forms",
  "solidcraft-geom",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
@@ -7041,6 +7056,7 @@ dependencies = [
  "solidcraft-engine",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
+ "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-weld",
  "solidcraft-gpu",

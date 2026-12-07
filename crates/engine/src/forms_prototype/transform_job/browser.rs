@@ -136,7 +136,7 @@ fn bounded_cage(cage: &Cage) -> bool {
         && cage.vertex_creases.iter().all(|point| point.vertex < cage.points.len() && point.sharpness.is_finite())
 }
 fn bounded_definition(definition: &doc::forms::Definition, levels: usize) -> bool {
-    levels <= crate::geom::subdivision::MAX_LEVELS
+    levels <= solidcraft_feature_forms::MAX_LEVELS
         && bounded_cage(&definition.cage)
         && definition.parameters.path.len() <= MAX_POINTS
         && definition.hierarchy.as_ref().is_none_or(|h| {
