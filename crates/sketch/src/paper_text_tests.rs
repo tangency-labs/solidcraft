@@ -5,11 +5,11 @@
 
 use std::path::PathBuf;
 
+use cad_values::Vec2;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::paper::text::{Embed, Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::fonts::fallback::{Han, Query};
 use crate::fonts::font_data;

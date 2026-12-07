@@ -4530,6 +4530,15 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if components && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
+    // Placements that are not a component's first one are placed once, with no timeline feature.
+    if components
+        && ty == 2
+        && let Some(inp) = d.inputs.first()
+        && !inp.items.is_empty()
+        && !placements_are_first_of_their_components(s, &inp.items)
+    {
+        host.show([crate::tool_form::Field::hint("component_once_note", tr!("pattern.components_placed_once"))]);
+    }
 }
 
 fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
@@ -7225,14 +7234,24 @@ fn remember(app: &mut SolveApp, dialog: &Dialog) {
         return;
     }
     let kind = &dialog.kind;
+    // Constrain keeps its rule and that rule's value, never its picks (#27345).
+    if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
+        crate::dialogs_constrain::remember(app, f, &dialog.inputs);
+        return;
+    }
     if !rememberable(kind) {
         return;
     }
-    let Some(command) = dense::command(kind) else { return };
     let extra =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
+    keep_applied(app, kind.clone(), extra);
+}
+
+/// Keep `kind` as the last applied dialog of its command, in place of the one kept before.
+pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Map<String, Value>) {
+    let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
-    app.remembered_commands.push(RememberedCommand { kind: kind.clone(), extra });
+    app.remembered_commands.push(RememberedCommand { kind, extra });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
@@ -10661,6 +10680,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
                 continue;
             }
+            // The Component name goes with New Component only (`dialogs_new_component::apply`).
+            if k == crate::dialogs_new_component::NAME {
+                continue;
+            }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
                 continue;
@@ -10763,12 +10786,14 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
 /// they are now, with every feature that shaped them (a fillet after the extrude included).
 ///
-/// Placements picked for a new pattern are placed again once (`occurrences`). An edited pattern
-/// with placements is a pattern of components, as only that kind is kept in the timeline, so it
-/// names their components and stays one that follows its count and spacing (#21044).
-fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+/// Placements picked for a new pattern that are each the first, root-level placement of their
+/// component make a pattern of components: a timeline feature that follows its count and spacing
+/// and can be previewed and edited (#22942). Any other picked placement is placed again once
+/// (`occurrences`), as the engine keeps no feature for those. An edited pattern with placements
+/// is always a pattern of components (#21044).
+pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
-    if placements && !editing {
+    if placements && !editing && !placements_are_first_of_their_components(s, objects) {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
@@ -10787,6 +10812,23 @@ fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     } else {
         p["bodies"] = json!(objects.body_names());
     }
+}
+
+/// Whether every picked object is the first placement of its component, at the root, with no two
+/// picks of one component: then a pattern of those components places the same copies.
+fn placements_are_first_of_their_components(s: &Session, objects: &[Sel]) -> bool {
+    let mut seen: Vec<u64> = Vec::new();
+    for x in objects {
+        let Sel::Occurrence { path } = x else { return false };
+        let [id] = path.as_slice() else { return false };
+        let Some(o) = s.doc.occurrences.iter().find(|o| o.id == *id) else { return false };
+        let first = s.doc.occurrences.iter().find(|q| q.component == o.component).map(|q| q.id);
+        if o.parent != 0 || first != Some(*id) || seen.contains(&o.component) {
+            return false;
+        }
+        seen.push(o.component);
+    }
+    !seen.is_empty()
 }
 
 fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
@@ -11375,9 +11417,44 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
         let hit = naming::locate_face(&st, name, point)?;
         (st.bodies.get(hit.body)?, hit.face, hit.point)
     };
+    world_sel(s, &st, source, index, point, edge)
+}
+
+/// Edge `i` of blend `f` (picked at `edges`, on `body` when it names one) as evaluating the blend
+/// finds it by the edge's stored name: the named edge, or the edge that took its place when an
+/// upstream edit moved a cut off one of its faces. The stale pick would select a corner where
+/// three edges meet, or another edge, and the dialog could not be confirmed.
+fn blend_edge_refill(
+    s: &Session,
+    f: &solidcraft_engine::doc::Feature,
+    body: Option<&str>,
+    edges: &[solidcraft_engine::doc::Position],
+    i: usize,
+) -> Option<Sel> {
+    let st = s.model.state();
+    let point = edges.get(i)?.0;
+    let (b, hit) = st
+        .bodies
+        .iter()
+        .filter(|b| body.is_none_or(|name| b.name == name))
+        .filter_map(|b| solidcraft_engine::doc::blend_edge_by_name(b, f, edges, i).map(|hit| (b, hit)))
+        .min_by(|(_, a), (_, b)| a.point.dist(point).total_cmp(&b.point.dist(point)))?;
+    world_sel(s, &st, b, hit.edge, hit.point, true)
+}
+
+/// The selection of face or edge `index` of model body `source` (in state `st`) at `point`, in
+/// the world's frame.
+fn world_sel(
+    s: &Session,
+    st: &solidcraft_engine::doc::ModelState,
+    source: &solidcraft_engine::doc::ModelBody,
+    index: usize,
+    point: Vec3,
+    edge: bool,
+) -> Option<Sel> {
     let (body, point) = s
         .doc
-        .body_frames_with_source(&st)
+        .body_frames_with_source(st)
         .into_iter()
         .find(|(_, definition, _, _, _)| definition == source.definition_name())
         .map(|(world, _, _, _, frame)| (world, solidcraft_engine::doc::apply_point(&frame, point)))
@@ -12016,8 +12093,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d
         }
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
-            let edge_pick =
-                |i: usize, p: Vec3| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)).or_else(|| edge_sel(s, p));
+            let edge_pick = |i: usize, p: Vec3| {
+                blend_edge_refill(s, &f, body.as_deref(), edges, i)
+                    .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
+                    .or_else(|| edge_sel(s, p))
+            };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
             let mut d = start(if chamfer { "solid.chamfer" } else { "solid.fillet" })?;
             d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);

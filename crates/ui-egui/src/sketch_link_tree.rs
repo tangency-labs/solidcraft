@@ -429,7 +429,7 @@ mod tests {
             assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.repair_link"));
             // A:1's top face, the same shape as the one that went.
             h.settle();
-            h.app.cam.target = solidcore_record::Vec3::new(20.0, 20.0, 10.0);
+            h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 10.0);
             h.app.cam.distance = 200.0;
             let at = h.call("ui.at", json!({"world":[5,5,10]}))["result"].clone();
             h.step(&json!({ "click": at })).unwrap();

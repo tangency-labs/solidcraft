@@ -93,6 +93,31 @@ fn a_list_unions_level_by_level() {
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
 }
 
+/// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
+/// that far beside the torus's axis, so the cut runs 1e-5 beside two of its meridians, the
+/// seams of its faces, at a tolerance of 2e-5. The cleanup of the cut's curves proved the run
+/// along each seam again on each pass over a growing interval, past the proof's piece
+/// limit; it now proves only what each pass adds (the cut took 6.3 s in a release build,
+/// now 2.9 s). The answer is as before: the half torus y < 0, π²Rr², less the slab
+/// -1e-5 < y < 0, whose section is the torus's two discs of radius r (to the slab's
+/// thickness squared): one valid solid of 3 faces, 3 edges and 2 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
+    all_fixes();
+    let (big, small, off) = (300.0, 80.0, 1e-5);
+    let reach = 1.15 * (big + small);
+    let torus = solidcore_ops::make_torus([0.0; 3], big, small).unwrap();
+    let tool = make_box(
+        [-reach, -off, -reach],
+        [2.0 * reach, reach + off, 2.0 * reach],
+    )
+    .unwrap();
+    let cut = boolean(torus, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let want = PI * PI * big * small * small - 2.0 * PI * small * small * off;
+    one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
+}
+
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
 /// 7 and 1, its centre circle in the top face), the second the first's mirror image in the
 /// plane at 2°, both through their records: they meet in that plane only, and their union is
@@ -9146,4 +9171,110 @@ fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A cone of revolution (base radius 100, top radius 50, height 100) cut flat at `y = 50`:
+/// the flat touches the top rim at one point and meets the cone along a hyperbola, a spline
+/// edge.
+fn cone_cut_flat_through_its_rim() -> Body {
+    let l = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let profile = [
+        l([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+        l([100.0, 0.0, 0.0], [50.0, 0.0, 100.0]),
+        l([50.0, 0.0, 100.0], [0.0, 0.0, 100.0]),
+        l([0.0, 0.0, 100.0], [0.0, 0.0, 0.0]),
+    ];
+    let cone = revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+    let block = [
+        l([-150.0, 50.0, -10.0], [150.0, 50.0, -10.0]),
+        l([150.0, 50.0, -10.0], [150.0, 250.0, -10.0]),
+        l([150.0, 250.0, -10.0], [-150.0, 250.0, -10.0]),
+        l([-150.0, 250.0, -10.0], [-150.0, 50.0, -10.0]),
+    ];
+    let block = extrude(
+        &block,
+        [0.0, 0.0, 1.0],
+        120.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The material outside a round of radius `r` in the corner between the planes `y = 50` and
+/// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn corner_round_bar(r: f64) -> Body {
+    let half = 7500.0_f64.sqrt() + r;
+    let section = [
+        Curve::Line {
+            start: [-half, 50.0, 100.0],
+            end: [-half, 50.0, 100.0 - r],
+        },
+        Curve::Arc {
+            center: [-half, 50.0 - r, 100.0 - r],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [-half, 50.0 - r, 100.0],
+            end: [-half, 50.0, 100.0],
+        },
+    ];
+    extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        2.0 * half,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#26813: the bar's cylinder is tangent to the body's flat along a line that
+/// crosses the flat's hyperbola outline, so the curve the cylinder cuts in the cone arrives
+/// at that crossing tangent to the hyperbola and ends there. The intersector put the touch
+/// 3.9e-5 before the curve's end at radius 4 and 2.6e-4 before it at 3.75, the hyperbola
+/// was split at both points, and the cut left a face of no area on the cylinder at radius
+/// 4 and was refused at 3.75; at 5 the touch was found at the end. The removed volumes are
+/// the integral over the bar's section of the cone's chord, in closed form along z and by
+/// Simpson's rule across y.
+#[test]
+fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_there() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (r, removed) in [
+        (3.75, 65.565_344_066_228),
+        (4.0, 77.030_701_699_097),
+        (5.0, 134.464_871_349_726),
+    ] {
+        let body = cone_cut_flat_through_its_rim();
+        let before = volume(&body);
+        let cut = match boolean(body, corner_round_bar(r), BooleanOp::Subtract) {
+            Ok(Some(cut)) => cut,
+            other => {
+                wrong.push(format!(
+                    "radius {r}: {:?} ({:?})",
+                    other.err(),
+                    session::take_failure_detail()
+                ));
+                continue;
+            }
+        };
+        let check = cut.check(CheckLevel::All).unwrap();
+        let counts = cut.counts().unwrap();
+        let got = before - volume(&cut);
+        // (written so that a NaN volume is wrong)
+        let near = (got - removed).abs() < 1e-5;
+        if !check.is_valid() || counts != [6, 12, 8] || !near {
+            wrong.push(format!("radius {r}: {counts:?}, removed {got}, {check:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

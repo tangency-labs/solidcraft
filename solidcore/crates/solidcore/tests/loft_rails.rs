@@ -492,6 +492,119 @@ fn four_rails_bulge_the_sides_of_a_square_loft_through_their_bulges() {
     }
 }
 
+/// #25084: the fuselage of SolidCraft's engine test
+/// `a_fuselage_lofted_along_four_rails_can_be_shelled` (#12188) with each ellipse given as one
+/// closed curve, as a sketch's ellipse is: a rational
+/// quadratic of four quarter arcs, starting at the end of its major axis. Four rails, each a
+/// natural cubic through its fit points, run along the top, the bottom and both sides. The side
+/// rail at +y runs through the first ellipse's start and a little round from the others' (about
+/// 7 and 30 degrees), so it runs beside the seam of the loft's one closed wall, its points found
+/// on either side of it. Each guided edge is certified within the tolerance, and sampled along
+/// each rail the skin is within it.
+#[test]
+fn a_fuselage_of_one_curve_ellipses_follows_a_rail_beside_its_seam() {
+    let mut k = Kernel::default();
+    // the ellipse in the plane x, centred at height z, semi-axes a along y and b along z
+    let ellipse = |x: f64, z: f64, a: f64, b: f64| {
+        let unit = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let points: Vec<Point3> = unit
+            .iter()
+            .map(|&(u, v)| Point3::new(x, a * u, z + b * v))
+            .collect();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        rational(
+            2,
+            &points,
+            &[1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0],
+            &[
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        )
+    };
+    let at = [
+        (30.0, 0.0, 22.0, 20.0),
+        (150.0, 5.0, 40.0, 40.0),
+        (380.0, 5.0, 10.0, 10.0),
+    ];
+    let curves: Vec<Curve> = at.iter().map(|&(x, z, a, b)| ellipse(x, z, a, b)).collect();
+    let sections: Vec<RailSection> = at
+        .iter()
+        .zip(&curves)
+        .map(|(&(x, _, _, _), c)| RailSection {
+            origin: Point3::new(x, 0.0, 0.0),
+            normal: Vec3::X,
+            curves: vec![c],
+        })
+        .collect();
+    let in_xz = |p: &[(f64, f64)]| -> Vec<Point3> {
+        p.iter().map(|&(x, z)| Point3::new(x, 0.0, z)).collect()
+    };
+    let in_xy = |p: &[(f64, f64)]| -> Vec<Point3> {
+        p.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect()
+    };
+    let rails = [
+        natural(&in_xz(&[
+            (30.0, 20.0),
+            (80.0, 42.0),
+            (150.0, 45.0),
+            (260.0, 35.0),
+            (380.0, 15.0),
+        ])),
+        natural(&in_xz(&[
+            (30.0, -20.0),
+            (90.0, -38.0),
+            (150.0, -35.0),
+            (270.0, -15.0),
+            (380.0, -5.0),
+        ])),
+        natural(&in_xy(&[
+            (30.0, 22.0),
+            (90.0, 40.0),
+            (150.0, 39.68626966596886),
+            (260.0, 26.0),
+            (380.0, 8.660254037844386),
+        ])),
+        natural(&in_xy(&[
+            (30.0, -22.0),
+            (90.0, -40.0),
+            (150.0, -39.68626966596886),
+            (260.0, -26.0),
+            (380.0, -8.660254037844386),
+        ])),
+    ];
+    let rail_refs: Vec<&Curve> = rails.iter().collect();
+    let tol = 0.05;
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(tol)
+    };
+    let mut made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
+    assert_eq!(
+        made.skin.side_faces.len(),
+        1,
+        "one curve per section, one wall"
+    );
+    assert_eq!(made.bounds.len(), 4, "{:?}", made.bounds);
+    for (rail, bound) in rails.iter().zip(&made.bounds) {
+        assert!(*bound <= tol, "{:?}", made.bounds);
+        let off = sampled_off(&k, &made, rail, 50);
+        assert!(off <= tol, "{off}");
+    }
+    // closed and capped: one wall and two end caps make a solid
+    assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut made.skin.brep).unwrap());
+}
+
 /// Six rails round a circle-to-circle frustum, each from a point of the lower circle to the
 /// point above it on the upper circle (twice the radius): straight rails along the frustum's
 /// wall, every guided edge certified and on the skin.

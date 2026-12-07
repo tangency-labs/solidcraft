@@ -76,7 +76,7 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let pending: Pending = Arc::default();
             let (slot, repaint, k, limit) = (pending.clone(), ctx.clone(), key.clone(), rs.device.limits().max_texture_dimension_2d);
-            let spawned = std::thread::Builder::new().name("panel shader loader".into()).spawn(move || {
+            let spawned = crate::worker::spawn("panel shader loader", move || {
                 let result = crate::plugin_shaders::load(folder, k, Default::default(), limit);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                 repaint.request_repaint();
@@ -84,6 +84,7 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
             // No thread to load it on: the next frame reports it like a shader that failed to load.
             if let Err(e) = spawned {
                 *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e.to_string()));
+                ctx.request_repaint();
             }
             app.plugin_panels.loading = Some((key, pending));
             return;

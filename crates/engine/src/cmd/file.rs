@@ -702,7 +702,7 @@ fn exporter_up(import: &solidcraft_kernel::StepImport) -> Option<(&'static str, 
 
 /// A quarter turn about X through the origin: a file's Y up becomes Z up.
 pub(super) fn quarter_turn_x() -> solidcraft_doc::Mat {
-    solidcraft_doc::rigid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, std::f64::consts::FRAC_PI_2)
+    solidcraft_doc::rigid(cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, cad_values::Vec3::X, std::f64::consts::FRAC_PI_2)
 }
 
 /// The design state a rebuilt-history insert may change: the document, its evaluated model, and
@@ -1943,8 +1943,7 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
 /// contents and all: the occurrence takes the shift, so the design's Z = 0 stays the board's top.
 fn at_origin(s: &mut Session, placed: &import::Placed, corner: [f64; 2]) {
     let Some(occurrence) = placed.occurrence else { return };
-    let shift =
-        solidcraft_doc::rigid(solidcore_record::Vec3::new(-corner[0], -corner[1], 0.0), solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0);
+    let shift = solidcraft_doc::rigid(cad_values::Vec3::new(-corner[0], -corner[1], 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
     if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occurrence) {
         o.transform = shift;
     }
@@ -2960,9 +2959,19 @@ fn write(
             return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
     }
-    if s.path.as_deref() != Some(path) && !s.doc.links.is_empty() {
-        let paths = s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect();
-        super::design_link::check_written_component_cycles(path, paths, None)?;
+    // A check that stops at a link graph limit does not refuse the save; the reply says so, as
+    // opening the saved file will.
+    let mut link_warning = None;
+    if s.path.as_deref() != Some(path)
+        && !s.doc.links.is_empty()
+        && !super::design_link::check_written_component_cycles(
+            path,
+            s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect(),
+            None,
+        )?
+    {
+        let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+        link_warning = Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]));
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
@@ -2976,7 +2985,17 @@ fn write(
     // The save's own level, else the design's, else the default; a level given here is this
     // save's alone, and nothing is shown or asked about it (#19988).
     let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
-    let r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    let mut r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
+        && let Some(reply) = reply.as_object_mut()
+    {
+        // Last among the warnings: the desktop shows the first other warning as an error.
+        match reply.entry("warnings").or_insert_with(|| Value::Array(Vec::new())) {
+            Value::Array(warnings) => warnings.push(Value::String(warning.clone())),
+            other => *other = Value::Array(vec![Value::String(warning.clone())]),
+        }
+        reply.insert("link_warning".into(), Value::String(warning));
+    }
     if r.is_err() {
         s.linked_bodies = kept;
     }
@@ -3216,6 +3235,7 @@ fn write_bytes(
         name: s.doc.name.clone(),
         kept_format: None,
         warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
+        link_warning: None,
         cache_not_saved,
         not_kept: None,
         param_warnings: Vec::new(),
@@ -3433,10 +3453,32 @@ impl Session {
 
     /// Open while returning only linked source repairs; other warnings remain logged.
     pub(crate) fn opened_at_validating_with_repairs(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, true)
+    }
+
+    /// [`Self::opened_at_validating_with_repairs`] without re-opening the container on disk to read
+    /// `provenance_chain`, for transient read-only evaluations (e.g. linked design evaluation)
+    /// whose session is discarded without saving.
+    pub(crate) fn opened_at_validating_with_repairs_no_provenance(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, false)
+    }
+
+    fn opened_at_validating_inner(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        read_provenance: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
         super::component_link::resolve_design_links(&mut doc, path);
@@ -3448,7 +3490,8 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let opened = Self::opened_validating(doc, saved, validation).located(path);
+        let session = Self::opened_validating(doc, saved, validation);
+        let opened = if read_provenance { session.located(path) } else { session.located_with(path, None) };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
@@ -3848,6 +3891,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Sphere { operation: Operation::NewBody, .. }
         | FeatureKind::Torus { operation: Operation::NewBody, .. }
         | FeatureKind::Cone { operation: Operation::NewBody, .. }
+        | FeatureKind::Wedge { operation: Operation::NewBody, .. }
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
@@ -4826,7 +4870,7 @@ fn urdf_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, 
         };
         let corners = d.corners.map(|p| {
             let [x, y, z] = solidcraft_kernel::affine::apply_point(&to_component, [p.x, p.y, p.z]);
-            solidcore_record::Vec3::new(x, y, z)
+            cad_values::Vec3::new(x, y, z)
         });
         decals.push(solidcraft_io::urdf::UrdfDecal { name: d.name, component: d.component, corners, image: d.image });
     }
@@ -6173,7 +6217,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
             for k in 0..8 {
                 let p = [0, 1, 2].map(|a| if k & (1 << a) == 0 { lo[a] } else { hi[a] });
-                let q = solidcraft_doc::apply_point(&m, solidcore_record::Vec3::new(p[0], p[1], p[2]));
+                let q = solidcraft_doc::apply_point(&m, cad_values::Vec3::new(p[0], p[1], p[2]));
                 for (a, v) in [q.x, q.y, q.z].into_iter().enumerate() {
                     min[a] = min[a].min(v);
                     max[a] = max[a].max(v);
@@ -6430,11 +6474,10 @@ Shape { geometry Box { size 2 2 2 } }",
         use solidcraft_geom::prelude::*;
         let (mut area, mut volume) = (0.0f64, 0.0f64);
         for t in solidcraft_io::read_stl(&stl).unwrap() {
-            let p = |k: usize| solidcore_record::Vec3::new(t[k][0] as f64, t[k][1] as f64, t[k][2] as f64);
+            let p = |k: usize| cad_values::Vec3::new(t[k][0] as f64, t[k][1] as f64, t[k][2] as f64);
             let (a, b, c) = (p(0), p(1), p(2));
-            let corner = |a: solidcore_record::Vec3, b: solidcore_record::Vec3, c: solidcore_record::Vec3| {
-                (b - a).cross(c - a).len().atan2((b - a).dot(c - a)).to_degrees()
-            };
+            let corner =
+                |a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3| (b - a).cross(c - a).len().atan2((b - a).dot(c - a)).to_degrees();
             let smallest = corner(a, b, c).min(corner(b, c, a)).min(corner(c, a, b));
             // f32 coordinates move a corner by well under 1e-3 degrees on sides of a millimetre.
             assert!(smallest >= solidcraft_kernel::MESH_MIN_ANGLE - 1e-3, "{smallest}°");
@@ -6631,7 +6674,7 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(s.doc.features.len(), 1);
             let id = s.active_sketch.unwrap();
             let sketch = s.doc.sketch(id).unwrap();
-            assert_eq!(s.model.state().sketch(id).unwrap().plane, solidcore_record::Plane::XY);
+            assert_eq!(s.model.state().sketch(id).unwrap().plane, cad_values::Plane::XY);
             assert_eq!(sketch.curves.len(), 3);
             assert_eq!(s.doc.name, "outline");
             assert!(s.path.is_none(), "Save must ask for a design path");
@@ -7492,14 +7535,13 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(default_notice.contains("the cache could not fit or be encoded within the design file budget"), "{default_notice}");
 
         // Now test that when an unencodable body refusal is recorded, missing_save_cache reports it:
-        let broken = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.))?.with_paint(Some(
-            solidcraft_kernel::Paint {
+        let broken =
+            solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 10., 10.))?.with_paint(Some(solidcraft_kernel::Paint {
                 opacity: 1.0,
                 faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
                 name: None,
                 layer: None,
-            },
-        ));
+            }));
         let model = solidcraft_doc::SavedModel {
             records: json!({
                 "features": [{"id": 1, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": 0}],
@@ -7535,7 +7577,7 @@ Shape { geometry Box { size 2 2 2 } }",
         for _ in 0..3 {
             s.execute("solid.box", &json!({"length":10,"width":20,"height":5}))?;
         }
-        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.))?;
+        let healthy = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 10., 10.))?;
         let broken = healthy.clone().with_paint(Some(solidcraft_kernel::Paint {
             opacity: 1.0,
             faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
