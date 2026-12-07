@@ -640,4 +640,40 @@ impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
     fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         SurfaceEval::project(self, p, near, accept)
     }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame, SurfaceForm};
+        let frame = |a: &Axes| FormFrame { origin: a.o, x: a.x, y: a.y, z: a.z };
+        match self {
+            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
+                SurfaceForm::Plane { origin: from_kernel(*origin), du: from_kernel(*du), dv: from_kernel(*dv) }
+            }
+            SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, count, ctrl, .. }, _) => {
+                SurfaceForm::Nurbs { degree: *degree, knots: [&knots[0], &knots[1]], count: *count, ctrl }
+            }
+            SurfaceEval::Eval(EvalSurface::Revolved { .. }, _) => SurfaceForm::Other,
+            SurfaceEval::Cylinder { axes, radius } => SurfaceForm::Cylinder { frame: frame(axes), radius: *radius },
+            SurfaceEval::Cone { axes, radius_at_origin, slope } => {
+                SurfaceForm::Cone { frame: frame(axes), radius_at_origin: *radius_at_origin, slope: *slope }
+            }
+            SurfaceEval::Sphere { axes, radius } => SurfaceForm::Sphere { frame: frame(axes), radius: *radius },
+            SurfaceEval::Torus { axes, major, minor, tube } => SurfaceForm::Torus { frame: frame(axes), major: *major, minor: *minor, tube: *tube },
+        }
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+    use solidcraft_kernel_api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
+
+    #[test]
+    fn a_surface_reads_back_its_record_form() {
+        let plane = Surface::Plane { origin: [1.0, 2.0, 3.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let SurfaceForm::Plane { origin, du, dv } = RecordGeometry.surface(&plane).unwrap().form() else { panic!("a plane") };
+        assert_eq!((origin, du, dv), (Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y));
+        let frame = Frame { origin: [0.0, 0.0, 5.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let cylinder = Surface::Cylinder { frame, radius: 2.5 };
+        let SurfaceForm::Cylinder { frame, radius } = RecordGeometry.surface(&cylinder).unwrap().form() else { panic!("a cylinder") };
+        assert_eq!((frame.origin, frame.z, radius), (Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 2.5));
+    }
 }
