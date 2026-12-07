@@ -122,14 +122,25 @@ pub enum Construction {
     Match,
     /// A sketch blend curve (`sketch.blend_curve`): one Bézier through G1 … G4.
     BlendCurve,
+    /// A constant radius fillet's section (`solid.fillet`): the circular round meets its faces
+    /// tangent (G1), the curvature continuous one (`type: curvature`) at G2.
+    Fillet,
+    /// A fillet's corners where three or more rounded edges meet (`solid.fillet` `corner`): a
+    /// rolling ball (G1) or a smooth patch set back along each edge (`corner: g2`).
+    FilletCorner,
+    /// A surface extension that continues its surface (`surface.extend` `mode`): tangent (G1) or
+    /// curvature continuous (G2). A natural extension (the surface itself) is not an order.
+    Extend,
 }
 
 impl Construction {
-    /// The lowest order the construction means at all, whatever the kernel: a match surface and
-    /// a blend curve are at least tangent.
+    /// The lowest order the construction means at all, whatever the kernel: a match surface, a
+    /// blend curve, a fillet, its corners and a surface extension are at least tangent.
     pub fn lowest(self) -> Continuity {
         match self {
-            Construction::Match | Construction::BlendCurve => Continuity::G1,
+            Construction::Match | Construction::BlendCurve | Construction::Fillet | Construction::FilletCorner | Construction::Extend => {
+                Continuity::G1
+            }
             Construction::Patch | Construction::Bridge | Construction::Network => Continuity::G0,
         }
     }
@@ -142,6 +153,9 @@ impl Construction {
             Construction::Network => "a curve network",
             Construction::Match => "a match surface",
             Construction::BlendCurve => "a blend curve",
+            Construction::Fillet => "a fillet",
+            Construction::FilletCorner => "a fillet's corners",
+            Construction::Extend => "a surface extension",
         }
     }
 }
@@ -162,6 +176,7 @@ pub fn shipped_levels(by: Construction) -> ContinuityLevels {
         Construction::Network => (Continuity::G0, Continuity::G2),
         Construction::Match => (Continuity::G1, Continuity::G3),
         Construction::BlendCurve => (Continuity::G1, Continuity::G4),
+        Construction::Fillet | Construction::FilletCorner | Construction::Extend => (Continuity::G1, Continuity::G2),
     };
     ContinuityLevels::new(lowest, highest)
 }
@@ -264,6 +279,9 @@ mod tests {
     fn a_kernel_that_says_nothing_builds_up_to_tangent() {
         assert_eq!(ContinuityLevels::default_for(Construction::Patch).offered(), [Continuity::G0, Continuity::G1]);
         assert_eq!(ContinuityLevels::default_for(Construction::Match).offered(), [Continuity::G1]);
+        for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
+            assert_eq!(ContinuityLevels::default_for(by).offered(), [Continuity::G1], "{by:?}");
+        }
         let levels = ContinuityLevels::new(Continuity::G0, Continuity::G2);
         assert_eq!(levels.check(Continuity::G2, Construction::Network, "solidcore"), Ok(Continuity::G2));
         let e = levels.check(Continuity::G3, Construction::Network, "probe").err().unwrap_or_default();

@@ -140,11 +140,6 @@ pub struct Caches {
     /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
     /// hit is what the analysis computes, on any kernel.
     pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
-    /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
-    /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
-    /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-    /// changes no result, only speed. Shared as [`Self::curve_analysis`] is ([`SharedMemos`]).
-    pub(crate) trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
     /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
@@ -212,7 +207,6 @@ impl Default for Caches {
     fn default() -> Self {
         Self {
             curve_analysis: Arc::default(),
-            trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
@@ -1849,13 +1843,13 @@ impl Default for Kernel {
 }
 
 /// Not upstream: the memos whose entries are facts about content, true on any kernel, so
-/// that kernels may share them: the certificates
-/// ([`Kernel::certificates`]), the loop area signs certified
+/// that kernels may share them: the certificates ([`Kernel::certificates`]: the records
+/// recertified, the offset nets proved and the trim gap bounds), the loop area signs certified
 /// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
-/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
-/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
-/// reads: the content it answers for, and the kernel inputs where it reads any (the trim gap
-/// bounds evaluate their pure NURBS pair only, and so carry none). A hit on a kernel that did
+/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses and the
+/// edge/face fit gaps. Each entry is keyed by every bit of what its answer reads: the content it
+/// answers for, and the kernel inputs where it reads any (the trim gap bounds evaluate their pure
+/// NURBS pair only, and so carry none). A hit on a kernel that did
 /// not make it so returns what working it out again there returns. An application whose work moves between the kernels
 /// of a pool (an operation on one, the check of its result on another) gives each kernel
 /// the same [`SharedMemos`] ([`Kernel::share_memos`]); otherwise each kernel meets only what
@@ -1867,7 +1861,6 @@ pub struct SharedMemos {
     loop_area: crate::mass::loop_area::LoopAreaMemo,
     check_clean: crate::geom::check_memo::CleanDigests,
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
-    trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
@@ -1881,7 +1874,6 @@ impl Clone for SharedMemos {
             loop_area: self.loop_area.shared(),
             check_clean: Arc::clone(&self.check_clean),
             curve_analysis: Arc::clone(&self.curve_analysis),
-            trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
@@ -1899,7 +1891,6 @@ impl Kernel {
             loop_area: self.loop_area_memo.borrow().shared(),
             check_clean: self.check_memo.borrow().clean_digests(),
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
-            trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
@@ -1913,7 +1904,6 @@ impl Kernel {
         *self.loop_area_memo.get_mut() = memos.loop_area.shared();
         self.check_memo.get_mut().share_clean(&memos.check_clean);
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
-        self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
@@ -1946,7 +1936,6 @@ impl Kernel {
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
-                trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
