@@ -750,10 +750,9 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "MODEL",
         panel: "SKETCH",
-        promoted: 2,
+        promoted: 1,
         ids: &[
             "sketch.create",
-            "sketch.brush_3d",
             "sketch.create3d",
             "sketch.edit",
             "sketch.line3d",
@@ -926,6 +925,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
     Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
+    // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
+    Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     Section {
         tab: "MANAGE",
@@ -983,7 +984,6 @@ pub const SECTIONS: &[Section] = &[
             "sketch.arc.three_point",
             "sketch.construction_line",
             "sketch.infinite",
-            "sketch.brush_3d",
         ],
     },
     Section {
@@ -2322,7 +2322,10 @@ mod tests {
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
+        let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
+        assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
         let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
         let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
@@ -2573,7 +2576,7 @@ mod tests {
     fn model_defaults_and_shared_commands_follow_the_map() {
         let specs = solidcraft_engine::command_specs();
         for (panel, expected) in [
-            ("SKETCH", vec!["sketch.create", "sketch.brush_3d"]),
+            ("SKETCH", vec!["sketch.create"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
             ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),
