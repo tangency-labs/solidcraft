@@ -529,6 +529,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
     fn backend(&self) -> BackendId;
 
+    /// The kernel's version, as a bug or crash report records it beside its name
+    /// (`docs/design/kernel-layer.md` §5). `None`: the report says "unknown".
+    fn version(&self) -> Option<String> {
+        None
+    }
+
     /// A primitive solid, held by the kernel. `None`: the router builds solidcore's.
     fn primitive(&self, _p: &crate::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
