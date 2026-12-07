@@ -164,9 +164,16 @@ impl core::fmt::Debug for KeptFaceCaches {
     }
 }
 
+impl Default for KeptFaceCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KeptFaceCaches {
     /// None kept yet.
-    pub(crate) const fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             kept: Cell::new(None),
             builds: Cell::new(0),
