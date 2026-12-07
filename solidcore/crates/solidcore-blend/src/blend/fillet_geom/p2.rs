@@ -1805,9 +1805,17 @@ fn stops_short_at_seam(
 }
 
 /// Not upstream (solidcore-native, solidcraft#27122): whether `p` lies where a closed direction
-/// of `surface` over `domain` shrinks to one point (a cone's apex, a sphere's pole): the point
-/// of that direction halfway round from `p`'s own lies within `tol` of `p`. `false` for a
-/// surface closed in neither direction and for a point the surface does not take.
+/// of `surface` over `domain` shrinks to one point (a cone's apex, a sphere's pole): the points
+/// of that direction's iso-line through `p` a quarter, half and three quarters round from `p`'s
+/// own all lie within `tol` of `p`. One of them farther than `tol` proves the iso-line is not
+/// one point there; a closed iso-line that only crosses itself at `p` (a figure eight, which
+/// meets `p` again halfway round) is not taken for a pole. `false` for a surface closed in
+/// neither direction and for a point the surface does not take.
+///
+/// The kernel's whole-iso-line classifier (`eval::collapse`) reads the evaluator's surfaces
+/// (`eval::SurfaceEval`), not the kernel surfaces a trace runs on (procedural blends, offsets,
+/// revolutions): none of those converts to it here. A point wrongly answered a pole only keeps
+/// the trace the whole curve, as before solidcraft#27122 ([`stops_short_at_seam`]).
 ///
 /// # Errors
 /// Those of the closure tests, the drop (but its not finding the point) and the evaluations.
@@ -1833,20 +1841,32 @@ fn at_closed_pole(
     }
     let uv = dropped.result_uv;
     let (u, v) = (domain.u_interval(), domain.v_interval());
-    let half_u = 0.5 * (u.max() - u.min());
-    let half_v = 0.5 * (v.max() - v.min());
-    let wrap = |x: f64, lo: f64, half: f64| {
-        if x - lo < half {
-            x + half
+    // `x` moved `turn` of the period `hi - lo` on, wrapped back into the domain
+    let round = |x: f64, lo: f64, hi: f64, turn: f64| {
+        let y = x + turn * (hi - lo);
+        if y > hi {
+            y - (hi - lo)
         } else {
-            x - half
+            y
         }
     };
-    for (closed, across) in [
-        (closed_u, Point2::new(wrap(uv.x, u.min(), half_u), uv.y)),
-        (closed_v, Point2::new(uv.x, wrap(uv.y, v.min(), half_v))),
-    ] {
-        if closed && surface.evaluate_point(k, across)?.distance(p) <= tol {
+    for (closed, along_u) in [(closed_u, true), (closed_v, false)] {
+        if !closed {
+            continue;
+        }
+        let mut collapsed = true;
+        for turn in [0.25, 0.5, 0.75] {
+            let at = if along_u {
+                Point2::new(round(uv.x, u.min(), u.max(), turn), uv.y)
+            } else {
+                Point2::new(uv.x, round(uv.y, v.min(), v.max(), turn))
+            };
+            if surface.evaluate_point(k, at)?.distance(p) > tol {
+                collapsed = false;
+                break;
+            }
+        }
+        if collapsed {
             return Ok(true);
         }
     }
@@ -6234,6 +6254,82 @@ mod tests {
         assert!(!at_closed_pole(&k, &cylinder, &cylinder_domain, stop, tol).unwrap());
         let at_pole = [(&plane, &plane_domain), (&sphere, &sphere_domain)];
         assert!(!stops_short_at_seam(&k, pole, by_pole, at_pole, tol).unwrap());
+    }
+
+    /// solidcraft#27122 review: a closed iso-line that only crosses itself is no pole. The
+    /// figure eight of the cubic Bézier loops (0,0) (4,4) (4,-4) (0,0) to the right and
+    /// (0,0) (-4,4) (-4,-4) (0,0) to the left, each split at its middle (de Casteljau: the
+    /// tips (3,0) and (-3,0)), run from the right tip (u from 0 to 4, one piece per unit; the
+    /// tangents at both ends 3 ((3,-1) - (3,0)) = (0,-3): closed), extruded from z = 0 to 1.
+    /// Its u iso-line through (0,0,0.5) at u = 1 meets that point again halfway round (u = 3),
+    /// where the single halfway sample took it for a pole; a quarter round on, at u = 2 or 4
+    /// (0), it is (-3,0,0.5) or (3,0,0.5), 3 from it. The sphere's pole and the cylinder's seam
+    /// point above keep their answers.
+    #[test]
+    fn a_closed_iso_line_crossing_itself_is_no_pole() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let k = Kernel::default();
+        let tol = 4e-5;
+        let eight = [
+            (3.0, 0.0),
+            (3.0, -1.0),
+            (2.0, -2.0),
+            (0.0, 0.0),
+            (-2.0, 2.0),
+            (-3.0, 1.0),
+            (-3.0, 0.0),
+            (-3.0, -1.0),
+            (-2.0, -2.0),
+            (0.0, 0.0),
+            (2.0, 2.0),
+            (3.0, 1.0),
+            (3.0, 0.0),
+        ];
+        let mut points = Vec::new();
+        for (x, y) in eight {
+            for z in [0.0, 1.0] {
+                points.push(Point3::new(x, y, z));
+            }
+        }
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 3,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[4, 3, 3, 3, 4],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0, 2.0, 3.0, 4.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!(
+            surface
+                .is_closed(&k, &domain, SurfParamType::U, None, false)
+                .unwrap()
+                .0
+        );
+        let crossing = Point3::new(0.0, 0.0, 0.5);
+        for u in [1.0, 3.0] {
+            let at = surface.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            assert!(at.distance(crossing) <= 1e-12, "u = {u}: {at:?}");
+        }
+        for (u, x) in [(0.0, 3.0), (2.0, -3.0), (4.0, 3.0)] {
+            let at = surface.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            assert!(
+                at.distance(Point3::new(x, 0.0, 0.5)) <= 1e-12,
+                "u = {u}: {at:?}"
+            );
+        }
+        assert!(!at_closed_pole(&k, &surface, &domain, crossing, tol).unwrap());
     }
 
     /// The unit cylinder about y with its seam at 45 degrees from x towards z (`seamed`) and the
