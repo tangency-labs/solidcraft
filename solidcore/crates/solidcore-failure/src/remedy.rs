@@ -26,7 +26,7 @@ pub enum Remedy<E> {
         /// What to change.
         what: InputChange<E>,
     },
-    /// This kernel does not build it, at any size. The failure's cause says what.
+    /// This kernel does not build it. The failure's cause says what.
     Unsupported,
     /// Run again with a larger work budget.
     MoreFuel,
@@ -51,9 +51,6 @@ pub enum InputChange<E> {
     /// Give the side edge a curve that is regular where the blend ends on it
     /// ([`ErrorKind::SideEdgeDegenerate`]).
     RegularSideEdge,
-    /// An argument or a supplied body is invalid; the failure's cause says which
-    /// ([`ErrorKind::InvalidInput`]).
-    Argument,
 }
 
 impl ErrorKind {
@@ -66,11 +63,15 @@ impl ErrorKind {
     /// - Otherwise a fit that names a size (finite and positive) is the remedy:
     ///   [`Remedy::Resize`] with it, whatever the kind.
     /// - A kind a size is the way out of ([`ErrorKind::sized`]) with no fit is a resize with
-    ///   no size named. With a fit of `0` ("no size builds") it has no remedy: no size builds,
-    ///   and the kind names nothing else to change.
-    /// - Every other kind has its own: a change of the input it names, [`Remedy::Unsupported`]
-    ///   for a refusal no size and no named change is the way out of, or none for a kind that
-    ///   gives no guidance ([`crate::Response::Unclassed`]).
+    ///   no size named. With a fit that names no size (`0`, "no size builds") it has no
+    ///   remedy: no size builds, and the kind names nothing else to change.
+    /// - Every other kind has its own: a change of the input it names, or
+    ///   [`Remedy::Unsupported`] for a refusal no named change is the way out of and for the
+    ///   two kinds whose name says the kernel does not build it ([`ErrorKind::Unsupported`],
+    ///   [`ErrorKind::Unported`]). The other kinds that are not classed have none
+    ///   ([`crate::Response::Unclassed`]), [`ErrorKind::InvalidInput`] among them: an
+    ///   argument the kernel built for itself reports it too, so "change the argument" would
+    ///   send a caller to fix an input it did not write.
     #[must_use]
     pub fn remedy<E: Copy>(self, fit: Option<Fit<E>>) -> Option<Remedy<E>> {
         let asked = fit.is_some();
@@ -123,7 +124,6 @@ impl ErrorKind {
             Self::TangentContinuationEnd => change(InputChange::AlsoBlend { edge: None }),
             Self::SplitEndNotPlanar => change(InputChange::PlanarSplitEndSupport),
             Self::SideEdgeDegenerate => change(InputChange::RegularSideEdge),
-            Self::InvalidInput => change(InputChange::Argument),
             // what this kernel does not build: a contact line over a cliff, a removal that
             // would continue a face past its geometry or of a face it does not take for a
             // fillet, offset loops that touch or cross, an edge an offset would remove, and a
@@ -137,7 +137,8 @@ impl ErrorKind {
             | Self::Unsupported
             | Self::Unported => own(Some(Remedy::Unsupported)),
             // kinds that give no guidance: the caller shows the message
-            Self::NotFound
+            Self::InvalidInput
+            | Self::NotFound
             | Self::Degenerate
             | Self::NotConverged
             | Self::Failed
@@ -168,10 +169,7 @@ mod tests {
         const UNSUPPORTED: Option<Remedy<u32>> = Some(Remedy::Unsupported);
         const REPORT: Option<Remedy<u32>> = Some(Remedy::Report);
         &[
-            (
-                K::InvalidInput,
-                Some(Remedy::ChangeInput { what: C::Argument }),
-            ),
+            (K::InvalidInput, None),
             (K::NotFound, None),
             (K::Degenerate, None),
             (K::NotConverged, None),
@@ -246,8 +244,8 @@ mod tests {
 
     /// One remedy per kind, as the table above names it, for a failure with no fit; the table
     /// names every kind once. A resize is the remedy of exactly the sized kinds, a report of
-    /// exactly the defects, and a kind that gives no guidance has no remedy except the three
-    /// whose name is their way out (an invalid argument, and what the kernel does not build).
+    /// exactly the defects, and a kind that gives no guidance has no remedy except the two
+    /// whose name says the kernel does not build it.
     #[test]
     fn every_kind_has_one_remedy() {
         for &(kind, remedy) in NO_FIT {
@@ -256,17 +254,15 @@ mod tests {
             assert_eq!(resize, kind.sized(), "{kind:?}");
             assert_eq!(remedy == Some(Remedy::Report), kind.is_defect(), "{kind:?}");
             if kind.response() == Response::Unclassed {
-                let named = matches!(
-                    kind,
-                    ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::Unported
-                );
+                let named = matches!(kind, ErrorKind::Unsupported | ErrorKind::Unported);
                 assert_eq!(remedy.is_some(), named, "{kind:?}");
             }
         }
-        let mut codes: Vec<u16> = NO_FIT.iter().map(|r| r.0.code()).collect();
-        codes.dedup();
-        assert_eq!(codes.len(), NO_FIT.len(), "each kind once");
-        assert!(codes.windows(2).all(|w| w[0] < w[1]), "in the enum's order");
+        let codes: Vec<u16> = NO_FIT.iter().map(|r| r.0.code()).collect();
+        assert!(
+            codes.windows(2).all(|w| w[0] < w[1]),
+            "each kind once, in the enum's order"
+        );
         // the registry has a row in use for every kind (`kind::tests` checks it both ways)
         let kinds = include_str!("../kinds.txt")
             .lines()
@@ -276,8 +272,9 @@ mod tests {
     }
 
     /// A fit that names a size is the remedy of every kind but a defect and a stop, and it is
-    /// carried whole (its bound, whether it builds, its edge). A fit of 0 ("no size builds")
-    /// leaves a sized kind with no remedy and every other kind with its own.
+    /// carried whole (its bound, whether it builds, its edge). A fit that names no size (0,
+    /// negative or not finite) leaves a sized kind with no remedy and every other kind with
+    /// its own.
     #[test]
     fn a_fit_that_names_a_size_is_the_remedy() {
         let open = Fit::open(2.0, FitMeasure::Setback, Bound::AtLeast, Some(5_u32));
