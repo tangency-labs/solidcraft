@@ -12,10 +12,10 @@
 
 use std::ops::Range;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};

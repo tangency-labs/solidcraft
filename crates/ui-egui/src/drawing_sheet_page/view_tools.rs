@@ -99,7 +99,7 @@ fn dragged(hit: &drawing_scene::Hit) -> crate::dim_view::Dragged {
 /// Whether something on the sheet is being dragged by the drag sketch dimensions use: a
 /// dimension's text, a note, or a selection of things together.
 pub(super) fn dragging_dimension() -> bool {
-    crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_)))
+    crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_) | crate::dim_view::Dragged::Plane { .. }))
 }
 
 /// A selected object of the sheet a drag starts on, and where on paper.

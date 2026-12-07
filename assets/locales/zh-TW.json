@@ -2773,7 +2773,6 @@
   "nav.touchpad.zoom": "縮放（垂直滾動或雙指捏合）",
   "nav.touchscreen.help": "單指拖動可旋轉視圖，雙指拖動可平移，捏合或張開雙指可縮放。關閉後，手指拖動將使用游標操作映射。",
   "nav.touchscreen.label": "觸摸屏導航",
-  "nav.upright_orbit_unrolls.help": "當視圖繞視線方向傾斜時（正視傾斜平面上的草圖，或使用視圖立方體的旋轉箭頭），環繞時視圖會在拖動中恢復正立，模型隨指針方向轉動。關閉：傾斜的視圖在環繞時保持傾斜，倒置的視圖保持倒置。",
   "nav.upright_orbit_unrolls.label": "環繞時將傾斜的視圖恢復正立",
   "navbar.agent_chat": "助手聊天面板",
   "navbar.agent_cursor": "顯示智能體游標",

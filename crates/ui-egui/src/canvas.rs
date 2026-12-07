@@ -23,7 +23,6 @@ use solidcraft_theme::Tokens;
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
-    let st = crate::open_meshing::session_world(&app.session);
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -35,6 +34,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
+    // over a drag's frames) would place the whole world again at every frame.
+    let st = crate::open_meshing::session_world(&app.session);
     // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
     // curve is a wire, not one of the sketch's own curves (#26629).
     if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
@@ -601,6 +603,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragging |= rotation.is_some_and(|(_, changed)| changed);
+        // The press on a handle queued giving the keyboard back to the field that had it before
+        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
+        // value instead, so a number typed straight after the drag edits that axis.
+        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+            d.restore_value_focus = false;
+        }
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -1544,13 +1552,18 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             if clear == 0.0 && !dot_under {
                 measure_end(painter, bs);
             }
-            anchor = ts;
             handles.push(arrow_grab(bs, ts));
             if along_arrow {
+                anchor = ts;
                 past_tip = Some((bs, ts));
-            } else {
+            } else if proj.rect.contains(ts) {
+                // Tip on screen: hang the box just past it, up and to the right of the arrow.
+                anchor = ts;
                 box_at = ts + vec2(14.0, -12.0);
             }
+            // A tip that left the view (#27166) would drag the box off-screen with it, where the
+            // keep-in-view clamp parks the field at a viewport edge, under the floating controls and
+            // out of reach. Leave the box at its base instead, over the geometry being offset.
         }
     }
     if one_size {
@@ -4382,6 +4395,89 @@ mod tests {
         assert!((by - egui::vec2(-80.0, -120.0)).length() < 3.0, "moved with the pointer: {by:?}");
         h.frames(10);
         assert!((main_box(&h).min - first.min - by).length() < 0.5, "and stays there");
+    }
+
+    /// #25569: dragging a value box quickly over the navigation bar or view compass keeps the
+    /// bar idle and keeps buttons, compass tips, and tooltips quiet.
+    #[test]
+    fn dragging_a_value_box_over_the_navigation_bar_and_compass_keeps_them_idle() {
+        let t = Tokens::get();
+        let mut h = moving_body();
+        h.app.preferences.navigation_bar.idle = crate::ui_kit::NavigationIdle::Fade;
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+
+        let nav_outer = crate::scenario::rect_of("nav:outer").expect("navigation bar outer rect");
+        let surface_rect = nav_outer;
+        let display_rect = crate::scenario::rect_of("nav:slot:display").expect("Display button");
+        let axis_x = crate::scenario::handle_at("axis_view:x").expect("view compass X tip");
+
+        let nav_surface_alpha = |shapes: &[egui::epaint::ClippedShape]| -> u8 {
+            let mut alpha = 0;
+            for clipped in shapes {
+                crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.rect == surface_rect
+                        && r.fill.a() > 0
+                    {
+                        alpha = r.fill.a();
+                    }
+                });
+            }
+            alpha
+        };
+        let display_hovered_or_tipped = |shapes: &[egui::epaint::ClippedShape]| -> (bool, bool) {
+            let mut hover_fill = false;
+            let mut tip_text = false;
+            for clipped in shapes {
+                crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.rect == display_rect
+                        && r.fill == t.nav_hover
+                    {
+                        hover_fill = true;
+                    }
+                    if let egui::Shape::Text(text) = shape
+                        && text.galley.job.text == "Display"
+                    {
+                        tip_text = true;
+                    }
+                });
+            }
+            (hover_fill, tip_text)
+        };
+
+        let idle_alpha = nav_surface_alpha(&h.shapes);
+        assert!(idle_alpha > 0, "navigation bar surface should be painted at idle opacity");
+
+        // Grab the value box by its frame.
+        let first = main_box(&h);
+        let from = egui::pos2(first.left() + 4.0, first.center().y);
+        h.frame_with(crate::ui_kit::test_support::pointer(from, true));
+
+        // Jump straight onto the Display button and hold: the bar must not flash brighter and the
+        // button must not highlight or open its tip.
+        h.frame_with(vec![egui::Event::PointerMoved(display_rect.center())]);
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "fast jump onto nav bar must keep idle opacity");
+        assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        assert_eq!(h.output.cursor_icon, egui::CursorIcon::Grabbing);
+
+        for _ in 0..60 {
+            h.frame();
+            assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "holding drag over nav bar must stay idle");
+            assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        }
+
+        // Jump straight onto the view compass X tip: it must not highlight or wake the nav bar.
+        h.frame_with(vec![egui::Event::PointerMoved(axis_x)]);
+        assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(0.0), "compass tip must not highlight while dragging");
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "dragging over compass must keep nav bar idle");
+        assert_eq!(h.output.cursor_icon, egui::CursorIcon::Grabbing);
+
+        // Jump back to Display and release on the same frame before the box catches up.
+        h.frame_with(crate::ui_kit::test_support::pointer(display_rect.center(), false));
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "release frame must not flash the nav bar");
+        assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand);
     }
 
     /// One frame in which `key` is pressed, with no frame of its own before or after it.

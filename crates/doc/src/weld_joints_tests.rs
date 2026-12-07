@@ -5,7 +5,7 @@
 //! welds on every found joint, their picks on their faces, each finding its own joint again; a tab
 //! through a slot, no corner found in the clearance.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{BoolOp, affine, boolean, box_solid, transform_matrix};
 
@@ -416,5 +416,24 @@ fn a_tab_through_a_slot_has_its_sides_on_both_faces_and_no_corner_in_the_clearan
         }
         assert_eq!(joints.len(), 8, "clearance {c}: {joints:?}");
         joints.iter().flat_map(|j| j.gap).for_each(|g| close(g, c));
+    }
+}
+
+#[test]
+fn a_leaning_plate_sunk_into_the_base_keeps_its_sharp_and_its_open_corner() {
+    // A 4 mm plate leaning 30° off upright, its foot sunk 4 mm into the base: along its foot a
+    // 60° corner 4 deep, along its other bottom edge a 120° corner 2 deep. Each is found whole:
+    // the corner is looked into `reach` off both faces past the overlap, whatever its angle, and
+    // the overlap is left for the weld to judge.
+    let base = cuboid(BASE.0, BASE.1);
+    let upright = cuboid([-20.0, 0.0, -4.0], [20.0, 4.0, 36.0]);
+    let m = affine::rotation([0.0, 0.0, -4.0], [1.0, 0.0, 0.0], 30f64.to_radians()).unwrap();
+    let plate = transform_matrix(&upright, m).unwrap();
+    let joints = find_joints([&base, &plate], DEFAULT_REACH_MM).unwrap();
+    let top = PartFace { part: 0, face: face(&base, [0.0, 0.0, 1.0]) };
+    for deep in [-4.0, -2.0] {
+        let along: Vec<&FoundJoint> = joints.iter().filter(|j| j.faces[0] == top && j.gap.iter().all(|&g| (g - deep).abs() < 1e-6)).collect();
+        assert_eq!(along.len(), 1, "the corner {deep} deep: {joints:?}");
+        close(length(along[0]), 40.0);
     }
 }

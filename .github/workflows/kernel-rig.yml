@@ -36,6 +36,7 @@ on:
     # Whole folders that hold every area's PATHS (the self-test checks they do).
     paths:
       - "crates/kernel/**"
+      - "crates/kernel-solidcore/**"
       - "crates/geom/**"
       - "crates/smlib/**"
       - "crates/io/src/**"

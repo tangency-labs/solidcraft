@@ -5330,6 +5330,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if has_tight_corner
                 && !err.is_unported_or_cancelled()
                 && self.error.code != FilletErrorType::NoRoom as i32
+                && self.error.code != FilletErrorType::OverflowFirst as i32
             {
                 // If a matched tight-corner fails to build, disarm its bridges and fall back
                 // to the rolling-ball irregularity refusal (today's `NoRoom` / `BallDoesNotFit`).
