@@ -3182,7 +3182,6 @@
   "nav.touchpad.zoom": "Zoom (rolagem vertical ou pinça)",
   "nav.touchscreen.help": "Arraste um dedo para orbitar, dois para panoramizar, e pinça para ampliar. Desligue para usar o mapeamento do mouse para arrastos com o dedo.",
   "nav.touchscreen.label": "Navegação por touchscreen",
-  "nav.upright_orbit_unrolls.help": "Quando a vista está inclinada (Look At em esboço inclinado, ou setas do cubo de vista), orbitar a endireita enquanto arrasta, e o modelo gira na direção do ponteiro. Desligado: vista inclinada mantém inclinação ao orbitar, então vista de cabeça para baixo continua de cabeça para baixo.",
   "nav.upright_orbit_unrolls.label": "Orbitar endireita vista inclinada",
   "nav.zoom_drag_horizontal.label": "Zoom ao arrastar na horizontal",
   "navbar.agent_chat": "Painel de chat do Assistente",

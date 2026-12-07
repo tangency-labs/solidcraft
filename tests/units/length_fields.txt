@@ -593,9 +593,11 @@ occurrence.move .translate<PointExpr3>[] LengthExpr
 occurrence.properties .about Point3
 parts.fastener .at Point3
 parts.fastener .at[] Point3
+parts.fastener .picks[]<BorePick>.point Point3
 parts.fastener .point Point3
 parts.insert .at Point3
 parts.insert .at[] Point3
+parts.insert .picks[]<BorePick>.point Point3
 parts.insert .point Point3
 parts.seats .picks[]<BorePick>.point Point3
 plastic.boss .diameter LengthExpr

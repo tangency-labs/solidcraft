@@ -2,6 +2,7 @@
 //! Native edge intervals are intrinsic; analytic conic angles are mapped through
 //! the public exact form adapter, never used as rational spline parameters.
 use super::curve_pieces;
+use cad_values::Vec3;
 use solidcraft_engine::{
     doc::{
         forms::{NativeGuide, NativeGuides},
@@ -13,10 +14,7 @@ use solidcraft_engine::{
         tess::{EvalSurface, from_kernel},
     },
 };
-use solidcraft_kernel::api::record::{
-    Vec3,
-    brep::{Curve, Curve2, Loop, Surface},
-};
+use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 use std::collections::{BTreeMap, btree_map::Entry};
 

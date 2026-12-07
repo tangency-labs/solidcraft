@@ -977,3 +977,31 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
 }
+
+/// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
+/// plane is a row with its eye, and the folder's eye hides them all.
+#[test]
+fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    assert!(crate::scenario::handle_at("row:Annotations").is_none());
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_none(), "no annotations, no folder");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:Front").is_some());
+    assert!(crate::scenario::handle_at("row:[A]").is_some());
+    assert_eq!(crate::model_annotations::placed(&h.app).len(), 1, "the datum is drawn on the model");
+    click(&mut h, "eye:Front");
+    assert!(h.app.session.doc.annotations.planes[0].hidden, "the plane's eye hides it, one undo step");
+    assert!(crate::model_annotations::placed(&h.app).is_empty());
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    click(&mut h, "eye:Annotations");
+    assert!(h.app.session.folder_hidden("c0/annotations"));
+    assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
+}

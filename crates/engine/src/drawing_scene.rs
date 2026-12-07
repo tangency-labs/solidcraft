@@ -131,8 +131,11 @@ pub mod gdt;
 #[path = "drawing_scene_marks.rs"]
 mod marks;
 
-/// Eligible automatic-mark sources on one view, before exclusions.
-pub(crate) fn automatic_mark_candidates(s: &Session, view: u64) -> Result<Vec<solidcraft_doc::drawing::auto_marks::MarkCandidate>> {
+/// Eligible automatic marks and centre lines on one view, before exclusions.
+pub(crate) fn automatic_mark_candidates(
+    s: &Session,
+    view: u64,
+) -> Result<(Vec<solidcraft_doc::drawing::auto_marks::MarkCandidate>, Vec<solidcraft_doc::drawing::auto_marks::LineCandidate>)> {
     marks::candidates(s, view)
 }
 

@@ -3,7 +3,8 @@
 //! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
 //! a leg off its face, a notch under a leg; volumes against (legs² / 2) × 40; the parts
 //! unchanged; the weld moving and turning with the parts (T216); a tab through a slot welded
-//! round on top in one piece, its corners wrapped (T264).
+//! round on top in one piece, its corners wrapped (T264); beads along joints over a thick and a
+//! thin part, each gap refused by its own limit and all grown by one silent band.
 
 use std::f64::consts::SQRT_2;
 
@@ -208,4 +209,50 @@ fn a_tab_through_a_slot_is_welded_round_on_top_in_one_piece() {
     let alone = fillet_weld_between([&p[0], &p[1]], &side, 2.5, &flat(), &iso(), Level::C).unwrap();
     assert!((one.body.volume_at(1e-9).unwrap() - alone.body.volume_at(1e-9).unwrap()).abs() < 1e-9);
     assert!(matches!(fillet_weld_between_joints([&p[0], &p[1]], &[], 2.5, &flat(), &iso(), Level::C), Err(FilletRefusal::Invalid(_))));
+}
+
+/// A 20 × 8 block standing on a base 5 thick left of x = 0 and 2 thick right of it, the base's
+/// right part's top at `right_top`, the block's foot at `foot`; the block's two 8 mm sides along y,
+/// over the thick part (x = −10) and over the thin one (x = 10).
+fn on_step(right_top: f64, foot: f64) -> ([Body; 2], [FoundJoint; 2]) {
+    let left = cuboid([-30.0, -30.0, -5.0], [0.0, 30.0, 0.0]);
+    let right = cuboid([0.0, -30.0, right_top - 2.0], [30.0, 30.0, right_top]);
+    let base = solidcraft_kernel::boolean(&left, &right, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let block = cuboid([-10.0, -4.0, foot], [10.0, 4.0, foot + 40.0]);
+    let joints = find_joints([&base, &block], DEFAULT_REACH_MM).unwrap();
+    let side = |x: f64| {
+        joints
+            .iter()
+            .find(|j| j.path.iter().all(|q| (q[0] - x).abs() < 1e-6) && Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) > 7.9)
+            .cloned()
+            .unwrap()
+    };
+    let pair = [side(-10.0), side(10.0)];
+    ([base, block], pair)
+}
+
+/// Each joint's gap is refused by its own limit: legs 6, the thin side touching (its limit at ISO
+/// 5817 level D 0.5 + 0.1 a ≈ 0.92), the thick side 1 mm apart (its limit 1 + 0.3 a ≈ 2.27). The
+/// weld builds, both beads grown by the 1 mm past the tighter silent band (0.3 + 0.1 a ≈ 0.72).
+#[test]
+fn each_joint_s_gap_is_refused_by_its_own_limit() {
+    let (p, pair) = on_step(1.0, 1.0);
+    let w = fillet_weld_between_joints([&p[0], &p[1]], &pair, 6.0, &flat(), &iso(), Level::C).unwrap();
+    assert!((w.legs - 7.0).abs() < 1e-9, "legs {}", w.legs);
+    let b = w.body.exact_bounds().unwrap();
+    assert!((b.min.x + 17.0).abs() < 1e-6 && (b.max.x - 17.0).abs() < 1e-6, "{b:?}");
+}
+
+/// One silent band for the whole weld: legs 2.5, both sides 0.6 apart. The thin side's band
+/// (0.3 + 0.1 a ≈ 0.48) is passed, the thick side's (0.5 + 0.2 a ≈ 0.85) is not; both beads grow
+/// to 3.1 alike, and that is the size reported.
+#[test]
+fn one_silent_band_sizes_every_bead_alike() {
+    let (p, pair) = on_step(0.0, 0.6);
+    let w = fillet_weld_between_joints([&p[0], &p[1]], &pair, 2.5, &flat(), &iso(), Level::C).unwrap();
+    assert!((w.legs - 3.1).abs() < 1e-9, "legs {}", w.legs);
+    let b = w.body.exact_bounds().unwrap();
+    assert!((b.min.x + 13.1).abs() < 1e-6, "the thick side's toe: {b:?}");
+    assert!((b.max.x - 13.1).abs() < 1e-6, "the thin side's toe: {b:?}");
+    assert!(w.notices.iter().any(|n| matches!(n, FilletNotice::Gap { .. })), "{:?}", w.notices);
 }

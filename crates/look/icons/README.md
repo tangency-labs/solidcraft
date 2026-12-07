@@ -92,7 +92,7 @@ Palette changes preserve accepted artwork and never update review hashes.
 The look crate's `build.rs` (`crates/look/build.rs`) embeds the SVGs, palette and aliases as
 `solidcraft_look::icons::SET`; the kit's renderer parses and rasterises them for
 `icons::paint_icon`. The code-drawn glyphs are `crates/look/src/glyphs.rs`, `compass.rs` and
-`pointer.rs`; the app's marker and navigation cube artwork is `crates/ui-egui/src/icons/`. Neither
+`pointer.rs`; the app's marker and navigator artwork is `crates/ui-egui/src/icons/`. Neither
 is a command icon. Adding an icon still requires its registry or UI assignment and an application
 rebuild. Review status never controls rendering.
 

@@ -24,8 +24,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
 use solidcraft_doc::{
     Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, WorldNames, apply_point, mat_inverse, mat_mul,

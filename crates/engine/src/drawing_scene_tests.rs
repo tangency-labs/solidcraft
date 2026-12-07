@@ -13,6 +13,7 @@ use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{NoPictures, ObjectKind};
 use solidcraft_geom::pixel_grid::GridWindow;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::*;
 use crate::schema::drawing_scene::{SheetPaperScene, SheetSceneResult};
@@ -946,7 +947,7 @@ fn a_moved_group_leaves_out_a_piece_the_shift_makes_one_point() {
 fn a_moved_group_leaves_out_a_curve_of_any_kind_the_shift_makes_one_point() {
     let by = Vec2::new(150.0, 150.0);
     let (a, b) = (Vec2::new(10.0, -7.5), Vec2::new(10.0 + 1e-14, -7.5));
-    let mut controls = [a; solidcore_record::MAX_BEZIER_CTRL];
+    let mut controls = [a; cad_values::MAX_BEZIER_CTRL];
     controls[1] = b;
     let gone = [Seg2::Cubic { p0: a, p1: b, p2: a, p3: b }, Seg2::Conic { a, apex: b, b: a, w: 1.0 }, Seg2::Bezier { n: 4, p: controls }];
     let far = Seg2::Line { a, b: Vec2::new(99_990.0, -7.5) };
@@ -1638,7 +1639,7 @@ fn an_exploded_views_moves_draw_it_again_and_only_it() {
         run(s, "drawing.close", json!({}));
         let doc = s.doc_mut();
         let view = doc.assembly.exploded.first_mut().unwrap();
-        view.moves[0].1 = solidcore_record::Vec3::new(x, 0.0, 0.0);
+        view.moves[0].1 = cad_values::Vec3::new(x, 0.0, 0.0);
     };
     moves(&mut s, 60.0);
     run(&mut s, "drawing.open", drawing.clone());
@@ -3630,7 +3631,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
-        frame: Some(ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
         owners: None,
         why: None,
         chord_mm: None,
@@ -3784,7 +3785,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         border: sheet_of(&d, sheet).unwrap().border.map(|b| DrawingBorderProfile { zone_labels: false, ..b }),
         ..sheet_of(&d, sheet).unwrap().clone()
     };
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
         hatches: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
@@ -4198,7 +4199,7 @@ fn a_press_names_what_drew_the_line_on_each_placement() {
     let side = |s: &Session, x: f64| {
         let state = s.model.state();
         let body = state.body("Round").unwrap();
-        solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(x, 0.0, 10.0)).unwrap()
+        solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(x, 0.0, 10.0)).unwrap()
     };
     let (left, right) = (side(&s, -10.0), side(&s, 10.0));
     for (x, occurrence, face) in [(135.1, first, left), (164.9, second, right)] {
@@ -5242,7 +5243,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
     );
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(40.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(40.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let (mut s, sheet, [front, _]) = front_and_top_of(s);
     let added =
@@ -5634,7 +5635,7 @@ fn deferred_reopen_keeps_centre_annotations_with_their_view_until_update() {
     let (mut s, sheet, front, _, drawing) = holed();
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let mark =
         run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
@@ -5677,7 +5678,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let (mut s, sheet, front, _, _) = holed();
         let state = s.model.state();
         let mesh = state.body("Block").unwrap().mesh();
-        let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+        let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
         let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
         let mark = run(
             &mut s,
@@ -6069,6 +6070,140 @@ fn automatic_scene_groups(scene: &Scene, view: u64) -> Vec<Group> {
     scene.groups.iter().filter(|group| group.kind == ObjectKind::CentreMark && group.object == view).cloned().collect()
 }
 
+/// The automatic centre lines a view's rule draws: its automatic groups of one straight stroke.
+fn automatic_lines(scene: &Scene, view: u64) -> Vec<[Vec2; 2]> {
+    automatic_scene_groups(scene, view)
+        .iter()
+        .filter_map(|group| match group.items.as_slice() {
+            [Item::Stroke { path, pattern: Some(_), .. }] => match path.as_slice() {
+                [Seg2::Line { a, b }] => Some([*a, *b]),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where view `view` draws model point `p` on the settled sheet.
+fn paper_of(s: &Session, sheet: u64, view: u64, p: Vec3) -> Vec2 {
+    let d = s.drawing("test").unwrap().clone();
+    let centre = views_on(s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == view).unwrap().2;
+    s.drawing_scenes.views[&view].drawn.frame.unwrap().to_paper(p) + centre
+}
+
+/// The one automatic centre line of `view` runs from model point `a` to `b` as the view draws them,
+/// 2 mm further at each end.
+fn assert_one_axis_line(s: &mut Session, sheet: u64, view: u64, a: Vec3, b: Vec3) {
+    let scene = settled(s, sheet).scene;
+    let lines = automatic_lines(&scene, view);
+    assert_eq!(lines.len(), 1, "one centre line: {lines:?}");
+    let (pa, pb) = (paper_of(s, sheet, view, a), paper_of(s, sheet, view, b));
+    let way = (pb - pa) * (1.0 / (pb - pa).len());
+    let want = [pa - way * 2.0, pb + way * 2.0];
+    let [p, q] = lines[0];
+    let near = |x: Vec2, y: Vec2| x.dist(y) < 1e-9;
+    assert!((near(p, want[0]) && near(q, want[1])) || (near(p, want[1]) && near(q, want[0])), "{:?} vs {want:?}", lines[0]);
+    assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene), "the accepted scene is the one-shot one");
+}
+
+/// A shaft along X: radius 10, from x 0 to 80, its body `Shaft`.
+fn shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft", "operation": "new"}));
+    s
+}
+
+/// A shaft seen from the side draws one centre line along its axis, overshooting each end; the
+/// front and the top both see it side-on, and neither draws a centre mark.
+#[test]
+fn a_shafts_side_view_draws_one_centre_line_along_its_axis() {
+    let (mut s, sheet, [front, top]) = front_and_top_of(shaft());
+    for view in [front, top] {
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+    }
+    for view in [front, top] {
+        assert_one_axis_line(&mut s, sheet, view, Vec3::new(0.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0));
+        assert_eq!(automatic_scene_groups(&settled(&mut s, sheet).scene, view).len(), 1, "a line and no mark");
+    }
+}
+
+/// A stepped shaft's two diameters on one axis share one centre line over their whole length.
+#[test]
+fn a_stepped_shaft_shares_one_centre_line() {
+    let mut s = shaft();
+    let step = json!({"radius": 6, "height": 30, "base": [80, 0, 0], "axis": "X", "operation": "join", "targets": ["Shaft"]});
+    run(&mut s, "solid.cylinder", step);
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 0.0), Vec3::new(110.0, 0.0, 0.0));
+}
+
+/// A hole seen end-on keeps its centre mark and draws no line; the top sees it from the side and
+/// draws its centre line through the block, and so does a section view cut along its axis.
+#[test]
+fn a_hole_seen_side_on_draws_its_centre_line_and_end_on_its_mark() {
+    let (mut s, sheet, front, _, _) = holed();
+    let top = s.drawing("test").unwrap().views.iter().find(|v| v.id != front).unwrap().id;
+    let section = add_full_section(&mut s, front, 50.0);
+    for view in [front, top, section] {
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+    }
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!((automatic_scene_groups(&scene, front).len(), automatic_lines(&scene, front).len()), (1, 0), "end-on: a mark, no line");
+    for view in [top, section] {
+        assert_one_axis_line(&mut s, sheet, view, Vec3::new(50.0, 0.0, 10.0), Vec3::new(50.0, 50.0, 10.0));
+    }
+}
+
+/// Excluding a rim of one shaft drops that shaft's centre line only; including it brings it back.
+#[test]
+fn excluding_a_shafts_rim_drops_its_centre_line_only() {
+    let mut s = shaft();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 60, "base": [0, 0, 40], "axis": "X", "body_name": "Pin", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 2);
+    let excluded = run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [0.0, 7.0710678118654755, 7.0710678118654755]}));
+    assert_eq!(excluded["exclusions"][0]["status"], "ok", "{excluded}");
+    assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 40.0), Vec3::new(60.0, 0.0, 40.0));
+    let reference = excluded["exclusions"][0]["reference"].clone();
+    run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 2);
+}
+
+/// A turned view turns the centre line with its shaft: it stays on the axis as the view draws it.
+#[test]
+fn a_turned_view_keeps_its_centre_line_on_the_axis() {
+    let (mut s, sheet, [front, _]) = front_and_top_of(shaft());
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    for degrees in [30.0, 90.0] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": degrees}}));
+        assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0));
+    }
+}
+
+/// Shafts of hostile sizes draw their line or say why, and never panic.
+#[test]
+fn hostile_shaft_sizes_never_panic() {
+    for (radius, height) in [(1e-4, 1e-4), (1e-3, 5e4), (4e4, 1e-3), (1e5, 1e5)] {
+        let mut s = Session::default();
+        let made = s.execute(
+            "solid.cylinder",
+            &json!({"radius": radius, "height": height, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft", "operation": "new"}),
+        );
+        if made.is_err() {
+            continue;
+        }
+        let (mut s, sheet, [front, top]) = front_and_top_of(s);
+        for view in [front, top] {
+            run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+        }
+        let scene = settled(&mut s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene), "{radius} {height}");
+    }
+}
+
 #[test]
 fn automatic_marks_follow_only_the_accepted_view_job() {
     let (mut s, sheet, front, _, _) = holed();
@@ -6301,8 +6436,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
         "solid.cylinder",
         json!({"radius": 6, "height": 52, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
     );
-    let mesh_solid =
-        solidcraft_kernel::box_solid(solidcore_record::Vec3::new(120.0, 0.0, 0.0), solidcore_record::Vec3::new(140.0, 20.0, 20.0)).unwrap();
+    let mesh_solid = solidcraft_kernel::box_solid(cad_values::Vec3::new(120.0, 0.0, 0.0), cad_values::Vec3::new(140.0, 20.0, 20.0)).unwrap();
     let mesh = mesh_solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
     let mut doc = (*s.doc).clone();
     doc.add_feature(
@@ -6365,12 +6499,7 @@ fn automatic_marks_omit_affected_view_on_excessive_edge_limits_while_drawing_una
         doc.add_occurrence(
             comp,
             0,
-            solidcraft_doc::rigid(
-                solidcore_record::Vec3::new(i as f64 * 20.0, 0.0, 0.0),
-                solidcore_record::Vec3::ZERO,
-                solidcore_record::Vec3::Z,
-                0.0,
-            ),
+            solidcraft_doc::rigid(cad_values::Vec3::new(i as f64 * 20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     }
@@ -6464,8 +6593,8 @@ fn automatic_mark_inspect_reads_the_model_now_while_a_held_sheet_keeps_its_accep
     // marks with no failure, though inspect already says why the model now has none.
     reopened_with(&mut s, &|s| {
         for i in 1..1025 {
-            let at = solidcore_record::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
-            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+            let at = cad_values::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
+            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
         }
     });
     let held = settled(&mut s, sheet);
@@ -6735,8 +6864,8 @@ fn a_held_view_keeps_its_accepted_marks_when_a_saved_rule_lands_on_an_exploded_v
     // The model moves on while the drawing is closed, and the file's view now draws Apart.
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let at = solidcore_record::Vec3::new(500.0, 0.0, 0.0);
-    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+    let at = cad_values::Vec3::new(500.0, 0.0, 0.0);
+    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     let record = d.views.iter_mut().find(|v| v.id == front).unwrap();
@@ -7318,7 +7447,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let (s, sheet, [front, _]) = front_and_top();
     let d = s.drawing("test").unwrap();
     let record = d.sheets.iter().find(|record| record.id == sheet).unwrap();
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
         group,
@@ -8641,8 +8770,9 @@ fn automatic_marks_skip_flat_views_but_scan_ordinary_views() {
     let base =
         ids::decode(run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:2","position_mm":[100,150]}))["view"].as_str().unwrap())
             .unwrap();
-    assert!(automatic_mark_candidates(&s, flat).unwrap().is_empty());
-    assert!(!automatic_mark_candidates(&s, base).unwrap().is_empty());
+    let (marks, lines) = automatic_mark_candidates(&s, flat).unwrap();
+    assert!(marks.is_empty() && lines.is_empty());
+    assert!(!automatic_mark_candidates(&s, base).unwrap().0.is_empty());
     run(&mut s, "drawing.auto_center_mark.set", json!({"view":ids::encode(base),"enabled":true}));
     assert!(s.execute("drawing.auto_center_mark.set", &json!({"view":ids::encode(flat),"enabled":true})).is_err());
     // A previously saved rule can remain when a view becomes flat.
@@ -8850,7 +8980,7 @@ fn an_uncut_section_view_draws_no_picture() {
     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
-    let ends = vec![solidcore_record::Vec2::new(-60.0, 0.0), solidcore_record::Vec2::new(60.0, 0.0)];
+    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
     let view = View {

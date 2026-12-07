@@ -12,10 +12,10 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::Pos2;
 use serde_json::json;
 use solidcraft_engine::doc::{Document, apply_point, mat_inverse};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};

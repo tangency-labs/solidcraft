@@ -511,7 +511,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _, continuity: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -1135,6 +1135,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
+        plate_face_history,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -1160,6 +1161,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
+        && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

@@ -9,7 +9,7 @@ pub enum CanvasKind {
     TimelineStrip,
     MotionPlot,
     MaterialSphere,
-    ViewCube,
+    ViewNavigator,
     AxisCompass,
     PreferenceFigure,
     HoleFigure,

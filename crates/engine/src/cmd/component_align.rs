@@ -2,8 +2,8 @@
 //! placements in world coordinates using the same `from` / `to` / `flip` rules as `solid.align`,
 //! without modifying shared component geometry across other instances.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{IDENTITY, mat_inverse, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 

@@ -1,7 +1,7 @@
 //! Helpers to read hostile JSON parameters.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};

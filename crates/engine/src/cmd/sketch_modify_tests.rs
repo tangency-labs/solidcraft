@@ -321,6 +321,40 @@ fn break_and_trim_keep_each_interval_one_curve() {
     }
 }
 
+/// A piece of a cubic spline that Break or Trim keeps holds as few control points as its
+/// smoothness allows: a fit point spline and a uniform control point spline are both twice
+/// continuous at their inner knots, so a piece over `s` spans is the cubic B-spline with single
+/// inner knots, `s + 3` control points (it was the Bezier form, `3 s + 1`: 10 points for a piece
+/// over three spans and a bit). It is still the spline exactly (to 1e-9 mm).
+#[test]
+fn a_broken_spline_piece_keeps_no_joint_it_does_not_need() {
+    for (command, params) in [
+        ("sketch.spline.fit_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4], [40,0]], "connect": false})),
+        ("sketch.spline.control_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4], [40,0], [50, 6]], "connect": false})),
+    ] {
+        let mut s = new_sketch();
+        let id = ids(&run(&mut s, command, params)["curves"])[0].clone();
+        let before = sketch(&s);
+        let exact = before.exact_segs(before.curve_index(&id).unwrap()).unwrap();
+        let q = exact[exact.len() / 2].point_at(0.3);
+        let out = run(&mut s, "sketch.break", json!({"curve": id, "points": [q]}));
+        let after = sketch(&s);
+        for piece in ids(&out["curves"]) {
+            let ci = after.curve_index(&piece).unwrap();
+            let CurveKind::Spline { pts, degree: 3, nurbs, .. } = &after.curves[ci].kind else { panic!("{command}: a cubic spline: {out}") };
+            let spans = after.exact_segs(ci).unwrap().len();
+            assert_eq!(pts.len(), spans + 3, "{command}: {} control points over {spans} spans ({nurbs:?})", pts.len());
+            for seg in after.exact_segs(ci).unwrap() {
+                for k in 0..=40 {
+                    let p = seg.point_at(k as f64 / 40.0);
+                    let d = exact.iter().map(|old| old.point_at(old.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
+                    assert!(d < 1e-9, "{command}: the piece is off the spline by {d} at {p:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn explicit_break_rejects_bad_points_atomically_and_merges_duplicates() {
     for freeform in [false, true] {
@@ -1421,6 +1455,67 @@ fn extend_joins_the_end_of_a_freeform_curve() {
         sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p, q) == (end, stop) || (p, q) == (stop, end))),
         "the arc ends on the conic's own point"
     );
+}
+
+/// An open spline grows from the end nearest the click along its own end span, carried on past
+/// the end, to the first curve in the way. It stays one spline: up to its old end it is the
+/// spline as drawn, the new end lies on the stopping curve, held there, and the preview shows the
+/// piece the command adds. A fit point spline and a control point spline both grow, either end.
+#[test]
+fn extend_carries_an_open_spline_on_to_the_first_curve() {
+    let on = |q: Vec2, segs: &[solidcraft_kernel::api::record::Seg2]| {
+        segs.iter().map(|g| g.point_at(g.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
+    };
+    let points = json!([[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]);
+    for (cmd, at, wall) in [
+        ("sketch.spline.fit_point", [40.0, 0.0], [[46.0, -20.0], [46.0, 20.0]]),
+        ("sketch.spline.control_point", [40.0, 0.0], [[44.0, -20.0], [44.0, 20.0]]),
+        ("sketch.spline.fit_point", [0.0, 0.0], [[-5.0, -20.0], [-5.0, 20.0]]),
+    ] {
+        let mut s = new_sketch();
+        let spline = ids(&run(&mut s, cmd, json!({"points": points, "connect": false}))["curves"])[0].clone();
+        let wall = ids(&run(&mut s, "sketch.line", json!({"points": wall, "connect": false, "infer": false}))["curves"])[0].clone();
+        let before = sketch(&s);
+        let ci = before.curve_index(&spline).unwrap();
+        let drawn = before.exact_segs(ci).unwrap();
+        let preview = crate::cmd::extend_spline_preview(&before, ci, Vec2::new(at[0], at[1])).expect("a preview");
+        run(&mut s, "sketch.extend", json!({"curve": spline, "at": at}));
+        let sk = sketch(&s);
+        assert_eq!(sk.curves.len(), before.curves.len(), "{cmd} {at:?}: the spline grows in place");
+        let ci = sk.curve_index(&spline).unwrap();
+        let grown = sk.exact_segs(ci).unwrap();
+        // Every point of the spline as drawn is still on it.
+        for g in &drawn {
+            for k in 0..=40 {
+                let q = g.point_at(k as f64 / 40.0);
+                assert!(on(q, &grown) < 1e-9, "{cmd} {at:?}: the spline moved off {q:?} by {}", on(q, &grown));
+            }
+        }
+        // It ends on the wall, held there, where the preview ends.
+        let (a, b) = sk.curves[ci].kind.ends().unwrap();
+        let end = if at[0] > 0.0 { b } else { a };
+        let x = sk.point(end).unwrap();
+        assert!(
+            (x.x - before.point(before.curves[before.curve_index(&wall).unwrap()].kind.ends().unwrap().0).unwrap().x).abs() < 1e-7,
+            "{cmd} {at:?}: ends at {x:?}"
+        );
+        assert!(preview.last().is_some_and(|p| p.dist(x) < 1e-6), "{cmd} {at:?}: the preview ends at {:?}, the spline at {x:?}", preview.last());
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, .. } if p == end)),
+            "{cmd} {at:?}: the end is held on the wall"
+        );
+        // The end span is carried on, not bent: it leaves the old end in the old direction.
+        let old_end = if at[0] > 0.0 { drawn.last().unwrap().end() } else { drawn[0].start() };
+        assert!(on(old_end, &grown) < 1e-9);
+        assert!(grown.len() <= drawn.len() + 1, "{cmd}: {} spans from {}", grown.len(), drawn.len());
+    }
+    // Nothing in the way: refused, the sketch unchanged.
+    let mut s = new_sketch();
+    let spline = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points, "connect": false}))["curves"])[0].clone();
+    let before = sketch(&s);
+    let e = s.execute("sketch.extend", &json!({"curve": spline, "at": [40, 0]})).unwrap_err().to_string();
+    assert!(e.contains("nothing is in the way"), "{e}");
+    assert_eq!(sketch(&s), before);
 }
 
 #[test]

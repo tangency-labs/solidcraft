@@ -251,7 +251,7 @@ fn a_pick_in_the_viewport_reveals_its_body_even_while_rows_start_closed() {
     assert!(!super::is_open(&h.app, &super::occurrence_key(&[occurrence]), false), "first placement starts closed");
     assert!(!super::is_open(&h.app, &super::occurrence_key(&[copy]), false), "second placement starts closed");
 
-    let point = solidcraft_kernel::api::record::Vec3::new(55.0, 5.0, 10.0);
+    let point = cad_values::Vec3::new(55.0, 5.0, 10.0);
     crate::viewport::select(&mut h.app, Some(Sel::Face { body: second.clone(), index: 0, point }), false, false);
     assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()), "3D pick schedules reveal");
     h.frames(3);
@@ -412,7 +412,7 @@ fn render_browser_swatch_resolves_face_body_component_then_physical_material() {
     assert_eq!(swatch(&h).name, "ABS - Red");
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"appearance":"ABS - Blue"})).unwrap();
     assert_eq!(swatch(&h).name, "ABS - Blue");
-    let point = solidcraft_kernel::api::record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     h.app.run("appearance.assign", json!({"body":"Body1","faces":[point],"appearance":"ABS - Red"})).unwrap();
     let state = crate::open_meshing::session_world(&h.app.session);
     let body = state.body("Body1").unwrap();
@@ -835,7 +835,7 @@ fn find_in_browser_opens_placements_that_start_closed() {
 fn a_body_keeps_a_faint_bar_while_one_of_its_faces_is_selected() {
     let (mut h, component, occurrence) = fixture();
     let body = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
-    let point = solidcraft_kernel::api::record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     let state = crate::open_meshing::session_world(&h.app.session);
     let face = solidcraft_engine::doc::appearance::face_index_at(state.body(&body).unwrap(), point).unwrap();
     let row = |app: &mut crate::SolveApp| {

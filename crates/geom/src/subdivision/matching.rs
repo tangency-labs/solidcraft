@@ -7,8 +7,8 @@ use super::{
 };
 use crate::prelude::*;
 use crate::tess::SurfaceJet;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use std::collections::BTreeSet;
 
 mod continuation;

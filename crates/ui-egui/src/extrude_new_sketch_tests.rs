@@ -4,11 +4,11 @@
 //! Cancel leaves the design and its undo history as they were. Scripts are not affected.
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::PlaneGeom as _;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;

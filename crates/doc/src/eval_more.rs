@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
@@ -812,8 +812,8 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.component = mb.component;
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
-    next.source_transform = mb.source_transform;
-    next.support_frame = mb.support_frame;
+    next.source_transform = mb.source_transform.clone();
+    next.support_frame = mb.support_frame.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -951,7 +951,7 @@ fn convert_to_sheet(
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
-                tool.source_transform = mb.source_transform;
+                tool.source_transform = mb.source_transform.clone();
                 tool.imported = mb.imported.clone();
                 st.bodies.push(tool);
             }

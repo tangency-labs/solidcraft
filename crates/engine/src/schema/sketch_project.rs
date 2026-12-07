@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::whole;
 use super::motion::require;
+use super::sketch_ends::SketchTarget;
 use super::types::{Direction3, Point3};
 use crate::cmd::{RefForm, ref_form};
 use crate::params;
@@ -176,6 +177,11 @@ fn refs_required(schema: &mut Schema) {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct ProjectParams {
+    /// The sketch to project into, by id or name (default: the one being edited), such as a model
+    /// annotation plane's (RFC 0025), which is never opened for editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchTarget")]
+    pub sketch: Option<SketchTarget>,
     /// Require a path for repeated sketch sources and refuse another placement of the receiving
     /// component or a part inside it. Default: false, keep main's ordinary link for these inputs.
     #[serde(default)]
@@ -212,7 +218,11 @@ impl<'de> Deserialize<'de> for ProjectParams {
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(D::Error::custom(whole("`strict_occurrence_references` must be a boolean"))),
         };
-        Ok(ProjectParams { strict_occurrence_references, refs, reference, projection_link, construction })
+        let sketch = match o.get("sketch").filter(|v| !v.is_null()) {
+            Some(v) => Some(SketchTarget::deserialize(v).map_err(|e| D::Error::custom(whole(format!("`sketch` {e}"))))?),
+            None => None,
+        };
+        Ok(ProjectParams { sketch, strict_occurrence_references, refs, reference, projection_link, construction })
     }
 }
 

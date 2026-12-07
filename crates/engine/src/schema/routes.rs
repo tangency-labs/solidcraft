@@ -23,6 +23,16 @@ pub struct RouteCreateParams {
     /// The cable's outside diameter, in mm (above 0). Default: none.
     #[serde(default)]
     pub od: Option<f64>,
+    /// The cable's length on each span, in mm: one a span, each at least its anchors'
+    /// distance. With it, `route.check` solves the shape the cable takes. Give this or
+    /// `cut_length`, not both. Default: none (the route is a path).
+    #[serde(default)]
+    pub lengths: Option<Vec<f64>>,
+    /// The length the cable is cut to, in mm: shared out over the spans as laid at the pose
+    /// shown (each its anchors' distance, and the spare in proportion to those distances), and
+    /// saved as `lengths`. Give this or `lengths`, not both.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
 }
 
 /// Change a saved route: its name, its outside diameter, or its whole list of anchors. One
@@ -45,6 +55,15 @@ pub struct RouteEditParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub od: Option<Option<f64>>,
+    /// The cable's new length on each span, in mm, as `route.create` takes it. `null` clears
+    /// the lengths (the route becomes a path); omit to keep them.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub lengths: Option<Option<Vec<f64>>>,
+    /// A new cut length, shared out over the spans as laid at the pose shown, as
+    /// `route.create` takes it. Not with `lengths`.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
 }
 
 /// List the saved routes. Takes an empty object.
@@ -120,6 +139,11 @@ pub enum RouteAnchorShown {
         radius: Option<f64>,
         /// Whether the cable may round past this corner instead of passing through it.
         round: bool,
+        /// The cable's direction at the anchor, as a world direction at the shown placement,
+        /// or `null`: none was given. Pass this as `direction`.
+        direction: Option<[f64; 3]>,
+        /// Whether the cable slides through the anchor instead of being tied there.
+        slides: bool,
     },
     /// The anchor is broken: its part was deleted, suppressed, reparented or replaced, or the
     /// linked source under it was re-read. The route keeps it until it is re-attached.
@@ -158,6 +182,8 @@ pub struct RouteShown {
     pub od: Option<f64>,
     /// The route's anchors, in order, each with where it sits or why it cannot be read.
     pub anchors: Vec<RouteAnchorShown>,
+    /// The cable's length on each span, in mm, or `null`: the route is a path.
+    pub lengths: Option<Vec<f64>>,
 }
 
 /// What `route.list` returns.

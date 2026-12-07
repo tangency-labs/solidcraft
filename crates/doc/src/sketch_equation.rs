@@ -13,8 +13,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
 use cad_values::Vec2;
+use cad_values::Vec3;
 use solidcraft_geom::catmull_rom;
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::{
     EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
 };

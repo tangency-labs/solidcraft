@@ -10,11 +10,11 @@
 //! dialog left alone sends no placement (the box stays at the origin, as before), and an edited
 //! feature's stored point goes back unchanged.
 
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};

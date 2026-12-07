@@ -30,7 +30,7 @@ use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standa
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 
 use super::dimension::{DimensionKind, Lookup, ModelEdge, ModelFace, Reference, Status, check_edge, check_face};
 use super::{Drawing, require};

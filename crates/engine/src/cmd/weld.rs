@@ -1,20 +1,25 @@
 //! Weld graphics: saved and undoable, with no timeline feature or body.
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
-use crate::schema::weld::{WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted};
+use crate::schema::weld::{WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldSymbolPlaceParams, WeldSymbolPlaced};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldRecord, WeldSettings};
+use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
+const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
         .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; symbol?: settings symbol → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
+    CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
+        .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
+        .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
 ];
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.create";
@@ -139,7 +144,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "too many document identities"));
     }
     let id = s.doc_mut().allocate_id()?;
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None });
     serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -148,4 +153,24 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.symbol.place";
+    let params: WeldSymbolPlaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
+    let mut place = if params.reset.unwrap_or(false) { Placement::default() } else { s.doc.welds[index].symbol_place.unwrap_or_default() };
+    if params.offset.is_some() {
+        place.offset = params.offset;
+    }
+    if params.along.is_some() {
+        place.along = params.along;
+    }
+    place.validate().map_err(|e| bad(CMD, e))?;
+    // Asking for the place it already has changes nothing (no undo step).
+    let saved = (!place.is_default()).then_some(place);
+    if s.doc.welds[index].symbol_place != saved {
+        s.doc_mut().welds[index].symbol_place = saved;
+    }
+    serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
+        .map_err(|e| bad(CMD, e.to_string()))
 }

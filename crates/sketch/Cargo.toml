@@ -19,6 +19,7 @@ name = "solve_profile"
 required-features = ["solver-profiling"]
 
 [dependencies]
+cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
 harfrust = "0.12"
 solidcraft-geom = { workspace = true }

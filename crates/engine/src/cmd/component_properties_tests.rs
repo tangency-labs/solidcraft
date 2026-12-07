@@ -1,6 +1,6 @@
 use crate::Session;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -986,7 +986,7 @@ fn repeated_placements_reuse_one_measurement_of_their_body() {
 /// the meshes it is taken from) also when the placement turns it off the axes.
 #[test]
 fn a_placed_body_measures_as_its_placed_copy() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 30}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));

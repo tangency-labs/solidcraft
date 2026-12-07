@@ -935,7 +935,7 @@ fn read_back(answer: &std::sync::mpsc::Receiver<std::result::Result<(), wgpu::Bu
 
 /// The background gradient: the viewport's top colour at the top, its bottom one at the bottom,
 /// mixed in sRGB as the window paints it.
-const BACKGROUND_SHADER: &str = r#"
+pub(crate) const BACKGROUND_SHADER: &str = r#"
 struct O { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
 @vertex
 fn vs(@location(0) p: vec2<f32>, @location(1) c: vec4<f32>) -> O {
@@ -1017,7 +1017,7 @@ fn background_pipeline(device: &wgpu::Device, samples: u32, depth: wgpu::Texture
 mod tests {
     use super::*;
     use crate::view::{TRI_COLOR_AT, TRI_SIZE};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// One triangle facing the camera.

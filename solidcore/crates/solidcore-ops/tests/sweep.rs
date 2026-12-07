@@ -1919,7 +1919,7 @@ fn a_loft_sheet_refuses_bad_sections() {
 
 /// A loft's end square to its section's plane, with `weight`.
 fn square_end(weight: f64) -> LoftEnd {
-    LoftEnd::Square { weight }
+    LoftEnd::Square { weight, order: 1 }
 }
 
 /// The valid solid `loft_with_ends` makes of `sections`.
@@ -2269,6 +2269,46 @@ fn a_loft_s_end_weights_shape_it_as_their_closed_form() {
     assert!(volume(1.0, 0.4) < volume(1.0, 1.0) && volume(1.0, 1.0) < volume(1.0, 1.8));
 }
 
+/// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
+/// each point to the next section is square to the planes, it leaves at the straight way's speed
+/// with no bend and no change of bend, so it meets every condition, and the interpolant of each
+/// row is unique in its spline space, which holds the straight line. Two stacked squares make
+/// the box and three stacked circles the cylinder, as with a tangent alone, at every order.
+#[test]
+fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
+    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let sections = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
+    let ring = |z: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], 5.0)];
+    let rings = [ring(0.0), ring(5.0), ring(12.0)];
+    for ends in [
+        [order(1.0, 2), order(1.0, 2)],
+        [order(1.0, 3), order(1.0, 3)],
+        [order(1.0, 2), LoftEnd::Free],
+        [order(1.0, 1), order(1.0, 3)],
+        [LoftEnd::Free, order(1.0, 3)],
+    ] {
+        let b = lofted(&sections, ends);
+        assert!(rel(b.volume(1e-8).unwrap(), 700.0) < 1e-9, "{ends:?}");
+        assert_eq!(faces(&b), 6);
+        let b = lofted(&rings, ends);
+        assert!(
+            rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9,
+            "{ends:?}"
+        );
+    }
+    // Between a small and a large square the walls leave and arrive square at every order,
+    // each order a valid solid of its own volume.
+    let centred = |half: f64, z: f64| square(-half, -half, 2.0 * half, z);
+    let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
+    let volumes: Vec<f64> = (1..=3)
+        .map(|o| lofted(&flare, [order(1.0, o); 2]).volume(1e-8).unwrap())
+        .collect();
+    assert!(
+        volumes.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
+        "{volumes:?}"
+    );
+}
+
 /// What `loft_with_ends` refuses: no square end, a weight that is not a number above 0, and an
 /// end with no side to leave to (the next section in the end section's own plane).
 #[test]
@@ -2288,6 +2328,17 @@ fn a_loft_s_hostile_ends_are_refused() {
         assert!(refused(&stacked, [LoftEnd::Free, square_end(weight)]));
     }
     assert!(refused(&stacked[..1], [square_end(1.0); 2]));
+    // An order outside 1 to 3.
+    for order in [0, 4, usize::MAX] {
+        assert!(matches!(
+            loft_with_ends(
+                &stacked,
+                true,
+                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free]
+            ),
+            Err(Error::Argument)
+        ));
+    }
     // Side by side in one plane: neither end has a side to leave to.
     let beside = [square(0.0, 0.0, 10.0, 0.0), square(20.0, 0.0, 10.0, 0.0)];
     assert!(refused(&beside, [square_end(1.0), LoftEnd::Free]));

@@ -13,6 +13,7 @@
 //! with its symbol, drawn with #7362's own geometry, found by its name or a common alias, and greyed
 //! with the reason when the pick or the standard refuses it ([`choices`]).
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::{Controls, choices};
 use solidcraft_engine::doc::ids;
@@ -21,7 +22,6 @@ use solidcraft_engine::geom::gdt::{self, Characteristic, DatumReference, Feature
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -184,7 +184,7 @@ fn word(c: Characteristic) -> &'static str {
 }
 
 /// A characteristic's name in the user's language.
-fn name(c: Characteristic) -> &'static str {
+pub(crate) fn name(c: Characteristic) -> &'static str {
     solidcraft_ui_text::tr_by_id(match c {
         Characteristic::Straightness => "ui.drawing_gdt.type.straightness",
         Characteristic::Flatness => "ui.drawing_gdt.type.flatness",
@@ -228,7 +228,7 @@ fn standard_of(app: &SolveApp) -> Standard {
 }
 
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
-fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
+pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
     if size.x <= 0.0 || size.y <= 0.0 {
         return;

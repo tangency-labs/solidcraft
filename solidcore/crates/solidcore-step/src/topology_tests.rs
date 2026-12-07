@@ -1154,6 +1154,46 @@ fn a_cone_point_whose_apex_vertex_is_a_little_off_its_apex_reads_closed() {
     }
 }
 
+/// A drill point (NIST `nist_ftc_10_asme1_ap242-e2.stp` #1825: radius 0.61475 at its frame's
+/// origin, half angle 1.0297442575, its apex at height −0.61475 / tan of it), its rim closed by a
+/// disk and its seam a line from the rim to the apex vertex. The file writes that vertex to ten
+/// decimals, 6.8e-11 mm past the apex (a radius of −1.1e-10 there); the same point written a
+/// hair short of the apex is checked too. The face's box ended where the vertex projects, so its
+/// form's end row was a circle of that radius, not the apex point: SMLib's check refused the cone
+/// (Bad Cone Radius and Bad Cone Pole past it, Surf Pole Approximation short of it). The form
+/// now ends on the apex, a point, and the drill point reads valid.
+#[test]
+fn a_drill_point_whose_apex_vertex_is_written_a_rounding_off_its_apex_reads_valid() {
+    let (r, angle, origin_y) = (0.61475, 1.0297442575f64, 14.6306209345);
+    let apex = origin_y - r / det::tan(angle);
+    for apex_y in [14.2612418679, 14.2612418682] {
+        let mut w = W::default();
+        let (p, top) = ([58.3294999996, 15.0000000007, -20.0], [57.1, apex_y, -20.0]);
+        let (v, tip) = (w.vertex(p), w.vertex(top));
+        let k = w.circle([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], p[0] - 57.1);
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+        let seam = w.line_edge((v, p), (tip, top), true, len3(sub3(top, p)));
+        // The cone widens up +y from its apex to the rim at y = 15.
+        let a = w.axis([57.1, origin_y, -20.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let cone = w.add(format!("CONICAL_SURFACE('',#{a},{},{})", real(r), real(angle)));
+        let uses = [w.oe(rim, true), w.oe(seam, true), w.oe(seam, false)];
+        let outer = w.bound(&uses, true, true);
+        let side = w.face(&[outer], cone, true);
+        let o = w.oe(rim, false);
+        let disk_bound = w.bound(&[o], true, true);
+        let plane = w.plane([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let disk = w.face(&[disk_bound], plane, false);
+        let shell = closed_shell(&mut w, &[side, disk]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('drill point',#{shell})"));
+        let s = one_solid(&w.file_with_uncertainty(&[solid], 0.005));
+        assert_eq!(counts(&s.brep), [2, 1, 2, 2, 2], "apex vertex at y = {apex_y}");
+        faces_away(&s.brep, 0, |q| [57.1, q[1].clamp(14.5, 14.9), -20.0]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "apex vertex at y = {apex_y} (apex {apex}): {report}");
+    }
+}
+
 /// A tube (radius 5 outside, 3 inside, from z = 0 to 4) whose cylinders carry no seam edges:
 /// each side is bounded by two circles whose vertices sit at different angles.
 #[test]

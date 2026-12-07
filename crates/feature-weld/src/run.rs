@@ -45,12 +45,36 @@ pub fn beside(run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3]) -> (Vec<[f64; 3]
     (tries.into_iter().map(Into::into).collect(), off)
 }
 
-/// An inside corner's `run` moved into the corner's open space, `reach` off both faces of a square
-/// corner (`reach` × √2 along the unit `air`), where a part closing the corner would be found; with
-/// `back`, a run so moved put back on the corner.
+/// How far along the unit `air` an inside corner's run is moved to lie at least `reach` off both
+/// its faces, where a part closing the corner would be found. `base` spans the plane of the face
+/// the run lies over (two directions in it), `gap` is the run's distance off it at its two ends
+/// (negative into it); the run lies on the other face, whose plane `rising` spans where it is flat.
+/// A point `d` along `air` is `d` × |`air` · n| farther off a plane of normal n, so off the base
+/// `d` = (`reach` + the deepest overlap) / |`air` · n|, off the rising face `reach` / |`air` · n|,
+/// and the larger is taken: `air` need not halve the corner (a tapered run's does not). `reach` ×
+/// √2 at a square corner touching. None for a corner too narrow to look into, or a plane or `air`
+/// that is no direction.
 #[must_use]
-pub fn off_corner(run: [[f64; 3]; 2], air: [f64; 3], reach: f64, back: bool) -> [[f64; 3]; 2] {
-    let by = Vec3::from(air) * (reach * std::f64::consts::SQRT_2 * if back { -1.0 } else { 1.0 });
+pub fn corner_standoff(air: [f64; 3], base: [[f64; 3]; 2], rising: Option<[[f64; 3]; 2]>, gap: [f64; 2], reach: f64) -> Option<f64> {
+    let off = |[x, y]: [[f64; 3]; 2], by: f64| {
+        let normal = Vec3::from(x).cross(Vec3::from(y)).normalized()?;
+        let sine = Vec3::from(air).dot(normal).abs();
+        let d = by / sine;
+        (sine > 1e-9 && d.is_finite()).then_some(d)
+    };
+    let overlap = (-gap[0].min(gap[1])).max(0.0);
+    let off_base = off(base, reach + overlap)?;
+    match rising {
+        Some(plane) => off(plane, reach).map(|d| d.max(off_base)),
+        None => Some(off_base),
+    }
+}
+
+/// An inside corner's `run` moved `by` along the unit `air` into the corner's open space
+/// ([`corner_standoff`]); with `back`, a run so moved put back on the corner.
+#[must_use]
+pub fn off_corner(run: [[f64; 3]; 2], air: [f64; 3], by: f64, back: bool) -> [[f64; 3]; 2] {
+    let by = Vec3::from(air) * (if back { -by } else { by });
     run.map(|p| (Vec3::from(p) + by).into())
 }
 
@@ -59,4 +83,63 @@ pub fn off_corner(run: [[f64; 3]; 2], air: [f64; 3], reach: f64, back: bool) -> 
 #[must_use]
 pub fn across(run: [[f64; 3]; 2], air: [f64; 3]) -> Option<[f64; 3]> {
     (Vec3::from(run[1]) - Vec3::from(run[0])).cross(Vec3::from(air)).normalized().map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-9, "{got} against {want}");
+    }
+
+    /// The face the run lies over is z = 0; the corner opens at α between it and a face rising
+    /// from the run, `air` halving α: the standoff puts the moved run `reach` (plus any overlap)
+    /// off the face, and as far off the rising one.
+    #[test]
+    fn the_standoff_follows_the_corner_s_angle_and_its_overlap() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let base = [x, y];
+        for degrees in [90.0_f64, 60.0, 120.0] {
+            let half = (degrees / 2.0).to_radians();
+            let air = [0.0, -half.cos(), half.sin()];
+            // the rising face: along the run, and up from it at α to the base
+            let rising = Some([x, [0.0, -(2.0 * half).cos(), (2.0 * half).sin()]]);
+            for gap in [0.0, 0.5, -4.0] {
+                let d = corner_standoff(air, base, rising, [gap, gap], 5.0).unwrap();
+                // off the rising face: the rise along air; off the face: the run's gap and the rise
+                let rise = d * half.sin();
+                close(rise, 5.0 + (-gap).max(0.0));
+                assert!(gap + rise >= 5.0 - 1e-9, "{degrees}° gap {gap}: {d}");
+            }
+        }
+        close(
+            corner_standoff([0.0, -0.5_f64.sqrt(), 0.5_f64.sqrt()], base, Some([x, [0.0, 0.0, 1.0]]), [0.0, 0.0], 5.0).unwrap(),
+            5.0 * std::f64::consts::SQRT_2,
+        );
+        close(corner_standoff([0.0, -(3.0_f64.sqrt()) / 2.0, 0.5], base, None, [-4.0, -4.0], 5.0).unwrap(), 18.0);
+        assert_eq!(corner_standoff([0.0, -1.0, 0.0], base, None, [0.0, 0.0], 5.0), None, "no angle to look into");
+        let run = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        assert_eq!(off_corner(off_corner(run, [0.0, 0.0, 1.0], 3.0, false), [0.0, 0.0, 1.0], 3.0, true), run);
+    }
+
+    /// A tapered run: `air` does not halve the corner. With |`air` · n| 0.795768 off the base and
+    /// 0.766811 off the rising face, `reach` 1 and gaps 0 and 0.1, the base alone asks 1.256648,
+    /// which leaves the rising face only 0.963611 away; the standoff is the rising face's 1 /
+    /// 0.766811, so the moved run lies at least `reach` off both.
+    #[test]
+    fn a_tapered_run_s_standoff_clears_both_faces() {
+        let (q, t) = (0.795768_f64, 0.766811_f64);
+        let p = (1.0 - q * q).sqrt();
+        let air = [0.0, -p, q];
+        // the rising face's normal: t along air, the rest along x; the plane through u and v
+        let w = (1.0 - t * t).sqrt();
+        let (u, v) = ([0.0, q, p], [t, w * p, -w * q]);
+        let base = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let gap = [0.0, 0.1];
+        close(corner_standoff(air, base, None, gap, 1.0).unwrap(), 1.0 / q);
+        let d = corner_standoff(air, base, Some([u, v]), gap, 1.0).unwrap();
+        close(d, 1.0 / t);
+        assert!(d * q + gap[0].min(gap[1]) >= 1.0 - 1e-9 && d * t >= 1.0 - 1e-9, "{d}");
+    }
 }

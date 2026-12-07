@@ -4,9 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cad_values::Vec3;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{IDENTITY, MAX_PLACEMENT_DEPTH};
-use solidcraft_kernel::api::record::Vec3;
 
 use super::*;
 use crate::export_build::{self, Writes};

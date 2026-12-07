@@ -1350,7 +1350,7 @@ mod tests {
     fn a_mesh_not_written_is_not_charged() {
         let model = flat("Unwritten", Vec::new());
         let mut b = Builder::new(&model, &ExportOptions::default(), Writes::USD);
-        let mesh = solidcraft_geom::Mesh { positions: vec![solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
+        let mesh = solidcraft_geom::Mesh { positions: vec![cad_values::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
         assert!(b.charge(mesh.positions.len(), mesh.triangles.len()).is_some());
         assert_eq!(b.bytes, 3 * BYTES_PER_POINT);
         assert!(b.tessellation("solidcraft:body-000000000", None, &mesh, &BTreeMap::new(), None).is_err());

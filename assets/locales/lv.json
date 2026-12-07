@@ -3809,7 +3809,6 @@
   "nav.touchpad.zoom": "Tālummaiņa (vertikālā ritināšana vai savilkšana ar pirkstiem)",
   "nav.touchscreen.help": "Velciet ar vienu pirkstu, lai orbitētu, ar diviem pirkstiem, lai pārbīdītu, un savelciet, lai tālummainītu. Izslēdziet, lai pirkstu vilkšanai izmantotu peles piesaisti.",
   "nav.touchscreen.label": "Skārienekrāna navigācija",
-  "nav.upright_orbit_unrolls.help": "Ja skats ir sasvērts (Skatīt pret uz slīpas skices vai skata kuba griešanas bultas), orbitēšana vilkšanas laikā to atkal pastata stāvus, un modelis griežas virzienā, kurā kustas kursors. Izslēgts: sasvērts skats orbitēšanas laikā saglabā savu sasvērumu, tāpēc otrādi apgriezts skats paliek otrādi.",
   "nav.upright_orbit_unrolls.label": "Orbitēšana pastata sasvērtu skatu stāvus",
   "navbar.agent_chat": "Asistenta tērzēšanas panelis",
   "navbar.agent_cursor": "Rādīt aģenta kursoru",

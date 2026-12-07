@@ -1,7 +1,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::*;
 
@@ -1344,18 +1344,9 @@ fn curves_lying_on_one_another_do_not_chain_past_the_tolerance() {
 
 #[test]
 fn merging_adjacent_regions() {
-    let a = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
-        holes: vec![],
-    };
-    let b = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]),
-        holes: vec![],
-    };
-    let c = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]),
-        holes: vec![],
-    };
+    let a = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]), holes: vec![] };
+    let b = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]), holes: vec![] };
+    let c = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]), holes: vec![] };
     let m = merge_regions(&[a, b, c]);
     assert_eq!(m.len(), 2);
     let mut areas: Vec<f64> = m.iter().map(|r| r.area()).collect();
@@ -1376,8 +1367,8 @@ fn merging_adjacent_regions() {
 fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
     let delta: f64 = 5e-6; // radians on r 10: 5e-5 mm
     let q = v(10.0 * delta.cos(), 10.0 * delta.sin());
-    let quarter = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let quarter = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) },
                 Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
@@ -1386,8 +1377,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
         },
         holes: vec![],
     };
-    let rest = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let rest = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: q, b: v(20.0, 0.0) },
                 Seg2::Line { a: v(20.0, 0.0), b: v(20.0, 20.0) },
@@ -1562,7 +1553,7 @@ fn links_update_in_place_rebuild_and_break() {
 /// end in "face of " with nothing after the "of" (#4929).
 #[test]
 fn a_source_without_a_body_name_names_its_kind_alone() {
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     let at = Vec3::ZERO;
     for (source, expected) in [
         (LinkSource::Edge { body: String::new(), at }, "edge"),
@@ -1627,7 +1618,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Cubic { p0: pts[0], p1: pts[1], p2: pts[2], p3: pts[3] }),
         Some(LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None })
     );
-    let mut p = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().enumerate() {
         *q = v(i as f64, (i % 2) as f64);
     }
@@ -1635,7 +1626,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Bezier { n: 4, p }),
         Some(LinkGeom::Spline { pts: p[..=4].to_vec(), control: true, degree: 4, periodic: false, nurbs: None })
     );
-    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: solidcraft_kernel::api::record::MAX_BEZIER_CTRL as u8, p }), None);
+    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: cad_values::MAX_BEZIER_CTRL as u8, p }), None);
 }
 
 /// Many independent constrained rectangles solve quickly (per-component work).
@@ -1741,7 +1732,7 @@ fn long_connected_chain_solves() {
 /// cut in two by a line through it (each side gets an exact sub-curve ending on the line).
 #[test]
 fn exact_profiles_for_high_degree_and_cut_free_form_curves() {
-    use solidcraft_kernel::api::record::Seg2;
+    use cad_values::Seg2;
     let exact_loop = |p: &Profile| p.region.outer.segs.iter().all(|s| !matches!(s, Seg2::Line { .. }) || s.length() > 1.0);
     let closed = |p: &Profile| p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9);
     // Degree 5 over six points, closed by a line.
@@ -5382,6 +5373,22 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
     let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
+
+#[test]
+fn unchanged_sketch_clones_share_point_and_curve_storage() {
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let mut copy = sketch.clone();
+    // One unchanged sketch in history must retain one allocation per array,
+    // independent of the number of document snapshots.
+    assert_eq!(sketch.points.as_ptr(), copy.points.as_ptr());
+    assert_eq!(sketch.curves.as_ptr(), copy.curves.as_ptr());
+    copy.points[1].pos.x = 20.0;
+    assert_ne!(sketch.points[1].pos.x, copy.points[1].pos.x);
+    copy.curves[0].construction = true;
+    assert!(!sketch.curves[0].construction);
+    assert_eq!(serde_json::to_value(&sketch).unwrap(), serde_json::to_value(sketch.clone()).unwrap());
 }
 
 #[test]

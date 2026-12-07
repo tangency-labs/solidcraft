@@ -19,10 +19,10 @@ use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use solidcraft_engine::doc::ModelBody;
 use solidcraft_engine::doc::display_quality::{DisplayQuality, MAX_REFINE, refinement_for};
 use solidcraft_engine::geom::{Aabb3, Mesh};
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::services::tess::TessPlan;
 
 /// Most triangles all refined bodies may draw together (on top of the rest of the model).
@@ -54,6 +54,16 @@ pub(crate) type Holder = Arc<dyn std::any::Any + Send + Sync>;
 /// moved copies.
 pub(crate) fn body_id(b: &ModelBody) -> (usize, Holder) {
     let holder = b.display_identity();
+    (Arc::as_ptr(&holder) as *const () as usize, holder)
+}
+
+/// What a body's refinements are kept by: the address of its
+/// [`ModelBody::refinement_identity`]. A rigidly placed copy shares its definition's, so every
+/// copy of a part, and every pose a motion study moves it to (a new body, of a new [`body_id`],
+/// at each step), is drawn from one refinement made once. A body that is its own definition has
+/// its [`body_id`].
+pub(crate) fn source_id(b: &ModelBody) -> (usize, Holder) {
+    let holder = b.refinement_identity();
     (Arc::as_ptr(&holder) as *const () as usize, holder)
 }
 
@@ -171,7 +181,11 @@ pub(crate) struct Lod {
     shown: HashMap<usize, u8>,
     /// The display quality the steps in `shown` are steps of.
     shown_quality: Option<DisplayQuality>,
+    /// The refinements made, by [`source_id`]: in the frame of a placed copy's definition.
     cache: HashMap<(usize, DisplayQuality, u8), Entry>,
+    /// A placed copy's refinement moved into its place, by [`body_id`]: made the first time the
+    /// scene asks for it ([`Lod::refined`]), kept while the copy is drawn at that step.
+    moved: std::cell::RefCell<HashMap<(usize, DisplayQuality, u8), (Holder, Arc<TessPlan>, Arc<Mesh>)>>,
     #[cfg(not(target_arch = "wasm32"))]
     jobs: Vec<Job>,
     /// The web plans one refinement per frame: more are waiting.
@@ -189,9 +203,18 @@ pub(crate) struct Lod {
 impl Lod {
     /// The refined plan and mesh `b` is drawn from, when it is drawn finer than the chosen level.
     pub fn refined(&self, b: &ModelBody, q: DisplayQuality) -> Refined {
-        let (id, _) = body_id(b);
+        let (id, holder) = body_id(b);
         let k = *self.shown.get(&id)?;
-        self.cache.get(&(id, q, k))?.refined.clone()
+        let source = self.cache.get(&(source_id(b).0, q, k))?.refined.as_ref()?;
+        if b.placed_definition().is_none() {
+            return Some(source.clone());
+        }
+        let mut moved = self.moved.borrow_mut();
+        let (_, plan, mesh) = moved.entry((id, q, k)).or_insert_with(|| {
+            let (plan, mesh) = b.refined_in_place(source);
+            (holder, plan, mesh)
+        });
+        Some((plan.clone(), mesh.clone()))
     }
 
     /// The tolerance (mm) `b`'s edges are simplified to, or 0 to draw them as meshed.
@@ -262,9 +285,11 @@ impl Lod {
         let mut wanted: Vec<(usize, u8)> = Vec::new();
         let mut requests: Vec<(usize, u8)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let sources: Vec<usize> = candidates.iter().map(|c| source_id(c.body).0).collect();
         for i in order {
             let c = &candidates[i];
             let id = c.id;
+            let source = sources[i];
             if !seen.insert(id) {
                 continue;
             }
@@ -273,7 +298,7 @@ impl Lod {
             let triangles = std::cell::OnceCell::new();
             let base = || *triangles.get_or_init(|| c.triangles.unwrap_or_else(|| c.body.mesh_in_place().0.triangles.len()));
             let estimate =
-                |k: u8| self.cache.get(&(id, q, k)).and_then(|e| e.refined.as_ref()).map_or_else(|| base() << k, |(_, m)| m.triangles.len());
+                |k: u8| self.cache.get(&(source, q, k)).and_then(|e| e.refined.as_ref()).map_or_else(|| base() << k, |(_, m)| m.triangles.len());
             while k > 0 && estimate(k) > remaining {
                 k -= 1;
             }
@@ -293,7 +318,7 @@ impl Lod {
                 changed = true;
                 continue;
             }
-            match self.cache.get(&(id, q, k)) {
+            match self.cache.get(&(sources[i], q, k)) {
                 Some(e) if e.refined.is_some() => {
                     self.shown.insert(id, k);
                     changed = true;
@@ -305,12 +330,15 @@ impl Lod {
         }
         self.start(q, &candidates, requests);
         // Keep the steps drawn now from being evicted.
+        let shown_sources: HashMap<usize, usize> = candidates.iter().zip(&sources).map(|(c, s)| (c.id, *s)).collect();
         for (id, k) in &self.shown {
-            if let Some(e) = self.cache.get_mut(&(*id, q, *k)) {
+            if let Some(e) = shown_sources.get(id).and_then(|s| self.cache.get_mut(&(*s, q, *k))) {
                 e.used = self.clock;
             }
         }
         self.shown.retain(|id, _| live.contains(id));
+        let shown = &self.shown;
+        self.moved.get_mut().retain(|(id, mq, k), _| *mq == q && shown.get(id) == Some(k));
         self.evict(live);
         self.refresh_stats(q);
         if changed {
@@ -374,7 +402,7 @@ impl Lod {
                 break;
             }
             let body = candidates[i].body.clone();
-            let (id, holder) = body_id(&body);
+            let (id, holder) = source_id(&body);
             let key = (id, q, k);
             if self.jobs.iter().any(|j| j.key.0 == id) {
                 continue;
@@ -382,7 +410,7 @@ impl Lod {
             let (tx, rx) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("display-refine".into()).spawn(move || {
                 let t0 = std::time::Instant::now();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.refined_display(q, k))).ok().flatten();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.refined_source(q, k))).ok().flatten();
                 log::debug!("refined {} {k} steps in {:.1} ms", body.name, t0.elapsed().as_secs_f64() * 1e3);
                 PLANNING_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                 let _ = tx.send(r);
@@ -402,8 +430,8 @@ impl Lod {
         #[cfg(target_arch = "wasm32")]
         if let Some((i, k)) = requests.into_iter().next() {
             let body = candidates[i].body;
-            let (id, holder) = body_id(body);
-            let r = body.refined_display(q, k);
+            let (id, holder) = source_id(body);
+            let r = body.refined_source(q, k);
             self.insert((id, q, k), holder, r);
         }
     }
@@ -444,12 +472,12 @@ impl Lod {
     /// Plan a step right away and draw `b` at it (tests).
     #[cfg(test)]
     pub fn force(&mut self, b: &ModelBody, q: DisplayQuality, k: u8) -> bool {
-        let (id, holder) = body_id(b);
-        let r = b.refined_display(q, k);
+        let (source, holder) = source_id(b);
+        let r = b.refined_source(q, k);
         let ok = r.is_some();
-        self.insert((id, q, k), holder, r);
+        self.insert((source, q, k), holder, r);
         if ok {
-            self.shown.insert(id, k);
+            self.shown.insert(body_id(b).0, k);
             self.generation += 1;
         }
         ok
@@ -567,6 +595,75 @@ mod tests {
         lod.update(q, Vec::new(), &Default::default());
         assert_eq!(lod.stats.cached, 0);
         assert_eq!(lod.step(&b), 0);
+    }
+
+    /// A part a motion study turns is a new body at each step (another [`body_id`]), a placed copy
+    /// of the same definition. Its refinement is made once: the next pose is drawn at the step
+    /// at once, from the refinement moved into its place, and nothing is planned again. Before,
+    /// each pose planned its own, which the next step dropped unused: a long thin part, refined
+    /// as soon as it was on screen, kept two threads planning through the whole study.
+    #[test]
+    fn a_part_turned_by_a_motion_study_is_refined_once() {
+        use serde_json::json;
+        let mut s = solidcraft_engine::Session::default();
+        let run = |s: &mut solidcraft_engine::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -20], "body_name": "Base", "name": "Base"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 6, "height": 600, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": "Lead", "name": "Lead"}),
+        );
+        for (name, grounded, feature) in [("Static", true, "Base"), ("Rotor", false, "Lead")] {
+            run(&mut s, "component.create", json!({"name": name, "parent": "root", "activate": false, "grounded": grounded}));
+            run(&mut s, "component.move_features", json!({"features": [feature], "component": name}));
+        }
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type": "revolute", "a": "Static", "b": "Rotor", "at": {"point": [0, 0, 0], "z": [0, 0, 1]}, "name": "J"}),
+        );
+        run(&mut s, "motion.study", json!({"name": "Spin", "steps": 10, "keys": [{"joint": "J", "points": [[0, 0], [10, 90]]}]}));
+        let pose = |s: &mut solidcraft_engine::Session, step: u32| {
+            run(s, "motion.play", json!({"study": "Spin", "step": step}));
+            s.world_state().unwrap().bodies.iter().find(|b| b.name == "Lead").unwrap().clone()
+        };
+        let (a, b) = (pose(&mut s, 1), pose(&mut s, 2));
+        assert_ne!(body_id(&a).0, body_id(&b).0, "each step is a new body");
+        assert_eq!(source_id(&a).0, source_id(&b).0, "of one definition");
+        let q = DisplayQuality::Normal;
+        let live = |b: &ModelBody| -> std::collections::HashSet<usize> { [body_id(b).0, source_id(b).0].into() };
+        fn cand(b: &ModelBody) -> Vec<Candidate<'_>> {
+            vec![Candidate { body: b, id: body_id(b).0, err_px: 6.0, triangles: None }]
+        }
+        let mut lod = Lod::default();
+        for _ in 0..2000 {
+            lod.update(q, cand(&a), &live(&a));
+            if lod.step(&a) == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lod.step(&a), 3);
+        let (plan_a, mesh_a) = lod.refined(&a, q).unwrap();
+        // The next pose: drawn at the step in the same choice, planning nothing.
+        assert!(lod.update(q, cand(&b), &live(&b)), "swapped in at once");
+        assert_eq!(lod.step(&b), 3);
+        assert_eq!(lod.stats.planning, 0, "nothing planned again");
+        assert_eq!(lod.stats.cached, 1, "one refinement for both poses");
+        let (plan_b, mesh_b) = lod.refined(&b, q).unwrap();
+        assert_eq!(plan_b.vertex_count(), plan_a.vertex_count());
+        assert_eq!(mesh_b.triangles, mesh_a.triangles);
+        // In the pose's own place: within the refined chord of the body's surface there.
+        let bounds = b.outline_bounds();
+        for p in &mesh_b.positions {
+            assert!(
+                p.x >= bounds.min.x - 1e-6 && p.x <= bounds.max.x + 1e-6 && p.y >= bounds.min.y - 1e-6 && p.y <= bounds.max.y + 1e-6,
+                "{p:?} outside {bounds:?}"
+            );
+        }
+        assert_ne!(mesh_b.positions, mesh_a.positions, "moved, not the first pose's");
+        // The moved copy is made once while it is drawn.
+        assert!(Arc::ptr_eq(&lod.refined(&b, q).unwrap().1, &mesh_b));
     }
 
     /// The budget refines the bodies that need it most and leaves the rest at the chosen level.

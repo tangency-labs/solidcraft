@@ -149,22 +149,25 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
             action = Some(ViewAction::Snap { axis: name, direction: *d });
         }
     }
+    let may_hover = hover.is_some() && !compass.orbiting;
     let home = Rect::from_center_size(pos2(c.x - 37.0, c.y - 37.0), vec2(18.0, 18.0));
     solidcraft_ui_registry::publish_target("axis_view:home", home);
     let hr = ui.interact(home, ui.scope_id().with("axis_view_home"), Sense::click());
+    let home_hovered = may_hover && hr.hovered();
     // The home button sits in its own small round chip.
-    painter.circle(home.center(), 12.0, t.overlay.gamma_multiply(if hr.hovered() { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+    painter.circle(home.center(), 12.0, t.overlay.gamma_multiply(if home_hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
     crate::icons::paint_icon(&painter, home, "home", f32::from(t.icon.a()) / 255.0);
     // Cursors: a grabbing hand while orbiting, an open hand over the circle, a pointer on the home
     // chip (the axis ends keep their pointing hand).
-    if hr.hovered() {
+    if home_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     } else if compass.orbiting {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if in_circle && hovered.is_none() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if hr.backing_on_hover_text(&compass.home_label).clicked() {
+    let hr = if may_hover { hr.backing_on_hover_text(&compass.home_label) } else { hr };
+    if hr.clicked() {
         action = Some(ViewAction::Home);
     }
     if let Some(label) = &compass.turn_around_label {
@@ -327,6 +330,42 @@ mod tests {
                 assert_eq!(run_with_button(&ctx, crate::test_support::pointer(at, pressed), hover, &mut drag, shown).0, None);
             }
         }
+    }
+
+    #[test]
+    fn home_clicks_without_pointer_hover_while_keeping_hover_styling_quiet() {
+        let ctx = crate::test_support::context();
+        let at = pos2(163.0, 163.0);
+        let draw = |events, hover| {
+            let mut action = None;
+            let output = crate::test_support::raw_frame(
+                &ctx,
+                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), events, focused: true, ..Default::default() },
+                |ui| {
+                    let compass = Compass {
+                        clip: ui.max_rect(),
+                        centre: pos2(200.0, 200.0),
+                        axes: FRONT,
+                        hover,
+                        orbiting: false,
+                        snap_hint: true,
+                        home_label: "Home".into(),
+                        turn_around_label: None,
+                    };
+                    action = show(ui, &compass);
+                },
+            );
+            (action, output)
+        };
+
+        let (_, hover_out) = draw(vec![Event::PointerMoved(at)], None);
+        assert_ne!(hover_out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+        let _ = draw(crate::test_support::pointer(at, true), Some(at));
+        let mut release = crate::test_support::pointer(at, false);
+        release.push(Event::PointerGone);
+        let (action, _) = draw(release, None);
+        assert_eq!(action, Some(ViewAction::Home));
     }
 
     #[test]

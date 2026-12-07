@@ -4,11 +4,11 @@
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
+use cad_values::Vec3;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::{Sel, Session};
-use solidcraft_kernel::api::record::Vec3;
 use std::collections::BTreeMap;
 
 use super::{Hover, body_of, capital, movable, num, pt, sel_items, snap_of};

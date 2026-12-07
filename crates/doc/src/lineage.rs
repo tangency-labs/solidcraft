@@ -1309,8 +1309,8 @@ impl crate::ModelBody {
         remade.component = self.component;
         remade.transferred = self.transferred;
         remade.source_name = self.source_name.clone();
-        remade.source_transform = self.source_transform;
-        remade.support_frame = self.support_frame;
+        remade.source_transform = self.source_transform.clone();
+        remade.support_frame = self.support_frame.clone();
         // A surface stays a surface through a change to its shape (#21969).
         remade.sheet = self.sheet;
         remade

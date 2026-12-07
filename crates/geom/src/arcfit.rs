@@ -19,7 +19,7 @@
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_math::MAX_BEZIER_DEGREE;
 
 /// Most pieces one segment is fitted with.

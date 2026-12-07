@@ -1039,16 +1039,16 @@ fn a_failed_auto_constrain_keeps_the_stored_sketch_consistent() {
 }
 
 /// The stored sketch's points, by id.
-fn stored_points(s: &Session, feature: u64) -> Vec<solidcore_record::Vec2> {
+fn stored_points(s: &Session, feature: u64) -> Vec<cad_values::Vec2> {
     s.doc.sketch(feature).unwrap().points.iter().map(|p| p.pos).collect()
 }
 
 /// Where the circle's centre is in the stored sketch `feature`.
-fn circle_centre(s: &Session, feature: u64) -> solidcore_record::Vec2 {
+fn circle_centre(s: &Session, feature: u64) -> cad_values::Vec2 {
     let sk = s.doc.sketch(feature).unwrap();
     match sk.curves.iter().map(|c| &c.kind).find(|k| matches!(k, solidcraft_sketch::CurveKind::Circle { .. })) {
         Some(solidcraft_sketch::CurveKind::Circle { c, .. }) => sk.points[*c].pos,
-        _ => solidcore_record::Vec2::new(f64::NAN, f64::NAN),
+        _ => cad_values::Vec2::new(f64::NAN, f64::NAN),
     }
 }
 
@@ -1082,11 +1082,11 @@ fn a_dimension_driven_to_zero_and_back_keeps_its_side() {
 }
 
 /// Where the line's two ends are in the stored sketch `feature`: `(start, end)`.
-fn line_ends(s: &Session, feature: u64) -> (solidcore_record::Vec2, solidcore_record::Vec2) {
+fn line_ends(s: &Session, feature: u64) -> (cad_values::Vec2, cad_values::Vec2) {
     let sk = s.doc.sketch(feature).unwrap();
     match sk.curves.iter().map(|c| &c.kind).find(|k| matches!(k, solidcraft_sketch::CurveKind::Line { .. })) {
         Some(solidcraft_sketch::CurveKind::Line { a, b }) => (sk.points[*a].pos, sk.points[*b].pos),
-        _ => (solidcore_record::Vec2::new(f64::NAN, f64::NAN), solidcore_record::Vec2::new(f64::NAN, f64::NAN)),
+        _ => (cad_values::Vec2::new(f64::NAN, f64::NAN), cad_values::Vec2::new(f64::NAN, f64::NAN)),
     }
 }
 
@@ -1136,7 +1136,7 @@ fn an_unsolvable_value_edit_is_refused_and_changes_nothing() {
 fn value_edits_continue_from_the_last_solved_state() {
     // A → B → C, each a small edit solved in one jump; C is solved from B (the stored state),
     // and setting both values back reproduces A (the linkage is fully constrained).
-    let close = |a: &[solidcore_record::Vec2], b: &[solidcore_record::Vec2], tol: f64| a.iter().zip(b).all(|(p, q)| p.dist(*q) < tol);
+    let close = |a: &[cad_values::Vec2], b: &[cad_values::Vec2], tol: f64| a.iter().zip(b).all(|(p, q)| p.dist(*q) < tol);
     let (mut s, feature, params) = linkage_session();
     run(&mut s, "sketch.finish", json!({}));
     let a = stored_points(&s, feature);

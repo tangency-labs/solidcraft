@@ -7,9 +7,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Vec2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::CylinderFace;
-use solidcraft_kernel::api::record::{Loop2, Plane, Vec2, Vec3};
 
 use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;

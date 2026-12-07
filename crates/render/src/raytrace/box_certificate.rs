@@ -2,9 +2,9 @@
 //! raw-bit edge policy match the independent synchronous dielectric certifier.
 use super::{Bounds, Result, TraceError, Triangle, WorkBudget};
 use crate::job::CancelToken;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 use std::{cmp::Ordering, mem::size_of};
 
 type Edge = ([u64; 3], [u64; 3]);

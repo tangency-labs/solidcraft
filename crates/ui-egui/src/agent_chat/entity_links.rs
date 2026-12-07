@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, apply_point};
 use solidcraft_engine::geom::Aabb3;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 

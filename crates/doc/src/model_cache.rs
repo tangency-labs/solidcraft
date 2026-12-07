@@ -373,7 +373,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
-            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
+            support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -535,10 +535,10 @@ impl Writer {
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
         }
-        if b.source_transform != crate::IDENTITY {
-            r["source_transform"] = json!(b.source_transform);
+        if *b.source_transform != crate::IDENTITY {
+            r["source_transform"] = json!(*b.source_transform);
         }
-        if let Some(m) = b.support_frame {
+        if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
         }
         if let Some(line) = &b.frame_member_line {
@@ -1040,14 +1040,14 @@ impl SavedModel {
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
-                b.source_transform = m;
+                b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
                 let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
-                b.support_frame = Some(m);
+                b.support_frame = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);

@@ -163,6 +163,75 @@ impl Noted {
     }
 }
 
+/// The solids held by the states an evaluation starts from (the model's results and those
+/// rolled behind the marker), kept from one evaluation to the next: a state already counted is
+/// not read again, so letting go of a superseded body's forms costs the states that changed,
+/// not every body of every state (#27041).
+///
+/// It costs 8 bytes per body per counted state (each state's solid ids), plus one count per
+/// distinct solid. The ids of a state are shared, so cloning a [`Model`] copies a handle per
+/// state, not its ids.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeldSolids {
+    /// The states counted, by address, with the solids each added to `counts`. Held weakly,
+    /// which keeps a state's address its own while it is counted.
+    states: HashMap<usize, (Weak<ModelState>, Arc<[usize]>)>,
+    /// How many counted states hold each solid ([`kernel::Body::solid_id`]).
+    counts: HashMap<usize, usize>,
+}
+
+impl HeldSolids {
+    /// Counts exactly the solids of `states` (a state listed twice counts once), reading the
+    /// bodies only of the states not counted already.
+    pub(super) fn sync<'a>(&mut self, states: impl IntoIterator<Item = &'a Arc<ModelState>>) {
+        let now: HashMap<usize, &Arc<ModelState>> = states.into_iter().map(|s| (Arc::as_ptr(s) as usize, s)).collect();
+        let counts = &mut self.counts;
+        self.states.retain(|addr, (_, ids)| {
+            let kept = now.contains_key(addr);
+            if !kept {
+                for id in ids.iter() {
+                    if let Entry::Occupied(mut n) = counts.entry(*id) {
+                        *n.get_mut() -= 1;
+                        if *n.get() == 0 {
+                            n.remove();
+                        }
+                    }
+                }
+            }
+            kept
+        });
+        for (addr, state) in now {
+            if let Entry::Vacant(slot) = self.states.entry(addr) {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.held_states_read += 1);
+                let ids: Arc<[usize]> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                for &id in ids.iter() {
+                    *counts.entry(id).or_default() += 1;
+                }
+                slot.insert((Arc::downgrade(state), ids));
+            }
+        }
+    }
+
+    /// A counted state holds solid `id`.
+    pub(super) fn holds(&self, id: usize) -> bool {
+        self.counts.contains_key(&id)
+    }
+}
+
+#[cfg(test)]
+impl Model {
+    /// The live states [`HeldSolids`] holds weakly, by address, and those of them the cache's
+    /// noted states ([`Noted`]) do not hold weakly too.
+    pub(super) fn held_states_not_noted(&self) -> (usize, Vec<usize>) {
+        let live: Vec<(usize, &Weak<ModelState>)> =
+            self.held_solids.states.iter().filter(|(_, (w, _))| w.strong_count() > 0).map(|(&addr, (w, _))| (addr, w)).collect();
+        let Ok(cache) = self.cache.lock() else { return (live.len(), live.iter().map(|(addr, _)| *addr).collect()) };
+        let missing = live.iter().filter(|(addr, w)| !cache.noted.states.get(addr).is_some_and(|n| n.ptr_eq(w))).map(|(addr, _)| *addr).collect();
+        (live.len(), missing)
+    }
+}
+
 impl Model {
     /// Every state this model holds: after every feature, and of the features the history marker
     /// hides ([`Model::rolled_results`]).
@@ -188,6 +257,41 @@ impl Model {
         }
     }
 
+    /// Solid identities of every body currently held by this model (active shown state plus any
+    /// results kept behind the history marker).
+    pub fn held_solid_ids(&self) -> HashSet<usize> {
+        let shown = self.state();
+        let mut ids = HashSet::with_capacity(shown.bodies.len());
+        for b in &shown.bodies {
+            ids.insert(b.body.solid_id());
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                ids.insert(b.body.solid_id());
+            }
+        }
+        ids
+    }
+
+    /// Release kernel forms of superseded moved bodies held by this model's `FrameBodies` cache,
+    /// preserving any solid still present in `shown` or `rolled_results`.
+    fn release_superseded_frame_bodies(&self, shown: &Arc<ModelState>) {
+        let Ok(fb) = self.frame_bodies.lock() else { return };
+        if fb.is_empty() {
+            return;
+        }
+        let mut keep_ids = HashSet::with_capacity(shown.bodies.len());
+        for b in &shown.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                keep_ids.insert(b.body.solid_id());
+            }
+        }
+        fb.release_superseded(&keep_ids);
+    }
+
     /// Lets go of the kernel forms ([`kernel::KernelForms::release`]) of the noted bodies this
     /// model no longer shows: its superseded intermediate states, earlier states, and states its
     /// copies evaluated, wherever the cache still keeps them. Only the active shown state and
@@ -209,11 +313,21 @@ impl Model {
         let shown_stale = self.results.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.stale);
         let held_now = self.held_now(&shown);
         let held_addrs: HashSet<usize> = held_now.iter().copied().collect();
-        let Ok(mut cache) = self.cache.lock() else { return };
+        let frame_dirty = self.frame_bodies.lock().is_ok_and(|mut fb| fb.take_dirty());
+        let Ok(mut cache) = self.cache.lock() else {
+            if frame_dirty {
+                self.release_superseded_frame_bodies(&shown);
+            }
+            return;
+        };
         let noted = &mut cache.noted;
         let made_again = noted.made_again.load(Ordering::Acquire);
         let due = std::mem::take(&mut noted.fresh) | (noted.made_again_seen != made_again) | (noted.released_for != held_now);
         if !due {
+            drop(cache);
+            if frame_dirty {
+                self.release_superseded_frame_bodies(&shown);
+            }
             return;
         }
         noted.made_again_seen = made_again;
@@ -232,6 +346,7 @@ impl Model {
         cache.release_passes += 1;
         // The forms are let go without the cache's lock: freeing them holds no evaluation up.
         drop(cache);
+        self.release_superseded_frame_bodies(&shown);
         if unresolved.is_empty() {
             return;
         }
@@ -270,6 +385,26 @@ impl Model {
                     entry.witness = Some(witness);
                 }
             }
+        }
+    }
+
+    /// Release all kernel forms (`smlib`, `ops`) held by this model, including its active state,
+    /// rolled-back results, and frame-placed copies, while keeping every B-rep record and display
+    /// mesh intact. Intended for an idle tab that has moved to the background: forms rebuild on
+    /// demand from their B-rep records when the tab is next edited.
+    pub fn release_background_forms(&self) {
+        self.release_left();
+        let shown = self.state();
+        for b in &shown.bodies {
+            b.body.release_kernel_form();
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                b.body.release_kernel_form();
+            }
+        }
+        if let Ok(fb) = self.frame_bodies.lock() {
+            fb.release_kernel_forms();
         }
     }
 }

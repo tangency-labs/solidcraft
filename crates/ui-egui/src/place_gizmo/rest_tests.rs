@@ -1,11 +1,11 @@
 //! The Rest handles: the marker drags the pad across the model and snaps to
 //! a sketch point as a click would; the grip turns a rectangular pad, also from Edit Feature.
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 

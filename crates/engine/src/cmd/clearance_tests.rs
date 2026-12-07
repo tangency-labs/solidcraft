@@ -610,7 +610,7 @@ fn a_pin_through_a_d_bore_of_its_size_overlaps_the_flat() {
 fn unchecked_pairs_are_excluded_from_nearest() {
     use std::cell::RefCell;
 
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::Aabb3;
 
     use super::{PairContext, PairResult, collect_pair_results};
@@ -1094,7 +1094,7 @@ fn flush_tenon_in_slot_is_contact_and_penetration_is_overlap() {
 /// `overlaps`, `near`, and `nearest` (#21554).
 #[test]
 fn unchecked_pair_carries_non_boolean_distance_while_staying_excluded_from_nearest() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::Aabb3;
     use solidcraft_kernel::BodyDistance;
 
@@ -1428,7 +1428,7 @@ fn nearest_lists_deduplicates_shared_candidates_in_each_round() {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
 
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::Aabb3;
 
     use super::nearest_lists;
@@ -1587,7 +1587,7 @@ fn mirrored_countersunk_nuts_in_rails_are_contact_and_penetration_is_overlap() {
 /// surfaces `unchecked_count` matching `unchecked.len()`.
 #[test]
 fn reframed_intersect_recovers_empty_and_overlap_and_tracks_unchecked_count() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::prelude::*;
 
     use super::{ReframedIntersect, retry_reframed_intersect};

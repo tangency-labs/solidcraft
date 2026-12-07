@@ -417,6 +417,26 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
     lo.is_finite().then_some(lo.max(0.0))
 }
 
+/// A certified lower bound of the distance from `p` to the whole sphere of `radius` about
+/// `centre`, so to any face on it: the exact distance is `||p - c| - r|`. The difference's
+/// coordinates round once each, the sum of their squares three more times and the square root
+/// once: the computed length is within `gamma_4` of exact, relative (Higham §3.1, as the plane's
+/// bound counts its products), and the difference with the radius rounds once more; all of it
+/// is taken off within `gamma_8 (|p - c| + r)`, and the result rounded down. `None` for a
+/// radius not finite and positive, or a bound not finite. (solidcraft#27213: the bound of a
+/// sphere's NURBS patches closes in on it only to about a thousandth of its radius at
+/// [`MAX_PATCHES`], so a ball of radius 1000 could not prove the centre 999.0001 from it.)
+#[must_use]
+pub fn sphere_distance_lower_bound(centre: Point3, radius: f64, p: Point3) -> Option<f64> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let len = (p - centre).length();
+    let err = gamma(8) * (len + radius);
+    let lo = round_down(round_down((len - radius).abs() - err) * (1.0 - gamma(1)));
+    lo.is_finite().then_some(lo.max(0.0))
+}
+
 /// A certified lower bound of the distance from `p` to `surf` over `uv_box` (its NURB
 /// parameters; `None`, or an empty box, for the whole surface): no point of it is nearer to
 /// `p`. The NURBS form's Bézier patches over the box are subdivided, nearest bound first,
@@ -1658,6 +1678,85 @@ mod tests {
         let local = bound(0.0);
         assert!(local > 1.0 && local <= 2.0);
         assert_eq!(bound(1e15), local);
+    }
+
+    /// A sphere of radius 1000 about (1, 2, 3): from its centre, 5 from it, on it (a 3-4-5
+    /// point, 600 and 800 off), and 200 outside it, the bound is at most the exact distance and
+    /// within a millionth of a micrometre of it per millimetre of size (#27213: the patch bound
+    /// stays about a millimetre short from the centre). A radius not positive gives none.
+    #[test]
+    fn a_sphere_is_bounded_by_its_exact_distance() {
+        let c = Point3::new(1.0, 2.0, 3.0);
+        for (off, exact) in [
+            (Vec3::ZERO, 1000.0),
+            (Vec3::new(3.0, 4.0, 0.0), 995.0),
+            (Vec3::new(600.0, 0.0, 800.0), 0.0),
+            (Vec3::new(0.0, 0.0, 1200.0), 200.0),
+        ] {
+            let lo = sphere_distance_lower_bound(c, 1000.0, c + off).unwrap();
+            assert!(
+                lo <= exact && lo >= exact - 1e-9 * 2200.0,
+                "{off:?}: {lo} vs {exact}"
+            );
+        }
+        for r in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sphere_distance_lower_bound(c, r, c), None, "{r}");
+        }
+    }
+
+    /// The sphere's bound against exact arithmetic, no square root in the oracle: `lo` is at
+    /// most `||p - c| - r|` when `lo + r <= |p - c|` or `|p - c| <= r - lo`, compared squared
+    /// on error-free expansions. 4096 spheres of full-mantissa centres and radii at four scales
+    /// (1, 2^20, 2^-20 and 1e6, so a centre a million out), with `p` on the sphere as rounded,
+    /// one ulp of the radius inside it, or anywhere within half the radius of it. A point not
+    /// finite, or one whose squared distance overflows, gives none.
+    #[test]
+    fn the_sphere_bound_is_at_most_the_exact_distance() {
+        use std::cmp::Ordering;
+        let at_most = |lo: f64, c: Point3, r: f64, p: Point3| {
+            let d2 = distance2(p, c);
+            let out = d2.sub(&Exact::of(r).add(&Exact::of(lo)).square()).sign() != Ordering::Less;
+            let r_lo = Exact::of(r).sub(&Exact::of(lo));
+            let inside =
+                r_lo.sign() != Ordering::Less && r_lo.square().sub(&d2).sign() != Ordering::Less;
+            lo == 0.0 || out || inside
+        };
+        let mut rng = Samples::new();
+        for i in 0..4096 {
+            let scale = match i % 4 {
+                0 => 1.0,
+                1 => det::powi(2.0_f64, 20),
+                2 => det::powi(2.0_f64, -20),
+                _ => 1e6,
+            };
+            let c = Point3::new(
+                rng.mantissa() * scale,
+                -rng.mantissa() * scale,
+                rng.mantissa() * scale,
+            );
+            let r = rng.mantissa() * scale;
+            let dir = Vec3::new(
+                rng.mantissa() - 1.5,
+                rng.mantissa() - 1.5,
+                rng.mantissa() - 1.5,
+            );
+            let t = match i % 3 {
+                0 => 1.0,
+                1 => 1.0 - f64::EPSILON,
+                _ => 0.5 + rng.mantissa() * 0.5,
+            };
+            let p = c + dir * (r * t / dir.length());
+            let lo = sphere_distance_lower_bound(c, r, p).unwrap();
+            assert!(at_most(lo, c, r, p), "{i}: {c:?} {r} {p:?}: {lo}");
+        }
+        let c = Point3::new(1.0, 2.0, 3.0);
+        for p in [
+            Point3::new(f64::NAN, 0.0, 0.0),
+            Point3::new(f64::INFINITY, 0.0, 0.0),
+            Point3::new(1e200, 1e200, 0.0),
+        ] {
+            assert_eq!(sphere_distance_lower_bound(c, 1.0, p), None, "{p:?}");
+        }
     }
 
     #[test]

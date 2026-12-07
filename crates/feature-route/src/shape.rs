@@ -1,0 +1,1405 @@
+//! The shape a cable of a given length takes through its anchors: the curve of least bending
+//! energy that passes through every anchor, keeps each held length, and leaves an anchor along
+//! its direction where one is given. A tie holds the length of the spans on either side of it;
+//! a sliding anchor (a ring or guide) lets length move between its two spans, holding only their
+//! sum. The cable is an inextensible elastic rod without twist, gravity or contact: the shape is
+//! a discrete elastica, solved by Newton's method on the segments' unit directions with the
+//! spans' closures as constraints. Seeded with the shape of a nearby pose, the solve follows
+//! the same branch (a loop stays on the side it was on), so a motion study reads one cable.
+//!
+//! What the shape is then checked for: its tightest bends against the cable's minimum radius,
+//! and parts of it that come nearer each other than the cable's diameter (self-contact).
+
+use cad_values::Vec3;
+use solidcraft_math::Vec3Geom;
+
+/// How an anchor holds the cable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// A tie or clamp: the cable cannot slide through, so each span keeps its own length.
+    Tied,
+    /// A ring or guide: the cable slides through, so its two spans keep only their sum.
+    Sliding,
+}
+
+/// One anchor of a route at a pose, in world coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct ShapeAnchor {
+    pub point: Vec3,
+    pub hold: Hold,
+    /// The direction of travel the cable must have at the anchor, going from the route's first
+    /// anchor towards its last (a gland's or clip's axis). Any length above 0.
+    pub direction: Option<Vec3>,
+}
+
+/// How finely and how long the shape is solved.
+#[derive(Clone, Copy, Debug)]
+pub struct ShapeOptions {
+    /// Segments for the whole route, shared out by length, at least 4 a span; at most
+    /// [`MAX_SEGMENTS`].
+    pub segments: usize,
+    /// Newton steps before the solve gives up.
+    pub max_iterations: usize,
+}
+
+/// The most segments [`ShapeOptions::segments`] may ask for.
+pub const MAX_SEGMENTS: usize = 1024;
+
+impl Default for ShapeOptions {
+    fn default() -> Self {
+        Self { segments: 160, max_iterations: 200 }
+    }
+}
+
+/// One span of a solved shape: from its anchor to the next one.
+#[derive(Clone, Debug)]
+pub struct SpanShape {
+    /// The cable's length on the span, mm.
+    pub length_mm: f64,
+    /// The centreline, from the span's first anchor to its last, one point a segment end.
+    pub points: Vec<Vec3>,
+    /// Each segment's unit direction (a seed for the next pose).
+    tangents: Vec<Vec3>,
+}
+
+impl SpanShape {
+    /// Whether the span lies straight between its anchors: its length their distance.
+    fn pulled_straight(&self) -> bool {
+        match (self.points.first(), self.points.last()) {
+            (Some(&a), Some(&b)) => self.length_mm - (b - a).len() <= 1e-7 * self.length_mm.max(1e-9),
+            _ => false,
+        }
+    }
+}
+
+/// A bend of the solved shape: where the centreline turns at a point between two segments.
+#[derive(Clone, Copy, Debug)]
+pub struct Bend {
+    pub span: usize,
+    /// The point's place in the span's `points`.
+    pub node: usize,
+    pub at: Vec3,
+    pub radius_mm: f64,
+}
+
+/// Two parts of a shape that come nearer each other than the cable's diameter, though they are
+/// further apart along the cable than a bend at that diameter could bring them.
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    /// Each segment as (span, segment).
+    pub first: (usize, usize),
+    pub second: (usize, usize),
+    /// Centreline to centreline, mm: the cable touches itself below its diameter.
+    pub distance_mm: f64,
+    pub at: Vec3,
+}
+
+/// A cable's shape at one pose.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub spans: Vec<SpanShape>,
+    /// The bending energy, Σ|Δt|²/h over the turns (mm⁻¹): 0 for a straight cable.
+    pub energy: f64,
+    pub iterations: usize,
+    /// Some held length equals its anchors' distance: those spans are pulled straight, and
+    /// their anchors' directions cannot be met.
+    pub taut: bool,
+}
+
+/// Why no shape was found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeError {
+    /// The anchors, lengths or options are not usable; the reason.
+    Invalid(&'static str),
+    /// The cable is too short: the anchors of spans `first..=last` (one span, or a run joined
+    /// by sliding anchors) are further apart, span by span, than the length they hold.
+    TooShort { first: usize, last: usize, deficit_mm: f64 },
+    /// Newton's method did not settle within its steps: the steps taken and how far the spans'
+    /// ends still miss their anchors, mm.
+    Unsettled { iterations: usize, residual_mm: f64 },
+    /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` (one of the
+    /// span's two) along that anchor's direction: it needs more length to turn there.
+    Straightened { span: usize, anchor: usize },
+}
+
+/// A direction given at an anchor (a clip's axis) as a unit vector; `None` for one of no
+/// length or not finite.
+pub fn unit_direction(d: Vec3) -> Option<Vec3> {
+    d.normalized().filter(|u| u.is_finite())
+}
+
+impl Shape {
+    /// The whole centreline, from the first anchor to the last.
+    pub fn points(&self) -> Vec<Vec3> {
+        let mut out: Vec<Vec3> = Vec::new();
+        for span in &self.spans {
+            let skip = usize::from(!out.is_empty());
+            out.extend(span.points.iter().skip(skip).copied());
+        }
+        out
+    }
+
+    /// The cable's length, mm.
+    pub fn length_mm(&self) -> f64 {
+        self.spans.iter().map(|s| s.length_mm).sum()
+    }
+
+    /// Every bend of the centreline, in route order, with the radius of the circle through the
+    /// turn: `h / (2 sin(φ/2))` for a turn φ between segments of mean length h. Straight
+    /// stretches have no bend.
+    pub fn bends(&self) -> Vec<Bend> {
+        let mut out = Vec::new();
+        let mut previous: Option<(Vec3, f64)> = None;
+        for (s, span) in self.spans.iter().enumerate() {
+            // A span of no length (two anchors at one point) has no direction to compare.
+            if !(span.length_mm > 0.0) {
+                continue;
+            }
+            let h = span.length_mm / span.tangents.len().max(1) as f64;
+            for (i, &t) in span.tangents.iter().enumerate() {
+                if let Some((before, h_before)) = previous {
+                    let turn = before.cross(t).len().atan2(before.dot(t));
+                    let half = (0.5 * turn).sin();
+                    if half > 0.0
+                        && let Some(&at) = span.points.get(i)
+                    {
+                        out.push(Bend { span: s, node: i, at, radius_mm: 0.25 * (h + h_before) / half });
+                    }
+                }
+                previous = Some((t, h));
+            }
+        }
+        out
+    }
+
+    /// The tightest bend, if the cable bends at all.
+    pub fn tightest(&self) -> Option<Bend> {
+        self.bends().into_iter().min_by(|a, b| a.radius_mm.total_cmp(&b.radius_mm))
+    }
+
+    /// The bends tighter than `radius`, in route order.
+    pub fn bends_tighter_than(&self, radius: f64) -> Vec<Bend> {
+        self.bends().into_iter().filter(|b| b.radius_mm < radius).collect()
+    }
+
+    /// The nearest approach of two parts of the cable that are more than two diameters apart
+    /// along it, if their centrelines come nearer than `diameter`. Parts closer along the cable
+    /// than that are neighbours on a bend, not a contact: a bend no tighter than the diameter
+    /// keeps them at least 1.6 diameters apart.
+    pub fn closest_contact(&self, diameter: f64) -> Option<Contact> {
+        if !diameter.is_finite() || diameter <= 0.0 {
+            return None;
+        }
+        let mut segments = Vec::new();
+        let mut along = 0.0;
+        for (s, span) in self.spans.iter().enumerate() {
+            let h = span.length_mm / span.tangents.len().max(1) as f64;
+            for (i, pair) in span.points.windows(2).enumerate() {
+                segments.push(((s, i), pair[0], pair[1], along + 0.5 * h));
+                along += h;
+            }
+        }
+        let mut best: Option<Contact> = None;
+        for (k, &(first, a0, a1, sa)) in segments.iter().enumerate() {
+            for &(second, b0, b1, sb) in segments.iter().skip(k + 1) {
+                if sb - sa <= 2.0 * diameter {
+                    continue;
+                }
+                let (distance, at) = segment_distance(a0, a1, b0, b1);
+                if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
+                    best = Some(Contact { first, second, distance_mm: distance, at });
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Lengths for each span of a cable cut to `cut`, laid through `points` at the pose it was
+/// installed in: each span its anchors' distance, and the spare length shared out in proportion
+/// to those distances. `None` for fewer than two points, a point that is not finite, or a cut
+/// shorter than the anchors' polyline.
+pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
+    if points.len() < 2 || points.iter().any(|p| !p.is_finite()) || !cut.is_finite() {
+        return None;
+    }
+    let chords: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
+    let total: f64 = chords.iter().sum();
+    if cut < total {
+        return None;
+    }
+    let spare = cut - total;
+    if total == 0.0 {
+        let share = cut / chords.len() as f64;
+        return Some(vec![share; chords.len()]);
+    }
+    Some(chords.iter().map(|c| c + spare * c / total).collect())
+}
+
+/// Solve the cable's shape through `anchors`, holding `lengths` (one a span; across a sliding
+/// anchor only the sum of its spans is held). `seed`, the shape at a nearby pose of the same
+/// route, keeps the solve on its branch.
+///
+/// # Errors
+///
+/// [`ShapeError::Invalid`] for fewer than two anchors, a length or point that is not finite, a
+/// direction of no length, or a length count that is not one a span; [`ShapeError::TooShort`]
+/// where a held length is shorter than its anchors' distance; [`ShapeError::Unsettled`] when
+/// Newton's method does not settle.
+pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions) -> Result<Shape, ShapeError> {
+    let spans = anchors.len().saturating_sub(1);
+    if anchors.len() < 2 || lengths.len() != spans {
+        return Err(ShapeError::Invalid("a route needs two anchors and one length a span"));
+    }
+    // Runs of spans joined by sliding anchors, which hold only their sum.
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for (s, anchor) in anchors.iter().enumerate().take(spans) {
+        match runs.last_mut() {
+            Some(run) if anchor.hold == Hold::Sliding => run.push(s),
+            _ => runs.push(vec![s]),
+        }
+    }
+    let runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() > 1).collect();
+    if runs.is_empty() {
+        return tied(anchors, lengths, seed, options);
+    }
+    if lengths.iter().any(|l| !l.is_finite()) || anchors.iter().any(|a| !a.point.is_finite()) {
+        return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
+    }
+    let chord = |s: usize| (anchors[s + 1].point - anchors[s].point).len();
+    // Each run's share: the seed's where it fits the run's sum, else the spare by distance.
+    let mut share = lengths.to_vec();
+    for run in &runs {
+        let held: f64 = run.iter().map(|&s| lengths[s]).sum();
+        let reach: f64 = run.iter().map(|&s| chord(s)).sum();
+        if reach > held * (1.0 + 1e-12) {
+            return Err(ShapeError::TooShort { first: run[0], last: run[run.len() - 1], deficit_mm: reach - held });
+        }
+        let seeded: Option<Vec<f64>> = seed.filter(|sh| sh.spans.len() == spans).map(|sh| run.iter().map(|&s| sh.spans[s].length_mm).collect());
+        let fits = |ls: &[f64]| ls.iter().zip(run).all(|(l, &s)| *l >= chord(s));
+        let chosen: Vec<f64> = match seeded {
+            Some(ls) if fits(&ls) && ls.iter().sum::<f64>() > 0.0 => {
+                let sum: f64 = ls.iter().sum();
+                let scaled: Vec<f64> = ls.iter().map(|l| l * held / sum).collect();
+                if fits(&scaled) { scaled } else { run.iter().map(|&s| chord(s) + (held - reach) * chord(s) / reach.max(1e-300)).collect() }
+            }
+            _ if fits(&run.iter().map(|&s| lengths[s]).collect::<Vec<_>>()) => run.iter().map(|&s| lengths[s]).collect(),
+            _ => run.iter().map(|&s| if reach > 0.0 { chord(s) + (held - reach) * chord(s) / reach } else { held / run.len() as f64 }).collect(),
+        };
+        for (&s, l) in run.iter().zip(chosen) {
+            share[s] = l;
+        }
+    }
+    // Move length between neighbours of a run, one pair at a time, to where the cable bends
+    // least: golden-section search on the pair's split, each trial a solve with the lengths
+    // held, seeded with the best shape so far. The energy is smooth in the split, so the search
+    // finds the least, a span pulled straight included.
+    let mut best = tied(anchors, &share, seed, options)?;
+    let mut iterations = best.iterations;
+    const GOLD: f64 = 0.618_033_988_749_894_8;
+    for _sweep in 0..8 {
+        let mut moved = false;
+        for run in &runs {
+            for pair in run.windows(2) {
+                let (s, t) = (pair[0], pair[1]);
+                let total = share[s] + share[t];
+                let (mut lo, mut hi) = (chord(s), total - chord(t));
+                if !(hi - lo > 1e-9 * total.max(1.0)) {
+                    continue;
+                }
+                let trial = |x: f64, from: &Shape, count: &mut usize| -> Option<Shape> {
+                    let mut ls = share.clone();
+                    ls[s] = x;
+                    ls[t] = total - x;
+                    let sh = tied(anchors, &ls, Some(from), options).ok()?;
+                    *count += sh.iterations;
+                    Some(sh)
+                };
+                let energy = |sh: &Option<Shape>| sh.as_ref().map_or(f64::INFINITY, |x| x.energy);
+                let mut x1 = hi - GOLD * (hi - lo);
+                let mut x2 = lo + GOLD * (hi - lo);
+                let mut f1 = trial(x1, &best, &mut iterations);
+                let mut f2 = trial(x2, &best, &mut iterations);
+                for _ in 0..40 {
+                    if hi - lo <= 1e-5 * total.max(1.0) {
+                        break;
+                    }
+                    if energy(&f1) <= energy(&f2) {
+                        hi = x2;
+                        x2 = x1;
+                        f2 = f1;
+                        x1 = hi - GOLD * (hi - lo);
+                        let from = f2.as_ref().unwrap_or(&best);
+                        f1 = trial(x1, from, &mut iterations);
+                    } else {
+                        lo = x1;
+                        x1 = x2;
+                        f1 = f2;
+                        x2 = lo + GOLD * (hi - lo);
+                        let from = f1.as_ref().unwrap_or(&best);
+                        f2 = trial(x2, from, &mut iterations);
+                    }
+                }
+                // The ends: a span pulled straight.
+                let ends = [chord(s), total - chord(t)].map(|x| trial(x, &best, &mut iterations));
+                let found = [f1, f2].into_iter().chain(ends).flatten().min_by(|a, b| a.energy.total_cmp(&b.energy));
+                if let Some(found) = found
+                    && found.energy < best.energy - 1e-12 * (best.energy.abs() + 1e-12)
+                {
+                    share[s] = found.spans[s].length_mm;
+                    share[t] = found.spans[t].length_mm;
+                    best = found;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    best.iterations = iterations;
+    Ok(best)
+}
+
+/// The shape with every span's length held.
+fn tied(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions) -> Result<Shape, ShapeError> {
+    let problem = Problem::new(anchors, lengths, seed, options)?;
+    let mut state = problem.start(seed);
+    let iterations = problem.solve(&mut state, options.max_iterations)?;
+    Ok(problem.shape(&state, iterations))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The problem: every span's length held
+
+/// A turn the energy counts: between two segments, each named (span, segment), over the mean
+/// length of the two.
+struct Pair {
+    a: (usize, usize),
+    b: (usize, usize),
+    inv_h: f64,
+}
+
+struct Problem {
+    anchors: Vec<Vec3>,
+    chords: Vec<Vec3>,
+    lengths: Vec<f64>,
+    /// Segments a span.
+    n: Vec<usize>,
+    /// The span's first and last directions where an anchor fixes them (unit).
+    fixed_start: Vec<Option<Vec3>>,
+    fixed_end: Vec<Option<Vec3>>,
+    /// Spans pulled straight: their directions are not unknowns.
+    frozen: Vec<bool>,
+    /// The column of each segment's direction (two columns), when it is an unknown.
+    tangent_col: Vec<Vec<Option<usize>>>,
+    pairs: Vec<Pair>,
+    unknowns: usize,
+    /// Each span's three closure rows, unless it is frozen.
+    closure_row: Vec<Option<usize>>,
+    constraints: usize,
+    scale: f64,
+    taut: bool,
+}
+
+struct State {
+    t: Vec<Vec<Vec3>>,
+    mu: Vec<Vec3>,
+}
+
+impl Problem {
+    fn new(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions) -> Result<Self, ShapeError> {
+        let count = anchors.len();
+        if count < 2 {
+            return Err(ShapeError::Invalid("a route needs two anchors"));
+        }
+        let spans = count - 1;
+        if lengths.len() != spans {
+            return Err(ShapeError::Invalid("give one length a span"));
+        }
+        // The Newton matrix is dense, two unknowns a segment: 1024 segments keep it near 70 MB.
+        if !(1..=MAX_SEGMENTS).contains(&options.segments) || !(1..=10_000).contains(&options.max_iterations) {
+            return Err(ShapeError::Invalid("segments 1…1024 and iterations 1…10000"));
+        }
+        if anchors.iter().any(|a| !a.point.is_finite()) || lengths.iter().any(|l| !l.is_finite() || *l < 0.0) {
+            return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
+        }
+        let mut directions = Vec::with_capacity(count);
+        for a in anchors {
+            directions.push(match a.direction {
+                None => None,
+                Some(d) => Some(unit_direction(d).ok_or(ShapeError::Invalid("an anchor direction has no length"))?),
+            });
+        }
+        let points: Vec<Vec3> = anchors.iter().map(|a| a.point).collect();
+        let chords: Vec<Vec3> = points.windows(2).map(|p| p[1] - p[0]).collect();
+        if chords.iter().any(|c| !c.is_finite() || !c.len().is_finite()) {
+            return Err(ShapeError::Invalid("anchors too far apart to measure"));
+        }
+        let total: f64 = lengths.iter().sum();
+        let scale = total.max(points.iter().map(|p| p.len()).fold(1.0, f64::max));
+        let mut frozen = vec![false; spans];
+        let mut held = lengths.to_vec();
+        let mut taut = false;
+        for s in 0..spans {
+            let reach = chords[s].len();
+            // Measured against the span itself, not where it lies: a gap is as short a
+            // millimetre from the origin as a kilometre away.
+            if reach > lengths[s] + 1e-9 * lengths[s].max(reach) {
+                return Err(ShapeError::TooShort { first: s, last: s, deficit_mm: reach - lengths[s] });
+            }
+            if lengths[s] - reach <= 1e-7 * lengths[s].max(1e-9) {
+                // Pulled straight: it leaves each end along its chord, which an anchor's
+                // direction must then be (to about a milliradian).
+                if let Some(along) = chords[s].normalized() {
+                    for anchor in [s, s + 1] {
+                        if directions[anchor].is_some_and(|d| d.dot(along) < 1.0 - 5e-7) {
+                            return Err(ShapeError::Straightened { span: s, anchor });
+                        }
+                    }
+                }
+                frozen[s] = true;
+                held[s] = reach;
+                taut = true;
+            }
+        }
+        // Segments: a seed's, else shared by length, at least 4 a span.
+        let n: Vec<usize> = match seed.filter(|sh| sh.spans.len() == spans && sh.spans.iter().all(|sp| sp.tangents.len() >= 4)) {
+            Some(sh) => sh.spans.iter().map(|sp| sp.tangents.len()).collect(),
+            None => held.iter().map(|l| if total > 0.0 { ((options.segments as f64 * l / total).round() as usize).max(4) } else { 4 }).collect(),
+        };
+        let fixed_start: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s]).collect();
+        let fixed_end: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s + 1]).collect();
+        let mut col = 0;
+        let mut tangent_col = Vec::with_capacity(spans);
+        for s in 0..spans {
+            let cols = (0..n[s])
+                .map(|i| {
+                    let fixed = frozen[s] || (i == 0 && fixed_start[s].is_some()) || (i + 1 == n[s] && fixed_end[s].is_some());
+                    (!fixed).then(|| {
+                        col += 2;
+                        col - 2
+                    })
+                })
+                .collect();
+            tangent_col.push(cols);
+        }
+        let mut row = 0;
+        let closure_row: Vec<Option<usize>> = (0..spans)
+            .map(|s| {
+                (!frozen[s]).then(|| {
+                    row += 3;
+                    row - 3
+                })
+            })
+            .collect();
+        let floor = 1e-9 * scale;
+        let mut pairs = Vec::new();
+        for s in 0..spans {
+            let h = (held[s] / n[s] as f64).max(floor);
+            for i in 0..n[s] - 1 {
+                pairs.push(Pair { a: (s, i), b: (s, i + 1), inv_h: 1.0 / h });
+            }
+            if s + 1 < spans {
+                let next = (held[s + 1] / n[s + 1] as f64).max(floor);
+                pairs.push(Pair { a: (s, n[s] - 1), b: (s + 1, 0), inv_h: 2.0 / (h + next) });
+            }
+        }
+        Ok(Self {
+            anchors: points,
+            chords,
+            lengths: held,
+            n,
+            fixed_start,
+            fixed_end,
+            frozen,
+            tangent_col,
+            pairs,
+            unknowns: col,
+            closure_row,
+            constraints: row,
+            scale,
+            taut,
+        })
+    }
+
+    /// The starting directions: a seed's, turned so each span's chord points where the new one
+    /// does; else each span a circular arc of its length through its anchors.
+    fn start(&self, seed: Option<&Shape>) -> State {
+        let spans = self.chords.len();
+        let seed = seed.filter(|sh| sh.spans.len() == spans && sh.spans.iter().zip(&self.n).all(|(sp, &n)| sp.tangents.len() == n));
+        let mut t = Vec::with_capacity(spans);
+        for s in 0..spans {
+            let chord = self.chords[s];
+            let mut ts: Vec<Vec3> = if self.frozen[s] {
+                vec![chord.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0)); self.n[s]]
+            } else if let Some(sh) = seed.filter(|sh| !sh.spans[s].pulled_straight()) {
+                // A span the seed had pulled straight has all its directions alike, which
+                // cannot open into a slack span: it starts from an arc instead.
+                let old = &sh.spans[s];
+                let before = match (old.points.first(), old.points.last()) {
+                    (Some(a), Some(b)) => *b - *a,
+                    _ => chord,
+                };
+                let turn = minimal_rotation(before, chord);
+                old.tangents.iter().map(|&v| turn(v)).collect()
+            } else {
+                self.arc(s)
+            };
+            if !self.frozen[s] {
+                if let (Some(d), Some(first)) = (self.fixed_start[s], ts.first_mut()) {
+                    *first = d;
+                }
+                if let (Some(d), Some(last)) = (self.fixed_end[s], ts.last_mut()) {
+                    *last = d;
+                }
+            }
+            t.push(ts);
+        }
+        State { t, mu: vec![Vec3::new(0.0, 0.0, 0.0); spans] }
+    }
+
+    /// Equal segments on a circular arc of the span's length that closes on its anchors, bowed
+    /// to carry on the way the cable came in (or along the anchor's direction).
+    fn arc(&self, s: usize) -> Vec<Vec3> {
+        let n = self.n[s];
+        let chord = self.chords[s];
+        let d = chord.len();
+        let h = self.lengths[s] / n as f64;
+        let incoming = self.fixed_start[s].or_else(|| if s > 0 { self.chords[s - 1].normalized() } else { None });
+        let fallback = Vec3::new(0.0, 0.0, 1.0);
+        let (c, b) = match chord.normalized() {
+            Some(c) => {
+                let bow =
+                    incoming.map(|v| v - c * v.dot(c)).and_then(|v| v.normalized()).unwrap_or_else(|| c.any_perp().normalized().unwrap_or(fallback));
+                (c, bow)
+            }
+            // A loop back to where it started: a circle leaving along the anchor's direction.
+            None => {
+                let along = incoming.unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+                (-along, along.any_perp().normalized().unwrap_or(fallback))
+            }
+        };
+        // Half the arc's angle θ: the chord over a segment is sin θ / sin(θ/n), falling from n
+        // (straight) to 0 (a full circle).
+        let want = if h > 0.0 { d / h } else { 0.0 };
+        let (mut lo, mut hi) = (0.0_f64, std::f64::consts::PI);
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            let ratio = if mid == 0.0 { n as f64 } else { mid.sin() / (mid / n as f64).sin() };
+            if ratio > want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let theta = 0.5 * (lo + hi);
+        (0..n)
+            .map(|i| {
+                let angle = theta - (2 * i + 1) as f64 * theta / n as f64;
+                c * angle.cos() + b * angle.sin()
+            })
+            .collect()
+    }
+
+    fn energy(&self, st: &State) -> f64 {
+        self.pairs.iter().map(|p| (st.t[p.a.0][p.a.1] - st.t[p.b.0][p.b.1]).len2() * p.inv_h).sum()
+    }
+
+    /// How far each span's end misses its anchor.
+    fn residual(&self, st: &State) -> Vec<f64> {
+        let mut c = vec![0.0; self.constraints];
+        for s in 0..self.chords.len() {
+            if let Some(r) = self.closure_row[s] {
+                let sum = st.t[s].iter().fold(Vec3::new(0.0, 0.0, 0.0), |acc, &v| acc + v);
+                let miss = sum * (self.lengths[s] / self.n[s] as f64) - self.chords[s];
+                c[r] = miss.x;
+                c[r + 1] = miss.y;
+                c[r + 2] = miss.z;
+            }
+        }
+        c
+    }
+
+    /// The model at `st`, in the unknowns (each free direction's two turns in its tangent
+    /// plane): the Lagrangian's Hessian (`nx × nx`, the sphere's own curvature included), the
+    /// energy's gradient, and the closures' Jacobian (`m × nx`), row-major.
+    fn model(&self, st: &State) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let nx = self.unknowns;
+        let spans = self.chords.len();
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let mut h = vec![0.0; nx * nx];
+        let mut g = vec![0.0; nx];
+        let mut a = vec![0.0; self.constraints * nx];
+        let mut g_t: Vec<Vec<Vec3>> = (0..spans).map(|s| vec![zero; self.n[s]]).collect();
+        for p in &self.pairs {
+            let diff = st.t[p.a.0][p.a.1] - st.t[p.b.0][p.b.1];
+            g_t[p.a.0][p.a.1] += diff * (2.0 * p.inv_h);
+            g_t[p.b.0][p.b.1] -= diff * (2.0 * p.inv_h);
+        }
+        for p in &self.pairs {
+            let ends = [
+                (self.tangent_col[p.a.0][p.a.1], tangent_basis(st.t[p.a.0][p.a.1]), 1.0),
+                (self.tangent_col[p.b.0][p.b.1], tangent_basis(st.t[p.b.0][p.b.1]), -1.0),
+            ];
+            for &(ci, bi, si) in &ends {
+                let Some(ci) = ci else { continue };
+                for &(cj, bj, sj) in &ends {
+                    let Some(cj) = cj else { continue };
+                    let w = 2.0 * p.inv_h * si * sj;
+                    for (x, ux) in [bi.0, bi.1].iter().enumerate() {
+                        for (y, uy) in [bj.0, bj.1].iter().enumerate() {
+                            h[(ci + x) * nx + cj + y] += w * ux.dot(*uy);
+                        }
+                    }
+                }
+            }
+        }
+        for (s, gradients) in g_t.iter().enumerate() {
+            let step = self.lengths[s] / self.n[s] as f64;
+            for (i, &gradient) in gradients.iter().enumerate() {
+                let Some(ci) = self.tangent_col[s][i] else { continue };
+                let t = st.t[s][i];
+                // The sphere's own curvature, with the closures' multipliers.
+                let normal = t.dot(gradient + st.mu[s] * step);
+                h[ci * nx + ci] -= normal;
+                h[(ci + 1) * nx + ci + 1] -= normal;
+                let (u, v) = tangent_basis(t);
+                g[ci] = gradient.dot(u);
+                g[ci + 1] = gradient.dot(v);
+                if let Some(r) = self.closure_row[s] {
+                    for (x, ux) in [u, v].iter().enumerate() {
+                        for (axis, comp) in [ux.x, ux.y, ux.z].iter().enumerate() {
+                            a[(r + axis) * nx + ci + x] = step * comp;
+                        }
+                    }
+                }
+            }
+        }
+        (h, g, a)
+    }
+
+    /// Newton's method on the stationarity of the energy with the closures held, every iterate
+    /// projected back onto the closures so the line search compares energies alone. Newton's
+    /// step goes to the nearest stationary point, which can be a saddle between two shapes; a
+    /// shape it settles on is tested, and left downhill when it is one.
+    fn solve(&self, st: &mut State, max_iterations: usize) -> Result<usize, ShapeError> {
+        if self.unknowns == 0 {
+            return Ok(0);
+        }
+        let nx = self.unknowns;
+        let m = self.constraints;
+        let size = nx + m;
+        let spans = self.chords.len();
+        let mut damping = 0.0_f64;
+        let mut escapes = 0;
+        let stiffness = self.pairs.iter().map(|p| 2.0 * p.inv_h).fold(1e-12, f64::max);
+        if let Some(on) = self.project(State { t: st.t.clone(), mu: st.mu.clone() }) {
+            *st = on;
+        }
+        for iteration in 1..=max_iterations {
+            let c = self.residual(st);
+            let energy = self.energy(st);
+            let (h, g, a) = self.model(st);
+            let mut k = vec![0.0; size * size];
+            let mut rhs = vec![0.0; size];
+            for i in 0..nx {
+                k[i * size..i * size + nx].copy_from_slice(&h[i * nx..(i + 1) * nx]);
+                k[i * size + i] += damping;
+                rhs[i] = -g[i];
+            }
+            for r in 0..m {
+                for i in 0..nx {
+                    let v = a[r * nx + i];
+                    k[(nx + r) * size + i] = v;
+                    k[i * size + nx + r] = v;
+                }
+                rhs[nx + r] = -c[r];
+            }
+            let Some(step) = lu_solve(&mut k, size, rhs) else {
+                damping = (damping * 10.0).max(1e-9 * stiffness);
+                continue;
+            };
+            let (dx, lambda) = step.split_at(nx);
+            // Each direction turns under half a radian a step.
+            let mut alpha: f64 = 1.0;
+            for cols in &self.tangent_col {
+                for &ci in cols.iter().flatten() {
+                    let turn = dx[ci].hypot(dx[ci + 1]);
+                    if turn > 0.5 {
+                        alpha = alpha.min(0.5 / turn);
+                    }
+                }
+            }
+            let mut accepted = None;
+            let mut step = alpha;
+            for _ in 0..30 {
+                if let Some(trial) = self.moved(st, dx, step).and_then(|t| self.project(t))
+                    && self.energy(&trial) <= energy + 1e-13 * (energy.abs() + 1.0)
+                {
+                    accepted = Some(trial);
+                    break;
+                }
+                step *= 0.5;
+            }
+            let Some(mut next) = accepted else {
+                damping = (damping * 10.0).max(1e-6 * stiffness);
+                if damping > 1e8 * stiffness {
+                    break;
+                }
+                continue;
+            };
+            for s in 0..spans {
+                if let Some(r) = self.closure_row[s] {
+                    next.mu[s] = Vec3::new(lambda[r], lambda[r + 1], lambda[r + 2]);
+                }
+            }
+            *st = next;
+            // A step the line search cut to a sliver was longer than the model holds: damp the
+            // next one (a trust region, in effect); after a full step, ease off.
+            damping = if step < 0.1 * alpha { (damping * 4.0).max(1e-4 * stiffness) } else { damping * 0.25 };
+            if damping < 1e-14 * stiffness {
+                damping = 0.0;
+            }
+            let largest_turn =
+                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].hypot(dx[ci + 1])));
+            let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            if step == 1.0 && largest_turn < 1e-10 && miss < 1e-9 * self.scale {
+                if escapes < 6
+                    && let Some(away) = self.downhill(st, stiffness)
+                {
+                    escapes += 1;
+                    damping = 0.0;
+                    continue_from(self, st, &away);
+                    continue;
+                }
+                return Ok(iteration);
+            }
+        }
+        let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+        Err(ShapeError::Unsettled { iterations: max_iterations, residual_mm: miss })
+    }
+
+    /// Where `st` is a saddle rather than a least: a direction on the closures' surface along
+    /// which the energy curves down, from the Lagrangian's Hessian reduced to that surface
+    /// (Householder reflections of the closures' rows split off the surface; inverse iteration
+    /// finds the lowest curvature). `None` at a least, curvatures within `1e-8` of the
+    /// stiffness counted as flat (a span turning about its chord changes nothing).
+    fn downhill(&self, st: &State, stiffness: f64) -> Option<Vec<f64>> {
+        let nx = self.unknowns;
+        let m = self.constraints;
+        let (h, _, a) = self.model(st);
+        let reflectors = householder_rows(&a, m, nx)?;
+        let free = nx - m;
+        // Qᵀ H Q, then its block on the surface.
+        let mut b = h;
+        for (k, (v, vv)) in reflectors.iter().enumerate() {
+            for j in 0..nx {
+                let dot: f64 = v.iter().enumerate().map(|(r, vr)| vr * b[(k + r) * nx + j]).sum();
+                if dot != 0.0 {
+                    for (r, vr) in v.iter().enumerate() {
+                        b[(k + r) * nx + j] -= 2.0 * dot / vv * vr;
+                    }
+                }
+            }
+            for i in 0..nx {
+                let row = &mut b[i * nx..(i + 1) * nx];
+                let dot: f64 = v.iter().enumerate().map(|(c, vc)| vc * row[k + c]).sum();
+                if dot != 0.0 {
+                    for (c, vc) in v.iter().enumerate() {
+                        row[k + c] -= 2.0 * dot / vv * vc;
+                    }
+                }
+            }
+        }
+        let reduced = |shift: f64| {
+            let mut out = vec![0.0; free * free];
+            for p in 0..free {
+                for q in 0..free {
+                    out[p * free + q] = 0.5 * (b[(m + p) * nx + m + q] + b[(m + q) * nx + m + p]);
+                }
+                out[p * free + p] += shift;
+            }
+            out
+        };
+        let flat = 1e-8 * stiffness;
+        if cholesky_ok(reduced(flat), free) {
+            return None;
+        }
+        let mut shift = 2.0 * flat;
+        while !cholesky_ok(reduced(shift), free) {
+            shift *= 4.0;
+            if shift > 1e12 * stiffness {
+                return None;
+            }
+        }
+        // The lowest curvature lies between −shift and −shift/4: inverse iteration just below it.
+        let mut x: Vec<f64> = (0..free).map(|i| 1.0 + 0.1 * (i % 7) as f64).collect();
+        for _ in 0..12 {
+            let next = lu_solve(&mut reduced(0.999 * shift), free, x.clone())?;
+            let norm = next.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if !(norm > 0.0) {
+                return None;
+            }
+            x = next.iter().map(|v| v / norm).collect();
+        }
+        let mut dx: Vec<f64> = std::iter::repeat_n(0.0, m).chain(x).collect();
+        for (k, (v, vv)) in reflectors.iter().enumerate().rev() {
+            let dot: f64 = v.iter().enumerate().map(|(r, vr)| vr * dx[k + r]).sum();
+            for (r, vr) in v.iter().enumerate() {
+                dx[k + r] -= 2.0 * dot / vv * vr;
+            }
+        }
+        Some(dx)
+    }
+
+    /// `st` moved back onto the closures: Gauss–Newton's least change of directions that brings
+    /// each span's end onto its anchor. A span's closure reads only its own directions, so each
+    /// correction is a 3 × 3 solve a span, `A Aᵀ = h² Σ (I − t tᵀ)`, and each direction moves by
+    /// `−h (I − t tᵀ) y` and is renormalised. `None` when a span cannot be brought back.
+    fn project(&self, mut st: State) -> Option<State> {
+        for _ in 0..30 {
+            let c = self.residual(&st);
+            if c.iter().fold(0.0_f64, |m, v| m.max(v.abs())) <= 1e-12 * self.scale {
+                return Some(st);
+            }
+            for s in 0..self.chords.len() {
+                let Some(r) = self.closure_row[s] else { continue };
+                let h = self.lengths[s] / self.n[s] as f64;
+                let miss = Vec3::new(c[r], c[r + 1], c[r + 2]);
+                // M = h² Σ (I − t tᵀ) over the free directions.
+                let mut m = [[0.0_f64; 3]; 3];
+                for (i, t) in st.t[s].iter().enumerate() {
+                    if self.tangent_col[s][i].is_none() {
+                        continue;
+                    }
+                    let t = [t.x, t.y, t.z];
+                    for (a, row) in m.iter_mut().enumerate() {
+                        for (b, cell) in row.iter_mut().enumerate() {
+                            *cell += h * h * (f64::from(u8::from(a == b)) - t[a] * t[b]);
+                        }
+                    }
+                }
+                let y = solve3(m, miss)?;
+                for (i, t) in st.t[s].iter_mut().enumerate() {
+                    if self.tangent_col[s][i].is_none() {
+                        continue;
+                    }
+                    let along = y - *t * t.dot(y);
+                    *t = (*t - along * h).normalized()?;
+                }
+            }
+        }
+        let miss = self.residual(&st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        (miss <= 1e-9 * self.scale).then_some(st)
+    }
+
+    /// The state after a step of `alpha` along `dx`: each direction turned in its tangent plane
+    /// and renormalised.
+    fn moved(&self, st: &State, dx: &[f64], alpha: f64) -> Option<State> {
+        let mut t = st.t.clone();
+        for (s, ts) in t.iter_mut().enumerate() {
+            for (i, v) in ts.iter_mut().enumerate() {
+                let Some(ci) = self.tangent_col[s][i] else { continue };
+                let u = v.any_perp().normalized()?;
+                let w = v.cross(u);
+                *v = (*v + u * (alpha * dx[ci]) + w * (alpha * dx[ci + 1])).normalized()?;
+            }
+        }
+        Some(State { t, mu: st.mu.clone() })
+    }
+
+    fn shape(&self, st: &State, iterations: usize) -> Shape {
+        let mut spans = Vec::with_capacity(self.chords.len());
+        for s in 0..self.chords.len() {
+            let h = self.lengths[s] / self.n[s] as f64;
+            let mut points = Vec::with_capacity(self.n[s] + 1);
+            let mut p = self.anchors[s];
+            points.push(p);
+            for &v in &st.t[s] {
+                p += v * h;
+                points.push(p);
+            }
+            // The last point is the anchor; closure leaves only rounding between them.
+            if let Some(last) = points.last_mut() {
+                *last = self.anchors[s + 1];
+            }
+            spans.push(SpanShape { length_mm: self.lengths[s], points, tangents: st.t[s].clone() });
+        }
+        Shape { spans, energy: self.energy(st), iterations, taut: self.taut }
+    }
+}
+
+/// The rotation taking direction `from` to direction `to` by the smallest angle, as a map on
+/// vectors; identity where either has no direction.
+fn minimal_rotation(from: Vec3, to: Vec3) -> impl Fn(Vec3) -> Vec3 {
+    let (a, b) = (from.normalized(), to.normalized());
+    let (axis, sin, cos) = match (a, b) {
+        (Some(a), Some(b)) => {
+            let cross = a.cross(b);
+            let sin = cross.len();
+            let cos = a.dot(b);
+            match cross.normalized() {
+                Some(axis) => (axis, sin, cos),
+                // Parallel: none; opposite: a half turn about any perpendicular.
+                None if cos < 0.0 => (a.any_perp().normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0)), 0.0, -1.0),
+                None => (Vec3::new(0.0, 0.0, 1.0), 0.0, 1.0),
+            }
+        }
+        _ => (Vec3::new(0.0, 0.0, 1.0), 0.0, 1.0),
+    };
+    move |v: Vec3| v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1.0 - cos))
+}
+
+/// The distance between segments `p0 p1` and `q0 q1`, and the midpoint of their nearest points.
+fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3) {
+    let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
+    let (a, e, f) = (d1.len2(), d2.len2(), d2.dot(r));
+    let (s, t) = if a <= 1e-300 && e <= 1e-300 {
+        (0.0, 0.0)
+    } else if a <= 1e-300 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-300 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 1e-300 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let (cp, cq) = (p0 + d1 * s, q0 + d2 * t);
+    ((cp - cq).len(), (cp + cq) * 0.5)
+}
+
+/// One step of the null-space method for `min ½ dxᵀ H dx + gᵀ dx` subject to `A dx = −c`
+/// (`H` `nx × nx`, `A` `m × nx`, row-major): `A`'s rows are factored by Householder
+/// reflections, `Aᵀ = Q [R; 0]`, whose first `m` columns span the constraints' rows and whose
+/// others span the surface they leave free. The constraints are met in the first part, and the
+/// model is minimised on the surface with `H` damped by at least `damping` until it is positive
+/// there. Returns the step, the constraints' multipliers and the damping used; `None` when the
+/// constraints are dependent or `H` cannot be made positive.
+/// Leave a saddle along `away` (scaled to turn a direction by at most 0.05 rad), whichever way
+/// bends less once back on the closures.
+fn continue_from(problem: &Problem, st: &mut State, away: &[f64]) {
+    let turn = problem.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(away[ci].hypot(away[ci + 1])));
+    if !(turn > 0.0) {
+        return;
+    }
+    let size = 0.05 / turn;
+    let best = [size, -size]
+        .into_iter()
+        .filter_map(|k| problem.moved(st, away, k).and_then(|t| problem.project(t)))
+        .min_by(|x, y| problem.energy(x).total_cmp(&problem.energy(y)));
+    if let Some(best) = best {
+        *st = best;
+    }
+}
+
+/// An orthonormal pair spanning the plane square to unit `v`.
+fn tangent_basis(v: Vec3) -> (Vec3, Vec3) {
+    let u = v.any_perp().normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    (u, v.cross(u))
+}
+
+/// Householder reflections that take the `m × nx` row-major `a`'s rows to the first `m` axes:
+/// reflection k acts on indices k.. as `I − 2 v vᵀ / (vᵀv)`. `None` when the rows are dependent.
+fn householder_rows(a: &[f64], m: usize, nx: usize) -> Option<Vec<(Vec<f64>, f64)>> {
+    if m > nx || a.len() != m * nx {
+        return None;
+    }
+    let mut w = vec![0.0; nx * m];
+    for k in 0..m {
+        for i in 0..nx {
+            w[i * m + k] = a[k * nx + i];
+        }
+    }
+    let mut out = Vec::with_capacity(m);
+    let mut largest = 0.0_f64;
+    for k in 0..m {
+        let norm = (k..nx).map(|i| w[i * m + k] * w[i * m + k]).sum::<f64>().sqrt();
+        largest = largest.max(norm);
+        if !(norm > 1e-13 * largest) {
+            return None;
+        }
+        let alpha = if w[k * m + k] > 0.0 { -norm } else { norm };
+        let mut v: Vec<f64> = (k..nx).map(|i| w[i * m + k]).collect();
+        v[0] -= alpha;
+        let vv: f64 = v.iter().map(|x| x * x).sum();
+        if !(vv > 0.0) {
+            return None;
+        }
+        for j in k..m {
+            let dot: f64 = v.iter().enumerate().map(|(r, vr)| vr * w[(k + r) * m + j]).sum();
+            for (r, vr) in v.iter().enumerate() {
+                w[(k + r) * m + j] -= 2.0 * dot / vv * vr;
+            }
+        }
+        out.push((v, vv));
+    }
+    Some(out)
+}
+
+/// Whether the symmetric `n × n` row-major `a` is positive definite (Cholesky's factorisation
+/// goes through).
+fn cholesky_ok(mut a: Vec<f64>, n: usize) -> bool {
+    if a.len() != n * n {
+        return false;
+    }
+    for j in 0..n {
+        let mut d = a[j * n + j];
+        for k in 0..j {
+            d -= a[j * n + k] * a[j * n + k];
+        }
+        if !(d > 0.0) {
+            return false;
+        }
+        let d = d.sqrt();
+        a[j * n + j] = d;
+        for i in j + 1..n {
+            let mut s = a[i * n + j];
+            for k in 0..j {
+                s -= a[i * n + k] * a[j * n + k];
+            }
+            a[i * n + j] = s / d;
+        }
+    }
+    true
+}
+
+/// `m y = b` for a 3 × 3 `m` by Cramer's rule; `None` when `m` is singular at its size.
+fn solve3(m: [[f64; 3]; 3], b: Vec3) -> Option<Vec3> {
+    let col = |j: usize| Vec3::new(m[0][j], m[1][j], m[2][j]);
+    let (c0, c1, c2) = (col(0), col(1), col(2));
+    let det = c0.dot(c1.cross(c2));
+    let size = m.iter().flatten().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if !(det.abs() > 1e-14 * size * size * size) {
+        return None;
+    }
+    Some(Vec3::new(b.dot(c1.cross(c2)), c0.dot(b.cross(c2)), c0.dot(c1.cross(b))) * (1.0 / det))
+}
+
+/// Solve `a x = b` for an `n × n` row-major `a` by elimination with partial pivoting, in place.
+/// `None` when a pivot vanishes.
+fn lu_solve(a: &mut [f64], n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    if a.len() != n * n || b.len() != n {
+        return None;
+    }
+    let largest = a.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tiny = 1e-15 * largest.max(1e-300);
+    for col in 0..n {
+        let (pivot, value) = (col..n).map(|r| (r, a[r * n + col].abs())).max_by(|x, y| x.1.total_cmp(&y.1))?;
+        if !(value > tiny) {
+            return None;
+        }
+        if pivot != col {
+            for k in 0..n {
+                a.swap(col * n + k, pivot * n + k);
+            }
+            b.swap(col, pivot);
+        }
+        let p = a[col * n + col];
+        for r in col + 1..n {
+            let factor = a[r * n + col] / p;
+            if factor == 0.0 {
+                continue;
+            }
+            for k in col + 1..n {
+                a[r * n + k] -= factor * a[col * n + k];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    for col in (0..n).rev() {
+        let sum: f64 = (col + 1..n).map(|k| a[col * n + k] * b[k]).sum();
+        b[col] = (b[col] - sum) / a[col * n + col];
+    }
+    b.iter().all(|v| v.is_finite()).then_some(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    fn tied(p: Vec3) -> ShapeAnchor {
+        ShapeAnchor { point: p, hold: Hold::Tied, direction: None }
+    }
+
+    fn closes(sh: &Shape, anchors: &[ShapeAnchor], lengths: &[f64]) {
+        for (s, span) in sh.spans.iter().enumerate() {
+            let h = span.length_mm / span.tangents.len() as f64;
+            let end = span.tangents.iter().fold(anchors[s].point, |p, &t| p + t * h);
+            assert!((end - anchors[s + 1].point).len() < 1e-7, "span {s} misses its anchor by {}", (end - anchors[s + 1].point).len());
+            for t in &span.tangents {
+                assert!((t.len() - 1.0).abs() < 1e-12);
+            }
+        }
+        let total: f64 = lengths.iter().sum();
+        assert!((sh.length_mm() - total).abs() < 1e-9 * total);
+    }
+
+    #[test]
+    fn a_cable_as_long_as_its_anchors_are_apart_is_pulled_straight() {
+        let anchors = [tied(v(0.0, 0.0, 0.0)), tied(v(30.0, 40.0, 0.0))];
+        let sh = shape(&anchors, &[50.0], None, ShapeOptions::default()).unwrap();
+        assert!(sh.taut);
+        assert_eq!(sh.energy, 0.0);
+        for p in sh.points() {
+            assert!((p.x * 4.0 - p.y * 3.0).abs() < 1e-9, "off the line: {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_cable_shorter_than_its_anchors_are_apart_is_refused_with_its_shortfall() {
+        let anchors = [tied(v(0.0, 0.0, 0.0)), tied(v(30.0, 40.0, 0.0)), tied(v(30.0, 40.0, 10.0))];
+        let err = shape(&anchors, &[48.0, 12.0], None, ShapeOptions::default()).unwrap_err();
+        match err {
+            ShapeError::TooShort { first: 0, last: 0, deficit_mm } => assert!((deficit_mm - 2.0).abs() < 1e-9),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Pinned at both ends, the least-bending cable is Euler's buckled elastica. With its ends
+    /// leaving the chord at α, k = sin(α/2) and the chord over the length is 2E(k)/K(k) − 1:
+    /// at α = 60°, 0.7410196060763588 (K(0.25) = 1.685750354812596, E(0.25) = 1.467462209339454).
+    #[test]
+    fn a_pinned_cable_takes_eulers_elastica() {
+        let length = 100.0;
+        let chord = 0.741_019_606_076_358_8 * length;
+        let anchors = [tied(v(0.0, 0.0, 0.0)), tied(v(chord, 0.0, 0.0))];
+        let sh = shape(&anchors, &[length], None, ShapeOptions { segments: 400, ..ShapeOptions::default() }).unwrap();
+        closes(&sh, &anchors, &[length]);
+        let span = &sh.spans[0];
+        // The end slope, read from the first segment's direction half a segment in: the
+        // elastica's angle there is within its curvature (0 at a pinned end) of α.
+        let first = span.tangents[0];
+        let angle = first.cross(v(1.0, 0.0, 0.0)).len().atan2(first.x).to_degrees();
+        assert!((angle - 60.0).abs() < 0.05, "end angle {angle}");
+        // Symmetric about the middle, and flat at the pins (no bending moment there).
+        let n = span.tangents.len();
+        for i in 0..n {
+            let (a, b) = (span.tangents[i], span.tangents[n - 1 - i]);
+            assert!((a.x - b.x).abs() < 1e-6 && (a.y + b.y).abs() < 1e-6 && (a.z + b.z).abs() < 1e-6, "not symmetric at {i}");
+        }
+        let bends = sh.bends();
+        let (end, middle) = (bends[0].radius_mm, bends[n / 2 - 1].radius_mm);
+        assert!(end > 20.0 * middle, "a pinned end bends: {end} against {middle} mid-span");
+    }
+
+    /// Leaving and returning to one point along the same direction, the least-bending loop is a
+    /// circle of the cable's length.
+    #[test]
+    fn a_cable_looping_back_to_its_anchor_along_its_direction_is_a_circle() {
+        let length = 60.0;
+        let along = Some(v(1.0, 0.0, 0.0));
+        let anchors = [
+            ShapeAnchor { point: v(5.0, 5.0, 5.0), hold: Hold::Tied, direction: along },
+            ShapeAnchor { point: v(5.0, 5.0, 5.0), hold: Hold::Tied, direction: along },
+        ];
+        let sh = shape(&anchors, &[length], None, ShapeOptions::default()).unwrap();
+        closes(&sh, &anchors, &[length]);
+        let pts = sh.points();
+        let centre = pts.iter().fold(v(0.0, 0.0, 0.0), |a, &p| a + p) * (1.0 / pts.len() as f64);
+        // The first and last segments both run along the direction, so the anchor splits one
+        // side of the polygon: a circle of the length to within the segments' size.
+        let radius = length / (2.0 * std::f64::consts::PI);
+        for p in &pts {
+            assert!(((*p - centre).len() - radius).abs() < 0.03 * radius, "{p:?} off the circle");
+        }
+        // It leaves and returns along +x, so the loop lies in a plane holding x.
+        let tight = sh.tightest().unwrap().radius_mm;
+        assert!((tight - radius).abs() < 0.03 * radius, "tightest {tight} against {radius}");
+        assert!(sh.bends_tighter_than(radius * 0.95).is_empty());
+        assert!(sh.bends_tighter_than(radius * 1.05).len() > sh.bends().len() / 2);
+    }
+
+    #[test]
+    fn an_anchors_direction_is_kept() {
+        let up = v(0.0, 0.0, 1.0);
+        let anchors = [
+            ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(up * 3.0) },
+            ShapeAnchor { point: v(40.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(-up) },
+        ];
+        let sh = shape(&anchors, &[70.0], None, ShapeOptions::default()).unwrap();
+        closes(&sh, &anchors, &[70.0]);
+        let ts = &sh.spans[0].tangents;
+        assert!((ts[0] - up).len() < 1e-12);
+        assert!((ts[ts.len() - 1] + up).len() < 1e-12);
+        // An arch over the gap: everything above the anchors.
+        assert!(sh.points().iter().all(|p| p.z >= -1e-9));
+    }
+
+    #[test]
+    fn a_sliding_anchor_lets_length_move_between_its_spans_and_a_tie_does_not() {
+        let points = [v(0.0, 0.0, 0.0), v(50.0, 0.0, 0.0), v(100.0, 0.0, 0.0)];
+        let lengths = [62.0, 54.0];
+        let mid = |hold| [tied(points[0]), ShapeAnchor { point: points[1], hold, direction: None }, tied(points[2])];
+
+        let held = mid(Hold::Tied);
+        let sh = shape(&held, &lengths, None, ShapeOptions::default()).unwrap();
+        closes(&sh, &held, &lengths);
+        assert!((sh.spans[0].length_mm - 62.0).abs() < 1e-9 && (sh.spans[1].length_mm - 54.0).abs() < 1e-9);
+
+        let tied_energy = sh.energy;
+
+        let ring = mid(Hold::Sliding);
+        let sh = shape(&ring, &lengths, None, ShapeOptions::default()).unwrap();
+        // The ring holds only the sum; the spans' share moved, and the cable bends less for it.
+        closes(&sh, &ring, &lengths);
+        assert!((sh.spans[0].length_mm - 62.0).abs() > 1e-3, "{}", sh.spans[0].length_mm);
+        assert!(sh.energy < tied_energy, "{} against {tied_energy}", sh.energy);
+    }
+
+    /// The next pose, seeded with this one, stays on its branch and settles in a few steps.
+    #[test]
+    fn a_seeded_solve_follows_the_motion() {
+        let pose = |x: f64| [tied(v(0.0, 0.0, 0.0)), tied(v(x, 10.0, 0.0)), tied(v(x + 20.0, 10.0, 15.0))];
+        let lengths = [70.0, 40.0];
+        let first = shape(&pose(40.0), &lengths, None, ShapeOptions::default()).unwrap();
+        let mut previous = first.clone();
+        for step in 1..=10 {
+            let anchors = pose(40.0 + step as f64);
+            let next = shape(&anchors, &lengths, Some(&previous), ShapeOptions::default()).unwrap();
+            closes(&next, &anchors, &lengths);
+            assert!(next.iterations <= 12, "step {step}: {} iterations", next.iterations);
+            // A small motion moves the cable a little: no jump to the other branch.
+            let moved = next.points().iter().zip(previous.points()).map(|(a, b)| (*a - b).len()).fold(0.0, f64::max);
+            assert!(moved < 5.0, "step {step} jumped {moved} mm");
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn a_hairpin_whose_legs_lie_closer_than_the_diameter_touches_itself() {
+        // Out along +x and back along −x, 4 mm apart: a U whose legs are near each other.
+        let anchors = [
+            ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(v(1.0, 0.0, 0.0)) },
+            ShapeAnchor { point: v(0.0, 4.0, 0.0), hold: Hold::Tied, direction: Some(v(-1.0, 0.0, 0.0)) },
+        ];
+        let sh = shape(&anchors, &[120.0], None, ShapeOptions::default()).unwrap();
+        closes(&sh, &anchors, &[120.0]);
+        let touch = sh.closest_contact(6.0).expect("the legs touch");
+        assert!(touch.distance_mm < 6.0);
+        // A thin cable on the same path does not.
+        assert!(sh.closest_contact(1.0).is_none());
+    }
+
+    /// A cable crossing a lid's hinge (about X, opening 0…120°) between a tie on the lid and a
+    /// tie on the base, solved at every 5° from the pose before. Whether the base's clip folds
+    /// the cable back decides the tightest bend, and slack does not open it: folded back, the
+    /// bend stays under R10 even with 30 mm to spare, while a cable run along the hinge axis
+    /// keeps above R10 with 5 mm.
+    #[test]
+    fn a_clip_that_folds_the_cable_back_bends_it_tighter_than_slack_can_open() {
+        let hinge = |p: Vec3, a: f64| {
+            let a = a.to_radians();
+            v(p.x, p.y * a.cos() - p.z * a.sin(), p.y * a.sin() + p.z * a.cos())
+        };
+        // The tightest bend over the opening and the most steps a pose took, for a cable the
+        // longest chord plus `slack`; every pose must settle.
+        let sweep = |lid: (Vec3, Vec3), base: (Vec3, Vec3), slack: f64| {
+            let angles: Vec<f64> = (0..=24).map(|k| 5.0 * k as f64).collect();
+            let longest = angles.iter().map(|&a| (base.0 - hinge(lid.0, a)).len()).fold(0.0, f64::max);
+            let (mut seed, mut tightest, mut steps) = (None::<Shape>, f64::INFINITY, 0);
+            for &a in &angles {
+                let anchors = [
+                    ShapeAnchor { point: hinge(lid.0, a), hold: Hold::Tied, direction: Some(hinge(lid.1, a)) },
+                    ShapeAnchor { point: base.0, hold: Hold::Tied, direction: Some(base.1) },
+                ];
+                let sh = shape(&anchors, &[longest + slack], seed.as_ref(), ShapeOptions { segments: 80, ..ShapeOptions::default() }).unwrap();
+                closes(&sh, &anchors, &[longest + slack]);
+                assert!(sh.closest_contact(4.0).is_none(), "touches itself at {a}°");
+                tightest = sh.tightest().map_or(tightest, |b| tightest.min(b.radius_mm));
+                steps = steps.max(sh.iterations);
+                seed = Some(sh);
+            }
+            (tightest, steps)
+        };
+        let lid = (v(0.0, 30.0, 6.0), v(0.0, -1.0, 0.0));
+        let folded = (v(10.0, -25.0, -6.0), v(0.0, 1.0, 0.0));
+        for slack in [5.0, 15.0, 30.0] {
+            let (tightest, steps) = sweep(lid, folded, slack);
+            assert!(tightest < 9.5, "folded back, +{slack} mm: tightest {tightest}");
+            assert!(steps <= 40, "{steps} steps");
+        }
+        let (tightest, steps) = sweep((v(-25.0, 4.0, 3.0), v(1.0, 0.0, 0.0)), (v(25.0, -4.0, -3.0), v(1.0, 0.0, 0.0)), 5.0);
+        assert!(tightest > 12.0, "along the axis: tightest {tightest}");
+        assert!(steps <= 40, "{steps} steps");
+    }
+
+    #[test]
+    fn lengths_for_a_cut_share_the_spare_by_distance() {
+        let pts = [v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0), v(30.0, 10.0, 0.0)];
+        let ls = lengths_for_cut(&pts, 48.0).unwrap();
+        assert!((ls[0] - 36.0).abs() < 1e-12 && (ls[1] - 12.0).abs() < 1e-12);
+        assert!(lengths_for_cut(&pts, 39.0).is_none());
+    }
+
+    #[test]
+    fn hostile_input_is_refused_not_crashed_on() {
+        let a = [tied(v(0.0, 0.0, 0.0)), tied(v(1.0, 0.0, 0.0))];
+        assert!(matches!(shape(&a[..1], &[], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        assert!(matches!(shape(&a, &[1.0, 2.0], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        assert!(matches!(shape(&a, &[f64::NAN], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        let bad = [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(v(0.0, 0.0, 0.0)) }, a[1]];
+        assert!(matches!(shape(&bad, &[2.0], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        let far = [tied(v(f64::MAX, 0.0, 0.0)), tied(v(-f64::MAX, 0.0, 0.0))];
+        assert!(shape(&far, &[1.0], None, ShapeOptions::default()).is_err());
+        assert!(matches!(shape(&a, &[2.0], None, ShapeOptions { segments: 0, ..ShapeOptions::default() }), Err(ShapeError::Invalid(_))));
+        // The dense Newton matrix is bounded before it is made.
+        let many = ShapeOptions { segments: MAX_SEGMENTS + 1, ..ShapeOptions::default() };
+        assert!(matches!(shape(&a, &[2.0], None, many), Err(ShapeError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_short_cable_is_as_short_far_from_the_origin() {
+        for x in [0.0, 1e6, 1e9] {
+            let a = [tied(v(x, 0.0, 0.0)), tied(v(x + 50.0, 0.0, 0.0))];
+            match shape(&a, &[49.5], None, ShapeOptions::default()) {
+                Err(ShapeError::TooShort { deficit_mm, .. }) => assert!((deficit_mm - 0.5).abs() < 1e-3, "{x}: {deficit_mm}"),
+                other => panic!("{x}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_taut_span_cannot_leave_an_anchor_across_its_direction() {
+        let along = |d: Vec3| [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(d) }, tied(v(50.0, 0.0, 0.0))];
+        assert!(matches!(
+            shape(&along(v(0.0, 1.0, 0.0)), &[50.0], None, ShapeOptions::default()),
+            Err(ShapeError::Straightened { span: 0, anchor: 0 })
+        ));
+        let straight = shape(&along(v(1.0, 0.0, 0.0)), &[50.0], None, ShapeOptions::default()).unwrap();
+        assert!(straight.taut && straight.tightest().is_none());
+    }
+
+    #[test]
+    fn a_cable_pulled_straight_at_one_pose_goes_slack_at_the_next() {
+        let at = |x: f64| [tied(v(0.0, 0.0, 0.0)), tied(v(x, 0.0, 0.0))];
+        let taut = shape(&at(100.0), &[100.0], None, ShapeOptions::default()).unwrap();
+        assert!(taut.taut);
+        let slack = shape(&at(90.0), &[100.0], Some(&taut), ShapeOptions::default()).unwrap();
+        assert!((slack.length_mm() - 100.0).abs() < 1e-6 && slack.tightest().is_some(), "{slack:?}");
+    }
+
+    #[test]
+    fn a_span_of_no_length_makes_no_bend() {
+        let a = [tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 10.0, 0.0))];
+        let solved = shape(&a, &[0.0, 10.0], None, ShapeOptions::default()).unwrap();
+        assert!(solved.tightest().is_none(), "{:?}", solved.bends());
+    }
+}

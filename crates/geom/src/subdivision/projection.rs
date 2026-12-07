@@ -1,6 +1,6 @@
 //! Least-squares line/plane projection for Form controls or evaluated surface points.
 use super::{Result, bad};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 pub use solidcraft_kernel_services::form_cage::Projection;
 

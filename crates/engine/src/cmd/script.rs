@@ -990,11 +990,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ]);
-    let world = |p: solidcore_record::Vec3| -> [f64; 3] {
+    let world = |p: cad_values::Vec3| -> [f64; 3] {
         let p = solidcraft_doc::apply_point(&m, p);
         [p.x, p.y, p.z]
     };
-    let dir = |d: solidcore_record::Vec3| -> [f64; 3] {
+    let dir = |d: cad_values::Vec3| -> [f64; 3] {
         let d = solidcraft_doc::apply_vector(&m, d);
         [d.x, d.y, d.z]
     };

@@ -2,7 +2,7 @@
 //! from `context_menu`, the history strip and browser of a sample design, the continuity rows
 //! of its surface dialogs) and the boards that need a running app. The kit's own gallery,
 //! drawn from plain data, is `ui_kit::gallery`; these are checked with its `check_elements`.
-use crate::dialogs_surface::{continuity_row, continuity_row_explained, continuity_tip};
+use crate::dialogs_surface::{continuity_row, continuity_row_noted, levels};
 use crate::ui_kit::element;
 use crate::ui_kit::gallery::{ELEMENTS, Element, Sample, check_elements, example};
 use crate::ui_kit::*;
@@ -34,10 +34,9 @@ const APP_ELEMENTS: &[Element] = &[
         let mut order = Continuity::G1;
         continuity_row(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G0, Continuity::G1, Continuity::G2]);
     }),
-    element!("continuity_row_explained", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+    element!("continuity_row_noted", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         let mut order = Continuity::G2;
-        let allowed = [Continuity::G1, Continuity::G2];
-        continuity_row_explained(ui, "Gallery", "gallery_continuity", &mut order, &allowed, &continuity_tip(&allowed));
+        continuity_row_noted(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G1, Continuity::G2], Some("Gallery note"));
     }),
     element!("preference_specimens", |ui, _| {
         crate::prefs::figures::scale_specimen(ui, 1.1);
@@ -57,7 +56,7 @@ const APP_ELEMENTS: &[Element] = &[
         });
     }),
     element!("continuity_tip", "dialog:row:Gallery", None, |ui, _| {
-        let tip = continuity_tip(&[Continuity::G0, Continuity::G1]);
+        let tip = crate::dialogs_surface::continuity_help(levels(&[Continuity::G0, Continuity::G1]), None);
         row(ui, "Gallery", |ui| ui.label(tip));
     }),
 ];

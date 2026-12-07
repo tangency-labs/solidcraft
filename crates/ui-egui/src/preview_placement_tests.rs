@@ -7,11 +7,11 @@
 //! `Session::preview_world` (shipped in #4455); these tests pin the placement of the cut tool
 //! the preview draws.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
@@ -146,4 +146,26 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_mirrored_component_sits_at_the_sket
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
     assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
+}
+
+/// #22942: the live preview of a pattern of components shows the copies it places, as a pattern
+/// of bodies does. The copies are placements, which only the placed world shows, so the preview
+/// reaches them instead of showing nothing.
+#[test]
+fn pattern_of_components_preview_shows_the_placed_copies() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "PegBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let rect = |extra: Value| {
+        let mut p = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        vec![("solid.pattern.rectangular".to_string(), p)]
+    };
+    for objects in [json!({"components": ["Peg"]}), json!({"occurrences": [[2]]})] {
+        let built = crate::preview::compute(&s, &rect(objects.clone()), colors).unwrap();
+        // The seed spans 0..10 in x; three copies 20 apart span 0..50.
+        assert!((built.bounds.max.x - 50.0).abs() < 1e-6, "{objects}: {:?}", built.bounds);
+    }
 }

@@ -3,8 +3,8 @@
 //! sketch on a face holds ([`Document::flat_face_target`]), so a rebuild that adds, removes or
 //! reorders faces finds the same face again, or says it is gone.
 
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, ModelBody, ModelState, Result};

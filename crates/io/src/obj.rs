@@ -5,8 +5,8 @@
 //! are retained. Texture coordinates and materials are not consumed. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 #[derive(Clone, Copy)]
 struct Corner {

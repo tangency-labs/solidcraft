@@ -12,8 +12,8 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::threads as kernel_threads;
@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, \
+        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|picks?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, \
                  auto_length? (length from the hole's stack), min_engagement_d?, washer_thickness_mm?, through_bolt?"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
@@ -1466,17 +1466,34 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
     // insert before anything is made.
     let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
+    let has_at = p.get("at").is_some_and(|v| !v.is_null());
+    let has_picks = p.get("picks").is_some_and(|v| !v.is_null());
+    if has_at && has_picks {
+        return Err(bad(cmd, "pass `picks` or `at`, not both"));
+    }
     let mut seats = Vec::new();
-    for (i, a) in hole_picks(p, cmd)?.into_iter().enumerate() {
-        let (wall, host, flat) = match hole_wall(s, a) {
-            Some((wall, path)) => (wall, path, None),
-            None => {
-                let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
-                let flat = outward_normal(s, &path, a);
-                (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
-            }
-        };
-        add_seat(&mut seats, i, host, wall, flat);
+    if has_picks {
+        let picks = structured_picks(p, cmd)?;
+        let world = s.world_state()?;
+        let st = s.model.state();
+        let placed = s.placed_document();
+        let placements = placed.body_frames_with_source(&st);
+        for (i, pick) in picks.iter().enumerate() {
+            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, pick, i, cmd)?;
+            add_seat(&mut seats, i, host, wall, origin);
+        }
+    } else {
+        for (i, a) in hole_picks(p, cmd)?.into_iter().enumerate() {
+            let (wall, host, flat) = match hole_wall(s, a)? {
+                Some((wall, path)) => (wall, path, None),
+                None => {
+                    let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
+                    let flat = outward_normal(s, &path, a);
+                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+                }
+            };
+            add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
+        }
     }
     // `auto_length`: the length the holes' stacks ask for, where no `length` is given.
     let (mut auto_length, mut warnings) = (None, Vec::new());
@@ -1548,7 +1565,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
         let mut joints = Vec::new();
-        for (i, ((_, h, wall, face), o)) in seats.into_iter().zip(&occurrences).enumerate() {
+        for (i, ((_, h, wall, seat_origin), o)) in seats.into_iter().zip(&occurrences).enumerate() {
             // Seat it: its axis on the hole's, its seating plane on the hole's face, the shank
             // going into the hole (the joint mates the part's −z with the face's outward z).
             let seat = if i == 0 { format!("{name} seat") } else { format!("{name} seat {}", i + 1) };
@@ -1563,7 +1580,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => [0.0, 0.0, 0.0],
             };
             // On a flat face: seated at the picked point, its z the face's outward normal.
-            let host = wall.origin(&h, face);
+            let host = match seat_origin {
+                SeatOrigin::Named(origin) => origin,
+                SeatOrigin::At(flat) => wall.origin(&h, flat),
+            };
             let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": {"occurrence": o, "point": at_rim, "z": part_z}, "name": seat}))?;
             joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
         }
@@ -1824,51 +1844,207 @@ impl HoleWall {
     }
 }
 
+/// Structured face or edge picks in `picks`.
+fn structured_picks(p: &Value, cmd: &str) -> Result<Vec<BorePick>> {
+    let Some(val) = p.get("picks").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let picks: Vec<BorePick> = serde_json::from_value(val.clone()).map_err(|e| bad(cmd, format!("`picks`: {e}")))?;
+    if picks.is_empty() || picks.len() > MAX_HOLES {
+        return Err(bad(cmd, format!("`picks` takes 1 to {MAX_HOLES} face or edge picks")));
+    }
+    Ok(picks)
+}
+
+/// How a resolved seat passes its host origin to `joint.create`.
+enum SeatOrigin {
+    /// Named persistent bore origin from a structured pick.
+    Named(Value),
+    /// World point on a cylinder wall (`None`) or flat face with outward normal (`Some`).
+    At(Option<Vec3>),
+}
+
+/// Resolve a structured face or edge pick to a bore seat (binding directly to its named face when
+/// available) or a flat-face seat.
+#[allow(clippy::too_many_arguments)]
+fn resolve_insert_pick(
+    s: &Session,
+    world: &solidcraft_doc::ModelState,
+    st: &solidcraft_doc::ModelState,
+    placed: &solidcraft_doc::Document,
+    placements: &[(String, String, u64, Vec<u64>, solidcraft_doc::Mat)],
+    pick: &BorePick,
+    index: usize,
+    cmd: &str,
+) -> Result<(HoleWall, Vec<u64>, SeatOrigin)> {
+    let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
+    let (_, source, component, path, _) =
+        placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
+    if let Some((wall, face)) = picked_wall(body, pick, false) {
+        let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
+        return Ok((wall, path.clone(), origin));
+    }
+    let planar_faces: Vec<usize> = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => {
+            let mut faces: Vec<usize> =
+                body.body.record().edges.get(pick.index).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        }
+    };
+    let tol = body.display_tol().max(1e-6);
+    for face in planar_faces {
+        if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
+            && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
+        {
+            let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
+            return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
+        }
+    }
+    Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn named_bore_origin(
+    s: &Session,
+    placed: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    source: &str,
+    component: u64,
+    path: &[u64],
+    wall: &HoleWall,
+    face: usize,
+    cmd: &str,
+) -> Option<Value> {
+    let source_body = st.body(source)?;
+    let circle = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
+    let inv = placed.path_transform(component, path).and_then(|m| solidcraft_doc::mat_inverse(&m))?;
+    let mut snap =
+        solidcraft_doc::joints::Snap::CircleCenter { pick: solidcraft_doc::apply_point(&inv, wall.at), face: Some(circle), end: None, x: None };
+    solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
+    let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
+        return None;
+    };
+    let origin = BoreOrigin { body: source.to_string(), occurrence: path.last().copied().unwrap_or(0), path: path.to_vec(), circle, end };
+    let value = reply(cmd, &origin).ok()?;
+    super::joints::origin_param(s, Some(&value), cmd).ok()?;
+    Some(value)
+}
+
 /// The wall of the hole at `a`, a little in from the picked rim, and whether that rim is an open
 /// end of the hole: the centre of its rim lies in free space. Also returns the exact occurrence
-/// path of the placed body whose cylindrical face was hit.
-fn hole_wall(s: &Session, a: Vec3) -> Option<(HoleWall, Vec<u64>)> {
+/// path of the placed body whose cylindrical face was hit. Refuses a coordinate pick that is
+/// equidistant from multiple distinct holes.
+fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
+    // `joint.create` binds to the cylinder cleanly.
+    let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
+        let v = a - c.axis_point;
+        let along = v.dot(c.axis);
+        let radial = v - c.axis * along;
+        let r_len = radial.len();
+        if r_len <= 1e-12 || c.end <= c.start {
+            return None;
+        }
+        let margin = ((c.end - c.start) * 0.01).min(1e-3);
+        let inset = (c.end - c.start).min(1.0) * 0.1;
+        let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
+        Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
+    };
     // Picks are in world coordinates, including rims on already placed standard parts.
-    let world = s.world_state().ok()?;
+    let Ok(world) = s.world_state() else {
+        return Ok(None);
+    };
     let st = s.model.state();
     let placed = s.placed_document();
     let body_paths: std::collections::HashMap<String, Vec<u64>> =
         placed.body_frames_with_source(&st).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
     let dirs = [Vec3::Z * -1.0, Vec3::Z, Vec3::X, Vec3::X * -1.0, Vec3::Y, Vec3::Y * -1.0];
     let steps = [0.2, 0.5, 1.0, 2.0];
-    // Each probe meshes the body it looks at (`cylinder_face_at`): only the bodies a probe can
-    // reach are looked at, each through a copy that keeps its mesh for the next probe, so a pick
-    // meshes a body once rather than once per probe and leaves the bodies far away alone (#6552).
-    // A probe is on a wall only when it lies on the body's surface, inside its exact box.
+    // Only B-rep bodies a probe can reach are inspected, each through a copy that keeps its mesh
+    // if a fallback needs one, leaving mesh bodies and distant bodies untouched (#6552, #27268).
     let reach = steps.iter().copied().fold(0.0, f64::max);
     let bodies: Vec<_> = world
         .bodies
         .iter()
-        .filter(|b| b.body.is_mesh() || b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + 1e-3 + 2.0 * b.body.tolerance()).contains(a)))
-        .map(|b| (b.body.keeping_meshes(), body_paths.get(&b.name).cloned().unwrap_or_default()))
+        .filter(|b| {
+            if b.body.is_mesh() {
+                return false;
+            }
+            let tol = b.display_tol().max(1e-3);
+            b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + tol + 2.0 * b.body.tolerance()).contains(a))
+        })
+        .map(|b| (b.body.keeping_meshes(), b.display_tol().max(1e-3), body_paths.get(&b.name).cloned().unwrap_or_default()))
         .collect();
-    // Check `a` itself first so picks directly on a tilted or thin (<0.2 mm) cylindrical wall
-    // succeed without relying on cardinal axis probes; keep a rim hit as fallback if cardinal
-    // probes miss (e.g. a rim on a tilted or thin-plate hole).
-    let mut rim_hit: Option<(HoleWall, Vec<u64>)> = None;
-    for (b, path) in &bodies {
-        if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, a) {
+    // Check exact trimmed cylindrical faces within display tolerance at `a` first so picks on a
+    // tessellated display mesh (slightly off the mathematical cylinder), tilted walls, thin
+    // walls, and rims resolve cleanly, and genuinely equidistant distinct bores are refused.
+    let mut direct_hits: Vec<(f64, HoleWall, Vec<u64>)> = Vec::new();
+    for (b, tol, path) in &bodies {
+        let mut found_on_body = false;
+        let mut needs_mesh_fallback = false;
+        match b.faces_within(a, *tol) {
+            Ok(near_faces) => {
+                for (face, dist) in near_faces {
+                    if let Some(c) = solidcraft_kernel::cylinder_between_rims(b, face) {
+                        let v = a - c.axis_point;
+                        let along = v.dot(c.axis);
+                        let radial_err = ((v - c.axis * along).len() - c.radius).abs();
+                        if radial_err <= *tol
+                            && along >= c.start - *tol
+                            && along <= c.end + *tol
+                            && let Some(q) = project(c)
+                        {
+                            direct_hits.push((dist, wall_from_cylinder(b, c, q), path.clone()));
+                            found_on_body = true;
+                        }
+                    } else if matches!(solidcraft_kernel::face_surface(b, face), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })) {
+                        needs_mesh_fallback = true;
+                    }
+                }
+            }
+            Err(_) => needs_mesh_fallback = true,
+        }
+        if !found_on_body
+            && needs_mesh_fallback
+            && let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, a)
+        {
             let v = a - c.axis_point;
             let along = v.dot(c.axis);
-            let on_radius = ((v - c.axis * along).len() - c.radius).abs() < 1e-3;
-            let margin = ((c.end - c.start) * 0.01).min(1e-3);
-            if on_radius && along > c.start + margin && along < c.end - margin {
-                return Some((wall_from_cylinder(b, c, a), path.clone()));
-            }
-            if rim_hit.is_none() && on_radius && c.end > c.start && along >= c.start - 1e-3 && along <= c.end + 1e-3 {
-                let inset = (c.end - c.start).min(1.0) * 0.1;
-                let q = a + c.axis * (along.clamp(c.start + inset, c.end - inset) - along);
-                rim_hit = Some((wall_from_cylinder(b, c, q), path.clone()));
+            let radial_err = ((v - c.axis * along).len() - c.radius).abs();
+            if radial_err <= *tol
+                && along >= c.start - *tol
+                && along <= c.end + *tol
+                && let Some(q) = project(c)
+            {
+                direct_hits.push((c.off(a), wall_from_cylinder(b, c, q), path.clone()));
             }
         }
     }
+    if !direct_hits.is_empty() {
+        let min_dist = direct_hits.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
+        let tie_tol = 1e-6;
+        let mut tied: Vec<(HoleWall, Vec<u64>)> = Vec::new();
+        for (dist, wall, path) in direct_hits {
+            if dist <= min_dist + tie_tol {
+                if let Some((prior, _)) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
+                    if !prior.open && wall.open {
+                        *prior = wall;
+                    }
+                } else {
+                    tied.push((wall, path));
+                }
+            }
+        }
+        if tied.len() > 1 {
+            return Err(bad("parts.insert (Insert Fastener)", "ambiguous `at` pick: equidistant from multiple holes (select the hole face or edge)"));
+        }
+        return Ok(tied.into_iter().next());
+    }
     for step in steps {
-        for (b, path) in &bodies {
+        for (b, _, path) in &bodies {
             for d in dirs {
                 let q = a + d * step;
                 if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
@@ -1876,13 +2052,13 @@ fn hole_wall(s: &Session, a: Vec3) -> Option<(HoleWall, Vec<u64>)> {
                     let along = v.dot(c.axis);
                     let on_wall = ((v - c.axis * along).len() - c.radius).abs() < 1e-3 && along > c.start && along < c.end;
                     if on_wall {
-                        return Some((wall_from_cylinder(b, c, q), path.clone()));
+                        return Ok(Some((wall_from_cylinder(b, c, q), path.clone())));
                     }
                 }
             }
         }
     }
-    rim_hit
+    Ok(None)
 }
 
 /// Keep the first pick's position in the batch. Prefer an open end over a blind floor.
@@ -1940,7 +2116,7 @@ fn countersink_bore(body: &solidcraft_kernel::Body, face: usize) -> Option<(usiz
 }
 
 /// A structured pick identifies the surface and placement, including coincident copies.
-fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(HoleWall, usize)> {
+fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_internal: bool) -> Option<(HoleWall, usize)> {
     let tol = body.display_tol().max(1e-6);
     let faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
@@ -1963,7 +2139,7 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Hol
     });
     let (face, c, on) = countersink.or_else(|| {
         faces.into_iter().find_map(|face| {
-            let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| c.internal)?;
+            let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| !require_internal || c.internal)?;
             Some((face, c, on_face(face)?))
         })
     })?;
@@ -1990,7 +2166,7 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
     let mut distinct = Vec::new();
     for (i, pick) in args.picks.iter().enumerate() {
         let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
-        let (wall, face) = picked_wall(body, pick).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
+        let (wall, face) = picked_wall(body, pick, true).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
         add_seat(&mut distinct, i, &pick.body, wall, face);
     }
     let mut seats = Vec::new();
@@ -2161,7 +2337,7 @@ mod tests {
 
     use crate::Session;
     use crate::params::vec3;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
@@ -2170,7 +2346,7 @@ mod tests {
         }
     }
 
-    fn bbox(s: &Session, prefix: &str) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+    fn bbox(s: &Session, prefix: &str) -> (cad_values::Vec3, cad_values::Vec3) {
         let st = s.world_state().unwrap();
         let comp = s.doc.components.iter().find(|c| c.name.starts_with(prefix)).map(|c| c.id).unwrap_or(0);
         let b = st
@@ -2761,7 +2937,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &solidcore_record::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -2920,8 +3096,8 @@ mod tests {
         assert_eq!(Some(joint.a.occurrence), washer["occurrence"].as_u64());
         // The seating face is X = 41.6: the 20 mm shank runs along -X and the 8 mm head along +X.
         let (lo, hi) = bbox(&s, "SHCS M8x20");
-        assert!(lo.dist(solidcore_record::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
-        assert!(hi.dist(solidcore_record::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+        assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
+        assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
@@ -3180,10 +3356,10 @@ mod tests {
         run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 3.4}));
         run(&mut s, "solid.box", json!({"corner": [500, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Far"}));
         run(&mut s, "solid.hole", json!({"position": [520, 15, 10], "diameter": 3.4}));
-        let (wall, work) = solidcraft_kernel::profile::capture(|| super::hole_wall(&s, Vec3::new(250.0, 15.0, 5.0)));
+        let (wall, work) = solidcraft_kernel::profile::capture(|| super::hole_wall(&s, Vec3::new(250.0, 15.0, 5.0)).unwrap());
         assert!(wall.is_none());
         assert_eq!(work.tessellate_ms, 0.0, "a pick away from every body meshes none of them");
-        let (wall, path) = super::hole_wall(&s, Vec3::new(21.7, 15.0, 10.0)).unwrap_or_else(|| panic!("the rim pick finds the hole"));
+        let (wall, path) = super::hole_wall(&s, Vec3::new(21.7, 15.0, 10.0)).unwrap().unwrap_or_else(|| panic!("the rim pick finds the hole"));
         assert!(path.is_empty(), "{path:?}");
         assert!((wall.radius - 1.7).abs() < 1e-3 && (wall.seat - Vec3::new(20.0, 15.0, wall.seat.z)).len() < 1e-3, "{wall:?}");
         let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "at": [21.7, 15, 10]}));
@@ -3314,8 +3490,8 @@ mod tests {
                     assert!(s.model.state().threads.iter().any(|t| t.designation == "M8" && (t.pitch - 1.25).abs() < 1e-9), "{family} {units}");
                 }
                 if family == "dowel_pin" {
-                    assert!(b.0.dist(solidcore_record::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
-                    assert!(b.1.dist(solidcore_record::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
+                    assert!(b.0.dist(cad_values::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
+                    assert!(b.1.dist(cad_values::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
                 }
                 bounds.push(b);
             }
@@ -3955,7 +4131,7 @@ mod tests {
         let sub_occ2 = copy["occurrence"].as_u64().unwrap();
         run(&mut s, "occurrence.ground", json!({"occurrence": sub_occ2, "grounded": true}));
 
-        let (_, path) = super::hole_wall(&s, Vec3::new(123.2, 15.0, 10.0)).expect("hole wall on second sub-assembly copy");
+        let (_, path) = super::hole_wall(&s, Vec3::new(123.2, 15.0, 10.0)).unwrap().expect("hole wall on second sub-assembly copy");
         assert_eq!(path, vec![sub_occ2, child_occ]);
 
         let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": [123.2, 15.0, 10.0]}));
@@ -3979,7 +4155,7 @@ mod tests {
 
         let s45 = std::f64::consts::FRAC_1_SQRT_2;
         let pick = [8.0 * s45, 3.2, 8.0 * s45];
-        let (wall, path) = super::hole_wall(&s, Vec3::new(pick[0], pick[1], pick[2])).expect("tilted cylindrical wall hit");
+        let (wall, path) = super::hole_wall(&s, Vec3::new(pick[0], pick[1], pick[2])).unwrap().expect("tilted cylindrical wall hit");
         assert!(path.is_empty(), "{path:?}");
         assert!((wall.radius - 3.2).abs() < 1e-3, "{wall:?}");
 
@@ -3999,5 +4175,203 @@ mod tests {
         let r = run(&mut thin, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 6, "at": [11.7, 10.0, 0.1]}));
         assert!(r["joint"].is_number(), "{r}");
         assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+    }
+
+    /// #27268: a B-rep bore inside the bounding box of an imported hollow mesh body accepts a
+    /// display-mesh pick slightly off the exact cylinder, and `placement_at` scores the mesh by
+    /// its surface distance rather than bounding-box distance.
+    #[test]
+    fn fastener_seats_on_bore_inside_imported_hollow_mesh_frame() {
+        let mut frame = Session::default();
+        run(
+            &mut frame,
+            "solid.box",
+            json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 10.5, "operation": "new", "body_name": "Frame"}),
+        );
+        run(
+            &mut frame,
+            "solid.box",
+            json!({"corner": [-7, -7, -1], "length": 14, "width": 14, "height": 13, "operation": "cut", "targets": ["Frame"]}),
+        );
+        let stl_dir = tempfile::tempdir().unwrap();
+        let stl_path = stl_dir.path().join("frame.stl");
+        run(&mut frame, "file.export", json!({"path": stl_path.to_str().unwrap()}));
+
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": stl_path.to_str().unwrap(), "name": "Imported frame"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let plate = run(&mut s, "component.create", json!({"name": "Bore plate", "grounded": true}));
+        let plate_occ = plate["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 10.5, "operation": "new", "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 2.1, "height": 12, "base": [0, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        // Point on the display-mesh chord (~0.005 mm inside the R2.1 bore), well inside the mesh
+        // frame's bounding box but ~4.9 mm away from its cavity walls.
+        let chord_pick = Vec3::new(2.094, -0.07, 5.25);
+        assert_eq!(super::super::joints::placement_at(&s, chord_pick), Some(vec![plate_occ]));
+        // A point inside the mesh frame's solid wall still resolves to the frame occurrence.
+        assert_ne!(super::super::joints::placement_at(&s, Vec3::new(8.5, 0.0, 5.25)), Some(vec![plate_occ]));
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [2.094, -0.07, 5.25]}));
+        let jid = r["joint"].as_u64().unwrap();
+        let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+        assert_eq!(j.a.occurrence, plate_occ, "joint must attach to the B-rep bore plate, not the mesh frame");
+        let (lo, hi) = bbox(&s, "SHCS M2x10");
+        assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
+    }
+
+    /// #27268: coordinate-only `at` refuses points equidistant from two close or intersecting
+    /// bores, while structured `picks` resolve each bore deterministically and still allow flat
+    /// face picks.
+    #[test]
+    fn fastener_refuses_ambiguous_at_and_resolves_structured_picks() {
+        // Two close bores (0.006 mm web): [0, 0, 4] is 0.003 mm from both bore walls.
+        let mut close = Session::default();
+        run(&mut close, "component.create", json!({"name": "Plate component", "grounded": true}));
+        run(
+            &mut close,
+            "solid.box",
+            json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 6, "operation": "new", "body_name": "Plate"}),
+        );
+        run(
+            &mut close,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [-1.103, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(
+            &mut close,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [1.103, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut close, "component.activate", json!({"component": 0}));
+        let err = close
+            .execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [0, 0, 4]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "expected ambiguous error, got: {err}");
+
+        // Two intersecting bores: [0, 0.754983443527075, 3] lies on their shared seam.
+        let mut overlap = Session::default();
+        run(&mut overlap, "component.create", json!({"name": "Plate component", "grounded": true}));
+        run(
+            &mut overlap,
+            "solid.box",
+            json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 6, "operation": "new", "body_name": "Plate"}),
+        );
+        run(
+            &mut overlap,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [-0.8, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(
+            &mut overlap,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [0.8, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut overlap, "component.activate", json!({"component": 0}));
+        let seam = [0.0, 0.754983443527075, 3.0];
+        let err = overlap
+            .execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": seam}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "expected ambiguous seam error, got: {err}");
+
+        // Structured `picks` on the same seam coordinates select whichever bore face was picked.
+        let world = overlap.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| b.name.ends_with("Plate")).unwrap();
+        let body_name = body.name.clone();
+        let mut left_face = None;
+        let mut right_face = None;
+        let mut top_face = None;
+        for f in 0..body.body.face_count() {
+            match solidcraft_kernel::face_surface(&body.body, f) {
+                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, .. }) if origin.x < 0.0 => left_face = Some(f),
+                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, .. }) if origin.x > 0.0 => right_face = Some(f),
+                Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) if normal.z > 0.9 && (point.z - 6.0).abs() < 1e-6 => {
+                    top_face = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let (left_face, right_face, top_face) = (left_face.unwrap(), right_face.unwrap(), top_face.unwrap());
+        drop(world);
+
+        for (face, want_x) in [(left_face, -0.8), (right_face, 0.8)] {
+            let pick = json!({"type": "face", "body": body_name, "index": face, "point": seam});
+            let r = run(&mut overlap, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "picks": [pick]}));
+            assert!(r["joint"].is_number(), "{r}");
+            let (lo, hi) = bbox(&overlap, "SHCS M2x10");
+            assert!(((lo.x + hi.x) / 2.0 - want_x).abs() < 1e-5, "face {face}: {lo:?} {hi:?}");
+            run(&mut overlap, "edit.undo", json!({}));
+        }
+
+        // Structured `picks` also seats on a flat face, head out of the face.
+        let flat = json!({"type": "face", "body": body_name, "index": top_face, "point": [-4.0, -4.0, 6.0]});
+        let r = run(&mut overlap, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "picks": [flat]}));
+        assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+        let (lo, hi) = bbox(&overlap, "SHCS M2x10");
+        assert!(((lo.x + hi.x) / 2.0 + 4.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0 + 4.0).abs() < 1e-5 && (hi.z - 8.0).abs() < 1e-5, "{lo:?} {hi:?}");
+
+        // Passing both `at` and `picks` is refused cleanly.
+        assert!(
+            overlap
+                .execute(
+                    "parts.fastener",
+                    &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [-4.0, -4.0, 6.0], "picks": [flat]}),
+                )
+                .is_err()
+        );
+
+        // Structured `picks` on an exterior cylinder (shaft) face and its rim edge still seat
+        // shaft-mounted parts, while `parts.seats` keeps rejecting exterior cylinders.
+        let mut shaft = Session::default();
+        run(&mut shaft, "solid.cylinder", json!({"radius": 3.0, "height": 12.0, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+        let world = shaft.world_state().unwrap();
+        let sb = world.body("Shaft").unwrap();
+        let cyl_face = (0..sb.body.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&sb.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        let rim_edge = solidcraft_kernel::face_edge_indices(&sb.body, cyl_face)
+            .into_iter()
+            .find(|&e| solidcraft_kernel::edge_circle(&sb.body, e).is_some_and(|c| (c.center.z - 12.0).abs() < 1e-6))
+            .unwrap();
+        drop(world);
+        for pick in [
+            json!({"type": "face", "body": "Shaft", "index": cyl_face, "point": [3.0, 0.0, 9.0]}),
+            json!({"type": "edge", "body": "Shaft", "index": rim_edge, "point": [3.0, 0.0, 12.0]}),
+        ] {
+            let r = run(&mut shaft, "parts.fastener", json!({"family": "washer", "size": "M6", "picks": [pick]}));
+            assert!(r["joint"].is_number(), "{r}");
+            let (lo, hi) = bbox(&shaft, "Washer M6");
+            assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
+            run(&mut shaft, "edit.undo", json!({}));
+        }
+
+        // Structured `picks` on a straight box edge fall back deterministically to an incident
+        // planar face instead of failing.
+        let mut block = Session::default();
+        run(&mut block, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 6, "body_name": "Block"}));
+        let world = block.world_state().unwrap();
+        let bb = world.body("Block").unwrap();
+        let straight_edge = (0..bb.body.edge_count())
+            .find(|&e| {
+                solidcraft_kernel::edge_circle(&bb.body, e).is_none()
+                    && bb.body.record().edges.get(e).is_some_and(|edge| {
+                        edge.uses.iter().all(|u| bb.body.point_lies_on_face(u.face as usize, Vec3::new(5.0, 0.0, 6.0), 1e-3).ok().flatten().is_some())
+                    })
+            })
+            .unwrap();
+        drop(world);
+        let r = run(
+            &mut block,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M2", "length": 8, "picks": [{"type": "edge", "body": "Block", "index": straight_edge, "point": [5.0, 0.0, 6.0]}]}),
+        );
+        assert!(r["joint"].is_number(), "{r}");
     }
 }

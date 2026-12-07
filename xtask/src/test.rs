@@ -23,7 +23,7 @@ struct TestBin {
 
 /// The kernel's boolean property tests draw new random inputs every run, so CI runs them only in
 /// its nightly property-tests job, and so does this unless `SOLIDCRAFT_PROPERTY_TESTS` is set.
-const PROPERTY_TESTS: &str = "solidcraft-kernel::boolean_props";
+const PROPERTY_TESTS: &str = "solidcraft-kernel-solidcore::boolean_props";
 
 /// The tests CI's gate (`cargo xtask known-failing`) lets fail: those known to fail today and
 /// the flaky ones in quarantine, by nextest's `<binary id>::<test name>`.

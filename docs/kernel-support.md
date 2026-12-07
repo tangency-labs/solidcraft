@@ -34,7 +34,7 @@ logged) where they don't name alike. Its other results carry no history yet.
 
 ### Open CASCADE, measured 2026-11-27
 
-`cargo run --release -p solidcraft-kernel --features backend-occt --example occt_matrix` builds
+`cargo run --release -p solidcraft-kernel-solidcore --features backend-occt --example occt_matrix` builds
 each case through the router on both kernels and grades it against its closed-form volume and
 area and the shared check (OCCT 8.0.1; the primitives, booleans and fillets at `main` 339a5119f5,
 extrude and revolve at 058b6c9807):
@@ -113,7 +113,7 @@ Any OCCT failure but a stop falls back to solidcore with the reason logged.
 
 The naming gate takes no new failure, so it fails too.
 
-**The kernel's own tests** (`cargo test -p solidcraft-kernel --lib --features backend-occt`, the
+**The kernel's own tests** (`cargo test -p solidcraft-kernel-solidcore --lib --features backend-occt`, the
 tests that switch kernels left out, at 058b6c9807): 1264 of 1269 pass on solidcore (the five
 others fail on `main` too, https://github.com/tangency-labs/solidcore/issues/3445) and 1110 on
 OCCT. Most of the 159 that fail on OCCT ask for the history of a boolean or a fillet, which OCCT

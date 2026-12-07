@@ -1276,3 +1276,60 @@ fn each_direction_of_a_pattern_has_its_own_spacing_dimension_driven_on_its_own()
     let value = |id: &str| sk.constraints.iter().find(|c| c.id == id).and_then(|c| c.kind.value()).unwrap();
     assert!(close(value(&along), 15.0) && close(value(&across), 5.0), "each dimension measures its own spacing");
 }
+
+/// Trimming or breaking a circle of a circular pattern opens it into an arc, which has no radius
+/// of its own for the pattern to hold. It was refused with "pattern radius needs two circles or
+/// ellipses" from 0.11.0 on; now the trim goes through and the pattern's association is released,
+/// as trimming a patterned line's end releases it, with every circle left where it was (#27474).
+#[test]
+fn trimming_or_breaking_a_patterned_circle_releases_the_pattern() {
+    let build = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":25,"id":"big"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,25],"radius":2.5,"id":"seed"}));
+        let copies = ids(&run(&mut s, "sketch.pattern.circular", json!({"entities":["seed"],"center":[0,0],"count":6}))["curves"]);
+        (s, copies)
+    };
+    // The outside of a circle centred on the big circle: the piece the trim takes, between the
+    // two crossings.
+    let outside = |s: &Session, id: &str| {
+        let c = point(&sketch(s), &format!("{id}.center"));
+        let u = c.normalized().unwrap();
+        (c, c + u * 2.5)
+    };
+    let pattern_relations = |s: &Session| {
+        sketch(s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. })).count()
+    };
+    for (command, which) in [("sketch.trim", 0), ("sketch.trim", 3), ("sketch.trim", usize::MAX), ("sketch.break", 0)] {
+        let (mut s, copies) = build();
+        let target = copies.get(which).cloned().unwrap_or_else(|| "seed".into());
+        let centres: Vec<Vec2> =
+            std::iter::once("seed").chain(copies.iter().map(String::as_str)).map(|id| point(&sketch(&s), &format!("{id}.center"))).collect();
+        let (centre, at) = outside(&s, &target);
+        let before = s.doc.to_json();
+        let out = run(&mut s, command, json!({"curve": &target, "at": [at.x, at.y]}));
+        assert_eq!(out["sketch"]["solved"], true, "{command} {target}: {out}");
+        let sk = sketch(&s);
+        let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(&target).unwrap()].kind else {
+            panic!("{command} {target}: {:?}", sk.curves[sk.curve_index(&target).unwrap()].kind)
+        };
+        assert!(sk.point(c).unwrap().dist(centre) < 1e-6, "{command} {target}");
+        for p in [a, b] {
+            assert!((sk.point(p).unwrap().dist(centre) - 2.5).abs() < 1e-6, "{command} {target}");
+        }
+        // The association goes; the circles stay where the pattern put them.
+        assert!(sk.patterns.is_empty(), "{command} {target}");
+        assert_eq!(pattern_relations(&s), 0, "{command} {target}");
+        let after: Vec<Vec2> =
+            std::iter::once("seed").chain(copies.iter().map(String::as_str)).map(|id| point(&sk, &format!("{id}.center"))).collect();
+        for (was, now) in centres.iter().zip(&after) {
+            assert!(was.dist(*now) < 1e-6, "{command} {target}: {was:?} -> {now:?}");
+        }
+        check_relations(&s);
+        // It saves and reopens, and undo brings the pattern back.
+        solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(sketch(&s).patterns.len(), 1);
+    }
+}

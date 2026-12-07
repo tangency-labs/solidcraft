@@ -7,8 +7,8 @@ use crate::schema::{input_schema_for, output_schema_for};
 
 #[test]
 fn route_params_list_their_keys() {
-    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "name", "od"]);
-    assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "name", "od", "route"]);
+    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "cut_length", "lengths", "name", "od"]);
+    assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "cut_length", "lengths", "name", "od", "route"]);
     let list = input_schema_for::<RouteListParams>();
     assert_eq!(list.as_value()["type"], "object");
     assert_keys(list, &[]);
@@ -58,12 +58,12 @@ fn route_list_schema_publishes_exact_paths_and_bend_inputs() {
         .find(|variant| variant["properties"]["state"]["const"] == "at")
         .unwrap();
     let required = at["required"].as_array().unwrap();
-    for key in ["anchor", "occurrence", "path", "at", "radius", "round"] {
+    for key in ["anchor", "occurrence", "path", "at", "radius", "round", "direction", "slides"] {
         assert!(required.contains(&Value::from(key)), "{at}");
     }
     assert!(conforms(
         root,
         at,
-        &json!({"state": "at", "anchor": 0, "occurrence": "root", "path": [], "at": [0, 0, 0], "radius": null, "round": false})
+        &json!({"state": "at", "anchor": 0, "occurrence": "root", "path": [], "at": [0, 0, 0], "radius": null, "round": false, "direction": null, "slides": false})
     ));
 }

@@ -8,6 +8,11 @@
 macro_rules! navigation_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// FreeCAD-style Rounded Arcball orbit: the sphere rolls when the pointer moves near
+            /// a screen corner. Independent of the Turntable/Free choice and of the orbit keys.
+            arcball_orbit: bool = false, PAGE_NAVIGATION => check_tr("nav.arcball_orbit.label");
+            /// Angle multiplier for Rounded Arcball, matching FreeCAD's default sensitivity of 2.
+            arcball_sensitivity: f32 = 2.0, PAGE_NAVIGATION, accept(0.25..=4.0) => slider("ui.arcball_sensitivity", 0.25..=4.0, 0.05, |v| format!("{v:.2}×"), "prefs:arcball_sensitivity");
             /// While the Browser has the keyboard (the last click was on one of its rows), Up/Down move
             /// the selection, Left/Right fold or unfold, and the arrows do not turn the view (#17931).
             /// Off: the arrows always turn the view, as before.

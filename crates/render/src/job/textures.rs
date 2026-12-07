@@ -10,10 +10,10 @@ use crate::{
     texture_input::{MapRole, TextureSource},
     texture_sampling::TextureView,
 };
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{srgb8_to_linear, unit_direction};
 use std::sync::{Arc, OnceLock};
 

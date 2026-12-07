@@ -3760,7 +3760,6 @@
   "nav.touchpad.zoom": "Zoom (vertikal scrollen oder Finger spreizen/zusammenziehen)",
   "nav.touchscreen.help": "Mit einem Finger ziehen, um die Ansicht zu drehen, mit zwei Fingern zum Verschieben und die Finger zum Zoomen zusammen- oder auseinanderziehen. Deaktivieren, um beim Ziehen mit dem Finger die Mausbelegung zu verwenden.",
   "nav.touchscreen.label": "Touchscreen-Navigation",
-  "nav.upright_orbit_unrolls.help": "Ist die Ansicht gekippt (Ausrichten auf eine Skizze auf einer geneigten Ebene oder die Drehpfeile des Ansichtswürfels), richtet das Orbiten sie beim Ziehen wieder auf, und das Modell dreht sich in Zeigerrichtung. Aus: Eine gekippte Ansicht behält beim Orbiten ihre Neigung, eine auf dem Kopf stehende Ansicht bleibt so.",
   "nav.upright_orbit_unrolls.label": "Orbiten richtet eine gekippte Ansicht auf",
   "navbar.agent_chat": "Chat-Bereich des Assistenten",
   "navbar.agent_cursor": "Agentencursor zeigen",
