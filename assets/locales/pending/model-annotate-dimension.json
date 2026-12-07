@@ -1,6 +1,6 @@
 {
   "en": {
-    "ui.model_gdt.dimension_title": "DIMENSION",
+    "ui.model_gdt.dimension_title": "Dimension",
     "ui.model_gdt.measure": "Measure",
     "ui.model_gdt.measure_tip": "One or two edges or vertices the dimension measures.",
     "ui.model_gdt.pick_dimension": "Pick one or two edges or vertices to measure.",
@@ -28,7 +28,7 @@
     "ui.model_gdt.place_dimension": "ビューをクリックして文字を平面上に配置するか、2つ目のエッジまたは頂点を選択してください。"
   },
   "vi": {
-    "ui.model_gdt.dimension_title": "KÍCH THƯỚC",
+    "ui.model_gdt.dimension_title": "Kích thước",
     "ui.model_gdt.measure": "Đo",
     "ui.model_gdt.measure_tip": "Một hoặc hai cạnh hay đỉnh mà kích thước đo.",
     "ui.model_gdt.pick_dimension": "Chọn một hoặc hai cạnh hay đỉnh để đo.",
