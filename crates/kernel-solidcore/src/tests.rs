@@ -4281,11 +4281,21 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
+    // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
+    // refusal says where and why and names no size, rather than one that does not build.
     for r in [8.0, 5.0] {
-        let Err(KernelError::TooLarge(why)) = fillet(&body, &chain, r) else { panic!("{r}: refused as too large") };
+        let start = std::time::Instant::now();
+        let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
+        let alone = start.elapsed();
+        let start = std::time::Instant::now();
+        let refused = fillet(&body, &chain, r);
+        eprintln!("foot round r {r}: estimate alone {alone:?}, with its one build {:?}", start.elapsed());
+        assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
+        let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert_eq!(named_fit(&why), None, "{r}: {why}");
     }
+    assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.

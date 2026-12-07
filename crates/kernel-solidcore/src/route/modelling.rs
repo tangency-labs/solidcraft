@@ -567,17 +567,44 @@ fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> 
     if let Err(e) = super::held_kernel::holds_all(&[a, b], OpKind::Boolean.name())? {
         return Some(Err(e));
     }
+    // A tool apart from the body (their boxes, grown by the tolerances, do not meet) leaves a cut
+    // the body itself, with everything it carries, and an intersection nothing, as solidcore's
+    // boolean has them (`ops::boolean`): no kernel is asked to intersect what cannot meet. Only
+    // that test says so: a kernel's result whose history keeps every face of the body is still
+    // its own answer (a cut by a tool through material cut away already makes its edges again).
+    if matches!(op, BoolOp::Cut | BoolOp::Intersect) {
+        match crate::ops::apart(a, b) {
+            Ok(true) => {
+                let left = match op {
+                    BoolOp::Cut => Some(crate::boolean_record::operand(a, 0, &crate::record::counts(&[a, b]))),
+                    _ => None,
+                };
+                return Some(crate::ops::with_operand_roles(a, b, op, Ok(left)));
+            }
+            Ok(false) => {}
+            Err(e) => return Some(Err(e)),
+        }
+    }
     let made = match super::held_kernel::ask(OpKind::Boolean.name(), |k| k.boolean(a.held_body()?, b.held_body()?, op))? {
         Ok(made) => made,
         Err(e) => return Some(Err(e)),
     };
     let Some(made) = made else { return Some(Ok(None)) };
     let body = Body::held(made);
-    Some(match body.kernel_history(Some(&[a, b])) {
-        Some(Ok(history)) => body.with_history(history, &[a, b]).map(Some),
-        Some(Err(e)) => Err(e),
-        None => Ok(Some(body)),
-    })
+    let body = match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => match body.with_history(history, &[a, b]) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e)),
+        },
+        Some(Err(e)) => return Some(Err(e)),
+        None => body,
+    };
+    // What solidcore's boolean keeps on its result beside the shape, read from the operands as
+    // the model holds them and the result's history: their regularization protection, the lines
+    // their faces were split along on purpose, imported faces' identities and the planar
+    // construction and shell roles on supports the result kept. The kernel made the shape from
+    // its own forms of the operands, which know none of what the model set on them after.
+    Some(crate::ops::with_operand_roles(a, b, op, Ok(Some(body))))
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
