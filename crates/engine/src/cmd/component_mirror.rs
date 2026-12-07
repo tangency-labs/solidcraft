@@ -70,7 +70,11 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             sources.push(id);
         }
     }
-    let plane = super::super::features::plane_param(s, p.get("plane"), cmd)?;
+    // A picked face too, as the Mirror window sends it, read as Mirror of bodies reads it.
+    let plane = super::super::features::mirror_plane(s, p, cmd)?;
+    if p.get("plane").is_some_and(|v| v.get("face").is_some()) {
+        super::super::sketch::face::capture_positions(s, &plane)?;
+    }
     let frame = match &plane {
         PlaneRef::Construction { feature, .. } => s.doc.feature(feature.0).map_or(0, |f| f.component),
         _ => frame,
