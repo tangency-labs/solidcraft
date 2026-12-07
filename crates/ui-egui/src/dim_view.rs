@@ -304,6 +304,7 @@ pub fn cancel() {
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
+    MENU_OVER_PLACEMENT.set(false);
     PAD_AT.set(None);
     CHIP_RECT.with(|r| r.set(None));
     PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
@@ -313,6 +314,10 @@ pub fn cancel() {
 
 std::thread_local! {
     static CONSUMED_OUTSIDE_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The view's right-click menu is open over the value box of a dimension being placed on a
+    /// circle or arc (decided as the box is drawn, before it takes its edit out of `EDIT`): the
+    /// box stays open under the menu, and the menu has the pointer and Esc (#26649).
+    static MENU_OVER_PLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn consumed_outside_press() -> bool {
@@ -2267,7 +2272,13 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.input(|i| i.pointer.any_down() || i.pointer.primary_clicked() || i.pointer.primary_released()) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
+    let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
+    if menu_was_over && !MENU_OVER_PLACEMENT.get() {
+        // The menu closed (Esc, a click outside it, or a row that leaves the placement on): the
+        // value box takes the keyboard back, so typing a value goes on working.
+        e.fresh = FRESH;
+    }
     if !ctx.input(|i| i.pointer.any_down()) {
         e.caret = egui::TextEdit::load_state(ctx, egui::Id::unique("sc_dim_edit")).and_then(|s| s.cursor.char_range()).or(e.selection);
     }
@@ -2417,9 +2428,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
-                    } else if crate::context_menu::dimension_placement_open(app) {
-                        // Keep the live placement box open while its right-click radius/diameter
-                        // menu is open, without stealing focus away from the menu.
+                    } else if MENU_OVER_PLACEMENT.get() {
+                        // The view's menu is open over the placement: the box stays as it is and
+                        // leaves the keyboard focus to the menu.
                     } else if e.fresh > 0
                         || on_pad
                         || (lost_or_outside_press && press_on_reference)
@@ -2436,7 +2447,10 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if r.lost_focus() {
                         done = Some(false);
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) || pad_key == Some(crate::ui_kit::PadKey::Cancel) {
+                    // Esc with the view's menu open closes only the menu.
+                    if (!MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                        || pad_key == Some(crate::ui_kit::PadKey::Cancel)
+                    {
                         done = Some(false);
                         // Esc cancels the whole dimension, picks included.
                         escaped = true;
