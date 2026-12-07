@@ -68,6 +68,34 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+/// #27480: an extruded ring's inward cylinder exchanges the axial and angular
+/// NURBS directions. Its bore and a cut plate bore have the same physical depth.
+#[test]
+fn an_extruded_washer_bore_measures_thickness_not_circumference() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.25}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2.5, "name": "Washer", "body_name": "Washer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2.5, "corner": [20, -5, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4.5, "height": 2.5, "base": [25, 0, 0], "operation": "cut", "targets": ["Plate"]}));
+    for (body, x) in [("Washer", 0.0), ("Plate", 25.0)] {
+        let result = run(&mut s, "inspect.holes", json!({"body": body}));
+        assert_eq!(holes(&result).len(), 1, "{body}: {result}");
+        let h = at(&result, x, 0.0);
+        assert!(close(&h["diameter"], 4.5) && close(&h["depth"], 2.5), "{body}: {h}");
+        assert_eq!(h["through"], true, "{body}: {h}");
+        let entry = h["center"][2].as_f64().unwrap();
+        let axis = h["axis"][2].as_f64().unwrap();
+        let exit = entry + 2.5 * axis;
+        assert!(
+            ((entry - 2.5).abs() < 1e-3 && exit.abs() < 1e-3) || (entry.abs() < 1e-3 && (exit - 2.5).abs() < 1e-3),
+            "{body}: entry and exit must lie on the physical faces: {h}",
+        );
+    }
+}
+
 #[test]
 fn a_mirrored_hole_is_reported_where_it_ends_up() {
     let mut s = Session::default();
