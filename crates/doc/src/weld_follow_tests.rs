@@ -106,6 +106,24 @@ fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     assert_eq!(moved.picks["line"][1].face, Some([-15.0, 0.0, 8.0]));
 }
 
+/// T345: the start an intermittent fillet chooses on its first follow is saved named, like its
+/// other picks: moved with the web straight after, it is found by its name and the weld builds,
+/// not lost at the start's old place.
+#[test]
+fn an_intermittent_fillet_s_new_start_is_named_and_follows_the_parts() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let mut s = fillet(&before, -4.0);
+    s.spans = Some(crate::weld::WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let (named, _) = built(&saved(s), &before);
+    let start = named.picks.get("start").unwrap_or_else(|| panic!("no start saved: {:?}", named.picks));
+    assert!(!start.is_empty() && start.iter().all(|p| p.name.as_deref().is_some_and(|n| !n.is_empty())), "{start:?}");
+
+    // the web moves 10 mm along the plate straight after: the start follows it by its name
+    let after = evaluated(tee(6.0, 80.0)).state();
+    let f = follow_weld(&saved(named), &parts(&after));
+    assert_eq!(f.status, WeldStatus::Built);
+}
+
 #[test]
 fn a_weld_whose_face_or_part_is_gone_is_lost() {
     let before = evaluated(tee(-4.0, 60.0)).state();

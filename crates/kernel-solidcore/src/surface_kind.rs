@@ -569,15 +569,23 @@ pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
     out
 }
 
-/// Whether every face beside the planar face `face` of `b` is a straight wall square to it: the
-/// walls a loft end square to the face meets with G1, G2 and G3 exactly (#20545). solidcore reads
-/// it off the record (`solidcore_ops::face_surface::walls_square_to`). `None` when `face` is not
-/// a plane (or out of range, or of a mesh body).
-pub fn walls_square_to(b: &Body, face: usize) -> Option<bool> {
+/// The draft a loft end on the planar face `face` of `b` follows the faces beside it with
+/// (#20545): `Some(Some(a))` when they are all straight walls square to it (`a` 0) or all
+/// planes and cones about its normal leaning by one angle `a` (radians; positive outward from
+/// the face on the way out of the material), the drafted extrusion of its outline that a
+/// drafted loft end meets with G1, G2 and G3 exactly; `Some(None)` when they are not. solidcore
+/// decides (`solidcore_ops::face_surface::walls_draft_to`). `None` when `face` is not a plane
+/// (or out of range, or of a mesh body).
+pub fn walls_draft_to(b: &Body, face: usize) -> Option<Option<f64>> {
     if b.is_mesh() {
         return None;
     }
-    solidcore_ops::face_surface::walls_square_to(b.record(), face)
+    let form = b.ops_body()?;
+    let (ops, order) = &*form;
+    match solidcore_ops::face_surface::walls_draft_to(ops, order, b.record(), face)? {
+        solidcore_ops::face_surface::Draft::Along(a) => Some(Some(a)),
+        solidcore_ops::face_surface::Draft::Other => Some(None),
+    }
 }
 
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)

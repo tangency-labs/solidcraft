@@ -81,6 +81,10 @@ pub struct SurfaceExtrudeParams {
     /// `to_offset`.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's
+    /// walls are. False: a wall per span, as surface extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

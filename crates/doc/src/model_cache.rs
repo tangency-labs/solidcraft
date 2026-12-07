@@ -341,6 +341,7 @@ struct BodyKey {
     mesh: usize,
     names: usize,
     imported: usize,
+    repair_issue: usize,
     key: u64,
     feature: u64,
     component: u64,
@@ -364,6 +365,7 @@ impl BodyKey {
             mesh: Arc::as_ptr(&b.mesh) as usize,
             names: b.names.id(),
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+            repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
             key: b.key,
             feature: b.feature,
             component: b.component,
@@ -566,6 +568,9 @@ impl Writer {
                 r["imported"]["name"] = json!(look.name);
                 r["imported"]["face_names"] = json!(look.face_names);
             }
+        }
+        if let Some(issue) = &b.repair_issue {
+            r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
@@ -1081,6 +1086,10 @@ impl SavedModel {
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
+            }
+            if let Some(issue) = r.get("repair_issue") {
+                let issue: kernel::ImportIssue = serde_json::from_value(issue.clone()).map_err(|_| bad("saved model: repair issue"))?;
+                b.repair_issue = Some(Arc::new(issue));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
