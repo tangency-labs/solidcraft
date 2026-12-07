@@ -808,14 +808,16 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(fp) = p.get(fk).and_then(vec3) {
             let mut n = side_face(st, fk, &[fp])?;
             // The target may be a mesh body's facet, which only its triangles give a normal for.
-            if n.is_none() && fk == "to_face" && face_pick(st, fp).is_none() {
-                if let Some((body, normal)) = super::face::mesh_facet(st, fp) {
-                    if moved.contains(&body) {
-                        return Err(bad(cmd, on_moving(fk)));
-                    }
-                    mesh_target.set(true);
-                    n = Some(normal);
+            if n.is_none()
+                && fk == "to_face"
+                && face_pick(st, fp).is_none()
+                && let Some((body, normal)) = super::face::mesh_facet(st, fp)
+            {
+                if moved.contains(&body) {
+                    return Err(bad(cmd, on_moving(fk)));
                 }
+                mesh_target.set(true);
+                n = Some(normal);
             }
             let n = n.ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
             return Ok((fp, Some(n)));
