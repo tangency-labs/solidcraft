@@ -1,11 +1,12 @@
 //! `EvalKey` reads the design's feature-to-component map from the pass's one [`FeatureComponents`]
-//! instead of building a set for each feature. `EvalKey::new`, which builds its own set as the key
-//! always did, is the reference the keys are compared with.
+//! instead of building a set for each feature; a key of the capture stepper's copy of the design
+//! still maps that copy itself. `EvalKey::new`, which builds its own set as the key always did, is
+//! the reference the keys are compared with.
 
 use cad_values::Vec3;
 
 use super::cost_tests::counted;
-use super::{ComponentDigests, EvalKey, FeatureComponents, ImportDigests, ModelState, construction_indices, evaluation_values};
+use super::{CaptureStepper, ComponentDigests, EvalKey, FeatureComponents, ImportDigests, ModelState, construction_indices, evaluation_values};
 use crate::*;
 
 struct Lcg(u64);
@@ -86,19 +87,67 @@ fn keys_match_the_key_that_builds_its_own_set() {
     }
 }
 
-/// The capture stepper evaluates a copy of the design: the set built from the original answers
-/// by searching the copy's timeline, as the chain fingerprint already relies on.
+/// The keys of `copy`, a copy of the design the pass's `set` maps, built with that set and as
+/// `EvalKey::new` builds them: the same fields, and the same timelines mapped (the key maps the
+/// copy itself rather than searching it for each body it reads). Returns the timelines mapped.
+fn assert_keys_of_a_copy(copy: &Document, model: &Model, set: &FeatureComponents) -> usize {
+    let mut maps = 0;
+    for i in 0..copy.features.len() {
+        let (shared, own) = (key(copy, model, i, Some(set)), key(copy, model, i, None));
+        assert_eq!(shared, own, "feature {i}");
+        maps += own.1;
+    }
+    maps
+}
+
+/// The capture stepper evaluates a copy of the design: a key of the copy given the set of the
+/// original is the key that builds its own set.
 #[test]
-fn a_set_of_another_copy_of_the_design_gives_the_same_keys() {
+fn a_key_of_another_copy_of_the_design_maps_that_copy() {
     let mut doc = Document::new("eval key components copy");
-    boxes(&mut doc, 7, 30, 4);
+    boxes(&mut doc, 11, 64, 6);
     let mut model = Model::new();
     model.evaluate(&doc);
     let copy = doc.clone();
-    let other = FeatureComponents::new(&copy);
-    for i in 0..doc.features.len() {
-        assert_eq!(keys(&doc, &model, i, Some(&other)), keys(&doc, &model, i, None), "feature {i}");
+    let maps = assert_keys_of_a_copy(&copy, &model, &FeatureComponents::new(&doc));
+    assert!(maps >= 1, "no key of the cuts found a body's part through its feature");
+}
+
+type Bodies = Vec<(String, u64, Option<i64>)>;
+type Results = Vec<(u64, Option<String>, bool, Bodies)>;
+
+/// Each result's feature, error, skip and bodies (name, feature, volume to the cubic micrometre).
+fn results(model: &Model) -> Results {
+    let body = |b: &super::ModelBody| (b.name.clone(), b.feature, b.volume().map(|v| (v * 1e9).round() as i64));
+    model.results.iter().map(|r| (r.id, r.error.clone(), r.skipped, r.state.bodies.iter().map(body).collect())).collect()
+}
+
+/// A design with a captured position is evaluated on the capture stepper's copy of it. The keys of
+/// that copy built with the pass's set of the design are the keys built with their own set, and a
+/// pass taking earlier results by those keys gives the model a pass from scratch gives.
+#[test]
+fn keys_on_the_capture_steppers_copy_match_and_its_pass_matches_a_pass_from_scratch() {
+    let mut doc = Document::new("eval key components stepper");
+    boxes(&mut doc, 11, 64, 6);
+    doc.occurrences.first_mut().expect("a component's occurrence").base_transform = Some(crate::IDENTITY);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let stepper = CaptureStepper::new(&doc, &evaluation_values(&doc).0).expect("the design steps its captured positions");
+    let maps = assert_keys_of_a_copy(stepper.doc(), &model, &FeatureComponents::new(&doc));
+    assert!(maps >= 1, "no key of the cuts found a body's part through its feature");
+
+    // Editing the first feature changes every chain fingerprint after it: each later feature
+    // reaches its key on the stepper's copy.
+    let mut edited = doc.clone();
+    let first = &mut edited.features[0].kind;
+    assert!(matches!(first, FeatureKind::Box { .. }), "the first feature is a box");
+    if let FeatureKind::Box { height, .. } = first {
+        *height = "5".into();
     }
+    model.evaluate(&edited);
+    let mut cold = Model::new();
+    cold.evaluate(&edited);
+    assert_eq!(results(&model), results(&cold));
 }
 
 /// A feature of a component the design lacks, and a feature id repeated in the timeline: the

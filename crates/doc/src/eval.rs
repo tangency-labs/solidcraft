@@ -5131,8 +5131,9 @@ impl EvalKey {
         Self::with_components(doc, vals, f, fp, ctx, shared, st, steps, constructions, components, &FeatureComponents::new(doc))
     }
 
-    /// [`EvalKey::new`] with the pass's [`FeatureComponents`] of the same design, built once
-    /// rather than for each feature.
+    /// [`EvalKey::new`] with the pass's [`FeatureComponents`], built once rather than for each
+    /// feature. A key of another document than the set's (the capture stepper's copy of the
+    /// design) maps that document's timeline itself, as [`EvalKey::new`] does.
     #[allow(clippy::too_many_arguments)]
     fn with_components(
         doc: &Document,
@@ -5147,6 +5148,15 @@ impl EvalKey {
         components: &ComponentDigests,
         feature_components: &FeatureComponents,
     ) -> EvalKey {
+        // The set of another document would search this one's timeline for each body read: a
+        // join reading many bodies would cost its timeline for each of them.
+        let own;
+        let feature_components = if std::ptr::eq(doc, feature_components.doc) {
+            feature_components
+        } else {
+            own = FeatureComponents::new(doc);
+            &own
+        };
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
             ^ placement_digest(doc, f, Some(st), feature_components)
