@@ -176,17 +176,16 @@
 use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
-use super::series::{v_hull, GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, V3, VZ};
+use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
 use super::station::{
-    ders_basis_flat, gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with,
-    gn_top_jets, knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials,
-    StationOptions,
+    gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with, gn_top_jets,
+    knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
     gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayScalar, TAY,
 };
 use super::taylor_model::Tm;
-use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
+use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
 pub use crate::geom::nurbs_enclosure::{
@@ -197,6 +196,9 @@ pub use crate::geom::nurbs_enclosure::{
 };
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+pub use crate::nurbs::curve_enclosure::{
+    curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
+};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -220,291 +222,6 @@ macro_rules! gn_try {
             Err(_) => return Ok($none),
         }
     };
-}
-
-/// `sm_NurbsCurve`: a NURBS curve's data (the leader), as [`Nurbs`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct NurbsCurve {
-    /// The degree.
-    pub p: usize,
-    /// The number of control points.
-    pub n: usize,
-    /// The full knot vector.
-    pub u: Vec<f64>,
-    /// The homogeneous control points `(x w, y w, z w, w)`.
-    pub pw: Vec<f64>,
-}
-
-impl NurbsCurve {
-    /// `sm_NurbsCurveOf`: the data of a B-spline curve.
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` when the curve has no NURB, its degree, knots and control points do not
-    /// agree, or a weight is not positive.
-    pub fn of(c: &BSplineCurve) -> Result<Self> {
-        let (knots, mult) = c.knots(None)?;
-        let (cps, ws) = c.control_polygon()?;
-        let p = c.degree()?;
-        let n = cps.len();
-        let mut u = Vec::new();
-        for (&k, &m) in knots.iter().zip(&mult) {
-            for _ in 0..m {
-                u.push(k);
-            }
-        }
-        // "SmGnSectionFSG: the centre line's NURBS data do not agree"
-        if p < 1 {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionUnsupported(SectionLimit::DegreeBelowOne),
-            ));
-        }
-        if u.len() != n + p + 1 {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::Defect {
-                    why: "the curve's knots do not number its control points plus its order: \
-                          a B-spline curve the kernel holds keeps the two consistent",
-                },
-            ));
-        }
-        let rational = ws.len() == cps.len();
-        let mut pw = Vec::new();
-        for (i, cp) in cps.iter().enumerate() {
-            let w = if rational {
-                ws.get(i).copied().unwrap_or(f64::NAN)
-            } else {
-                1.0
-            };
-            let positive = w > 0.0;
-            if !positive {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::SectionUnsupported(SectionLimit::CurveWeightNotPositive),
-                ));
-            }
-            pw.extend_from_slice(&[cp.x * w, cp.y * w, cp.z * w, w]);
-        }
-        Ok(Self { p, n, u, pw })
-    }
-}
-
-/// `sm_CurveDerivsOver`: the derivatives `D[0..=ld]` of the curve's polynomial piece
-/// `piece` (the span of the knots it starts at; `None`: each piece `s` covers) for every
-/// parameter in `s`, enclosed (hulled over the pieces).
-///
-/// # Errors
-///
-/// `SM_ERR` when no piece covers `s`.
-pub fn curve_derivs_over(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::None)
-}
-
-/// [`curve_derivs_over`] of the curve moved by `−about`: the derivatives of `C − about`,
-/// the homogeneous curve's point derivatives taken less `about` times the weight's, in
-/// intervals, before the quotient. The derivatives of order above 0 are those of `C`;
-/// enclosed about a point near `s` they are far narrower where the weights vary (the
-/// quotient's `w_i C` terms are of the size of `C − about`, not of `C`'s distance from the
-/// origin), as [`nurbs_partials_over_piece_about`] encloses a surface's partials.
-///
-/// # Errors
-///
-/// As [`curve_derivs_over`].
-pub fn curve_derivs_over_about(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-    about: [f64; 3],
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::About(about))
-}
-
-/// [`curve_derivs_over`], the rational quotient on each non-degenerate piece taken about the
-/// curve's point at the piece's middle `o` and added back to `D[0]` (`(C − o) + o`), with no
-/// extra basis evaluation. On a rational curve far from the origin every derivative is far
-/// narrower than from the origin (as [`nurbs_partials_within_span_centred`] centres a
-/// surface's partials); a single-point interval (`a == b`), or a piece where `o` is not
-/// finite, is enclosed identically to [`curve_derivs_over`].
-///
-/// # Errors
-///
-/// As [`curve_derivs_over`].
-pub fn curve_derivs_over_centred(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::Middle)
-}
-
-/// The point the rational quotient of [`derivs_over`] is taken about.
-#[derive(Clone, Copy)]
-enum CurveShift {
-    /// The origin: the derivatives of `C`.
-    None,
-    /// `about`: the derivatives of `C − about` ([`curve_derivs_over_about`]).
-    About([f64; 3]),
-    /// Each non-degenerate piece's midpoint `o`, added back to `D[0]`
-    /// ([`curve_derivs_over_centred`]).
-    Middle,
-}
-
-/// [`curve_derivs_over`], the quotient taken about the point `shift` names.
-fn derivs_over(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-    shift: CurveShift,
-) -> Result<Vec<V3<Ivl>>> {
-    let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
-    let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
-    let fixed = piece.is_some();
-    let p = cn.p;
-    let mut first = true;
-    let mut rd = vec![VZ; ld + 1];
-    for k in k0..=k1 {
-        let ki = k as isize;
-        let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
-        if !has_span {
-            continue; // a knot repeated: no span
-        }
-        let a = if k == p || fixed {
-            s.lo
-        } else {
-            cmax(s.lo, knot(&cn.u, ki))
-        };
-        let b = if k + 1 == cn.n || fixed {
-            s.hi
-        } else {
-            cmin(s.hi, knot(&cn.u, ki + 1))
-        };
-        // an interval that ends on a knot is the span it lies in, not also the next one's
-        // end point
-        if a > b || (a == b && s.lo < s.hi) {
-            continue;
-        }
-        // the homogeneous curve is a polynomial of degree p on the span: its derivatives
-        // over [a, b] are its Taylor polynomials at the middle m, from exact point
-        // derivatives (rounding only)
-        let m = 0.5 * (a + b);
-        let nb = ders_basis_flat(&cn.u, k, p, Ivl::from(m), p);
-        let mut am = vec![VZ; p + 1];
-        let mut wm = vec![IZ; p + 1];
-        for d in 0..=p {
-            let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
-            for j in 0..=p {
-                // k >= p (sm_Span)
-                let li = 4 * (k + j - p);
-                let nj = nb.at(d as isize, j as isize);
-                x = x + nj * Ivl::from(pw_at(&cn.pw, li));
-                y = y + nj * Ivl::from(pw_at(&cn.pw, li + 1));
-                z = z + nj * Ivl::from(pw_at(&cn.pw, li + 2));
-                w = w + nj * Ivl::from(pw_at(&cn.pw, li + 3));
-            }
-            if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
-                *ad = V3 { x, y, z };
-                *wd = w;
-            }
-        }
-        let (about, add_back) = match shift {
-            CurveShift::None => (None, false),
-            CurveShift::About(o) => (Some(o), false),
-            CurveShift::Middle if a == b => (None, false),
-            CurveShift::Middle => {
-                // The curve's point at the piece's middle, as doubles: any finite point is
-                // sound, and this makes C − o smallest over [a, b].
-                let a0 = at1(&am, 0, VZ);
-                let w0 = at1(&wm, 0, IZ).mid();
-                let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
-                let finite = o.iter().all(|x| x.is_finite());
-                (finite.then_some(o), finite)
-            }
-        };
-        if let Some([ox, oy, oz]) = about {
-            for (ad, &w) in am.iter_mut().zip(&wm) {
-                // (A − o w): the homogeneous form of C − o
-                ad.x = ad.x - Ivl::from(ox) * w;
-                ad.y = ad.y - Ivl::from(oy) * w;
-                ad.z = ad.z - Ivl::from(oz) * w;
-            }
-        }
-        let dt = Ivl::new(a, b) - Ivl::from(m);
-        let mut av = vec![VZ; ld + 1];
-        let mut wv = vec![IZ; ld + 1];
-        for d in 0..=ld {
-            let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
-            let mut f = 1.0_f64;
-            for j in d..=p {
-                if j > d {
-                    pwr = pwr * dt;
-                    f *= (j - d) as f64;
-                }
-                let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
-                let aj = at1(&am, j, VZ);
-                x = x + aj.x * c;
-                y = y + aj.y * c;
-                z = z + aj.z * c;
-                w = w + at1(&wm, j, IZ) * c;
-            }
-            if let (Some(ad), Some(wd)) = (av.get_mut(d), wv.get_mut(d)) {
-                *ad = V3 { x, y, z };
-                *wd = w;
-            }
-        }
-        let w0 = at1(&wv, 0, IZ);
-        let mut cv = vec![VZ; ld + 1];
-        for d in 0..=ld {
-            let mut v = at1(&av, d, VZ);
-            let mut c = 1.0_f64;
-            for i in 1..=d {
-                c = c * (d - i + 1) as f64 / i as f64;
-                let wi = at1(&wv, i, IZ);
-                let cdi = at1(&cv, d - i, VZ);
-                v.x = v.x - Ivl::from(c) * wi * cdi.x;
-                v.y = v.y - Ivl::from(c) * wi * cdi.y;
-                v.z = v.z - Ivl::from(c) * wi * cdi.z;
-            }
-            if let Some(cd) = cv.get_mut(d) {
-                *cd = V3 {
-                    x: v.x / w0,
-                    y: v.y / w0,
-                    z: v.z / w0,
-                };
-            }
-        }
-        if let (true, Some([ox, oy, oz])) = (add_back, about) {
-            // C = (C − o) + o, rounded outward
-            if let Some(c0) = cv.first_mut() {
-                c0.x = c0.x + Ivl::from(ox);
-                c0.y = c0.y + Ivl::from(oy);
-                c0.z = c0.z + Ivl::from(oz);
-            }
-        }
-        for (r, c) in rd.iter_mut().zip(&cv) {
-            if first {
-                *r = *c;
-            } else {
-                *r = v_hull(*r, *c);
-            }
-        }
-        first = false;
-    }
-    if first {
-        return Err(SolidError::blend(
-            OP,
-            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
-        ));
-    }
-    Ok(rd)
 }
 
 /// The piece's control weights' range where the box lies inside its closed knot span (the
@@ -4661,8 +4378,10 @@ pub fn gn_certify_span_reusing(
 #[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 mod tests {
+    use super::super::series::V3;
     use super::super::station::{as_b_spline, gn_solve_station_counted, nurbs_partials, vec3};
     use super::*;
+    use crate::error::blend::SectionDegeneracy;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;

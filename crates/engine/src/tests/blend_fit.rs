@@ -73,9 +73,10 @@ fn a_round_past_a_full_round_is_refused_naming_the_largest_that_fits_and_its_edg
     let uprights = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
     for r in [3.001, 3.5] {
         let e = s.execute("solid.fillet", &json!({"edges": uprights, "radius": r})).unwrap_err().to_string();
-        assert!(e.contains("the largest radius that fits is 3 mm"), "{r}: {e}");
+        // 3, the full round, a radius solidcore built the rounds at
+        assert!(e.contains("it builds at a radius of 3 mm"), "{r}: {e}");
         assert!(e.contains("allow, at the edge at ("), "{r}: {e}");
-        assert_eq!(e.matches("that fits is").count(), 1, "{r}: {e}");
+        assert_eq!(e.matches("it builds at").count(), 1, "{r}: {e}");
     }
     assert!((volume(&mut s) - 840.0).abs() < 1e-6, "the part stays as it was");
 }
@@ -90,7 +91,7 @@ fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
     let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 3})).unwrap_err().to_string();
     assert!(e.contains("the largest distance that fits is 2 mm"), "{e}");
     let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 3})).unwrap_err().to_string();
-    assert!(e.contains("the largest radius that fits is 2 mm"), "{e}");
+    assert!(e.contains("it builds at a radius of 2 mm"), "{e}");
     assert!((volume(&mut s) - 3200.0).abs() < 1e-6, "the part stays as it was");
 }
 
@@ -147,7 +148,7 @@ fn shallow_ellipse_boss_on_plate() -> Session {
 }
 
 fn assert_shallow_boss_fillet_refusal(error: &str) {
-    assert!(error.contains("the largest radius that fits is 0.3 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -186,7 +187,7 @@ fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
     // A circular boss already refused through the rail-misses-edge fit, which keeps a margin of
     // a thousand edge tolerances below the 0.3 mm height, so it names 0.29 mm.
-    assert!(error.contains("the largest radius that fits is 0.29 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.29 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -586,7 +587,8 @@ fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
 
 /// a shaft along x (radius 4 for x in [0, 6], radius 2 for x in [-8, 0]) with a flat
 /// cutting away everything below y = -d; the inside corner of the shoulder x = 0 is a circle of
-/// radius 2 cut in two unequal edges by the flat.
+/// radius 2 that the flat opens, and the seam of the radius 2 cylinder (at +z) splits what is
+/// left in two unequal pieces.
 fn flatted_shaft(d: Option<f64>) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
@@ -629,14 +631,16 @@ fn the_default_round_on_a_circle_split_by_a_flat_matches_the_closed_form_table()
     }
 }
 
-/// without the tangent chain, the default round rounds the edge picked, not the other one.
+/// without the tangent chain, a pick on either piece of the circle rounds the whole circle: the
+/// cylinder's seam alone splits it, and the seam is no edge of the part (the d = 1.9 row of the
+/// closed-form table above).
 #[test]
-fn the_default_round_without_the_chain_rounds_the_picked_edge_of_a_split_circle() {
-    for (pick, want) in [([0.0, 2.0, 0.0], 339.002_321_5), ([0.0, -1.0, 1.732_050_8], 338.484_375_5)] {
+fn the_default_round_without_the_chain_rounds_the_whole_circle_that_the_seam_alone_splits() {
+    for pick in [[0.0, 2.0, 0.0], [0.0, -1.0, 1.732_050_8]] {
         let mut s = flatted_shaft(Some(1.9));
         run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": false}));
         let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-6, "pick {pick:?}: {got} vs {want}");
+        assert!((got - 339.184_922_1).abs() < 1e-6, "pick {pick:?}: {got} vs 339.1849221");
     }
 }
 
@@ -733,6 +737,77 @@ fn groove_then_chamfer_tube_2_5_has_the_derived_volume() {
     assert!(!lines.iter().any(|l| l.contains("FAIL")), "{}", lines.join("\n"));
 }
 
+/// #26589: a 20 x 40 x 3 plate with 2 mm plan corners, its top edge rounded r 1 (cylinders
+/// along the sides, tori at the corners), then cut flat at z 2.4. The crease between the flat
+/// top and the narrow strip of the r 1 round left below it (z 2.0 to 2.4) takes a round only
+/// while the ball touching the top at z 2.4 touches the strip above its lower edge: r <= 0.4.
+fn plate_with_cut_round_top() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-10, -20], "p1": [10, 20], "radius": "2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3", "operation": "new", "body_name": "plate"}));
+    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "1", "edges": [[0, 20, 3]]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "30", "width": "50", "height": "2.4", "corner": [-15, -25, 0], "operation": "intersect", "targets": ["plate"]}),
+    );
+    s
+}
+
+/// A round of the crease just too large for the strip is refused naming the radius that fits,
+/// not failed with SMLib's corner error (status 1001).
+#[test]
+fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
+    let mut s = plate_with_cut_round_top();
+    let error = s.execute("solid.fillet", &json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]]})).unwrap_err().to_string();
+    assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3"), "{error}");
+    assert!(!error.contains("status 1001"), "{error}");
+    let named: f64 = error.split_once("it builds at a radius of ").and_then(|(_, r)| r.split(' ').next()).and_then(|r| r.parse().ok()).unwrap();
+    assert!(named > 0.38 && named < 0.4, "{error}");
+}
+
+/// The material the crease's round of `radius` takes off the plate (`fit` as the fillet's),
+/// after checking the result is one closed valid body.
+fn crease_round_removes(radius: &str, fit: Option<&str>) -> f64 {
+    let mut s = plate_with_cut_round_top();
+    let before = volume(&mut s);
+    let mut params = json!({"body": "plate", "radius": radius, "edges": [[-9.9165, 0, 2.4]]});
+    if let Some(fit) = fit {
+        params["fit"] = json!(fit);
+    }
+    run(&mut s, "solid.fillet", params);
+    {
+        let state = s.model.state();
+        let body = &state.body("plate").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "{radius} {fit:?}");
+        assert!(body.validity().is_empty(), "{radius} {fit:?}: {:?}", body.validity());
+    }
+    before - volume(&mut s)
+}
+
+/// Below the limit the crease's round builds, one closed valid body, taking material off.
+#[test]
+fn crease_round_that_fits_the_narrow_round_builds() {
+    let removed = crease_round_removes("0.39", None);
+    assert!(removed > 0.0, "{removed}");
+}
+
+/// With `fit: reduce` the same round is reduced to a radius that builds: the search for the
+/// largest that builds starts from the fit named (between 0.38 and 0.4 mm) and may end a
+/// little past it, short of 0.41 mm, which the report found failing. The section a round takes
+/// grows as its radius squared, so it takes off between 0.38²/0.39² and 0.41²/0.39² of what
+/// the 0.39 mm round does.
+#[test]
+fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
+    let reduced = crease_round_removes("0.5", Some("reduce"));
+    let at_039 = crease_round_removes("0.39", None);
+    let ratio = reduced / at_039;
+    assert!(ratio > 0.94 && ratio < 1.11, "{reduced} vs {at_039}");
+}
+
 /// [T-4812](https://tickets.solidcraft.io/t/4812): a block with its long top edges rounded, cut
 /// through by a periodic spline that leaves a sliver ("Body1"), and the sliver's rim rounded 2 mm
 /// with Certify geometry off (the design as filed). The rim is one tangent chain of four edges:
@@ -759,4 +834,35 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
         let meshed = plan.faces_with_triangles(body.face_count());
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
+}
+
+/// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
+/// arc's top edge and the front upright at the arc) rounded R1000: no corner where the rounds
+/// meet is found ("Unable to Compute Geometry"), which solidcore refuses as too large naming no
+/// size. The exact fit is refused saying so; `fit: reduce` searches down and builds (the rounds
+/// build at 2, 5 and 9 and fail from 10), where before it failed with the corner's bare status.
+#[test]
+fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
+    let mut s = Session::default();
+    let x0 = 41.166666666666664;
+    run(&mut s, "solid.box", json!({"length": x0, "width": 21, "height": 10, "corner": [0, -21, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 21, "width": 21, "height": 10, "corner": [x0, -21, 0], "body_name": "Corner"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 21, "height": 10, "base": [x0 + 21.0, -21, 0], "body_name": "Round"}));
+    run(&mut s, "solid.combine", json!({"target": "Corner", "tools": ["Round"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Corner"], "operation": "join"}));
+    let before = volume(&mut s);
+    let edges = json!([[20, -21, 10], [47.3174, -6.1508, 10], [41.1667, -21, 5]]);
+    let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1000})).unwrap_err().to_string();
+    assert!(e.contains("no corner where its rounds meet could be built at this size"), "{e}");
+    assert!(!e.contains("status 1001"), "{e}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1000, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!(applied > 2.0 && applied < 10.0, "{out}");
+    // Each round takes at most its square corner less the ball's quarter disc, (1 - π/4) r², along
+    // its edge: the front top edge 41.17 long, the front upright 10, and the arc's top edge a
+    // quarter of the 21 mm wall (the material lies outside the wall, so at most (21 + r) / 21 of
+    // the arc's length); the corner they meet in is counted twice over.
+    let removed = before - volume(&mut s);
+    let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
+    assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
 }

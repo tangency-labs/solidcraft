@@ -56,6 +56,7 @@ pub(crate) mod tests;
 
 // The contracts, by command file.
 pub mod align;
+pub mod annotation;
 pub mod appearance;
 pub mod board_import;
 pub mod bom;
@@ -128,6 +129,7 @@ pub mod joints;
 pub mod libraries;
 pub mod loft_handles;
 pub mod machinability;
+pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;

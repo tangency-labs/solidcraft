@@ -113,6 +113,18 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
+        | FeatureKind::Wedge {
+            corner: _,
+            length: _,
+            width: _,
+            height: _,
+            top_x_min: _,
+            top_x_max: _,
+            top_z_min: _,
+            top_z_max: _,
+            operation: Operation::NewBody,
+            turn: _,
+        }
         | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
@@ -393,9 +405,19 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
-            no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
-        }
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
+        | FeatureKind::Wedge {
+            corner: _,
+            length: _,
+            width: _,
+            height: _,
+            top_x_min: _,
+            top_x_max: _,
+            top_z_min: _,
+            top_z_max: _,
+            operation,
+            turn: _,
+        } => no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[]),
         FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
@@ -475,6 +497,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            whole_curves: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
@@ -489,7 +512,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _, continuity: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -657,7 +680,20 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Split { body, plane, tool, tool_plane: _, tool_sheet: _, tool_faces: _, tool_bodies, sketch, line: _, curves: _, extend: _ } => {
+        FeatureKind::Split {
+            body,
+            plane,
+            tool,
+            tool_plane: _,
+            tool_sheet: _,
+            tool_faces: _,
+            tool_bodies,
+            sketch,
+            line: _,
+            curves: _,
+            extend: _,
+            whole_curves: _,
+        } => {
             let tool_ok = if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
@@ -1001,6 +1037,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
+        triangle_edge_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1020,12 +1057,18 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: the design's own view frame shapes nothing.
         view_frame: _,
         notes: _,
+        // Annotations read the model after its timeline; no feature reads them.
+        annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Review pictures: no feature reads them.
+        markup_images: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
+        // The route a design was saved on is a record; the process's route builds it.
+        kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
@@ -1110,6 +1153,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
+        plate_face_history,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -1135,6 +1179,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
+        && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

@@ -35,8 +35,10 @@
 //! carrying the profile onto the first, middle and last sections.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces`] skins sections on
 //! parallel planes at their planes' distances (`SectionPlanes`) where the chord-length
-//! skin's control points leave the slab between the first and last planes, so the skin
-//! stays between them; every other skin keeps the chord-length parameters.
+//! skin's control points leave the slab between the first and last planes and the
+//! plane-distance skin bounds the departure more tightly. Subdivision can prove the
+//! plane-distance skin stays in the slab and reaches less far than a chord-length skin
+//! that actually leaves it, even when the unrefined control nets suggest otherwise.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
@@ -58,6 +60,7 @@ use super::{
     geometry::{prepare_curve_sweep, GeometryHandle, PreparedCurveSweep},
     PrimitiveAccess,
 };
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CurvePropertyType;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
@@ -66,15 +69,19 @@ use crate::error::primitive::PrimitiveFailure;
 use crate::error::sweep::SweepFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
+use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
-use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+use crate::surface::surface::assert_valid::{
+    fails_net_fold_test, grid_has_non_monotonic_points_to_rounding,
+};
 use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
@@ -307,7 +314,9 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// with that cap fails. [`SectionPlanes::leaves`] finds that on the chord-length skin's
 /// control points; only then is the skin built again at [`SectionPlanes::params`], and that
 /// skin is kept only where it reaches less far out of the slab and the sections' box than the
-/// chord-length one ([`SectionPlanes::reach`]). Plane distances make each section's height
+/// chord-length one. [`SectionPlanes::reach`] compares the original control nets. A tighter
+/// enclosure ([`SectionPlanes::certified_closer`]) can prove that a plane-distance skin with a
+/// wide control net still fits closer to the sections. Plane distances make each section's height
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
@@ -315,6 +324,8 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
+    /// Points and outward normals of the two end caps, including a permitted tilt.
+    end_planes: [(Point3, Vec3); 2],
     /// The last plane's height above the first along `unit` (non-zero).
     last: f64,
     /// Each plane's height over `last`: 0 at the first section, 1 at the last.
@@ -378,9 +389,19 @@ impl SectionPlanes {
         if !params.iter().all(|t| t.is_finite()) {
             return Ok(None);
         }
+        let Some(&(end_point, end_normal)) = planes.last() else {
+            return Ok(None);
+        };
+        let toward_end = unit * last.signum();
+        let end_out = if end_normal.dot(toward_end) > 0.0 {
+            end_normal
+        } else {
+            -end_normal
+        };
         Ok(Some(Self {
             origin,
             unit,
+            end_planes: [(origin, -normal * last.signum()), (end_point, end_out)],
             last,
             params,
         }))
@@ -429,12 +450,135 @@ impl SectionPlanes {
         }))
     }
 
+    /// Bounds for how far `point` lies beyond either actual end plane. The intervals include
+    /// rounding in the point and the signed distance from each cap's own plane.
+    fn outside_slab(&self, point: [Ivl; 3]) -> Ivl {
+        self.end_planes
+            .into_iter()
+            .map(|(origin, normal)| {
+                point
+                    .into_iter()
+                    .zip([origin.x, origin.y, origin.z])
+                    .zip([normal.x, normal.y, normal.z])
+                    .fold(Ivl::from(0.0), |d, ((p, o), n)| {
+                        d.add_ulp(p.sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n)))
+                    })
+            })
+            .fold(Ivl::from(0.0), |a, b| {
+                Ivl::new(a.lo.max(b.lo), a.hi.max(b.hi))
+            })
+    }
+
+    /// Prove the plane-distance skin stays in the slab and that its maximum reach outside
+    /// the slab and section box is smaller than the chord-length skin's departure from the slab.
+    /// Also prove regularity before taking that skin: it can stay inside the box while pinching
+    /// to a point. This keeps the check for sideways bulges such as #15863 while distinguishing
+    /// a bulge on the surface from one on its unrefined control net (#27243).
+    fn certified_closer<'a>(
+        &self,
+        k: &crate::kernel::Kernel,
+        chord: impl Iterator<Item = &'a BSplineSurface>,
+        plane: impl Iterator<Item = &'a BSplineSurface> + Clone,
+        within: (Point3, Point3),
+        tol: f64,
+    ) -> Result<bool> {
+        if !tol.is_finite() {
+            return Ok(false);
+        }
+        let mut upper = 0.0_f64;
+        let (lo, hi) = within;
+        for surface in plane.clone() {
+            for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    return Ok(false);
+                };
+                for p in rows.into_iter().flatten() {
+                    let [x, y, z] = skin_point_bounds(p, slack);
+                    let slab = self.outside_slab([x, y, z]).hi;
+                    if slab > tol {
+                        return Ok(false);
+                    }
+                    upper = upper
+                        .max(slab)
+                        .max(outside_interval(x, lo.x, hi.x).hi)
+                        .max(outside_interval(y, lo.y, hi.y).hi)
+                        .max(outside_interval(z, lo.z, hi.z).hi);
+                }
+            }
+        }
+        let mut witnessed = false;
+        'chord: for surface in chord {
+            for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    continue;
+                };
+                // The four corner controls of a clamped strip are points on the surface.
+                // One corner beyond the bound on the entire other skin proves the ordering.
+                for row in [rows.first(), rows.last()].into_iter().flatten() {
+                    for &p in [row.first(), row.last()].into_iter().flatten() {
+                        if self.outside_slab(skin_point_bounds(p, slack)).lo > upper.max(tol) {
+                            witnessed = true;
+                            break 'chord;
+                        }
+                    }
+                }
+            }
+        }
+        if !witnessed {
+            return Ok(false);
+        }
+        for surface in plane {
+            let Some(net) = surface.gw_nurb() else {
+                return Ok(false);
+            };
+            if certify_regular(k, net, 0.0, None)? != Regularity::Regular {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Plane-distance parameters (each section's height is then one linear function of
     /// its parameter, which the interpolation reproduces exactly: the control rows lie
     /// on the planes at their Greville abscissae's heights and the skin in the slab).
     fn params(&self) -> &[f64] {
         &self.params
     }
+}
+
+/// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
+fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
+    let below = Ivl::from(lo).sub_ulp(p);
+    let above = p.sub_ulp(Ivl::from(hi));
+    Ivl::new(
+        below.lo.max(above.lo).max(0.0),
+        below.hi.max(above.hi).max(0.0),
+    )
+}
+
+fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
+    [p.x, p.y, p.z].map(|x| Ivl::from(x).add_ulp(Ivl::new(-slack, slack)))
+}
+
+/// Bisect to eighths across the skin: a cubic can dip and return before the first quarter.
+/// Boehm knot insertion bounds each strip by its local hull of positive-weight controls.
+fn skin_strips(surface: &BSplineSurface) -> impl Iterator<Item = Extent2d> {
+    let domain = surface.natural_uv_domain();
+    let (a, b) = (domain.min(), domain.max());
+    let mid = a.x.midpoint(b.x);
+    let left = a.x.midpoint(mid);
+    let right = mid.midpoint(b.x);
+    [(a.x, left), (left, mid), (mid, right), (right, b.x)]
+        .into_iter()
+        .flat_map(move |(start, end)| {
+            let split = start.midpoint(end);
+            [
+                Extent2d::from_bounds(start, a.y, split, b.y),
+                Extent2d::from_bounds(split, a.y, end, b.y),
+            ]
+        })
 }
 
 /// Parameters for `CreateBlendPrimitive`.
@@ -727,6 +871,14 @@ impl PrimitiveCreation {
         } else {
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
+        // the other way, so not with holes.
+        if layer_count > 1 && end_tangents.iter().flatten().any(|e| e.angle != 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a drafted loft end needs sections without holes",
+            ));
+        }
         // Not upstream: an angle or a strength at an end conditions both ends of the free skin
         // once it is built. An angle turns about one loop's tangent: not with holes.
         let leaves = leaves_of(ends)?;
@@ -738,6 +890,8 @@ impl PrimitiveCreation {
                 ));
             }
         }
+        // The certificate covers one wall. Leave conditioning rebuilds the checked wall below.
+        let can_certify_wall = layer_count == 1 && leaves.is_none();
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
@@ -815,7 +969,16 @@ impl PrimitiveCreation {
             for (s, _) in &again {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
-            Ok((plane < chord).then(|| (again, planes.params().to_vec())))
+            let closer = plane < chord
+                || (can_certify_wall
+                    && planes.certified_closer(
+                        a.kernel(brep)?,
+                        surfaces.iter().map(|(s, _)| s),
+                        again.iter().map(|(s, _)| s),
+                        (lo, hi),
+                        tol,
+                    )?);
+            Ok(closer.then(|| (again, planes.params().to_vec())))
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
         let mut made_at: Option<Vec<f64>> = None;
@@ -1150,6 +1313,16 @@ impl PrimitiveCreation {
                         a.brep(brep)?.tolerance(),
                     )?;
                 }
+                // not upstream (tangency-labs/solidcraft#20501): a fitted wall without a
+                // definition whose net alone doubles back (the profile's control points
+                // reaching past a bend the profile stays inside) takes knots along the
+                // profile: the same surface. A wall with a definition keeps the net its
+                // bound was certified on.
+                let net = if definition.is_none() {
+                    refined_along_profile(a.kernel(brep)?, &net)?.unwrap_or(net)
+                } else {
+                    net
+                };
                 let mut surface = Surface::from(net);
                 if let Some(definition) = definition {
                     surface.set_sweep_definition(definition);
@@ -1858,20 +2031,63 @@ fn refined_across_sections(
         if !net_turns_back(k, current)? {
             break;
         }
-        let (knots, _) = current.knots(SurfParamType::U, None)?;
-        let midpoints: Vec<f64> = knots
-            .windows(2)
-            .filter_map(|pair| {
-                let &[a, b] = pair else { return None };
-                let mid = a + (b - a) * 0.5;
-                (a < mid && mid < b).then_some(mid)
-            })
-            .collect();
-        let mut next = current.clone();
-        next.insert_knots(SurfParamType::U, &midpoints)?;
-        refined = Some(next);
+        refined = Some(with_spans_halved(current, SurfParamType::U)?);
     }
     Ok(refined)
+}
+
+/// `surface` with a knot inserted at the middle of every knot span in `direction`: the same
+/// surface, its control net nearer to it.
+fn with_spans_halved(surface: &BSplineSurface, direction: SurfParamType) -> Result<BSplineSurface> {
+    let (knots, _) = surface.knots(direction, None)?;
+    let midpoints: Vec<f64> = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter_map(|(&a, &b)| {
+            let mid = a + (b - a) * 0.5;
+            (a < mid && mid < b).then_some(mid)
+        })
+        .collect();
+    let mut next = surface.clone();
+    next.insert_knots(direction, &midpoints)?;
+    Ok(next)
+}
+
+/// How many times [`refined_along_profile`] halves every span at most.
+const REFINE_ALONG_PROFILE: usize = 3;
+
+/// `net`, a fitted sweep wall (its sections V curves, the sweep running in U), with a knot at
+/// the middle of every span along the profile, up to [`REFINE_ALONG_PROFILE`] times, while it
+/// fails test #5 of the check ([`fails_net_fold_test`]: its control net doubles back on
+/// itself); `None` for a net that passes as it is, and for one that still fails after the
+/// last halving, which stays as it was made.
+///
+/// The test reads the net, and a profile's control points lie off the profile: a circle of
+/// radius `r`, a rational quadratic of four arcs, has its corner points at `r sqrt(2)` from
+/// its centre. Along a path whose bend is tighter than that but wider than `r` the tube does
+/// not fold, yet the row of a corner point, carried round the inside of the bend, steps back,
+/// and the check refused a valid wall (tangency-labs/solidcraft#20501). Knot insertion keeps
+/// the surface and brings the net to it: after `k` halvings the circle's corner points lie at
+/// `r / cos(pi / 2^(k + 2))`, that is 1.082 `r`, 1.020 `r` and 1.005 `r`. Nothing is refitted
+/// and no tolerance changes. A wall that folds through itself (the profile reaching past the
+/// bend) folds in every net, fails after the last halving too, and is refused as before, with
+/// the net it had.
+fn refined_along_profile(
+    k: &crate::kernel::Kernel,
+    net: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
+    let mut refined: Option<BSplineSurface> = None;
+    for _ in 0..REFINE_ALONG_PROFILE {
+        let current = refined.as_ref().unwrap_or(net);
+        if !fails_net_fold_test(k, &Surface::from(current.clone()))? {
+            return Ok(refined);
+        }
+        refined = Some(with_spans_halved(current, SurfParamType::V)?);
+    }
+    match refined {
+        Some(last) if !fails_net_fold_test(k, &Surface::from(last.clone()))? => Ok(Some(last)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether a control line of `surface` across the sections (U, one for each V index), or an

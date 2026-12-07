@@ -19,7 +19,7 @@ fn harness() -> Harness {
 }
 
 /// The one plane of the section (origin, normal).
-fn only_cut(h: &Harness) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+fn only_cut(h: &Harness) -> (cad_values::Vec3, cad_values::Vec3) {
     let [c] = h.app.session.section[..] else { panic!("one section plane: {:?}", h.app.session.section) };
     (c.origin, c.normal)
 }
@@ -588,7 +588,7 @@ fn section_view_on_a_face_starts_a_section_on_its_plane() {
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { add: true, .. })));
     let preview = crate::viewport::section_planes(&h.app);
     let [cut] = preview[..] else { panic!("one plane: {preview:?}") };
-    assert!((cut.normal - solidcore_record::Vec3::Z).len() < 1e-9 && (cut.origin.z - 20.0).abs() < 1e-9, "the top face's outward plane: {cut:?}");
+    assert!((cut.normal - cad_values::Vec3::Z).len() < 1e-9 && (cut.origin.z - 20.0).abs() < 1e-9, "the top face's outward plane: {cut:?}");
     // The arrow dragged down into the box: a positive distance, the cut where it was let go.
     h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [20, 15, 12]}]})).unwrap();
     h.frames(2);
@@ -604,7 +604,7 @@ fn section_view_on_a_face_starts_a_section_on_its_plane() {
     assert!((tip.x - at[0] as f32).abs() < 2.0 && (tip.y - at[1] as f32).abs() < 2.0, "the arrow's tip sits on the cut: {tip:?} {at:?}");
     ok(&mut h);
     let (origin, normal) = only_cut(&h);
-    assert!((normal - solidcore_record::Vec3::Z).len() < 1e-9 && (origin.z - 15.0).abs() < 1e-9, "{origin:?} {normal:?}");
+    assert!((normal - cad_values::Vec3::Z).len() < 1e-9 && (origin.z - 15.0).abs() < 1e-9, "{origin:?} {normal:?}");
 }
 
 /// With a section on, Section View on another face adds that face's plane to it: the dialog
@@ -643,14 +643,14 @@ fn section_view_adds_a_face_plane_to_the_section_on_show() {
     ok(&mut h);
     let planes: Vec<_> = h.app.session.section.iter().map(|c| (c.id, c.normal)).collect();
     assert_eq!(planes.len(), 2, "{planes:?}");
-    assert!((planes[1].1 - solidcore_record::Vec3::X).len() < 1e-9 && (h.app.session.section[1].origin.x - 20.0).abs() < 1e-9, "{planes:?}");
+    assert!((planes[1].1 - cad_values::Vec3::X).len() < 1e-9 && (h.app.session.section[1].origin.x - 20.0).abs() < 1e-9, "{planes:?}");
     assert!(!h.app.session.section_hatch, "a plain section stays plain");
     assert!(hidden(&h.app.session.section, [30.0, 20.0, 10.0]) && !hidden(&h.app.session.section, [10.0, 20.0, 10.0]));
 }
 
 /// Whether a section of `planes` hides the world point `p`: some plane does.
 fn hidden(planes: &[solidcraft_engine::SectionPlane], p: [f64; 3]) -> bool {
-    let p = solidcore_record::Vec3::new(p[0], p[1], p[2]);
+    let p = cad_values::Vec3::new(p[0], p[1], p[2]);
     !planes.iter().all(|c| c.keeps(p, 0.0))
 }
 
@@ -691,10 +691,10 @@ fn each_plane_flips_on_its_own() {
     h.frames(2);
     let preview = crate::viewport::section_planes(&h.app);
     assert_eq!(preview[0], planes[0], "the first plane keeps its side");
-    assert!((preview[1].normal + solidcore_record::Vec3::X).len() < 1e-9 && (preview[1].origin.x - 22.0).abs() < 1e-9, "{preview:?}");
+    assert!((preview[1].normal + cad_values::Vec3::X).len() < 1e-9 && (preview[1].origin.x - 22.0).abs() < 1e-9, "{preview:?}");
     ok(&mut h);
     let after = h.app.session.section.clone();
-    assert!(after[0] == planes[0] && (after[1].normal + solidcore_record::Vec3::X).len() < 1e-9, "{after:?}");
+    assert!(after[0] == planes[0] && (after[1].normal + cad_values::Vec3::X).len() < 1e-9, "{after:?}");
     assert!(!hidden(&after, [30.0, 20.0, 10.0]) && hidden(&after, [10.0, 20.0, 10.0]) && hidden(&after, [30.0, 5.0, 10.0]));
     // Editing the first plane opens it unflipped, as it was left.
     menu(&mut h, 1, "Edit Section Analysis");

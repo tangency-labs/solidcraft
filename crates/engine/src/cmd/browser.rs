@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups only: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
@@ -698,11 +698,23 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
     }
 }
 
+/// The kinds of annotation the Annotations folder's type filter hides one at a time.
+pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums", "notes", "welds"];
+
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
-/// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`.
+/// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
     if crate::origins::folder_path(k).is_some() {
         return true;
+    }
+    // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;
+    // its type filter hides one kind of annotation at a time.
+    let mut parts = k.split('/');
+    let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
+    if component && parts.next() == Some("annotations") {
+        let kind = parts.next();
+        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
@@ -1987,7 +1999,7 @@ fn view_frame(s: &mut Session, p: &Value) -> Result<Value> {
         cam.fit(&solidcraft_render::view_bounds(&crate::view::bounds(s)?));
     }
     s.camera = Some(cam);
-    let axis = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let axis = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let result = match frame {
         Some(f) => ViewFrameResult::Set { front: axis(f.front()), top: axis(f.top()), camera: cam, param_warnings: Vec::new() },
         None => ViewFrameResult::Reset { frame: (), camera: cam, param_warnings: Vec::new() },
@@ -2212,6 +2224,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         volume,
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
+        cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -2757,7 +2770,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
 /// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<solidcore_record::Plane>, next: &PlaneRef) -> Option<bool> {
+fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let (vals, _) = s.doc.param_values();
     let state = s.model.state();
@@ -2951,6 +2964,91 @@ mod tests {
         let joined =
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
         assert!(joined.is_ok(), "boolean join should succeed after gap repair: {joined:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_repair_partial_keeps_warning_and_needs_repair_until_resolved() {
+        let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace(
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00000000000000000E1));",
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00080000000000000E1));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-partial-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_two_gaps.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let import_id = r["feature"].as_u64().unwrap();
+        s.model.result(import_id).and_then(|f| f.import_report.clone()).expect("import check").settled().expect("check ends");
+        s.model.settle_import_checks();
+
+        let before_inspect = run(&mut s, "document.inspect", json!({"timeline": false, "bodies": "names"}));
+        let before_defects = before_inspect["defects"].as_array().cloned().unwrap_or_default();
+        assert!(before_defects.iter().any(|d| d["body"] == "Bloco" && d["kind"] == "needs_repair"), "{before_defects:#?}");
+
+        // Partial repair: 0.002 mm fixes the 4e-4 mm vertex gap while leaving the 8e-3 mm corner gap failing.
+        let partial = run(&mut s, "body.repair", json!({"body": "Bloco", "gap": "0.002 mm"}));
+        assert!(
+            partial["repair"]["gap_repaired"].as_str().is_some_and(|m| !m.contains("fails 0 tests")),
+            "expected partial repair to leave check failures: {partial}"
+        );
+        let partial_warning = partial["warning"].as_str().expect("partial repair feature warning");
+        assert!(partial_warning.contains("SMLib's check still fails it:"), "{partial_warning}");
+
+        let partial_inspect = run(&mut s, "document.inspect", json!({"timeline": "summary", "bodies": "names"}));
+        let partial_defects = partial_inspect["defects"].as_array().cloned().unwrap_or_default();
+        assert!(
+            partial_defects
+                .iter()
+                .any(|d| d["body"] == "Bloco" && d["kind"] == "needs_repair" && d["detail"].as_str().is_some_and(|t| t.contains("failed test"))),
+            "expected needs_repair defect after partial repair: {partial_defects:#?}"
+        );
+        let repair1_id = partial["feature"].as_u64().unwrap();
+        let repair1_row = partial_inspect["timeline"].as_array().unwrap().iter().find(|row| row["id"] == repair1_id).unwrap();
+        assert_eq!(repair1_row["warning"], json!(partial_warning));
+
+        // Saving and reopening preserves both the Repair1 warning and the body's needs_repair defect.
+        let saved = s.model.saved(&s.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let (reopened_doc, reopened_cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+        let reopened_model = solidcraft_doc::Model::adopt(&reopened_doc, &reopened_cache.expect("saved model cache")).unwrap();
+        let mut reopened = Session::with_model(std::sync::Arc::new(reopened_doc), s.visibility.clone(), reopened_model);
+        let reopened_inspect = run(&mut reopened, "document.inspect", json!({"timeline": "summary", "bodies": "names"}));
+        let reopened_defects = reopened_inspect["defects"].as_array().cloned().unwrap_or_default();
+        assert!(reopened_defects.iter().any(|d| d["body"] == "Bloco" && d["kind"] == "needs_repair"), "{reopened_defects:#?}");
+        let reopened_row = reopened_inspect["timeline"].as_array().unwrap().iter().find(|row| row["id"] == repair1_id).unwrap();
+        assert_eq!(reopened_row["warning"], json!(partial_warning));
+
+        // Full repair: 0.2 mm covers the remaining 8e-3 mm gap to 0 failures and clears both.
+        let full = run(&mut s, "body.repair", json!({"body": "Bloco", "gap": "0.2 mm"}));
+        assert!(full["repair"]["gap_repaired"].as_str().is_some_and(|m| m.contains("fails 0 tests")), "{full}");
+        assert!(full["warning"].is_null(), "expected no warning after full repair: {full}");
+
+        let full_inspect = run(&mut s, "document.inspect", json!({"timeline": "summary", "bodies": "names"}));
+        let full_defects = full_inspect["defects"].as_array().cloned().unwrap_or_default();
+        assert!(!full_defects.iter().any(|d| d["body"] == "Bloco"), "expected defects cleared after full repair: {full_defects:#?}");
+        let repair2_id = full["feature"].as_u64().unwrap();
+        let repair2_row = full_inspect["timeline"].as_array().unwrap().iter().find(|row| row["id"] == repair2_id).unwrap();
+        assert!(repair2_row["warning"].is_null(), "{repair2_row}");
+
+        let joined =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
+        assert!(joined.is_ok(), "boolean join should succeed after full repair: {joined:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4030,7 +4128,7 @@ mod tests {
     /// so the sketch keeps its world XY and only its Z moves to the midplane.
     #[test]
     fn redefining_onto_a_parallel_midplane_keeps_the_world_xy() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_geom::prelude::*;
 
         let mut s = Session::default();
@@ -4224,7 +4322,7 @@ mod tests {
         assert!(s.camera.is_none());
         let r = run(&mut s, "view.apply", json!({"view": "Photo"}));
         let c = s.camera.expect("a camera for the view");
-        assert_eq!((c.target, c.yaw, c.pitch, c.distance), (solidcore_record::Vec3::new(1.0, 2.0, 3.0), 0.5, -0.6, 150.0));
+        assert_eq!((c.target, c.yaw, c.pitch, c.distance), (cad_values::Vec3::new(1.0, 2.0, 3.0), 0.5, -0.6, 150.0));
         assert_eq!(r["camera"]["yaw"], 0.5);
         // A standard view looks from its direction and frames the model.
         run(&mut s, "view.apply", json!({"view": "top"}));
@@ -5865,7 +5963,7 @@ mod tests {
         assert!(viewed.back().dist(f.front()) < 1e-9);
         // The standard views follow it.
         run(&mut s, "view.apply", json!({"view": "front"}));
-        assert!(s.camera.unwrap().back().dist(solidcore_record::Vec3::X) < 1e-9);
+        assert!(s.camera.unwrap().back().dist(cad_values::Vec3::X) < 1e-9);
         // Saved with the design.
         let text = s.doc.to_json();
         assert_eq!(solidcraft_doc::format::read(&text).unwrap().view_frame, Some(f));
@@ -5983,7 +6081,7 @@ mod tests {
         from_right.pitch = 0.2;
         run(&mut s, "view.frame", json!({"set": "front", "camera": from_right}));
         run(&mut s, "view.apply", json!({"view": "Looking east"}));
-        let east = solidcore_record::Vec3::X;
+        let east = cad_values::Vec3::X;
         assert!(s.camera.expect("the view is applied").back().dist(east) < 1e-9);
         run(&mut s, "view.frame", json!({"reset": true}));
         run(&mut s, "view.apply", json!({"view": "Looking east"}));

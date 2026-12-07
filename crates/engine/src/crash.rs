@@ -1012,7 +1012,14 @@ impl Journal {
         let path = dir.join("sessions").join(format!("{}-{}-{seq}.jsonl", stamp(started), std::process::id()));
         // Append-only handles cannot truncate on Windows; seek explicitly for each write.
         let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).ok().filter(|f| f.try_lock().is_ok());
-        let header = json!({ "start": utc(started), "pid": std::process::id(), "version": build.version, "commit": build.commit }).to_string();
+        let header = json!({
+            "start": utc(started),
+            "pid": std::process::id(),
+            "version": build.version,
+            "commit": build.commit,
+            "kernel": solidcraft_kernel::kernel_route(),
+        })
+        .to_string();
         let mut j = Journal {
             path: file.as_ref().map(|_| path),
             file,
@@ -1465,6 +1472,10 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
     }
+    // The kernel the run that crashed had, not this run's.
+    if let Some(kernel) = j.header.get("kernel") {
+        fields.insert("kernel".into(), kernel.clone());
+    }
     Extra {
         command: j.in_flight,
         design,
@@ -1562,6 +1573,9 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             for (k, v) in extra.fields {
                 r.entry(k).or_insert(v);
             }
+            // Which kernel made the bodies (the crashed run's, from its journal, when it was an
+            // earlier run), so triage replays on the route the report names.
+            r.entry("kernel").or_insert_with(|| serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap_or(Value::Null));
         }
         let bytes = serde_json::to_vec_pretty(&report).ok()?;
         solidcraft_io::write_atomic(&folder.join("report.json"), &bytes, false).ok()?;
