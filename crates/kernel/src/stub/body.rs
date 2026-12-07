@@ -31,8 +31,7 @@ fn refused<T>(what: &str) -> Result<T> {
 pub struct Body(Arc<dyn HeldBody>, Arc<OnceLock<Option<(Topology, Numbering)>>>);
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology =
-    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+static NO_TOPOLOGY: Topology = Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -71,7 +70,9 @@ impl Body {
     fn numbered(&self) -> Option<&(Topology, Numbering)> {
         self.1
             .get_or_init(|| match self.0.topology()? {
-                Ok(t) => canonical(&t).map_err(|e| log::warn!("the body {} holds gives a topology the stub cannot number ({e})", self.0.backend())).ok(),
+                Ok(t) => {
+                    canonical(&t).map_err(|e| log::warn!("the body {} holds gives a topology the stub cannot number ({e})", self.0.backend())).ok()
+                }
                 Err(e) => {
                     log::warn!("the body {} holds gives no topology ({e})", self.0.backend());
                     None
