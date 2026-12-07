@@ -50,6 +50,9 @@ mod exchange;
 pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
+/// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
+#[cfg(feature = "backend-occt")]
+pub mod foreign;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;

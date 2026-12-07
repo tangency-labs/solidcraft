@@ -6,9 +6,8 @@
 //! The router chooses and registers the kernel, and asks it first for each operation it routes;
 //! the choice and the fallback counts live in the kernel interface
 //! ([`solidcraft_kernel_api::asked`]), because solidcore's operations count from inside (a body
-//! another kernel holds, met mid-operation) and this crate cannot depend on the router. What is
-//! left here is that count ([`fell_back`]). Builds
-//! we ship register none.
+//! another kernel holds, met mid-operation) and this crate cannot depend on the router. This
+//! module keeps that count ([`fell_back`]); it chooses nothing. Builds we ship register none.
 
 #[cfg(feature = "backend-loopback")]
 pub(crate) use solidcraft_kernel_api::asked::bypassed;

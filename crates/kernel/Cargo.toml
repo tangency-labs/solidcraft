@@ -26,6 +26,11 @@ solidcraft-kernel-probe = { workspace = true }
 # A report's kernel route read back as JSON in the tests.
 serde_json = { workspace = true }
 
+[[example]]
+# The Open CASCADE experiment's row of the kernel support matrix (docs/kernel-support.md).
+name = "occt_matrix"
+required-features = ["backend-occt"]
+
 [features]
 default = ["solidcore"]
 # solidcore, the kernel we ship, through its adapter. Every crate that calls the kernel turns this
