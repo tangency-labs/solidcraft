@@ -174,13 +174,7 @@ fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<
 
 /// Where `p`'s box stands on screen, when its place is in front of the camera.
 pub(crate) fn screen_rect(p: &Placed, proj: &Proj) -> Option<Rect> {
-    let at = proj.to_screen(p.at)?;
-    let size = vec2(p.layout.size_mm.x as f32, p.layout.size_mm.y as f32) * PIXELS_PER_MM;
-    let min = match p.kind {
-        Kind::Frame => pos2(at.x, at.y - size.y),
-        Kind::Datum => pos2(at.x - size.x / 2.0, at.y - size.y),
-    };
-    Some(Rect::from_min_size(min, size))
+    Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm))
 }
 
 /// Draws the shown annotations over the model.
@@ -189,18 +183,16 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let t = Tokens::get();
-    for p in placed(app).iter().filter(|p| !app.session.folder_hidden(&folder_key(p.component))) {
+    // The one the GD&T tool edits gives way to the tool's own preview.
+    let editing = crate::model_gdt::editing(app);
+    for p in placed(app).iter().filter(|p| !app.session.folder_hidden(&folder_key(p.component)) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
             continue;
         }
         let Some(rect) = screen_rect(p, proj) else { continue };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
-        if let Some(end) = p.end.and_then(|e| proj.to_screen(e)) {
-            leader(painter, rect, end, p.kind, ink);
-        }
-        painter.rect_filled(rect.expand(3.0), 2.0, t.panel.gamma_multiply(fade));
-        crate::drawing_workspace::gdt::paint_layout(painter, rect, &p.layout, ink);
+        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
             let c = rect.right_top() + vec2(8.0, -2.0);
@@ -210,6 +202,51 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
         }
     }
+}
+
+/// One frame or datum box at `rect` on screen, with its leader to `end`, in `ink` on the panel
+/// colour faded by `fade`: as the view draws a placed one, and the GD&T tool its preview.
+pub(crate) fn paint_box(painter: &egui::Painter, rect: Rect, end: Option<Pos2>, kind: Kind, layout: &gdt::Layout, ink: egui::Color32, fade: f32) {
+    if let Some(end) = end {
+        leader(painter, rect, end, kind, ink);
+    }
+    painter.rect_filled(rect.expand(3.0), 2.0, Tokens::get().panel.gamma_multiply(fade));
+    crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
+}
+
+/// Where a box of `size_mm` (paper) stands on screen with its place at `at` (screen): a frame's
+/// lower-left corner, a datum box's lower middle.
+pub(crate) fn box_rect(kind: Kind, at: Pos2, size_mm: Vec2) -> Rect {
+    let size = vec2(size_mm.x as f32, size_mm.y as f32) * PIXELS_PER_MM;
+    let min = match kind {
+        Kind::Frame => pos2(at.x, at.y - size.y),
+        Kind::Datum => pos2(at.x - size.x / 2.0, at.y - size.y),
+    };
+    Rect::from_min_size(min, size)
+}
+
+/// The annotation plane `id` where the view last worked it out: where it is now, or where it was
+/// last found.
+pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<solidcraft_kernel::api::record::Plane> {
+    worked(app).planes.iter().find(|p| p.id == id).and_then(|p| p.plane)
+}
+
+/// Where placed frame or datum `id`'s leader ends on the model now, when it has one.
+pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
+    worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end)
+}
+
+/// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
+pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> {
+    if app.session.doc.annotations.planes.is_empty() || crate::sketch_view::active_sketch(app).is_some() {
+        return None;
+    }
+    placed(app)
+        .iter()
+        .rev()
+        .filter(|p| !app.session.folder_hidden(&folder_key(p.component)) && edge_on_fade(proj, &p.plane) > 0.0)
+        .find(|p| screen_rect(p, proj).is_some_and(|r| r.expand(3.0).contains(at)))
+        .map(|p| (p.id, p.kind))
 }
 
 /// How much of an annotation plane shows as the view turns it edge-on (RFC 0025, §5.3): all of it
