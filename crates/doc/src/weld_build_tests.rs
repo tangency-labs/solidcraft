@@ -608,6 +608,21 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
     assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "w 10 spans the stack: {bb:?}");
 }
 
+/// #28084: an edge weld with no `w` (the panel's empty width, and older designs once their hidden
+/// 6 mm is dropped) spans the whole stack, here 10 wide, with no notice.
+#[test]
+fn an_edge_weld_with_no_width_spans_the_whole_stack() {
+    let [a, b] = [block([0.0, 0.0, -15.0], [5.0, 30.0, 0.0]), block([5.0, 0.0, -15.0], [10.0, 30.0, 0.0])];
+    let (p, q) = ([2.5, 15.0, 0.0], [7.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let s = saved("edge", &[], vec![("area", area)], |_| ());
+    let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
+    assert!(built.notices.is_empty(), "{:?}", built.notices);
+    let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
+    let bb = cap.exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "the whole 10 mm stack: {bb:?}");
+}
+
 #[test]
 fn surfacing_builds_from_its_record_beside_another_part() {
     let build = |there: bool| {

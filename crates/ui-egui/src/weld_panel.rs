@@ -293,6 +293,10 @@ impl WeldPanelState {
             self.overlap = draft.overlap;
             return;
         }
+        // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
+        if weld_type == WeldType::Edge {
+            self.size.w.clear();
+        }
         if weld_type == WeldType::Tack {
             if self.size.l.trim().is_empty() {
                 self.size.l = "5".into();

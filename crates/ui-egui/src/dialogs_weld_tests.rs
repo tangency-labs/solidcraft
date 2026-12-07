@@ -204,6 +204,29 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     assert!(params(&dialog).is_err());
 }
 
+/// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap
+/// spans the whole stack (`an_edge_weld_with_no_width_spans_the_whole_stack` builds it); a typed
+/// width is saved. Seam and surfacing keep their 6 mm width.
+#[test]
+fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
+    use crate::weld_panel::WeldType;
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(WeldType::Edge);
+    assert!(dialog.panel.size.w.is_empty());
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("w").is_none(), "{p}");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    assert!(!app.session.doc.welds[0].settings.size.contains_key("w"));
+    dialog.panel.size.w = "4".into();
+    assert_eq!(params(&dialog).unwrap()["size"]["w"], "4");
+    for kind in [WeldType::Seam, WeldType::Surfacing] {
+        let mut dialog = WeldDialog::default();
+        dialog.panel.pick_type(kind);
+        assert_eq!(params(&dialog).unwrap()["size"]["w"], "6.0", "{kind:?}");
+    }
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;
