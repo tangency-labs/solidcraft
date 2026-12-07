@@ -1,4 +1,5 @@
 mod command_catalog;
+pub(crate) mod command_search;
 mod selection_filter;
 mod status_line;
 
@@ -12,6 +13,12 @@ pub(super) fn runtime() -> Runtime<SolveApp> {
             runtime.register(Box::new(catalog));
         }
         Err(error) => log::error!("Invalid catalog module ID: {error}"),
+    }
+    match command_search::CommandSearch::new() {
+        Ok(search) => {
+            runtime.register(Box::new(search));
+        }
+        Err(error) => log::error!("Invalid search module ID: {error}"),
     }
     match selection_filter::SelectionFilter::new() {
         Ok(filter) => {

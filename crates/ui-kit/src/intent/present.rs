@@ -1,5 +1,5 @@
 use super::intent::*;
-pub use super::roles::{selection_filter, status_line};
+pub use super::roles::{command_search, selection_filter, status_line};
 pub use super::text::resolve;
 use super::text::{availability, label, reason, tone};
 use super::{PresentationState, Presenter, widget_id};

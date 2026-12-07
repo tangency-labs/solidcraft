@@ -74,6 +74,47 @@ fn group(id: NodeId, purpose: GroupPurpose, label: Option<Text>, children: Vec<N
     Node { id, kind: NodeKind::Group { purpose, label, children }, hints: Hints::default() }
 }
 
+/// A command before the ribbon places it in a section. Search also describes commands
+/// that have no ribbon button (including commands found only by exact id).
+pub(super) struct CatalogCommand {
+    pub spec: &'static CommandSpec,
+    pub info: solidcraft_engine::CommandInfo,
+}
+
+impl CatalogCommand {
+    fn new(app: &SolveApp, spec: &'static CommandSpec) -> Self {
+        Self { spec, info: crate::render_workspace::interactive_command_info(app, spec) }
+    }
+
+    pub(super) fn matching<'a>(app: &'a SolveApp, include: impl Fn(&CommandSpec) -> bool + 'a) -> impl Iterator<Item = Self> + 'a {
+        solidcraft_engine::command_specs().into_iter().filter(move |spec| include(spec)).map(|spec| Self::new(app, spec))
+    }
+
+    pub(super) fn action(&self, app: &SolveApp, overlay: &StateOverlay, compact: bool) -> Action {
+        let command = self.spec;
+        let info = &self.info;
+        let source = if compact { toolbar::button_label(command, info.label) } else { info.label };
+        let icon = if compact { toolbar::button_icon(command.id, info.icon) } else { info.icon };
+        let availability = if toolbar::can_start(app, info) {
+            Availability::Enabled
+        } else {
+            let why = toolbar::ribbon_disabled_reason(app, command, info.disabled_reason.as_deref()).unwrap_or_default();
+            Availability::Disabled(catalog_label(why, app.tr_label(why)).unwrap_or_else(|| Text::User(why.into())))
+        };
+        Action {
+            label: label(source, app.tr_command(command.id, source)),
+            icon: Some(IconRef(icon.into())),
+            action: ActionRef::Command { id: command.id.into(), params: None },
+            availability,
+            checked: command_state(&app.session, overlay, command.id).checked,
+            pressed: ribbon_pressed(&app.session, overlay, command.id, app.preferences.viewport_section_status),
+            busy: false,
+            help: None,
+            shortcut: crate::keymap::display_starting(app, command.id),
+        }
+    }
+}
+
 enum Activation {
     Command(&'static str, RibbonPlace),
     Menu(Effect),
@@ -99,35 +140,13 @@ impl<'a> Section<'a> {
             key.push(':');
             key.push_str(owner);
         }
-        let info = crate::render_workspace::interactive_command_info(self.app, command);
-        let source = if place == RibbonPlace::Button { toolbar::button_label(command, info.label) } else { info.label };
-        let icon = if place == RibbonPlace::Button { toolbar::button_icon(command.id, info.icon) } else { info.icon };
-        let availability = if toolbar::can_start(self.app, &info) {
-            Availability::Enabled
-        } else {
-            let why = toolbar::ribbon_disabled_reason(self.app, command, info.disabled_reason.as_deref()).unwrap_or_default();
-            Availability::Disabled(catalog_label(why, self.app.tr_label(why)).unwrap_or_else(|| Text::User(why.into())))
-        };
-        let priority = if place == RibbonPlace::Menu { Priority::Overflow } else { Priority::Essential };
+        let action = CatalogCommand::new(self.app, command).action(self.app, self.overlay, place == RibbonPlace::Button);
         let id = self.id.child(&key)?;
-        if self.target == Some(&id) && availability == Availability::Enabled {
+        if self.target == Some(&id) && action.availability == Availability::Enabled {
             self.activation = Some(Activation::Command(command.id, place));
         }
-        Ok(Node {
-            id,
-            kind: NodeKind::Action(Action {
-                label: label(source, self.app.tr_command(command.id, source)),
-                icon: Some(IconRef(icon.into())),
-                action: ActionRef::Command { id: command.id.into(), params: None },
-                availability,
-                checked: command_state(&self.app.session, self.overlay, command.id).checked,
-                pressed: ribbon_pressed(&self.app.session, self.overlay, command.id, self.app.preferences.viewport_section_status),
-                busy: false,
-                help: None,
-                shortcut: crate::keymap::display_starting(self.app, command.id),
-            }),
-            hints: Hints { priority: Some(priority), ..Hints::default() },
-        })
+        let priority = if place == RibbonPlace::Menu { Priority::Overflow } else { Priority::Essential };
+        Ok(Node { id, kind: NodeKind::Action(action), hints: Hints { priority: Some(priority), ..Hints::default() } })
     }
 
     fn set(&mut self, key: &str, purpose: ActionSetPurpose, label: Option<Text>, children: Vec<Node>) -> Result<(), IdError> {
@@ -229,6 +248,28 @@ impl<'a> Section<'a> {
             }
         }
         self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
+        if self.app.ui.tab == tab
+            && let Some(reveal) = &self.app.sbox.reveal
+            && (reveal.preview || self.app.now - reveal.since < crate::shortcut_box::REVEAL_PULSE)
+        {
+            let action = self
+                .sets
+                .iter()
+                .filter_map(|set| match &set.kind {
+                    NodeKind::ActionSet { children, .. } => Some(children),
+                    _ => None,
+                })
+                .flatten()
+                .find(|node| matches!(&node.kind, NodeKind::Action(Action { action: ActionRef::Command {id, ..}, .. }) if id == reveal.id));
+            if let Some(action) = action {
+                let target = if !reveal.preview && action.hints.priority == Some(Priority::Overflow) { self.id.clone() } else { action.id.clone() };
+                self.sets.push(Node {
+                    id: self.id.child("attention")?,
+                    kind: NodeKind::Attention { target, kind: if reveal.preview { AttentionKind::Reveal } else { AttentionKind::Pulse } },
+                    hints: Hints::default(),
+                });
+            }
+        }
         let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, panel) };
         Ok((group(self.id, GroupPurpose::Section, Some(name), self.sets), self.activation))
     }

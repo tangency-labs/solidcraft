@@ -1154,6 +1154,46 @@ fn a_cone_point_whose_apex_vertex_is_a_little_off_its_apex_reads_closed() {
     }
 }
 
+/// A drill point (NIST `nist_ftc_10_asme1_ap242-e2.stp` #1825: radius 0.61475 at its frame's
+/// origin, half angle 1.0297442575, its apex at height −0.61475 / tan of it), its rim closed by a
+/// disk and its seam a line from the rim to the apex vertex. The file writes that vertex to ten
+/// decimals, 6.8e-11 mm past the apex (a radius of −1.1e-10 there); the same point written a
+/// hair short of the apex is checked too. The face's box ended where the vertex projects, so its
+/// form's end row was a circle of that radius, not the apex point: SMLib's check refused the cone
+/// (Bad Cone Radius and Bad Cone Pole past it, Surf Pole Approximation short of it). The form
+/// now ends on the apex, a point, and the drill point reads valid.
+#[test]
+fn a_drill_point_whose_apex_vertex_is_written_a_rounding_off_its_apex_reads_valid() {
+    let (r, angle, origin_y) = (0.61475, 1.0297442575f64, 14.6306209345);
+    let apex = origin_y - r / det::tan(angle);
+    for apex_y in [14.2612418679, 14.2612418682] {
+        let mut w = W::default();
+        let (p, top) = ([58.3294999996, 15.0000000007, -20.0], [57.1, apex_y, -20.0]);
+        let (v, tip) = (w.vertex(p), w.vertex(top));
+        let k = w.circle([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], p[0] - 57.1);
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+        let seam = w.line_edge((v, p), (tip, top), true, len3(sub3(top, p)));
+        // The cone widens up +y from its apex to the rim at y = 15.
+        let a = w.axis([57.1, origin_y, -20.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let cone = w.add(format!("CONICAL_SURFACE('',#{a},{},{})", real(r), real(angle)));
+        let uses = [w.oe(rim, true), w.oe(seam, true), w.oe(seam, false)];
+        let outer = w.bound(&uses, true, true);
+        let side = w.face(&[outer], cone, true);
+        let o = w.oe(rim, false);
+        let disk_bound = w.bound(&[o], true, true);
+        let plane = w.plane([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let disk = w.face(&[disk_bound], plane, false);
+        let shell = closed_shell(&mut w, &[side, disk]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('drill point',#{shell})"));
+        let s = one_solid(&w.file_with_uncertainty(&[solid], 0.005));
+        assert_eq!(counts(&s.brep), [2, 1, 2, 2, 2], "apex vertex at y = {apex_y}");
+        faces_away(&s.brep, 0, |q| [57.1, q[1].clamp(14.5, 14.9), -20.0]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "apex vertex at y = {apex_y} (apex {apex}): {report}");
+    }
+}
+
 /// A tube (radius 5 outside, 3 inside, from z = 0 to 4) whose cylinders carry no seam edges:
 /// each side is bounded by two circles whose vertices sit at different angles.
 #[test]
@@ -8292,8 +8332,12 @@ fn spline_lid_block(poles: usize) -> p21::Exchange {
 }
 
 fn spline_lid_block_with_orientation(poles: usize, outward: bool) -> p21::Exchange {
+    spline_lid_block_with_top(poles, outward, &|x| 10.0 + det::sin(x / 40.0))
+}
+
+/// [`spline_lid_block_with_orientation`] with the lid's control points at heights `top(x)`.
+fn spline_lid_block_with_top(poles: usize, outward: bool, top: &dyn Fn(f64) -> f64) -> p21::Exchange {
     let mut w = W::default();
-    let top = |x: f64| 10.0 + det::sin(x / 40.0);
     let length = (poles - 1) as f64;
     let corners: [V; 4] = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
     let lids: [V; 4] = [[0.0, 0.0, top(0.0)], [length, 0.0, top(length)], [length, 10.0, top(length)], [0.0, 10.0, top(0.0)]];
@@ -8385,6 +8429,92 @@ fn a_solid_is_turned_outward_only_within_a_work_budget() {
             solid.notes
         );
     }
+}
+
+/// #24948: a solid without voids that the file writes consistently is kept facing as written on a
+/// quadrature estimate of its volume when that agrees with the file; only an estimate that
+/// disagrees (or is near 0) asks for the certified sign, and only a certified negative sign turns
+/// it. The estimate of the 10 x 20 x 30 cube is its 6000 mm³, negated with its faces turned. The
+/// outward spline-lid block's certified sign runs out of its work budget (on a coil or a twisted
+/// fluted rod that took some 0.5 s per solid and still kept the file's sides); its estimate keeps
+/// it facing out with no enclosure. The inward one is still certified, and turned only within the
+/// budget (`a_solid_is_turned_outward_only_within_a_work_budget`).
+#[test]
+fn a_consistent_solid_facing_out_is_kept_on_its_volume_estimate() {
+    let s = one_solid(&cube(BoxStyle::default()));
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+    assert!((volume - 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert!(flux >= volume, "{flux} {volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&s.brep, 0), Ok(true));
+
+    let mut turned = s.brep.clone();
+    let Shell::Faces { faces, .. } = &mut turned.shells[0] else { panic!("expected a closed shell of faces") };
+    for side in faces {
+        side.forward = !side.forward;
+    }
+    let (volume, _) = crate::kernel::shell_volume_estimate(&turned, 0).unwrap();
+    assert!((volume + 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&turned, 0), Ok(false), "a cube facing in is proved to");
+
+    let lid = one_solid(&spline_lid_block_with_orientation(3_500, true));
+    let Shell::Faces { faces, .. } = &lid.brep.shells[0] else { panic!("expected a closed shell of faces") };
+    assert!(faces.iter().all(|face| face.forward));
+    // its starting cells alone pass the budget
+    assert!(crate::kernel::shell_volume_positive_within_budget(&lid.brep, 0).is_err());
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&lid.brep, 0).unwrap();
+    assert!(volume > flux / 16.0, "{volume} {flux}");
+    assert_eq!(crate::kernel::solid_faces_out(&lid.brep, 0), Ok(true));
+}
+
+/// #24948 with #21738: a solid the file writes inside out (a cube given through an
+/// ORIENTED_CLOSED_SHELL `.F.`, and the curved spline-lid block written facing in) is still read
+/// facing out. Its sides as written have a negative volume estimate, so the estimate never keeps
+/// them; the certified check proves them inward and they are turned.
+#[test]
+fn an_inside_out_solid_is_still_turned_with_the_volume_estimate_first() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let oriented = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{oriented})"));
+    let cube = one_solid(&w.file(&[solid]));
+    let lid = one_solid(&spline_lid_block_with_orientation(1_000, false));
+    for (name, s) in [("cube", cube), ("spline lid", lid)] {
+        assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{name}: {:?}", s.notes);
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+        assert!(volume > flux / 16.0, "{name} read: {volume} {flux}");
+        // its sides as the file wrote them
+        let mut written = s.brep.clone();
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+        assert!(volume < -flux / 16.0, "{name} as written: {volume} {flux}");
+        assert_eq!(crate::kernel::solid_faces_out(&written, 0), Ok(false), "{name}");
+    }
+}
+
+/// #24948: the volume estimate is resolved to the knot spans a pcurve crosses, so a narrow
+/// feature of a spline face between two of a fixed number of samples is not missed. The lid of
+/// this 999 x 10 x 10 block, written facing in, has two of its 1,000 control points 4,000 mm up
+/// (a spike some 2 mm wide near x = 983): 99,900 mm³ of block and 80,000 of spike (each interior
+/// cubic basis integrates to 1 mm). The estimate of the sides as written is within 1% of
+/// -179,900 mm³, so it never keeps them: the shell goes to the certified check.
+#[test]
+fn the_volume_estimate_sees_a_narrow_spike_on_a_spline_face() {
+    let spike = |x: f64| if (982.5..984.5).contains(&x) { 4_010.0 } else { 10.0 };
+    let s = one_solid(&spline_lid_block_with_top(1_000, false, &spike));
+    let mut written = s.brep.clone();
+    if s.notes.iter().any(|n| n.contains("turned outward")) {
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+    }
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+    assert!((volume + 179_900.0).abs() < 0.01 * 179_900.0, "{volume} {flux}");
+    assert_ne!(crate::kernel::solid_faces_out(&written, 0), Ok(true));
 }
 
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners

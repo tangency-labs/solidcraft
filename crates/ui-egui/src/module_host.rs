@@ -3,7 +3,8 @@ mod agent;
 
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Described, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen,
+    TextEntry,
 };
 use crate::ui_kit::{
     PresentationState,
@@ -23,6 +24,9 @@ pub(super) struct DesktopState {
     frame: u64,
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
+    search_painted: Option<(u64, u64)>,
+    search: Option<Described>,
+    closed_search_revision: Option<u64>,
     waiting: Option<(egui::Context, bool)>,
     /// The instance each module last described, which a focus request belongs to.
     instances: BTreeMap<ModuleId, InstanceEpoch>,
@@ -98,26 +102,52 @@ impl SolveApp {
         let state = &self.module_presentation;
         // A page can bypass the module host altogether (e.g. Home). Discard its
         // previous page's visibility once a frame has passed without presentation.
-        let painted = state.painted.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
-            && ctx.input(|i| i.viewport().visible() != Some(false));
+        let window_visible = ctx.input(|i| i.viewport().visible() != Some(false));
+        let painted = |stamp: Option<(u64, u64)>| {
+            window_visible && stamp.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
+        };
         let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
-        // A preference can hide a module before the next paint: the cached tree is
-        // only reported as visible while the app still wants it shown.
-        let filter_shown = painted && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
-        let shown = |id: &ModuleId| match id.as_str() {
-            "selection_filter" => filter_shown,
-            id => painted && self.ui_runtime.visible.contains(id) && self.module_wanted(id),
-        };
-        let hidden = if query.all || query.module.is_some() {
-            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
-        } else {
-            Frame::default()
-        };
-        let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
+        let cached = |id: &ModuleId| painted(state.painted) && self.ui_runtime.visible.contains(id) && self.module_wanted(id.as_str());
+        // The search editor paints at its ribbon anchor, after the module host lays out the status bar.
+        let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
+        let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
+        // The selection filter is shown while one of its menus (ribbon or navigation bar) is on screen.
+        let filter_shown = painted(state.painted) && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
         let filter = state.selection_filter.borrow();
-        let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module)).map(|m| (m, true));
-        let modules = visible.chain(visible_filter).chain(hidden.modules.iter().map(|m| (m, false)));
+        let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module));
+        let other = self.ui_runtime.describe_matching(self, |id| {
+            selected(id)
+                && !cached(id)
+                && !(search_shown(id) && state.search.is_some())
+                && !(id.as_str() == "selection_filter" && filter_shown)
+                && (query.all || query.module.is_some() || search_shown(id))
+        });
+        let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
+        let modules =
+            visible.chain(search).chain(visible_filter).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
+    }
+
+    pub(crate) fn record_search(
+        &mut self,
+        ctx: &egui::Context,
+        search: &crate::modules::command_search::CommandSearch,
+        results: crate::modules::command_search::SearchResults,
+        input: bool,
+    ) {
+        use crate::ui_intent::Module;
+        self.module_presentation.search_painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        let closed = (!self.ui.palette_open).then_some(self.sbox.query_revision);
+        if closed.is_some() && self.module_presentation.closed_search_revision == closed && self.module_presentation.search.is_some() {
+            return;
+        }
+        self.module_presentation.closed_search_revision = closed;
+        let root = if input {
+            search.describe(self)
+        } else {
+            search.tree(search.query_value(self), if self.ui.palette_open { results.into_rows() } else { Vec::new() })
+        };
+        self.module_presentation.search = Some(Described { module: search.id().clone(), role: search.role(), instance: search.instance(), root });
     }
 
     /// Whether the app wants a module on screen now (Classic placement, D4).
@@ -156,7 +186,22 @@ impl SolveApp {
             None => p.get("node").and_then(Value::as_str).into_iter().collect(),
         };
         let Ok(frame) = serde_json::to_value(self.ui_runtime.describe_all(self)) else { return Vec::new() };
-        let mut found = Vec::new();
+        let queries = std::iter::once(self.sbox.text.as_str()).chain(
+            p.get("intents")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|i| i["node"] == "search/query")
+                .filter_map(|i| i.pointer("/act/set/search").and_then(Value::as_str)),
+        );
+        let mut found: Vec<_> = nodes
+            .iter()
+            .filter_map(|path| {
+                crate::modules::command_search::result_command(path)
+                    .map(|c| serde_json::json!({"command": c.id, "params": null}))
+                    .or_else(|| crate::modules::command_search::typed_step(path, queries.clone()))
+            })
+            .collect();
         let mut pending = vec![&frame];
         while let Some(value) = pending.pop() {
             match value {
@@ -204,9 +249,14 @@ impl SolveApp {
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;
-        self.shell.status_bar = host.status_rect;
+        if painting {
+            self.shell.status_bar = host.status_rect;
+        }
         self.module_presentation = host.state;
         let state = &mut self.module_presentation;
+        if report.handled > 0 {
+            state.search = None;
+        }
         state.frame = state.frame.saturating_add(1);
         state.waiting = None;
         state.agent.applied(state.frame, &mut report);
