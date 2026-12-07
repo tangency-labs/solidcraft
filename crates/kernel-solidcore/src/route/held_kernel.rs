@@ -22,11 +22,6 @@ pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<S
     solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
 }
 
-/// The name of the kernel asked first for operation `op` ([`solidcraft_kernel_api::asked::active_for`]).
-pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::BackendId> {
-    solidcraft_kernel_api::asked::active_for(op).map(|k| k.backend())
-}
-
 /// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
 /// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
 /// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
