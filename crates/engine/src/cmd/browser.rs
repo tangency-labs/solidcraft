@@ -2371,18 +2371,20 @@ fn set_marker(s: &mut Session, marker: Option<usize>) {
 /// The name the body Remove feature `at` removes under `name` can take instead, with every
 /// feature built: the first of `name (2)`, `name (3)`… that no body has anywhere in the history,
 /// no feature stores and no Remove keeps. `None` when it can't move without changing what the
-/// design builds: it is not there before its Remove (suppressed or failed), a body names template
-/// names it, or another body has had the name at some point (a rename finds references by name,
-/// so it would move that body's too).
+/// design builds: a feature is suppressed or fails (it could make or use a body by either name
+/// that no result shows), a body names template names the body, or another body has had the name
+/// at some point (a rename finds references by name, so it would move that body's too).
 fn removed_body_new_name(s: &Session, name: &str, at: usize) -> Option<String> {
-    let before = s.doc.features.get(..at)?.iter().rev().find_map(|f| s.model.result(f.id).filter(|r| !r.skipped))?;
-    let producer = before.state.body(name)?.feature;
-    let templated = s.doc.features.iter().any(|f| f.id == producer && matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. }));
-    let built = || s.model.results.iter().filter(|r| !r.skipped);
-    if templated || built().any(|r| r.state.bodies.iter().any(|b| b.name == name && b.feature != producer)) {
+    if s.doc.features.iter().any(|f| s.model.result(f.id).is_none_or(|r| r.skipped || r.error.is_some())) {
         return None;
     }
-    let mut taken: HashSet<&str> = built().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
+    let before = s.model.result(s.doc.features.get(at.checked_sub(1)?)?.id)?;
+    let producer = before.state.body(name)?.feature;
+    let templated = s.doc.features.iter().any(|f| f.id == producer && matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. }));
+    if templated || s.model.results.iter().any(|r| r.state.bodies.iter().any(|b| b.name == name && b.feature != producer)) {
+        return None;
+    }
+    let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
         if let FeatureKind::Remove { bodies } = &f.kind {
@@ -3962,32 +3964,53 @@ mod tests {
         }
     }
 
-    /// An earlier body had the name too and a Join used it up. A rename finds references by
-    /// name, so moving the removed body aside would move the Join's tool as well: the name stays
-    /// refused and the design is unchanged.
+    /// An earlier body had the name too and a Join used it up, also while the two are suppressed.
+    /// A rename finds references by name, so moving the removed body aside would move the Join's
+    /// tool as well: the name stays refused and the design is unchanged.
     #[test]
     fn renaming_a_body_to_a_removed_name_an_earlier_body_had_is_refused() {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Keep"}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Base"}));
-        run(&mut s, "solid.combine", json!({"target": "Keep", "tools": ["Base"], "operation": "join"}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "operation": "new", "body_name": "Plate"}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 60, 0], "operation": "new", "body_name": "Base"}));
-        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
-        assert_eq!(names(&s), ["Keep", "Plate"]);
-        let before = serde_json::to_value(&*s.doc).unwrap();
-        for params in [json!({"body": "Plate", "name": "Base"}), json!({"bodies": ["Plate"], "name": "Base"})] {
-            let result = s.execute("body.rename", &params);
-            if params.get("body").is_some() {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("RemoveCube"), "{error}");
-                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-            } else {
-                assert!(result.is_ok(), "{result:?}");
-                assert_eq!(names(&s), ["Keep", "Base (2)"], "a list of one takes the next free number, as before");
-                assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+        for suppress in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Keep"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Base", "name": "First"}),
+            );
+            run(&mut s, "solid.combine", json!({"target": "Keep", "tools": ["Base"], "operation": "join", "name": "JoinFirst"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "operation": "new", "body_name": "Plate"}),
+            );
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [60, 60, 0], "operation": "new", "body_name": "Base"}),
+            );
+            run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+            if suppress {
+                run(&mut s, "timeline.suppress", json!({"features": ["First", "JoinFirst"], "suppressed": true}));
             }
-            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            assert_eq!(names(&s), ["Keep", "Plate"]);
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            for params in [json!({"body": "Plate", "name": "Base"}), json!({"bodies": ["Plate"], "name": "Base"})] {
+                let result = s.execute("body.rename", &params);
+                if params.get("body").is_some() {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("RemoveCube"), "{error}");
+                    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                    assert_eq!(names(&s), ["Keep", "Base (2)"], "a list of one takes the next free number, as before");
+                    assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+                }
+                assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            }
+            if suppress {
+                run(&mut s, "timeline.suppress", json!({"features": ["First", "JoinFirst"], "suppressed": false}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "the Join still finds its tool");
+            }
         }
     }
 
