@@ -41,6 +41,7 @@ pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod face_sources;
 pub mod face_surface;
 pub mod faces;
 pub mod foot_blend;
@@ -64,6 +65,7 @@ pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod validation;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
