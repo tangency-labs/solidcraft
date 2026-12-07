@@ -38,6 +38,10 @@ pub use stub::body::*;
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
+/// The stub build's sweep path searches, under the names the solidcore build re-exports from its
+/// adapter, each unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::path::{path_nearest, path_plane_normal};
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
@@ -64,6 +68,9 @@ pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
+/// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
+/// build: the type the solidcore adapter re-exports as `PathSeg` too.
+pub use solidcraft_kernel_api::PathSpan as PathSeg;
 #[cfg(feature = "solidcore")]
 pub mod nets;
 #[cfg(feature = "solidcore")]

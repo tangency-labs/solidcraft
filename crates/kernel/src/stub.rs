@@ -10,6 +10,8 @@ pub mod assemble;
 pub mod body;
 /// The stub build's analytic surfaces of a record's faces, unanswered.
 pub mod offset;
+/// The stub build's sweep path searches, unanswered.
+pub mod path;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
 
