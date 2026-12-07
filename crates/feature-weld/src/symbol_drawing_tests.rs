@@ -578,7 +578,8 @@ fn actual_text_metrics_reserve_space_without_touching_the_symbol_or_tail() {
     assert!(d.items.len() < 500);
     let d = n.draw(a(IdentificationLine::Above), Style { height_mm: 1.0, width_mm: 0.1 }, number, |_, _| 1000.0).unwrap();
     assert!(d.items.len() < 500);
-    let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == 2.0 && b.y == 2.0).collect();
+    // (lettering 1 mm high: the dashed line the gap itself over the continuous one)
+    let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == IDENTIFICATION_GAP && b.y == IDENTIFICATION_GAP).collect();
     assert_eq!(dashes.first().unwrap().0.x, 0.0);
     assert_eq!(dashes.last().unwrap().1.x, d.reference_length_mm);
     assert_eq!(dashes.len(), 1, "one patterned reference carrier");

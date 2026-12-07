@@ -374,7 +374,7 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
     // (blended toes are a groove weld's own finish)
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
-        .filter(|(face, blended, ..)| match weld_type {
+        .filter(|(_, blended, ..)| match weld_type {
             WeldType::Butt => true,
             _ => !*blended,
         })

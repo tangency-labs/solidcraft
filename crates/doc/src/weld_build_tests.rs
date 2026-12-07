@@ -514,6 +514,44 @@ fn a_butt_weld_from_the_plates_top_faces_alone_builds_from_its_record() {
     same_moved(&build(false), &build(true), "butt from top faces");
 }
 
+/// What plate `body` shows of its groove across from `other`, for a failing test's message: each
+/// face (flat or not, its area, its normal at the middle of its edges' points and how far that
+/// point is from the other plate), then the groove faces, the faces beside them and the levels
+/// read from them.
+fn plate_as_read(name: &str, body: &Body, other: &Body) -> String {
+    let mut out = format!("  {name}:");
+    let adjacency = body.edge_faces_and_points();
+    for f in 0..body.face_count() {
+        let pts: Vec<[f64; 3]> = adjacency.iter().filter(|(fs, _)| fs.iter().any(|&g| g as usize == f)).flat_map(|(_, p)| p.iter().map(|v| [v.x, v.y, v.z])).collect();
+        let k = pts.len().max(1) as f64;
+        let m = pts.iter().fold([0.0; 3], |s, p| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]);
+        let at = super::on_face(body, f, m, 60.0);
+        let far = at.map(|(v, _)| super::distance(other, v));
+        let near = at.and_then(|(v, _)| other.nearest_face(v.into()));
+        out += &format!(
+            "\n    face {f}: {} area {:.1} points {} middle {m:.2?} on face {:.2?} normal {:.2?} from other {far:.2?} nearest {near:.2?}",
+            if body.planar_face(f).is_some() { "flat" } else { "curved" },
+            body.face_area(f).ok().flatten().unwrap_or(0.0),
+            pts.len(),
+            at.map(|(v, _)| v),
+            at.map(|(_, n)| n),
+        );
+    }
+    match super::read_plate(body, other) {
+        None => out += "\n    read: nothing",
+        Some(read) => {
+            out += &format!("\n    groove faces {:?}", read.gap.iter().map(|(f, pts)| (*f, pts.len())).collect::<Vec<_>>());
+            out += &format!("\n    beside {:.2?}", read.beside);
+            out += &format!("\n    flat {:.2?}", read.flat);
+            if let Some(top) = read.beside.iter().max_by(|x, y| x.2.total_cmp(&y.2)) {
+                let [up, root, down] = super::plate_levels(&read, super::Up::Along(top.1));
+                out += &format!("\n    up from face {}: opening up {up:?} root {root:?} opening down {down:?}", top.0);
+            }
+        }
+    }
+    out
+}
+
 /// Every groove shape the panel offers ([`crate::weld::GROOVES`]), each between two 10 mm plates
 /// 2 apart cut as the weld playground's models cut them (a U and a J by a round bar and a block
 /// taken out of plain plates), clicked on the plates' top faces alone: the groove reads as that
@@ -578,7 +616,7 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
         let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.face, s.both_sides) = ("flat".into(), both));
         let read = super::groove_shape_of(&s, &parts);
         if read != Some(shape) {
-            wrong.push(format!("{name}: read as {read:?}"));
+            wrong.push(format!("{name}: read as {read:?}\n{}\n{}", plate_as_read("left", &left, &right), plate_as_read("right", &right, &left)));
         }
         match build_weld(&s, &parts) {
             Err(e) => wrong.push(format!("{name}: refused: {e}")),
@@ -682,7 +720,7 @@ fn holed(holes: &[f64]) -> [Body; 2] {
 
 /// The flush plug weld from `picks` (all in the hole's group) on those two plates.
 fn plugged(parts: &[Body; 2], picks: Vec<WeldPick>) -> Result<Vec<Body>, WeldBuildRefusal> {
-    let s = saved("plug", &[], vec![("hole", picks)], |s| s.face = "flat".into());
+    let s = saved("plug", &[("h", 1.0)], vec![("hole", picks)], |s| s.face = "flat".into());
     build_weld(&s, &[("top", &parts[0]), ("below", &parts[1])]).map(|b| b.bodies)
 }
 

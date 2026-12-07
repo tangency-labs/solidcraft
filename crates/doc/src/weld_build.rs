@@ -2916,12 +2916,19 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
             return 0;
         }
         let Some((v, n)) = at_face(f) else { return 0 };
-        let Some((d, g)) = other.nearest_face(v.into()) else { return 0 };
+        let d = distance(other, v);
+        if !d.is_finite() {
+            return 0;
+        }
         if d <= TOUCH {
             return 2;
         }
-        let Some((w, _)) = on_face(other, g, v, d + 0.01) else { return 0 };
-        u8::from(vunit(vsub(w, v)).is_some_and(|dir| dot(n, dir) > 0.05))
+        // it looks towards the other plate: a short step out of it comes nearer that plate
+        // (measured to the plate itself, not to the face of it that is nearest: across a U or
+        // a J the two plates' round faces lie on one cylinder, and the point is on that
+        // cylinder but on none of the other plate's face)
+        let step = 0.5 * d.min(1.0);
+        u8::from(distance(other, vadd(v, vscale(n, step))) < d - 0.05 * step)
     };
     let class: Vec<u8> = (0..count).map(fits).collect();
     let fitting: Vec<usize> = (0..count).filter(|&f| class.get(f) == Some(&1)).collect();
