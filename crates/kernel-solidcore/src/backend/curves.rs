@@ -6,6 +6,7 @@ use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
+use solidcraft_kernel_api::curves::{FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 use solidcraft_kernel_services::brep::eval::CurveEval;
 
@@ -14,6 +15,18 @@ use super::Solidcore;
 /// solidcore's refusal, in its words.
 fn refused(e: solidcore_ops::Error) -> CurveRefused {
     CurveRefused(e.to_string())
+}
+
+struct SpanHits(fit_projection::SpanHitSearch);
+
+impl FitSplineSpanHits for SpanHits {
+    fn advance(&mut self) -> FitSplineSpanProgress {
+        match self.0.advance(1) {
+            fit_projection::SpanHitProgress::Pending => FitSplineSpanProgress::Pending,
+            fit_projection::SpanHitProgress::Complete(roots) => FitSplineSpanProgress::Complete(roots),
+            fit_projection::SpanHitProgress::Unresolved(roots) => FitSplineSpanProgress::Unresolved(roots),
+        }
+    }
 }
 
 impl Curves for Solidcore {
@@ -188,6 +201,76 @@ impl Curves for Solidcore {
 
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused> {
         fit_projection::fit_beziers(p, periodic).map_err(refused)
+    }
+
+    fn fit_point_spline_beziers_with_parameters(
+        &self,
+        points: &[Vec2],
+        handle_tips: &[Vec<Vec2>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused> {
+        fit_projection::fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters).map_err(refused)
+    }
+
+    fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
+        fit_projection::fit_spline_span_hits(
+            query.points,
+            query.tips,
+            query.degree,
+            query.continuity,
+            query.parameters,
+            query.span,
+            query.bounds,
+            query.target,
+        )
+        .map(|search| search.map(|search| Box::new(SpanHits(search)) as Box<dyn FitSplineSpanHits>))
+        .map_err(refused)
+    }
+
+    fn default_fit_point_spline_handle_tips(&self, points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+        fit_projection::default_fit_point_spline_handle_tips(points, degree).map_err(refused)
+    }
+
+    fn elevate_bezier_control_points(&self, controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::elevate_bezier_control_points(controls, target_degree).map_err(refused)
+    }
+
+    fn bezier_endpoint_derivatives(&self, controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::bezier_endpoint_derivatives(controls, order_count, at_end).map_err(refused)
+    }
+
+    fn bezier_derivatives_at(&self, controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::bezier_derivatives_at(controls, order_count, parameter).map_err(refused)
+    }
+
+    fn set_bezier_endpoint_derivatives(&self, controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused> {
+        fit_projection::set_bezier_endpoint_derivatives(controls, derivatives, at_end).map_err(refused)
+    }
+
+    fn fit_point_derivative_tip(&self, point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused> {
+        fit_projection::fit_point_derivative_tip(point, derivative, order, at_final).map_err(refused)
+    }
+
+    fn spans_share_fit_point_handles(&self, left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused> {
+        fit_projection::spans_share_fit_point_handles(left, right, degree).map_err(refused)
+    }
+
+    fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64> {
+        fit_projection::point_distance(a, b)
+    }
+
+    fn vectors_have_negative_dot(&self, a: Vec2, b: Vec2) -> Option<bool> {
+        fit_projection::vectors_have_negative_dot(a, b)
+    }
+
+    fn rotate_vector_between(&self, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+        fit_projection::rotate_vector_between(from, to, vector)
+    }
+
+    fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {
+        fit_projection::osculating_circle_acceleration(fit, pointer, tangent, current_acceleration)
     }
 
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {

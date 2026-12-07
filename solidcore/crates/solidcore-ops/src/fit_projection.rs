@@ -1,6 +1,7 @@
 //! Fit-spline projection workflows, converting planar records to the kernel's construction.
 //! Every interpolation, compact conversion and certified extent calculation is kernel-owned.
 
+use solidcore::curve::fit_point_spline as fit_kernel;
 use solidcore::curve::fit_projection as kernel;
 use solidcore_convert::{record_vec2, vec2};
 use solidcore_record::curve_query::PlanarBsplineClosest;
@@ -9,6 +10,37 @@ use solidcore_record::{Seg2, Vec2};
 use crate::error::status;
 use crate::spline_projection::PlanarSpline;
 use crate::Result;
+
+pub use fit_kernel::{SpanHitProgress, SpanHitSearch};
+
+/// Prepare root isolation for the interval of one fit spline span.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_spline_span_hits(
+    fit_points: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+    span: usize,
+    bounds: [f64; 2],
+    target: Vec2,
+) -> Result<Option<SpanHitSearch>> {
+    let tips: Vec<_> = handle_tips
+        .iter()
+        .map(|row| row.iter().copied().map(vec2).collect())
+        .collect();
+    SpanHitSearch::new(
+        &points(fit_points),
+        &tips,
+        degree,
+        continuity,
+        parameters,
+        span,
+        bounds,
+        vec2(target),
+    )
+    .map_err(status)
+}
 
 fn points(p: &[Vec2]) -> Vec<solidcore::math::Vec2> {
     p.iter().copied().map(vec2).collect()
@@ -41,6 +73,144 @@ pub fn fit_beziers(p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>> {
                 .collect()
         })
         .map_err(status)
+}
+
+/// Unit- or nonuniform-parameter Hermite spans and dense derivative tips after continuity solving.
+pub fn fit_point_spline_beziers_with_parameters(
+    fit_points: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    let points = points(fit_points);
+    let tips: Vec<Vec<solidcore::math::Vec2>> = handle_tips
+        .iter()
+        .map(|row| row.iter().copied().map(vec2).collect())
+        .collect();
+    fit_kernel::fit_point_spline_beziers_with_parameters(
+        &points, &tips, degree, continuity, parameters,
+    )
+    .map(|(spans, resolved)| {
+        (
+            spans
+                .into_iter()
+                .map(|span| span.into_iter().map(record_vec2).collect())
+                .collect(),
+            resolved
+                .into_iter()
+                .map(|row| row.into_iter().map(record_vec2).collect())
+                .collect(),
+        )
+    })
+    .map_err(status)
+}
+
+/// Natural derivative-handle tips for an odd-degree unit-interval fit.
+pub fn default_fit_point_spline_handle_tips(
+    fit_points: &[Vec2],
+    degree: usize,
+) -> Result<Vec<Vec<Vec2>>> {
+    fit_kernel::default_fit_point_spline_handle_tips(&points(fit_points), degree)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| row.into_iter().map(record_vec2).collect())
+                .collect()
+        })
+        .map_err(status)
+}
+
+/// Degree-elevate a Bezier span without changing its represented curve.
+pub fn elevate_bezier_control_points(controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>> {
+    fit_kernel::elevate_bezier_control_points(&points(controls), target_degree)
+        .map(|elevated| elevated.into_iter().map(record_vec2).collect())
+        .map_err(status)
+}
+
+/// Derivatives of a Bezier span at one endpoint, measured in its unit parameter interval.
+pub fn bezier_endpoint_derivatives(
+    controls: &[Vec2],
+    order_count: usize,
+    at_end: bool,
+) -> Result<Vec<Vec2>> {
+    fit_kernel::bezier_endpoint_derivatives(&points(controls), order_count, at_end)
+        .map(|derivatives| derivatives.into_iter().map(record_vec2).collect())
+        .map_err(status)
+}
+
+/// Derivatives of a polynomial Bezier span at a local parameter in `[0, 1]`.
+pub fn bezier_derivatives_at(
+    controls: &[Vec2],
+    order_count: usize,
+    parameter: f64,
+) -> Result<Vec<Vec2>> {
+    fit_kernel::bezier_derivatives_at(&points(controls), order_count, parameter)
+        .map(|derivatives| derivatives.into_iter().map(record_vec2).collect())
+        .map_err(status)
+}
+
+/// Set a Bezier span's derivatives at one endpoint, preserving any change only on success.
+pub fn set_bezier_endpoint_derivatives(
+    controls: &mut [Vec2],
+    derivatives: &[Vec2],
+    at_end: bool,
+) -> Result<()> {
+    let mut controls_core = points(controls);
+    let derivatives_core = points(derivatives);
+    fit_kernel::set_bezier_endpoint_derivatives(&mut controls_core, &derivatives_core, at_end)
+        .map_err(status)?;
+    for (target, point) in controls.iter_mut().zip(controls_core) {
+        *target = record_vec2(point);
+    }
+    Ok(())
+}
+
+/// A fit-point derivative handle tip, including the outward convention at a final endpoint.
+pub fn fit_point_derivative_tip(
+    point: Vec2,
+    derivative: Vec2,
+    order: usize,
+    at_final: bool,
+) -> Result<Vec2> {
+    fit_kernel::fit_point_derivative_tip(vec2(point), vec2(derivative), order, at_final)
+        .map(record_vec2)
+        .map_err(status)
+}
+
+/// Whether adjacent Bezier spans can share one fit-point derivative handle row.
+pub fn spans_share_fit_point_handles(left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool> {
+    fit_kernel::spans_share_fit_point_handles(&points(left), &points(right), degree).map_err(status)
+}
+
+/// Distance between two finite planar points.
+pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
+    fit_kernel::point_distance(vec2(a), vec2(b))
+}
+
+/// Whether two finite vectors point to opposite sides of a line through their origin.
+pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
+    fit_kernel::vectors_have_negative_dot(vec2(a), vec2(b))
+}
+
+/// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
+pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+    fit_kernel::rotate_vector_between(vec2(from), vec2(to), vec2(vector)).map(record_vec2)
+}
+
+/// Acceleration at `fit` for the osculating circle through `pointer`.
+pub fn osculating_circle_acceleration(
+    fit: Vec2,
+    pointer: Vec2,
+    tangent: Vec2,
+    current_acceleration: Vec2,
+) -> Option<Vec2> {
+    fit_kernel::osculating_circle_acceleration(
+        vec2(fit),
+        vec2(pointer),
+        vec2(tangent),
+        vec2(current_acceleration),
+    )
+    .map(record_vec2)
 }
 
 /// The natural interpolation's Hermite pieces, retaining its chord-length parameters.

@@ -75,6 +75,30 @@ impl CurveAt {
     }
 }
 
+/// Geometry for a search over the parameter interval of one fit spline span.
+pub struct FitSplineSpanQuery<'a> {
+    pub points: &'a [Vec2],
+    pub tips: &'a [Vec<Vec2>],
+    pub degree: usize,
+    pub continuity: usize,
+    pub parameters: &'a [f64],
+    pub span: usize,
+    pub bounds: [f64; 2],
+    pub target: Vec2,
+}
+
+/// Progress through the subdivision search for interval values that can hit a point.
+pub enum FitSplineSpanProgress {
+    Pending,
+    Complete(Vec<[f64; 2]>),
+    Unresolved(Vec<[f64; 2]>),
+}
+
+pub trait FitSplineSpanHits: Send {
+    fn advance(&mut self) -> FitSplineSpanProgress;
+}
+
+
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
     /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
@@ -158,6 +182,41 @@ pub trait Curves: Backend {
     fn check_periodic(&self, p: &[Vec2]) -> Result<(), CurveRefused>;
     /// The cubic Bézier pieces of the spline through `p` (closed when `periodic`).
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused>;
+    /// Fit-point Hermite spans over stored fit parameters; an empty slice means unit intervals.
+    fn fit_point_spline_beziers_with_parameters(
+        &self,
+        points: &[Vec2],
+        handle_tips: &[Vec<Vec2>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused>;
+    /// Prepare an incremental interval search. A singular or non-isolated case may be unresolved.
+    fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused>;
+    /// Natural derivative-handle tips for an odd-degree fit-point spline.
+    fn default_fit_point_spline_handle_tips(&self, points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused>;
+    /// Degree-elevate a Bezier span without changing its represented curve.
+    fn elevate_bezier_control_points(&self, controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Derivatives of a Bezier span at one endpoint, measured in its unit parameter interval.
+    fn bezier_endpoint_derivatives(&self, controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Derivatives of polynomial Bezier controls at a local parameter in `[0, 1]`.
+    fn bezier_derivatives_at(&self, controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Set a Bezier span's derivatives at one endpoint while preserving its other endpoint.
+    fn set_bezier_endpoint_derivatives(&self, controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused>;
+    /// A fit-point derivative handle tip with offset `derivative / 3^order`, including the final
+    /// endpoint's outward convention for odd derivative orders.
+    fn fit_point_derivative_tip(&self, point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused>;
+    /// Whether adjacent Bezier spans can share one fit-point derivative handle row at `degree`.
+    fn spans_share_fit_point_handles(&self, left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused>;
+    /// Distance between two finite planar points.
+    fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64>;
+    /// Whether two finite vectors point to opposite sides of a line through their origin.
+    fn vectors_have_negative_dot(&self, a: Vec2, b: Vec2) -> Option<bool>;
+    /// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
+    fn rotate_vector_between(&self, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>;
+    /// Acceleration at `fit` for the osculating circle through `pointer`, keeping its tangential
+    /// component from `current_acceleration`.
+    fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2>;
     /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused>;
     /// Exact closest point on a non-rational planar B-spline, including active basis weights and

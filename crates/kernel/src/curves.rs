@@ -11,7 +11,7 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample};
+pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -21,6 +21,13 @@ use crate::stub::NO_KERNEL;
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// Isolate the parameter intervals of a fit spline span that can pass through a point.
+pub fn fit_spline_span_hits(query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_spline_span_hits(query),
+    }
+}
 
 /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
 pub fn piece_plane_crossings(pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
@@ -276,6 +283,89 @@ pub fn fit_beziers(p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRe
         Which::Solidcore => Solidcore.fit_beziers(p, periodic),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn fit_point_spline_beziers_with_parameters(
+    points: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters),
+    }
+}
+
+pub fn default_fit_point_spline_handle_tips(points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.default_fit_point_spline_handle_tips(points, degree),
+    }
+}
+
+pub fn elevate_bezier_control_points(controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.elevate_bezier_control_points(controls, target_degree),
+    }
+}
+
+pub fn bezier_endpoint_derivatives(controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.bezier_endpoint_derivatives(controls, order_count, at_end),
+    }
+}
+
+pub fn bezier_derivatives_at(controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.bezier_derivatives_at(controls, order_count, parameter),
+    }
+}
+
+pub fn set_bezier_endpoint_derivatives(controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.set_bezier_endpoint_derivatives(controls, derivatives, at_end),
+    }
+}
+
+pub fn fit_point_derivative_tip(point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_derivative_tip(point, derivative, order, at_final),
+    }
+}
+
+/// Whether adjacent Bezier spans can share one fit-point derivative handle row.
+pub fn spans_share_fit_point_handles(left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.spans_share_fit_point_handles(left, right, degree),
+    }
+}
+
+/// Distance between two finite planar points.
+pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.point_distance(a, b),
+    }
+}
+
+/// Whether two finite vectors point to opposite sides of a line through their origin.
+pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.vectors_have_negative_dot(a, b),
+    }
+}
+
+/// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
+pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.rotate_vector_between(from, to, vector),
+    }
+}
+
+/// Acceleration at `fit` for the osculating circle through `pointer`.
+pub fn osculating_circle_acceleration(fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.osculating_circle_acceleration(fit, pointer, tangent, current_acceleration),
     }
 }
 
