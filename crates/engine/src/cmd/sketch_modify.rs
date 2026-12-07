@@ -396,6 +396,8 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             if pts.len() < 2 {
                 return Err(bad(cmd, "a circle needs two points to split at"));
             }
+            // An arc has no radius of its own for a pattern relation to follow (#27474).
+            sk.release_pattern_radius(ci);
             let mut chain = pts.clone();
             if let Some(f) = pts.first() {
                 chain.push(*f);
@@ -2674,12 +2676,12 @@ fn kind_name(c: &Curve) -> &'static str {
 }
 
 /// Whether curve `c` can be a side of a corner the command rounds or cuts: fillets take lines,
-/// arcs, conics and open control point splines (`round_corner` and `round_freeform_corner` take
+/// arcs, conics and open splines (`round_corner` and `round_freeform_corner` take
 /// the curved ones), chamfers lines only.
 fn takes_side(sk: &Sketch, c: usize, cmd: &str) -> bool {
     sk.curves.get(c).is_some_and(|c| match c.kind {
         CurveKind::Line { .. } => true,
-        CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, control: true, .. } => cmd == "sketch.fillet",
+        CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. } => cmd == "sketch.fillet",
         _ => false,
     })
 }
@@ -2691,7 +2693,7 @@ fn wrong_side(sk: &Sketch, c: usize, cmd: &str) -> crate::EngineError {
     let what = curve.map(kind_name).unwrap_or("no curve");
     let id = curve.map(|c| c.id.as_str()).unwrap_or("?");
     if cmd == "sketch.fillet" {
-        bad(cmd, format!("fillets work on lines, arcs, conics and control point splines: `{id}` is {what}"))
+        bad(cmd, format!("fillets work on lines, arcs, conics and open splines: `{id}` is {what}"))
     } else {
         bad(cmd, format!("chamfers work on lines: `{id}` is {what}"))
     }
