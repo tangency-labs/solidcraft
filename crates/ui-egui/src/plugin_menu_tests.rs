@@ -2890,6 +2890,38 @@ fn each_plugin_entry_has_its_own_dialog_with_its_own_values() {
     assert_eq!(h.app.plugin_menu.dialogs.iter().map(|d| d.entry.as_str()).collect::<Vec<_>>(), ["hex"]);
 }
 
+/// Synthetic artwork: an entry's picture at the root of its input schema is drawn under the
+/// dialog's fields, in the picture's proportions.
+#[test]
+fn a_plugin_dialog_draws_its_entry_picture_under_its_fields() {
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join("diagram");
+    std::fs::create_dir_all(dir.join("pictures")).unwrap();
+    image::RgbImage::from_pixel(400, 200, image::Rgb([20, 90, 160])).save(dir.join("pictures/screw.png")).unwrap();
+    let mut command = entry("screw", "edit", json!([]));
+    command.input_schema = json!({"type":"object","x-solidcraft-image":"pictures/screw.png","properties":{
+        "length":{"type":"number","title":"Length","default":6}
+    }});
+    let mut plugin = listed("screws", vec![command, entry("plain", "edit", json!([]))]);
+    plugin.swatches = Arc::new(std::sync::OnceLock::from(crate::plugin_images::read_swatches(&dir, &plugin.entries)));
+    assert_eq!(plugin.swatches.get().unwrap().pictures.len(), 1, "the root picture is loaded");
+    h.app.plugin_menu.listed = vec![plugin];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(4);
+    let card = h.ctx.memory(|m| m.area_rect(dialog_window_id(&h.app.plugin_menu.dialogs[0], false))).expect("the dialog is drawn");
+    let diagram = crate::scenario::rect_of("plugin_dialog:diagram").expect("the diagram is drawn");
+    assert!(card.contains_rect(diagram), "inside the card: {diagram:?} in {card:?}");
+    assert!((diagram.width() / diagram.height() - 2.0).abs() < 0.05, "in its own proportions: {diagram:?}");
+    let field = crate::scenario::handle_at("plugin_dialog:field:length").expect("the field is drawn");
+    assert!(field.y < diagram.top(), "below the fields");
+
+    h.app.plugin_menu.dialogs.clear();
+    open_entry(&mut h.app, 0, 1);
+    h.frames(4);
+    assert!(crate::scenario::rect_of("plugin_dialog:diagram").is_none(), "an entry without a picture has no diagram");
+}
+
 /// A reopened plugin command keeps its window position within the design. Another entry gets
 /// a separate window, while the serial id of each new run still changes (#18684).
 #[test]

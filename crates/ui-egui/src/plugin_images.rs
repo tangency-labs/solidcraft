@@ -115,11 +115,13 @@ pub(crate) fn read_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::En
 pub(crate) fn load_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::Entry]) -> Swatches {
     let swatches = Swatches::default();
     let referenced = entries.iter().any(|entry| {
-        entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()).any(|property| {
-            property.get("oneOf").and_then(Value::as_array).into_iter().flatten().any(|option| {
-                option.get(solidcraft_engine::plugin::swatches::KEY).is_some() || option.get(solidcraft_engine::plugin::swatches::IMAGE_KEY).is_some()
+        entry.input_schema.get(solidcraft_engine::plugin::swatches::IMAGE_KEY).is_some()
+            || entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()).any(|property| {
+                property.get("oneOf").and_then(Value::as_array).into_iter().flatten().any(|option| {
+                    option.get(solidcraft_engine::plugin::swatches::KEY).is_some()
+                        || option.get(solidcraft_engine::plugin::swatches::IMAGE_KEY).is_some()
+                })
             })
-        })
     });
     if !referenced {
         let _ = swatches.set(Artwork::default());

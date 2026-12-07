@@ -1187,6 +1187,18 @@ available option has a usable swatch, the dialog offers a grid with a search box
 case-insensitive substring of the title. Choosing either presentation still sends the option's
 `const` value. MCP and scripts use exactly the same input values as before.
 
+At the root of an entry's `input_schema`, `x-solidcraft-image` names a picture that explains the
+dialog's dimensions, such as a drawing of the part with its lengths marked:
+
+```json
+{"type": "object", "x-solidcraft-image": "pictures/screw.png", "properties": {"length": {"type": "number"}}}
+```
+
+It follows the same picture rules and limits. The picture is drawn under the fields across the
+dialog's width, in its own proportions and at most three quarters of that width tall, and scrolls
+with the fields, so a short window keeps them in view. A missing or refused picture is omitted with
+a warning, and the dialog works without it. It sends no value.
+
 ### View commands
 
 After Run commits the result, the app applies the run's last view command. `view.fit`
