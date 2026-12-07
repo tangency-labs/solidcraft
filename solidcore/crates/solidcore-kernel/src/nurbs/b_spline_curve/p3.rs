@@ -2039,7 +2039,7 @@ impl BSplineCurve {
 
     /// A copy trimmed to `[lo, hi]` ([`BSplineCurve::trim`]), or `None` where the trim
     /// fails.
-    fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
+    pub(crate) fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
         let mut copy = self.clone();
         let mut interval = Extent1d::from_min_max(lo, hi);
         Ok(ignored(copy.trim(k, &mut interval, TrimMode::Notify))?.map(|()| copy))

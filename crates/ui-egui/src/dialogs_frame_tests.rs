@@ -1,6 +1,6 @@
 use crate::test_support::run_all;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 
 use super::*;
@@ -623,7 +623,7 @@ fn an_end_cap_edit_refuses_to_drop_an_end_it_cannot_find() {
         let i = (0..b.body.face_count())
             .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().z.abs() > 0.999 && (pl.origin.z - z).abs() < 1e-6))
             .unwrap();
-        Sel::Face { body: "Post".into(), index: i, point: solidcore_record::Vec3::new(18.5, 0.0, z) }
+        Sel::Face { body: "Post".into(), index: i, point: cad_values::Vec3::new(18.5, 0.0, z) }
     };
     let (top, bottom) = (end(&app, 300.0), end(&app, 0.0));
     let faces: Vec<Value> = [&top, &bottom]
@@ -685,7 +685,7 @@ fn post_side(app: &SolveApp) -> (Sel, Value) {
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x - 20.0).abs() < 1e-6))
         .unwrap();
-    let point = solidcore_record::Vec3::new(20.0, 0.0, 150.0);
+    let point = cad_values::Vec3::new(20.0, 0.0, 150.0);
     (Sel::Face { body: "Post".into(), index: i, point }, json!({"face": point, "body": "Post", "index": i}))
 }
 
@@ -725,7 +725,7 @@ fn rotate_member_dial_sits_on_the_turn_pivot() {
     inputs[0].items = vec![Sel::Face { body: "Post".into(), index, point: centre }];
     let (at, along) = crate::dialogs_rotate_member::dial(&app, &inputs).expect("a dial on the picked post");
     assert!(at.dist(centre) < 1e-6, "dial centre {at:?}, the turn's pivot {centre:?}");
-    assert!(along.cross(solidcore_record::Vec3::Z).len() < 1e-9 && along.z > 0.0, "dial axis {along:?}, the post's line +Z");
+    assert!(along.cross(cad_values::Vec3::Z).len() < 1e-9 && along.z > 0.0, "dial axis {along:?}, the post's line +Z");
 }
 
 /// No dial on a member inside a component, moved off the origin: the command refuses those
@@ -900,7 +900,7 @@ fn rotate_member_edit_keeps_its_member() {
     let i = (0..other.body.face_count())
         .find(|i| other.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x + 80.0).abs() < 1e-6))
         .unwrap();
-    e.inputs[0].items = vec![Sel::Face { body: "Other".into(), index: i, point: solidcore_record::Vec3::new(-80.0, 0.0, 150.0) }];
+    e.inputs[0].items = vec![Sel::Face { body: "Other".into(), index: i, point: cad_values::Vec3::new(-80.0, 0.0, 150.0) }];
     sync(&app, &mut e);
     assert_eq!(rotate(&mut e).member, member, "the step's member");
     assert_eq!(rotate(&mut e).angle, "30 deg");
@@ -1895,7 +1895,7 @@ fn an_edit_shows_the_corner_settings_and_overrides() {
     let frame = sketch_id(&app, "Frame");
     let [Sel::ExternalSketchPoint { sketch, id }] = e.inputs[2].items.as_slice() else { panic!("{:?}", e.inputs[2].items) };
     let sk = app.session.doc.sketch(frame).unwrap();
-    assert_eq!((*sketch, sk.points[sk.point_index(id).unwrap()].pos), (frame, solidcore_record::Vec2::new(0.0, 0.0)));
+    assert_eq!((*sketch, sk.points[sk.point_index(id).unwrap()].pos), (frame, cad_values::Vec2::new(0.0, 0.0)));
     assert!(e.extra.get("corners").is_none());
     let m = member(&mut e);
     assert_eq!((CORNER_TYPES[m.corner].0, m.flip), ("butt", true));
@@ -2219,7 +2219,7 @@ fn an_edit_shows_a_three_tube_override() {
     let frame = sketch_id(&app, "Frame");
     let [Sel::ExternalSketchPoint { sketch, id }] = e.inputs[2].items.as_slice() else { panic!("{:?} {:?}", e.inputs[2].items, e.extra) };
     let sk = app.session.doc.sketch(frame).unwrap();
-    assert_eq!((*sketch, sk.points[sk.point_index(id).unwrap()].pos), (frame, solidcore_record::Vec2::new(0.0, 0.0)));
+    assert_eq!((*sketch, sk.points[sk.point_index(id).unwrap()].pos), (frame, cad_values::Vec2::new(0.0, 0.0)));
     assert!(e.extra.get("corners").is_none());
     let m = member(&mut e);
     assert_eq!((CORNER_TYPES[m.corner].0, m.fit_ends), ("auto", true));
@@ -3044,7 +3044,7 @@ fn trim_from_picked_members_and_targets() {
     assert_eq!(d.inputs[0].items, [Sel::Body { name: "Rail".into() }], "the selected member is picked");
     assert!(apply_commands(&app, &d).is_err(), "nothing to trim to yet");
     d.inputs[1].items =
-        vec![Sel::Face { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into() }];
+        vec![Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into() }];
     let t = trim(&mut d);
     t.end = 1;
     t.gap = "2 mm".into();
@@ -3094,7 +3094,7 @@ fn a_face_target_is_the_exact_face_picked() {
     app.session.selection = vec![Sel::Body { name: "Rail".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    d.inputs[1].items = vec![Sel::Face { body: "Block".into(), index: 2, point: solidcore_record::Vec3::new(400.0, 5.0, 5.0) }];
+    d.inputs[1].items = vec![Sel::Face { body: "Block".into(), index: 2, point: cad_values::Vec3::new(400.0, 5.0, 5.0) }];
     let c = apply_commands(&app, &d).unwrap();
     let plane = &c[0].1["to"][0]["plane"];
     assert_eq!((&plane["face"], &plane["body"], &plane["index"]), (&json!([400.0, 5.0, 5.0]), &json!("Block"), &json!(2)), "{}", c[0].1);
@@ -3177,7 +3177,7 @@ fn a_curved_face_or_a_body_target_copes_the_member() {
     let faces = pin.body.faces(0.01).unwrap();
     let side = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
     let top = faces.iter().find(|f| f.plane_normal.is_some()).unwrap();
-    let at = solidcore_record::Vec3::new(400.0, 0.0, 0.0);
+    let at = cad_values::Vec3::new(400.0, 0.0, 0.0);
     d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: side.index, point: at }];
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].1["to"], json!([{"surface": {"face": [400.0, 0.0, 0.0]}}]), "{}", c[0].1);
@@ -3293,8 +3293,8 @@ fn gusset_with_picked_supports() -> SolveApp {
     for (name, point, normal) in [("Post", [20., 0., 100.], [1., 0., 0.]), ("Rail", [100., 0., 40.], [0., 0., 1.])] {
         let st = app.session.model.state();
         let body = st.body(name).unwrap();
-        let point = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-        let normal = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+        let point = cad_values::Vec3::new(point[0], point[1], point[2]);
+        let normal = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
         let index = (0..body.body.face_count())
             .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
             .unwrap();

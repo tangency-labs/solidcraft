@@ -6,7 +6,8 @@ use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::{CurveRefused, CurveSample, Curves};
+use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use super::Solidcore;
 
@@ -66,6 +67,15 @@ impl Curves for Solidcore {
             .map_err(refused)
     }
 
+    fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
+        let eval = CurveEval::new(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        Ok(match order {
+            CurveOrder::Point => eval.point(t).map(CurveAt::Point),
+            CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
+            CurveOrder::Jet => eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature }),
+        })
+    }
+
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {
         curve_fit::fit_spline_bounds(pieces, near).map_err(refused)
     }
@@ -115,6 +125,16 @@ impl Curves for Solidcore {
         let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
             return Err(CurveRefused("the spline has no knots".into()));
         };
+        // Knot removal takes a clamped spline only: an unclamped one would come back as it was,
+        // every removal refused, which is not saying so.
+        let clamped = |end: &[f64], at: f64| end.len() == degree + 1 && end.iter().all(|k| *k == at);
+        if degree == 0
+            || !(lo < hi)
+            || !clamped(knots.get(..=degree).unwrap_or_default(), lo)
+            || !clamped(knots.get(knots.len().saturating_sub(degree + 1)..).unwrap_or_default(), hi)
+        {
+            return Err(CurveRefused("only a clamped spline has joints to take out".into()));
+        }
         let mut out = curve.clone();
         let mut spent = 0.0;
         for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
@@ -291,6 +311,48 @@ mod tests {
         }
     }
 
+    /// A cubic held as two Bézier spans of (t, t³), t on 0..2, joined at t = 1 (its knot held three times).
+    fn two_spans() -> (Vec<f64>, Vec<[f64; 3]>) {
+        let third = 1.0 / 3.0;
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [third, 0.0, 0.0],
+            [2.0 * third, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [4.0 * third, 2.0, 0.0],
+            [5.0 * third, 4.0, 0.0],
+            [2.0, 8.0, 0.0],
+        ];
+        (knots, points)
+    }
+
+    /// A clamped spline loses the joint it does not need; a rational spline, an unclamped one, or
+    /// one whose knots do not fit its points is refused with a reason, never handed back as it was.
+    #[test]
+    fn without_smooth_joints_takes_a_clamped_spline_and_refuses_the_rest() {
+        let (knots, points) = two_spans();
+        let Curve::Spline { points: fewer, .. } =
+            Solidcore.without_smooth_joints(&Curve::Spline { knots: knots.clone(), points: points.clone() }, 1e-9).unwrap()
+        else {
+            panic!("a spline")
+        };
+        assert_eq!(fewer.len(), 4, "every copy of the joint comes out of one polynomial: {fewer:?}");
+        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        let rational = Curve::RationalSpline { knots: knots.clone(), homogeneous };
+        let mut unclamped = knots.clone();
+        unclamped[0] = -1.0;
+        unclamped[10] = 3.0;
+        let short = knots[..6].to_vec();
+        for (what, curve) in [
+            ("rational", rational),
+            ("unclamped", Curve::Spline { knots: unclamped, points: points.clone() }),
+            ("knots that do not fit", Curve::Spline { knots: short, points: points.clone() }),
+        ] {
+            assert!(Solidcore.without_smooth_joints(&curve, 1e-9).is_err(), "{what}");
+        }
+    }
+
     /// The same cubic's two spans given on different parameter widths (the second span, t from 1
     /// to 3 of (t, t³) scaled, is the curve on a span twice as long): the join finds the widths
     /// from the speed at the joint, and the joint still comes out.
@@ -305,5 +367,93 @@ mod tests {
         let Curve::Spline { points, .. } = Solidcore.join_bezier_pieces(&[b(0.0, 1.0), b(1.0, 3.0)], 1e-9).unwrap() else { panic!("a spline") };
         assert_eq!(points.len(), 4, "{points:?}");
         assert!(points.last().is_some_and(|p| (p[0] - 3.0).abs() < 1e-12 && (p[1] - 27.0).abs() < 1e-9), "{points:?}");
+    }
+
+    /// The adapter's placed sketch segment is solidcore-ops' sweep curve's record.
+    #[test]
+    fn the_adapters_seg_curve_is_solidcore_ops() {
+        use solidcore_ops::sweep::Curve as Placed;
+        let p = Vec2::new;
+        let segs = [
+            Seg2::Line { a: p(0.0, 0.0), b: p(3.0, 4.0) },
+            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 1.0 },
+            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 0.0 },
+        ];
+        for seg in &segs {
+            let direct = Placed::from_seg2(seg, &Plane::XY).map(|c| c.to_record().map(|r| r.curve).map_err(|e| CurveRefused(e.to_string())));
+            assert_eq!(Solidcore.seg_curve(seg, &Plane::XY), direct.transpose());
+        }
+    }
+
+    /// The adapter's curve evaluation is the services' `CurveEval`, bit for bit, at every order;
+    /// a record it cannot evaluate is refused in its words.
+    #[test]
+    fn the_adapters_curve_at_is_curve_eval() {
+        use solidcore_record::brep::Frame;
+        let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let curves = [
+            Curve::Line { start: [0.0, 0.0, 0.0], end: [3.0, 4.0, 0.5] },
+            Curve::Circle { frame: frame.clone(), radius: 2.5 },
+            Curve::Ellipse { frame, radii: [3.0, 1.25] },
+            Curve::Polyline { points: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 1.0]] },
+            Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0],
+                points: vec![[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, -1.0, 0.5], [3.0, 1.0, 0.0], [4.0, 0.0, 1.0]],
+            },
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![[1.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.0, 0.5], [0.0, 1.0, 0.0, 1.0]],
+            },
+        ];
+        for curve in &curves {
+            let eval = CurveEval::new(curve).unwrap();
+            for t in [0.0, 0.25, 0.4, 0.7, 1.0, 1.5, f64::NAN] {
+                assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Point), Ok(eval.point(t).map(CurveAt::Point)));
+                let velocity = eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first });
+                assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Velocity), Ok(velocity));
+                let jet = eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature });
+                assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Jet), Ok(jet));
+            }
+        }
+        let bad = Curve::Spline { knots: vec![0.0, 1.0], points: vec![[0.0; 3]; 3] };
+        let words = CurveEval::new(&bad).unwrap_err().to_string();
+        assert_eq!(Solidcore.curve_at(&bad, 0.5, CurveOrder::Point), Err(CurveRefused(words)));
+    }
+
+    /// The adapter's curve queries and fits are solidcore-ops' own, a refusal in its words.
+    #[test]
+    fn the_adapters_curves_are_solidcore_ops() {
+        let s = Solidcore;
+        let arc = s.arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(arc, curve::arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap());
+        let near = s.closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap();
+        assert_eq!(near, curve::closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap());
+        let len = s.arc_length(&arc, None).unwrap();
+        assert_eq!(len, curve::arc_length(&arc, None).unwrap());
+        let sample = s.point_at_arc_length(&arc, None, false, len * 0.5).unwrap();
+        assert_eq!(sample.point, curve::point_at_arc_length(&arc, None, false, len * 0.5).unwrap().point);
+        let cubic = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(s.cubic_pieces(cubic).unwrap(), curve::cubic_pieces(cubic).unwrap());
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.0), Vec2::new(3.0, 1.0)];
+        assert_eq!(s.fit_beziers(&pts, false).unwrap(), fit_projection::fit_beziers(&pts, false).unwrap());
+        assert_eq!(s.fit_splines(&pts, false, 100).unwrap(), fit_projection::fit_splines(&pts, false, 100).unwrap());
+        // a refusal carries solidcore's words whole
+        let words = curve::arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]).unwrap_err().to_string();
+        assert_eq!(s.arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]), Err(CurveRefused(words)));
+    }
+
+    /// The adapter's planar splines are solidcore-ops' splines.
+    #[test]
+    fn the_adapters_splines_are_solidcore_ops() {
+        let s = Solidcore;
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let control = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
+        let a = s.spline(3, &knots, &control).unwrap();
+        let d = spline::spline(3, &knots, &control).unwrap();
+        assert_eq!(s.spline_derivatives(&a, 0.5, 1, true).unwrap(), spline::derivatives(&d, 0.5, 1, true).unwrap());
+        assert_eq!(s.spline_max_degree(), spline::MAX_DEGREE);
+        let uniform: Vec<f64> = (0..10).map(f64::from).collect();
+        assert_eq!(s.basis_functions(3, &uniform, 4.0, true), spline::basis_functions(3, &uniform, 4.0, true));
+        assert_eq!(s.spline(3, &knots, &[]).unwrap_err().0, spline::spline(3, &knots, &[]).unwrap_err().to_string());
     }
 }

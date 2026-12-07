@@ -1968,6 +1968,11 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Sweep each run of spans of one spline or ellipse (and of lines in one straight line)
+        /// as one wall, as Extrude's walls are. Designs saved before keep a wall per segment, so
+        /// their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// Hollow a body leaving walls of `thickness`, removing the faces at the given points.
     Shell {
@@ -2053,6 +2058,11 @@ pub enum FeatureKind {
         /// refused where they do not cut the body through.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         extend: bool,
+        /// With sketch curves: each run of spans of one spline or ellipse cuts as one face, as
+        /// Surface Extrude's walls are, so each side holds one face where the curve cut it.
+        /// Designs saved before cut with a face per span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {
@@ -3454,6 +3464,10 @@ pub enum FeatureKind {
         /// is. Designs saved before To Next carry none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_next: bool,
+        /// Sweep each run of spans of one spline or ellipse as one wall, as Extrude's solid walls
+        /// are. Designs saved before keep a wall per span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
@@ -3512,6 +3526,11 @@ pub enum FeatureKind {
         /// save it; designs saved before it make a solid of a closed full turn, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Turn each run of spans of one spline or ellipse as one wall, as Surface Extrude's
+        /// `whole_curves` does (with `faced`). Designs saved before keep a wall per span, so their
+        /// stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A surface body swept along a chain of sketch curves from open curve chains and the
     /// boundaries of profiles: walls only, no caps.
@@ -3557,6 +3576,12 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Sweep each run of spans of one spline or ellipse as one wall, as Surface Extrude's
+        /// `whole_curves` does (not with a twist, an end scale, guide rails or an orientation
+        /// direction, which place the curves at stations). Designs saved before keep a wall per
+        /// span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.
@@ -6555,6 +6580,12 @@ pub struct Document {
     /// (`format/pending/certify-geometry.rs`); written only when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub certify_geometry: bool,
+    /// The kernel route the design was last saved on, when it was not all solidcore
+    /// ([`crate::kernel_stamp`], `format/pending/design-kernel-route.rs`): left out otherwise, so
+    /// the designs built on solidcore keep their bytes. Opening it on another route says what
+    /// differs; nothing reads it to build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::kernel_stamp::DesignKernel>,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -7063,6 +7094,7 @@ impl Document {
             name: name.into(),
             units: default_units(),
             certify_geometry: false,
+            kernel: None,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
@@ -8238,6 +8270,7 @@ impl Document {
             let mut k = keep.iter();
             self.configs.columns.retain(|_| k.next().copied().unwrap_or(true));
             for r in &mut self.configs.rows {
+                let r = std::sync::Arc::make_mut(r);
                 let mut k = keep.iter();
                 r.cells.retain(|_| k.next().copied().unwrap_or(true));
             }

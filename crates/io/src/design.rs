@@ -4838,6 +4838,12 @@ mod tests {
         occt_identity.as_array_mut().unwrap().push(json!("occt"));
         assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+        // A route that asks a registered kernel for an operation keeps caches of its own; the
+        // all-solidcore route keeps today's identity.
+        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
+        let routed = native_cache::identity_for_route("solidcore", &route);
+        assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
+        assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 
         let other = if active == "solidcore" { "occt" } else { "solidcore" };
         manifest["kernel"] = json!(other);

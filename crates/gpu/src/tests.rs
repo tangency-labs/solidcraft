@@ -580,7 +580,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
         .map(|(_, b)| ok(b.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: 0.01, angle: Some(std::f64::consts::PI / 9.0) })))
         .collect();
     let gpu_plans: Vec<TessPlan> = plans.iter().map(gpu_form).collect();
-    let refs: Vec<&TessPlan> = gpu_plans.iter().collect();
+    let refs: Vec<&dyn solidcraft_viewport_gpu::DisplayPlan> = gpu_plans.iter().map(|p| p as &dyn solidcraft_viewport_gpu::DisplayPlan).collect();
     let mesh = ok(gpu.prepare_many(&refs));
     assert_eq!(mesh.parts.len(), plans.len());
     let d = gpu.device();
@@ -716,7 +716,8 @@ fn synthetic_plans() -> Vec<GeomPlan> {
 /// FNV-1a over what the shader reads of packed plans (surface headers, data, vertices) and what
 /// the blocking evaluation restores (the pinned nodes), so packing is pinned byte for byte.
 fn packed_digest(plans: &[&TessPlan]) -> u64 {
-    let packed = ok(PackedPlans::of(plans));
+    let plans: Vec<&dyn solidcraft_viewport_gpu::DisplayPlan> = plans.iter().map(|p| *p as &dyn solidcraft_viewport_gpu::DisplayPlan).collect();
+    let packed = ok(PackedPlans::of(&plans));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for b in bytes {

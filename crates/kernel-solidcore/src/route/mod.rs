@@ -1,7 +1,7 @@
 //! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`exchange`], [`projection`], [`curves`], [`points`], [`query`]). The families
-//! whose dispatch moved up live in the router (`crates/kernel`): developables, probe, nets, hatch,
-//! sections, runtime, planar, tessellate, threads, dxf, affine, profiles.
+//! family of the interface ([`modelling`], [`exchange`], [`query`]). The families whose dispatch
+//! moved up live in the router (`crates/kernel`): developables, probe, nets, hatch, sections,
+//! runtime, planar, tessellate, threads, dxf, affine, profiles, curves, points, projection.
 //!
 //! These are the application's entry points for the operations of the kernel interface
 //! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
@@ -10,10 +10,7 @@
 
 use solidcraft_kernel_api::OpKind;
 
-pub mod curves;
 pub(crate) mod held_kernel;
-pub mod points;
-pub mod projection;
 pub mod query;
 
 mod exchange;

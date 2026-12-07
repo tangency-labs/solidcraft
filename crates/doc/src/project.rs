@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
-use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, WireCurve};
+use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection, WireCurve};
 
 use crate::eval::ModelState;
 use crate::expr::Value;
@@ -1058,28 +1058,61 @@ fn resolve_uncached(
         LinkSource::ViewEdge { .. } => return Err(DocError::Invalid("a view edge is projected only in its drawing view's sketch".into())),
         LinkSource::SketchCurve { sketch, curve } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-            let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-            match kind {
-                LinkKind::Intersect => {
-                    let curves = sketch_curves(ss, ci);
-                    let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
-                    let hits = solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
-                    hits.into_iter().map(LinkGeom::Point).collect()
-                }
-                LinkKind::Include => {
-                    let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
-                    if off_plane(plane, &pts) {
-                        wires.push(pts);
-                        exact.push(sketch_curves(ss, ci));
-                        Vec::new()
-                    } else {
-                        project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+            if let Some(ci) = ss.sketch.curve_index(curve) {
+                match kind {
+                    LinkKind::Intersect => {
+                        let curves = sketch_curves(ss, ci);
+                        let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+                        let hits = solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
+                        hits.into_iter().map(LinkGeom::Point).collect()
                     }
+                    LinkKind::Include => {
+                        let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
+                        if off_plane(plane, &pts) {
+                            wires.push(pts);
+                            exact.push(sketch_curves(ss, ci));
+                            Vec::new()
+                        } else {
+                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+                        }
+                    }
+                    _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
                 }
-                _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
+            } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
+                match kind {
+                    LinkKind::Intersect => {
+                        if let [p] = wire.pts.as_slice() {
+                            if off_plane(plane, &wire.pts) { Vec::new() } else { vec![LinkGeom::Point(plane.to_local(*p))] }
+                        } else {
+                            let curves = wire_exact_curves(wire)?;
+                            if !curves.is_empty() {
+                                let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+                                let hits =
+                                    solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
+                                hits.into_iter().map(LinkGeom::Point).collect()
+                            } else {
+                                section_of_polyline(plane, &wire.pts)
+                            }
+                        }
+                    }
+                    LinkKind::Include => {
+                        if let [p] = wire.pts.as_slice() {
+                            include_point(plane, kind, *p, &mut wires, &mut exact)
+                        } else if off_plane(plane, &wire.pts) {
+                            wires.push(wire.pts.clone());
+                            exact.push(wire_exact_curves(wire)?);
+                            Vec::new()
+                        } else {
+                            project_sketch_wire(wire, plane)?
+                        }
+                    }
+                    _ => project_sketch_wire(wire, plane)?,
+                }
+            } else {
+                return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at } => {
+        LinkSource::OnSurface { sketch, curve, body, at, direction } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
             let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
@@ -1090,16 +1123,21 @@ fn resolve_uncached(
                 return Err(lost("the face"));
             }
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q };
+            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction };
+            // Along the normal of the sketch holding the link, or of the curve's own sketch.
+            let along = match direction {
+                SurfaceDirection::Sketch => plane.normal(),
+                SurfaceDirection::Curve => ss.plane.normal(),
+            };
             match st.bodies.get(bi).filter(|b| !b.body.is_mesh()) {
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, q, ss, &segs, plane.normal(), size)?;
+                    (wires, exact) = projected_wires(target, q, ss, &segs, along, size)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
-                    wires = crate::project3d::onto_face(&mesh, f, &pts, plane.normal());
+                    wires = crate::project3d::onto_face(&mesh, f, &pts, along);
                     exact = vec![Vec::new(); wires.len()];
                 }
             }
@@ -1378,7 +1416,7 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     Ok(EdgeSection::Meets(geom))
 }
 
-/// The sketch segments `segs` of `ss` projected along the sketch normal `normal` (turned toward
+/// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
 /// the face) onto the face of `target` at `at`: SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
 /// each, every wire its points (for display) and its exact curves.
@@ -1558,6 +1596,96 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
         .map(|s| crate::kernel::sketch_record_curve(&ss.plane, s).map(|(curve, interval)| WireCurve { curve, interval }))
         .collect::<Option<_>>()
         .unwrap_or_default()
+}
+
+/// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:
+/// an arc, a control point spline, a fit spline (joined into one C1 cubic B-spline), a line,
+/// or a linked curve's own exact pieces. Empty for a point or a polyline-only wire.
+fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    if let Some(arc) = &wire.arc {
+        let sweep = solidcraft_sketch::arc_sweep(arc);
+        let (curve, interval) = crate::kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?;
+        return Ok(vec![WireCurve { curve, interval }]);
+    }
+    if let Some(c) = wire.control_curve() {
+        return Ok(vec![c]);
+    }
+    if wire.fit.len() >= 3 {
+        let spans = solidcraft_geom::catmull_rom::beziers(&wire.fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
+        if let Some(first) = spans.first() {
+            let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+            let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+            points.push([first[0].x, first[0].y, first[0].z]);
+            let mut u = 0.0;
+            knots.extend([u; 4]);
+            for (i, span) in spans.iter().enumerate() {
+                for p in &span[1..] {
+                    points.push([p.x, p.y, p.z]);
+                }
+                u += span[0].dist(span[3]).sqrt().max(1e-9);
+                let mult = if i + 1 == spans.len() { 4 } else { 3 };
+                knots.extend(std::iter::repeat_n(u, mult));
+            }
+            return Ok(vec![WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }]);
+        }
+    }
+    if let [a, b] = wire.fit.as_slice()
+        && a.dist(*b) > 1e-9
+    {
+        return Ok(vec![WireCurve { curve: Curve::Line { start: (*a).into(), end: (*b).into() }, interval: [0.0, 1.0] }]);
+    }
+    Ok(wire.exact.clone())
+}
+
+/// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the
+/// kernel certifies every exact piece of the wire, and falling back to fitting its polyline
+/// otherwise.
+fn project_sketch_wire(wire: &solidcraft_sketch::Wire, plane: &Plane) -> Result<Vec<LinkGeom>> {
+    if wire.pts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let [p] = wire.pts.as_slice() {
+        return Ok(vec![LinkGeom::Point(plane.to_local(*p))]);
+    }
+    let curves = wire_exact_curves(wire)?;
+    if !curves.is_empty() {
+        let size = wire.pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
+        let tol = (size * 1e-7).max(1e-9) * 10.0;
+        let mut out = Vec::new();
+        let mut all_exact = true;
+        for piece in &curves {
+            let Some(start) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[0]) else {
+                all_exact = false;
+                break;
+            };
+            let Some(end) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[1]) else {
+                all_exact = false;
+                break;
+            };
+            match solidcraft_kernel::projection::projected_part(
+                &piece.curve,
+                piece.interval,
+                [start, end],
+                plane,
+                tol,
+                solidcraft_sketch::MAX_SPLINE_POINTS,
+                solidcraft_sketch::MAX_COORD,
+            )
+            .map_err(|e| DocError::Invalid(e.to_string()))?
+            {
+                Some(geometry) => out.extend(projection_links(geometry)?),
+                None => {
+                    all_exact = false;
+                    break;
+                }
+            }
+        }
+        if all_exact {
+            return Ok(out);
+        }
+    }
+    Ok(fit_world(plane, &wire.pts))
 }
 
 /// Exact native edge projections. Only mesh bodies may use the polyline fallback;
@@ -3682,7 +3810,7 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
 fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
-    use solidcraft_geom::bspline::{HPoint, insert_knot, segment};
+    use solidcraft_geom::bspline::{HPoint, insert_to_multiplicity, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
         solidcraft_kernel::api::record::brep::Curve2::Spline { knots, points } => {
@@ -3694,14 +3822,10 @@ fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work:
     };
     let degree = knots.len().checked_sub(control.len() + 1)?;
     *work = work.checked_sub(control.len().checked_mul(knots.len())?.checked_mul(degree + 1)?)?;
-    let (mut k, mut c) = segment(degree, knots, &control, t0, t1).ok()?;
+    let (k, c) = segment(degree, knots, &control, t0, t1).ok()?;
     let mut interior: Vec<f64> = k.iter().copied().filter(|t| *t > t0 && *t < t1).collect();
     interior.dedup();
-    for t in interior {
-        while k.iter().filter(|q| **q == t).count() < degree {
-            (k, c) = insert_knot(degree, &k, &c, t).ok()?;
-        }
-    }
+    let (k, c) = insert_to_multiplicity(degree, &k, &c, &interior, degree).ok()?;
     let mut spans = Vec::new();
     for i in degree..c.len() {
         let (a, b) = (*k.get(i)?, *k.get(i + 1)?);

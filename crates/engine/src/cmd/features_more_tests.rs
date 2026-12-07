@@ -6808,14 +6808,17 @@ fn a_loft_s_continuity_defaults_to_g0_and_is_kept() {
     assert_eq!(rim_seam(&mut s).0, "g2");
 }
 
-/// A loft end above g0 on a body's face follows the faces beside it (#20545): it meets the
-/// straight extrusion of the face square to it, so it is built only where those faces are such
-/// walls. A disc's and an ellipse's straight walls (a cylinder, and splines extruded along the
-/// face's normal) take g1 to g3; the same disc extruded with a 5° taper (a cone beside the face)
-/// and a block whose top edge is rounded are refused above g0, naming the end, and the design is
-/// left as it was; g0 still builds on both. A section drawn in a sketch is never checked.
+/// A loft end above g0 on a body's face follows the faces beside it (#20545). Straight walls
+/// square to the face (a disc's cylinder, an ellipse's splines extruded along the face's
+/// normal) take g1 to g3 as the face's extrusion does. Walls drafted at one angle (a disc and a
+/// block extruded with a taper: a cone, and four planes meeting at sharp corners) take g1 to g3
+/// along the face's outline drafted alike, and the seam on the rim is measured: the order the
+/// analysis finds is the one asked, with each asked measure four orders of magnitude under
+/// its tolerance, as on square walls. A block whose top edge is rounded is refused above g0,
+/// naming the end, and the design is left as it was; g0 still builds. A section drawn in a
+/// sketch is never checked.
 #[test]
-fn a_loft_end_above_g0_on_a_face_follows_only_square_walls() {
+fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
     let stock = |profile: &dyn Fn(&mut Session), extrude: Value| {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
@@ -6849,23 +6852,66 @@ fn a_loft_end_above_g0_on_a_face_follows_only_square_walls() {
             assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
         }
     }
-    let tapered = stock(&disc, json!({"taper": "5 deg"}));
+    // Drafted walls: the rim point the seam is measured at, on the top face's edge (a positive
+    // taper grows the profile away from the start).
+    let grown = 10.0 * (1.0 + 5.0_f64.to_radians().tan());
+    let shrunk = 10.0 * (1.0 - 5.0_f64.to_radians().tan());
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let mut seen = Vec::new();
+    // (the last entry lofts to the face, so its last end follows the walls)
+    for (what, profile, taper, rim, last) in [
+        ("disc out", &disc as &dyn Fn(&mut Session), "5 deg", [grown * h, grown * h, 10.0], false),
+        ("disc in", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], false),
+        ("block in", &block, "-5 deg", [shrunk, 0.0, 10.0], false),
+        ("disc in, last end", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], true),
+    ] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock(profile, json!({"taper": taper}));
+            let before = volume(&s);
+            let params = if last {
+                json!({"sections": [{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}], "continuity": ["g0", g]})
+            } else {
+                json!({"continuity": [g, "g0"]})
+            };
+            run(&mut s, "solid.loft", neck_params(params));
+            assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
+            let validity = s.model.state().body("Stock").unwrap().body.validity();
+            assert!(validity.is_empty(), "{what}, {g}: {validity:?}");
+            let v = run(&mut s, "inspect.continuity", json!({"body": "Stock", "edges": [rim], "samples": 65}));
+            let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+            let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+            let order = e["order"].as_str().unwrap_or_default().to_string();
+            seen.push((what, g, order, at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2")));
+        }
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        eprintln!("{what} {g}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        assert_eq!(order, g, "{what}: {seen:?}");
+        let k = g[1..].parse::<u8>().unwrap();
+        assert!(*angle < 1e-4, "{what} {g}: {angle}");
+        if k >= 2 {
+            assert!(*bend < 1e-6, "{what} {g}: {bend}");
+        }
+        if k >= 3 {
+            assert!(*change < 1e-7, "{what} {g}: {change}");
+        }
+    }
     let mut rounded = stock(&block, json!({}));
     run(&mut rounded, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": 2, "body": "Stock"}));
-    for (what, mut s) in [("tapered", tapered), ("rounded", rounded)] {
-        let before = s.doc.to_json();
-        for (ends, which) in [(["g1", "g0"], "first"), (["g0", "g2"], "last")] {
-            let sections = if which == "first" {
-                json!([{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}])
-            } else {
-                json!([{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}])
-            };
-            let e = s.execute("solid.loft", &neck_params(json!({"sections": sections, "continuity": ends}))).unwrap_err().to_string();
-            assert!(e.contains(&format!("the loft's {which} section is a face whose neighbouring faces are not straight walls")), "{what}: {e}");
-            assert_eq!(s.doc.to_json(), before, "{what}: {e}");
-        }
-        run(&mut s, "solid.loft", neck_params(json!({"continuity": ["g0", "g0"]})));
+    let before = rounded.doc.to_json();
+    for (ends, which) in [(["g1", "g0"], "first"), (["g0", "g2"], "last")] {
+        let sections = if which == "first" {
+            json!([{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}])
+        } else {
+            json!([{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}])
+        };
+        let e = rounded.execute("solid.loft", &neck_params(json!({"sections": sections, "continuity": ends}))).unwrap_err().to_string();
+        assert!(e.contains(&format!("the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls")), "{e}");
+        assert_eq!(rounded.doc.to_json(), before, "{e}");
     }
+    run(&mut rounded, "solid.loft", neck_params(json!({"continuity": ["g0", "g0"]})));
     // The same outline drawn in a sketch above the tapered stock is not a face: it is lofted from.
     let mut s = stock(&disc, json!({"taper": "5 deg"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));

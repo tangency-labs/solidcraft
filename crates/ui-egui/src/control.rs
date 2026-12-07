@@ -1417,11 +1417,11 @@ fn ui_selection(app: &SolveApp) -> Outcome {
 fn ui_palette(app: &mut SolveApp, p: &Value) -> Outcome {
     if p.get("open").and_then(Value::as_bool) == Some(false) {
         app.ui.palette_open = false;
-        app.sbox.text.clear();
+        app.sbox.set_query(String::new());
     } else {
         app.start("ui.palette");
         if let Some(query) = p.get("text").and_then(Value::as_str) {
-            app.sbox.text = query.chars().take(crate::shortcut_box::MAX_QUERY).collect();
+            app.sbox.set_query(crate::shortcut_box::bounded(query));
         }
     }
     ok(json!({"open": app.ui.palette_open, "text": app.sbox.text}))
@@ -2891,9 +2891,9 @@ pub(crate) mod tests {
         h.app.home.open = false;
         h.app.preferences.status_bar = false;
         // Hidden by a preference before any repaint: not reported as visible.
-        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        assert!(h.call("ui.describe", json!({"all":false}))["result"]["modules"].as_array().unwrap().iter().all(|m| m["id"] != "status"));
         h.frame();
-        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        assert!(h.call("ui.describe", json!({"all":false}))["result"]["modules"].as_array().unwrap().iter().all(|m| m["id"] != "status"));
         let hidden = h.call("ui.describe", json!({"all":true}));
         let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
         assert_eq!(status["visible"], false);
@@ -2911,7 +2911,8 @@ pub(crate) mod tests {
         h.app.preferences.status_bar = true;
         h.frame();
         let units = "/modules/0/root/kind/group/children/0/kind/action/label/user";
-        assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
+        let visible = h.call("ui.describe", json!({"module":"status"}));
+        assert_eq!(visible["result"].pointer(units), Some(&json!("in")));
         h.app.run("document.activate", json!({"document_id":first})).unwrap();
         assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
         let all = describe_before_paint(&h, true);
@@ -2919,6 +2920,65 @@ pub(crate) mod tests {
         let current = json!({"modules": [status]});
         assert_eq!(current.pointer(units), Some(&json!("mm")));
         assert_eq!(status["visible"], false);
+    }
+
+    #[test]
+    fn control_command_search_sets_query_and_starts_the_described_result() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.ribbon_reveal = true;
+        h.frame();
+        let describe = |h: &mut crate::scenario::Harness| h.call("ui.describe", json!({"module":"search"}))["result"]["modules"][0].clone();
+        let initial = describe(&mut h);
+        assert_eq!(initial["role"], "command_search");
+        let field = &initial["root"]["kind"]["group"]["children"][0];
+        assert_eq!(field["kind"]["value"]["ty"], "search");
+        let post = |h: &mut crate::scenario::Harness, node: &Value, act: Value| {
+            let reply = h.call_queued("ui.intent", json!({"instance":initial["instance"],"node":node,"act":act,"phase":"commit"})).0;
+            assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+        };
+        post(&mut h, &field["id"], json!({"set":{"search":"parameters.change"}}));
+        let current = describe(&mut h);
+        let children = &current["root"]["kind"]["group"]["children"];
+        assert_eq!(children[0]["kind"]["value"]["value"], json!({"search":"parameters.change"}));
+        let result = &children[1]["kind"]["collection"]["window"]["rows"][0]["actions"][0];
+        assert_eq!(result["kind"]["action"]["action"]["command"]["id"], "parameters.change");
+        post(&mut h, &result["id"], json!("activate"));
+        assert!(h.app.params.is_some());
+        assert!(!h.app.ui.palette_open);
+        assert_eq!(h.app.sbox.recent.first().map(String::as_str), Some("parameters.change"));
+        assert!(h.app.sbox.reveal.as_ref().is_some_and(|r| r.id == "parameters.change" && !r.preview));
+    }
+
+    #[test]
+    fn control_command_search_rejects_a_typed_result_after_its_parameters_change() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let instance = json!({"module":"search","instance":0});
+        let set = |length| json!({"node":"search/query","act":{"set":{"search":format!(r#"solid.box {{"length":{length},"height":5,"width":5}}"#)}},"instance":instance,"phase":"commit"});
+        h.call_queued("ui.intent", set(5));
+        let result = h.call("ui.describe", json!({"module":"search"}));
+        let row = &result["result"]["modules"][0]["root"]["kind"]["group"]["children"][1]["kind"]["collection"]["window"]["rows"][0];
+        let activate = json!({"node":row["actions"][0]["id"],"act":"activate","instance":instance,"phase":"commit"});
+        let before = h.app.session.doc.features.len();
+        let reply = h.call_queued("ui.intent", json!({"intents":[set(7),activate]})).0;
+        assert_eq!(reply["result"]["results"][1]["outcome"], "unroutable");
+        assert_eq!(h.app.session.doc.features.len(), before);
+    }
+
+    #[test]
+    fn control_command_search_checks_commands_introduced_by_a_scoped_batch() {
+        let mut h = crate::scenario::Harness::new();
+        let instance = json!({"module":"search","instance":0});
+        let reply = h.call(
+            "ui.intent",
+            json!({"allow_paths":[std::env::temp_dir()], "intents":[
+                {"node":"search/query","instance":instance,"act":{"set":{"search":"file.insert_step"}},"phase":"commit"},
+                {"node":"search/results/file.insert_step/run","instance":instance,"act":"activate","phase":"commit"}
+            ]}),
+        );
+        assert!(reply["error"].as_str().unwrap().contains("changes the active design"), "{reply}");
+        assert!(!h.app.ui.palette_open);
     }
 
     #[test]

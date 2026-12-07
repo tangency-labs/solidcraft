@@ -1422,7 +1422,8 @@ fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave"}));
     let wave = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [9.5, 12], [30.5, 7], [52, 15]]}))["curves"])[0].clone();
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "surface.extrude", json!({"sketch": "Wave", "curves": [wave], "distance": "wall_h", "body_name": "Wall"}));
+    // A wall per span, as Surface Extrudes saved before #27717 have: what #9009 is about.
+    run(&mut s, "surface.extrude", json!({"sketch": "Wave", "curves": [wave], "distance": "wall_h", "body_name": "Wall", "whole_curves": false}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Roof"}));
     // XZ sketch y is world -Z, so the arc peaks at world z = 15.
     let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [50, 0], "through": [25, -15]}))["created"]["curves"][0]
@@ -1537,6 +1538,30 @@ fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
         let r = run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": "Top", "curve": top}, "b": {"sketch": "Side", "curve": side}}));
         assert_eq!(r["wires"].as_array().unwrap().len(), 1, "scale {k}: {r}");
     }
+}
+
+/// A solid whose top is one wall over a whole spline (Extrude's, #11687) and a sketch spline
+/// crossing it: the intersection curve runs the whole way across, where 0.57.0 refused it ("projects
+/// to nothing": the imprint of that wall of several spans by the curve's sheet placed no edge).
+#[test]
+fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+    let top = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [9.5, 12], [30.5, 7], [52, 15]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
+    let side = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[-2, -15], [15, -3], [35, -17], [55, -5]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{side}.end"), [55, -25], [-2, -25], format!("{side}.start")]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 30, "body_name": "Solid"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let on = s.active_sketch.unwrap();
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"face": [10, 15, 6], "body": "Solid"}, "b": {"sketch": "Top", "curve": top}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let pts: Vec<_> = st.sketch(on).unwrap().sketch.wires.iter().flat_map(|w| w.pts.iter().copied()).collect();
+    let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p.x), h.max(p.x)));
+    assert!(lo < 0.5 && hi > 51.5, "curve against the solid's spline wall: x {lo}..{hi}");
 }
 
 #[test]
@@ -1972,6 +1997,95 @@ fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
     let c = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == r["links"][0]["curves"][0]).unwrap().clone();
     assert_eq!(c["type"], "spline", "{c}");
     assert_eq!(c["points"].as_array().unwrap().len(), 3);
+}
+
+/// Project to Surface along the normal of the curves' own sketch (#6994): a rectangle drawn on a
+/// front (XZ) plane, projected while a top (XY) sketch is open, lands on a vertical cylinder.
+/// Along the open sketch's normal (the default, kept) the lines run parallel to the cylinder's
+/// wall and meet nothing.
+#[test]
+fn project_to_surface_along_the_curves_sketch() {
+    fn on_surface_links(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("on_surface") {
+                    out.push(v.clone());
+                }
+                o.values().for_each(|x| on_surface_links(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| on_surface_links(x, out)),
+            _ => {}
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this rectangle is x -8..8, z 10..30, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let curves: Vec<Value> = ["l0", "l1", "l2", "l3"].iter().map(|c| json!({"sketch": src, "curve": c})).collect();
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
+    assert!(error.contains("`direction` must be sketch or curve"), "{error}");
+
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 4, "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    let near_y = (400.0f64 - 64.0).sqrt();
+    let sketch = s.active_sketch.unwrap();
+    let check = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 4);
+        for w in &sk.wires {
+            assert!(!w.exact.is_empty(), "{}", w.id);
+            for p in &w.pts {
+                assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0 && p.z > 10.0 - tol && p.z < 30.0 + tol, "{}: {p:?}", w.id);
+            }
+            for e in [*w.pts.first().unwrap(), *w.pts.last().unwrap()] {
+                assert!((e.x.abs() - 8.0).abs() < tol && (e.y - near_y).abs() < tol, "{}: {e:?}", w.id);
+                assert!((e.z - 10.0).abs() < tol || (e.z - 30.0).abs() < tol, "{}: {e:?}", w.id);
+            }
+            for c in &w.exact {
+                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                for k in 0..=32 {
+                    let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
+                    assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0, "{}: {p:?}", w.id);
+                }
+            }
+        }
+    };
+    check(&s);
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 4);
+    assert!(found.iter().all(|l| l["direction"] == "curve"), "{found:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened);
+
+    // The default saves no `direction`, as before.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20}));
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "l"}], "face": [0, 0, 20], "direction": "sketch"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].get("direction").is_none(), "{found:?}");
 }
 
 #[test]
@@ -5314,6 +5428,180 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     let sk = &st.sketch(coplanar).unwrap().sketch;
     assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
+}
+
+/// Projecting a 3D equation curve (a helix) onto another sketch plane flattens it into linked
+/// planar curves, supports construction and unlinked projections, and follows edits to the source
+/// equation curve (#27494).
+#[test]
+fn projecting_a_3d_equation_curve_flattens_it_and_follows_edits() {
+    let mut s = Session::default();
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let eq = run(
+        &mut s,
+        "sketch.equation_curve",
+        json!({
+            "x": "18 * cos(t)",
+            "y": "18 * sin(t)",
+            "z": "1 + 3.25 * (t / 360)",
+            "start": "0",
+            "end": "360",
+            "tolerance": 0.01,
+            "variable_unit": "number"
+        }),
+    );
+    let wire = eq["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let dst = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let projected = run(&mut s, "sketch.project", json!({"refs": [{"sketch": src, "curve": &wire}], "projection_link": true}));
+    assert!(!projected["links"][0]["curves"].as_array().unwrap().is_empty(), "expected projected curves: {projected}");
+    run(&mut s, "sketch.finish", json!({}));
+
+    let projected_bounds = |s: &Session, id: u64| {
+        let st = s.model.state();
+        let ss = st.sketch(id).unwrap();
+        assert!(!ss.sketch.curves.is_empty(), "expected planar curves");
+        assert!(ss.sketch.wires.is_empty(), "Project must flatten 3D wires onto the sketch plane");
+        let pts: Vec<solidcraft_kernel::api::Vec3> =
+            (0..ss.sketch.curves.len()).flat_map(|ci| ss.sketch.polyline(ci)).map(|p| ss.plane.to_world(p)).collect();
+        let x_min = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let x_max = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let y_max = pts.iter().map(|p| p.y.abs()).fold(0.0_f64, f64::max);
+        let z_min = pts.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let z_max = pts.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        (x_min, x_max, y_max, z_min, z_max)
+    };
+
+    let (x_min, x_max, y_max, z_min, z_max) = projected_bounds(&s, dst);
+    assert!((x_min + 18.0).abs() < 0.05 && (x_max - 18.0).abs() < 0.05, "x range [{x_min}, {x_max}]");
+    assert!(y_max < 1e-6, "projected curve must lie on XZ (y = 0), max |y| = {y_max}");
+    assert!((z_min - 1.0).abs() < 0.05 && (z_max - 4.25).abs() < 0.05, "z range [{z_min}, {z_max}]");
+
+    // Construction and unlinked projections also succeed on the 3D wire.
+    let detached = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"sketch": src, "curve": &wire}], "construction": true, "projection_link": false}));
+    assert!(r["links"][0]["link"].is_null(), "unlinked projection must drop link: {r}");
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let st = s.model.state();
+        let sk = &st.sketch(detached).unwrap().sketch;
+        assert!(!sk.curves.is_empty() && sk.curves.iter().all(|c| c.construction), "expected construction curves");
+        assert!(sk.links.is_empty(), "unlinked projection must keep no links");
+    }
+
+    // Editing the source 3D equation curve updates the linked projection in `dst`.
+    run(&mut s, "sketch.edit", json!({"sketch": src}));
+    run(
+        &mut s,
+        "sketch.equation_curve.edit",
+        json!({
+            "curve": &wire,
+            "x": "24 * cos(t)",
+            "y": "24 * sin(t)",
+            "z": "2 + 4 * (t / 360)",
+            "start": "0",
+            "end": "360",
+            "tolerance": 0.01,
+            "variable_unit": "number"
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let (x_min, x_max, y_max, z_min, z_max) = projected_bounds(&s, dst);
+    assert!((x_min + 24.0).abs() < 0.05 && (x_max - 24.0).abs() < 0.05, "updated x range [{x_min}, {x_max}]");
+    assert!(y_max < 1e-6, "updated projection must stay on XZ, max |y| = {y_max}");
+    assert!((z_min - 2.0).abs() < 0.05 && (z_max - 6.0).abs() < 0.05, "updated z range [{z_min}, {z_max}]");
+}
+
+/// 3D sketch wires (lines, arcs, control splines, and equation curves) resolve in Project,
+/// Include 3D, and Intersect, while missing wire ids still report that the curve no longer exists
+/// (#27494).
+#[test]
+fn including_projecting_and_intersecting_3d_sketch_wires_keeps_exact_geometry() {
+    let mut s = Session::default();
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let helix = run(
+        &mut s,
+        "sketch.equation_curve",
+        json!({
+            "x": "18 * cos(t)",
+            "y": "18 * sin(t)",
+            "z": "1 + 3.25 * (t / 360)",
+            "start": "0",
+            "end": "360",
+            "tolerance": 0.01,
+            "variable_unit": "number"
+        }),
+    )["curve"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let xz_line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 5], [10, 0, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let d = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [10, 0, 5], "through": [d, d, 5], "end": [0, 10, 5]}))["curves"][0].as_str().unwrap().to_string();
+    let ctrl = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 0, 0], [5, 10, 5], [10, 0, 10]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Include 3D keeps an off-plane 3D curve as a 3D wire with exact geometry, and flattens a
+    // coplanar 3D line onto the target sketch plane.
+    let inc = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let inc_helix =
+        run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": src, "curve": &helix}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": src, "curve": &xz_line}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let st = s.model.state();
+        let sk = &st.sketch(inc).unwrap().sketch;
+        let hw = sk.link_wires(&inc_helix);
+        assert_eq!(hw.len(), 1, "expected 1 off-plane wire for included helix");
+        assert!(!sk.wires[hw[0]].exact.is_empty(), "included 3D helix should carry its exact curve");
+        let y_max = sk.wires[hw[0]].pts.iter().map(|p| p.y.abs()).fold(0.0_f64, f64::max);
+        assert!((y_max - 18.0).abs() < 0.05, "included 3D helix must keep its 3D Y extent: {y_max}");
+        assert_eq!(sk.curves.len(), 1, "coplanar 3D line should flatten to 1 planar curve");
+    }
+
+    // Intersecting the 3D helix with XZ (y = 0) yields its three crossing points at t = 0, 180, 360.
+    let ix = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": src, "curve": &helix}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        use solidcraft_kernel::api::Vec3;
+        let st = s.model.state();
+        let ss = st.sketch(ix).unwrap();
+        let hits: Vec<Vec3> = ss.sketch.points.iter().filter(|p| p.link.is_some()).map(|p| ss.plane.to_world(p.pos)).collect();
+        assert_eq!(hits.len(), 3, "helix crosses y = 0 at t = 0, 180, 360: {hits:?}");
+        for expected in [Vec3::new(18.0, 0.0, 1.0), Vec3::new(-18.0, 0.0, 2.625), Vec3::new(18.0, 0.0, 4.25)] {
+            assert!(hits.iter().any(|h| h.dist(expected) < 0.05), "missing crossing near {expected:?} in {hits:?}");
+        }
+    }
+
+    // Projecting a 3D arc parallel to XY gives an exact Arc, and projecting a 3D control spline
+    // succeeds; a missing curve id is still refused as no longer existing.
+    let xy = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": src, "curve": &arc}, {"sketch": src, "curve": &ctrl}]}));
+    let missing = s.execute("sketch.project", &json!({"refs": [{"sketch": src, "curve": "w999"}]})).unwrap_err().to_string();
+    assert!(missing.contains("no longer exists"), "missing 3D wire should still fail cleanly: {missing}");
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let st = s.model.state();
+        let sk = &st.sketch(xy).unwrap().sketch;
+        assert!(
+            sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Arc { .. })),
+            "3D arc on parallel plane projects as an Arc: {:?}",
+            sk.curves
+        );
+        assert!(
+            sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. })),
+            "3D control spline projects as a Spline: {:?}",
+            sk.curves
+        );
+    }
 }
 
 /// Where a spline's extrusion meets a sphere, the intersection curve's pieces come from the kernel

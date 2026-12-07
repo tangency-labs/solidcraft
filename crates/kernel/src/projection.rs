@@ -2,16 +2,28 @@
 //! `solidcraft_kernel::projection`: sketch curves carried between planes, body edges read in a
 //! plane as sketch geometry, and projected outlines tidied.
 
-use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::record::brep::{Brep, Curve};
+use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{OpKind, Projections};
 
-pub use solidcore_ops::spline_projection::{NET_WORK, is_big_net};
-pub use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 pub use solidcraft_kernel_api::projection::ProjectionRefused;
+pub use solidcraft_kernel_api::record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// The budget of one body's big nets ([`is_big_net`]): a caller that reads many edges of one body
+/// starts at this and passes it to each read ([`project_curve_within`]).
+pub const NET_WORK: usize = <Solidcore as Projections>::NET_WORK;
+
+/// Whether `curve` is a big net: a spline of more than 4096 controls, whose reads and the merges
+/// of what is read from it are paid from the body's budget ([`NET_WORK`]).
+#[must_use]
+pub fn is_big_net(curve: &Curve) -> bool {
+    match which(OpKind::Projection) {
+        Which::Solidcore => Solidcore.is_big_net(curve),
+    }
+}
 
 /// How `source` stands to `target`: parallel normals, seen edge on, an orientation reversed.
 pub fn plane_relation(source: &Plane, target: &Plane) -> PlaneRelation {
@@ -228,29 +240,5 @@ pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
 pub fn split_spline_at(spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
     match which(OpKind::Projection) {
         Which::Solidcore => Solidcore.split_spline_at(spline, at, tol),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use solidcore_ops::{conic_projection as conic, outline};
-
-    #[test]
-    fn routed_projection_is_solidcores() {
-        let (a, b) = (Plane::XY, Plane::XZ);
-        let pts = [Vec2::new(0.0, 0.0), Vec2::new(3.0, 1.0), Vec2::new(5.0, -2.0)];
-        assert_eq!(plane_relation(&a, &b), conic::plane_relation(&a, &b));
-        assert_eq!(project_points(&a, &Plane::XY, &pts), conic::project_points(&a, &Plane::XY, &pts));
-        let fit = project_fit(&a, &Plane::XY, &pts, false, 100, false, 1e6).unwrap();
-        assert_eq!(fit, conic::project_fit(&a, &Plane::XY, &pts, false, 100, false, 1e6).unwrap());
-        let line = vec![OutlinePiece::Line(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)), OutlinePiece::Line(Vec2::new(1.0, 1e-9), Vec2::new(2.0, 0.0))];
-        assert_eq!(meet_at_shared_ends(line.clone(), 1e-6), outline::meet_at_shared_ends(line.clone(), 1e-6));
-        assert_eq!(tidy_silhouette(line.clone()), outline::tidy_silhouette(line.clone()));
-        assert!(near(&line[0], Vec2::new(0.5, 1e-9), 1e-6));
-        // a refusal carries solidcore's words whole (a coordinate past the limit)
-        let far = [Vec2::new(0.0, 0.0), Vec2::new(1e9, 0.0)];
-        let direct = conic::project_control(&a, &Plane::XY, &far, 1, None, false, 1.0).map_err(|e| ProjectionRefused(e.to_string()));
-        assert_eq!(project_control(&a, &Plane::XY, &far, 1, None, false, 1.0), direct);
     }
 }

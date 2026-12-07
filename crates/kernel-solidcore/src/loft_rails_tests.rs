@@ -1065,11 +1065,11 @@ fn knot_lines(b: &crate::Body) -> usize {
 
 /// The sketch's fit point spline through `points`, open with natural ends or closed
 /// (`periodic`), chord-length parametrised, as its cubic Bézier spans: the kernel's fit
-/// (`crate::curves::fit_beziers`), which the sketch's spline is.
+/// (`solidcore_ops::fit_projection::fit_beziers`), which the sketch's spline is.
 pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
     // A closed fit takes its first point again at the end.
     let q: Vec<Vec2> = if periodic { points.iter().chain(points.first()).copied().collect() } else { points.to_vec() };
-    crate::curves::fit_beziers(&q, periodic).unwrap().into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect()
+    solidcore_ops::fit_projection::fit_beziers(&q, periodic).unwrap().into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect()
 }
 
 /// Every piece after the first of each section joins the one before: one drawn curve each.

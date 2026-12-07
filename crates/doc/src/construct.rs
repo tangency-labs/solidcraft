@@ -1348,7 +1348,7 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
                 let mut pieces = Vec::with_capacity(order.len());
                 for (edge, reversed) in order {
                     let e = record.edges.get(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
-                    let length = kernel::route::curves::arc_length(e.parameters(), Some(e.interval))
+                    let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
                         .ok()
                         .filter(|l| l.is_finite() && *l >= 0.0)
                         .ok_or_else(|| bad("an edge of the chain has no length"))?;
