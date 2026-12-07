@@ -29,6 +29,9 @@ pub enum Region {
     OffSurface,
 }
 
+/// How far a click may lie from the exact surface, in millimetres: a display mesh's sag.
+const CLICK_TOLERANCE: f64 = 0.25;
+
 /// The kernel's refusal of a geodesic, as an ops error: the operation and the kernel's reason.
 fn refusal(error: GeodesicError) -> Error {
     Error::Refused {
@@ -275,9 +278,12 @@ impl<'a> SurfaceChart<'a> {
     /// chart's tolerance of the surface — off the surface, never clamped to a nearby chart
     /// point — or the chart axes are degenerate.
     pub fn lower_point(&self, point: [f64; 3]) -> Result<[f64; 2]> {
+        // A pick is a click on the display mesh, which is not the exact surface: it is projected
+        // with a click's tolerance, while the chart's own tolerance still measures the sketch.
+        let accept = self.tolerance.max(CLICK_TOLERANCE);
         let uv = self
             .surface
-            .project(EvalVec3::new(point[0], point[1], point[2]), None, self.tolerance)
+            .project(EvalVec3::new(point[0], point[1], point[2]), None, accept)
             .ok_or(Error::Argument)?;
         self.chart.lower(uv).ok_or(Error::Argument)
     }

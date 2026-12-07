@@ -1818,7 +1818,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("sketch.edit", "`sketch` must be an id or a name")),
     };
     let f = s.doc.find_feature(&key).ok_or_else(|| bad("sketch.edit", format!("no sketch `{key}`")))?;
-    if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+    if !matches!(f.kind, FeatureKind::Sketch { .. } | FeatureKind::SurfaceSketch { .. }) {
         return Err(bad("sketch.edit", format!("`{key}` is not a sketch")));
     }
     let (id, name, component) = (f.id, f.name.clone(), f.component);

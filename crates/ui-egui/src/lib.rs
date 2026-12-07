@@ -4017,7 +4017,7 @@ impl SolveApp {
             forms_prototype::enter(self, id);
             return;
         }
-        if matches!(f.kind, FeatureKind::Sketch { .. }) {
+        if matches!(f.kind, FeatureKind::Sketch { .. } | FeatureKind::SurfaceSketch { .. }) {
             self.edit_sketch(id);
             return;
         }
