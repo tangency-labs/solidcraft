@@ -1,6 +1,6 @@
 //! Map topology-qualified control responses to SolidCore Match constraints.
+use super::constraints as kernel;
 use super::*;
-use solidcraft_geom::form_services::form_match as kernel;
 
 pub(super) struct Response {
     values: Vec<Vec<[f64; 6]>>,
@@ -55,10 +55,6 @@ pub(super) fn responses(
     Ok(Response { values: out, mirror: symmetry.map(|s| mirror_columns(controls, s)).transpose()? })
 }
 
-fn jet(jet: &SurfaceJet) -> kernel::Jet {
-    kernel::Jet { point: jet.point, du: jet.du, dv: jet.dv, duu: jet.duu, duv: jet.duv, dvv: jet.dvv }
-}
-
 pub(super) fn step(
     stations: &[Station],
     targets: &[Target],
@@ -71,14 +67,9 @@ pub(super) fn step(
     let samples = stations.iter().zip(targets).zip(original).zip(current).map(|(((station, target), original), current)| {
         let station =
             kernel::Station { across: station.across, differential: station.differential, direction: station.direction, vertex: station.vertex };
-        let target = kernel::Target {
-            corner: target.corner,
-            point: target.point,
-            tangent: target.tangent,
-            normal: target.normal,
-            support: jet(&target.support),
-        };
-        (station, target, jet(original), jet(current))
+        let target =
+            kernel::Target { corner: target.corner, point: target.point, tangent: target.tangent, normal: target.normal, support: target.support };
+        (station, target, *original, *current)
     });
     kernel::step(samples, &response.values, response.mirror.as_ref(), config.order, config.tolerances.curvature_relative, diagonal)
         .map_err(|error| bad(&error.to_string()))

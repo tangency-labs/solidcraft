@@ -1,11 +1,14 @@
-//! Numerical constraints for one damped boundary Match iteration.
-use crate::eval::{plan::SurfaceJet, vec::VecExt};
-use crate::geom::regularized_fit;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+//! Numerical constraints for one damped boundary Match iteration. This is Form's own maths, moved
+//! here from solidcore (`geom::form_match`) with its arithmetic and refusal words unchanged; a
+//! jet's normal and curvature are still the plan evaluator's.
+use super::regularized_fit;
+use crate::refusal::{FormRefusal, Result};
+use cad_values::Vec3;
+use solidcraft_geom::Vec3Geom;
+use solidcraft_geom::tess::SurfaceJet;
 
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::invalid_input("Form Match", reason)
+fn bad(reason: &'static str) -> FormRefusal {
+    FormRefusal::new("Form Match", reason)
 }
 
 /// The source differential directions and whether this station locks position.
@@ -79,11 +82,7 @@ pub fn closest<T, E>(
     }
     let mut best = sample(0.0)?;
     for candidate in [sample(1.0)?, pc, pd] {
-        if position(&candidate)
-            .distance(point)
-            .total_cmp(&position(&best).distance(point))
-            .is_lt()
-        {
+        if position(&candidate).distance(point).total_cmp(&position(&best).distance(point)).is_lt() {
             best = candidate;
         }
     }
@@ -99,55 +98,23 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     if order == 0 || target.corner {
         return Ok(out);
     }
-    let normal = jet
-        .normal()
-        .ok_or_else(|| bad("Match produced a singular boundary surface"))?;
-    let target_normal = target
-        .normal
-        .normalized()
-        .ok_or_else(|| bad("Match support has no normal"))?;
-    out[1] = det::acos(normal.dot(target_normal).abs().clamp(0.0, 1.0)).to_degrees();
+    let normal = jet.normal().ok_or_else(|| bad("Match produced a singular boundary surface"))?;
+    let target_normal = target.normal.normalized().ok_or_else(|| bad("Match support has no normal"))?;
+    out[1] = normal.dot(target_normal).abs().clamp(0.0, 1.0).acos().to_degrees();
     if order < 2 {
         return Ok(out);
     }
-    let a = target
-        .tangent
-        .normalized()
-        .ok_or_else(|| bad("Match support has no boundary tangent"))?;
-    let b = target_normal
-        .cross(a)
-        .normalized()
-        .ok_or_else(|| bad("Match support has no tangent plane"))?;
+    let a = target.tangent.normalized().ok_or_else(|| bad("Match support has no boundary tangent"))?;
+    let b = target_normal.cross(a).normalized().ok_or_else(|| bad("Match support has no tangent plane"))?;
     let mut error = 0.0;
     let mut reference = 0.0;
-    let source_sign = if normal.dot(target_normal) < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    let target_sign = if target
-        .support
-        .normal()
-        .ok_or_else(|| bad("singular Match support"))?
-        .dot(target_normal)
-        < 0.0
-    {
-        -1.0
-    } else {
-        1.0
-    };
+    let source_sign = if normal.dot(target_normal) < 0.0 { -1.0 } else { 1.0 };
+    let target_sign = if target.support.normal().ok_or_else(|| bad("singular Match support"))?.dot(target_normal) < 0.0 { -1.0 } else { 1.0 };
     for (u, v, weight) in [(a, a, 1.0), (a, b, 2.0), (b, b, 1.0)] {
-        let source = jet
-            .curvature(u, v)
-            .ok_or_else(|| bad("invalid matched curvature"))?
-            * source_sign;
-        let target = target
-            .support
-            .curvature(u, v)
-            .ok_or_else(|| bad("support curvature is unavailable"))?
-            * target_sign;
-        error += det::powi(source - target, 2) * weight;
-        reference += det::powi(target, 2) * weight;
+        let source = jet.curvature(u, v).ok_or_else(|| bad("invalid matched curvature"))? * source_sign;
+        let target = target.support.curvature(u, v).ok_or_else(|| bad("support curvature is unavailable"))? * target_sign;
+        error += (source - target).powi(2) * weight;
+        reference += target.powi(2) * weight;
     }
     out[2] = error.sqrt() / reference.sqrt().max(1.0 / diagonal.max(1e-6));
     if out.iter().any(|v| !v.is_finite()) {
@@ -165,13 +132,7 @@ pub struct MirrorColumns {
 impl MirrorColumns {
     /// Create a checked involution with one sign-flipped axis.
     pub fn new(partners: Vec<usize>, axis: usize) -> Result<Self> {
-        if axis >= 3
-            || partners.len() > 256
-            || partners
-                .iter()
-                .enumerate()
-                .any(|(index, &partner)| partners.get(partner) != Some(&index))
-        {
+        if axis >= 3 || partners.len() > 256 || partners.iter().enumerate().any(|(index, &partner)| partners.get(partner) != Some(&index)) {
             return Err(bad("invalid Match mirror columns"));
         }
         Ok(Self { partners, axis })
@@ -182,17 +143,11 @@ impl MirrorColumns {
             for axis in 0..3 {
                 let (a, b) = (3 * i + axis, 3 * partner + axis);
                 let sign = if axis == self.axis { -1.0 } else { 1.0 };
-                let va = *row
-                    .get(a)
-                    .ok_or_else(|| bad("invalid Match mirror column"))?;
-                let vb = *row
-                    .get(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))?;
+                let va = *row.get(a).ok_or_else(|| bad("invalid Match mirror column"))?;
+                let vb = *row.get(b).ok_or_else(|| bad("invalid Match mirror column"))?;
                 let value = (va + sign * vb) * 0.5;
-                *row.get_mut(a)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = value;
-                *row.get_mut(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = sign * value;
+                *row.get_mut(a).ok_or_else(|| bad("invalid Match mirror column"))? = value;
+                *row.get_mut(b).ok_or_else(|| bad("invalid Match mirror column"))? = sign * value;
             }
         }
         Ok(())
@@ -212,11 +167,7 @@ struct Rows<'a> {
 }
 impl Rows<'_> {
     fn add(&mut self, mut row: Vec<f64>, mut rhs: f64, weight: f64) -> Result<()> {
-        if row.len() != self.columns
-            || row.iter().any(|v| !v.is_finite())
-            || !rhs.is_finite()
-            || self.rhs.len() >= 2304
-        {
+        if row.len() != self.columns || row.iter().any(|v| !v.is_finite()) || !rhs.is_finite() || self.rhs.len() >= 2304 {
             return Err(bad("Match constraint budget or numeric range exceeded"));
         }
         if let Some(mirror) = self.mirror {
@@ -242,11 +193,10 @@ impl Rows<'_> {
         Ok(())
     }
     fn xyz(&mut self, coefficients: &[f64], rhs: Vec3, weight: f64) -> Result<()> {
-        for (axis, rhs) in rhs.to_array().into_iter().enumerate() {
+        for (axis, rhs) in [rhs.x, rhs.y, rhs.z].into_iter().enumerate() {
             let mut row = vec![0.0; self.columns];
             for (i, &v) in coefficients.iter().enumerate() {
-                *row.get_mut(3 * i + axis)
-                    .ok_or_else(|| bad("invalid Match constraint column"))? = v;
+                *row.get_mut(3 * i + axis).ok_or_else(|| bad("invalid Match constraint column"))? = v;
             }
             self.add(row, rhs, weight)?;
         }
@@ -263,13 +213,7 @@ impl Rows<'_> {
         if delta.iter().any(|v| !v.is_finite()) {
             return Err(bad("Match produced non-finite control changes"));
         }
-        Ok(delta
-            .chunks_exact(3)
-            .filter_map(|p| {
-                let &[x, y, z] = p else { return None };
-                Some(Vec3::new(x, y, z))
-            })
-            .collect())
+        Ok(delta.as_chunks::<3>().0.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect())
     }
 }
 
@@ -286,10 +230,7 @@ pub fn step(
     curvature_tolerance: f64,
     diagonal: f64,
 ) -> Result<Vec<Vec3>> {
-    let count = response
-        .first()
-        .ok_or_else(|| bad("missing Match response"))?
-        .len();
+    let count = response.first().ok_or_else(|| bad("missing Match response"))?.len();
     if !(1..=256).contains(&count)
         || samples.len() != response.len()
         || samples.len() > 256
@@ -304,17 +245,9 @@ pub fn step(
         return Err(bad("invalid Match solve dimensions or tolerances"));
     }
     let columns = count * 3;
-    let mut rows = Rows {
-        coefficients: Vec::new(),
-        rhs: Vec::new(),
-        columns,
-        mirror,
-    };
+    let mut rows = Rows { coefficients: Vec::new(), rhs: Vec::new(), columns, mirror };
     for ((station, target, original, jet), response) in samples.zip(response) {
-        let position = response
-            .iter()
-            .map(|&[position, ..]| position)
-            .collect::<Vec<_>>();
+        let position = response.iter().map(|&[position, ..]| position).collect::<Vec<_>>();
         let difference = target.point - jet.point;
         if station.vertex || target.corner {
             rows.xyz(&position, difference, 10.0)?;
@@ -322,35 +255,20 @@ pub fn step(
             // A geometric curve match has two positional conditions. Locking its
             // tangent coordinate would oppose the bound vertices when a support
             // changes size and force slow, artificial parameter relaxation.
-            let tangent = target
-                .tangent
-                .normalized()
-                .ok_or_else(|| bad("Match support has no boundary tangent"))?;
-            let u =
-                perpendicular(tangent).ok_or_else(|| bad("Match support has no normal plane"))?;
+            let tangent = target.tangent.normalized().ok_or_else(|| bad("Match support has no boundary tangent"))?;
+            let u = perpendicular(tangent).ok_or_else(|| bad("Match support has no normal plane"))?;
             let v = tangent.cross(u);
             for normal in [u, v] {
-                let row = position
-                    .iter()
-                    .flat_map(|&c| [normal.x * c, normal.y * c, normal.z * c])
-                    .collect();
+                let row = position.iter().flat_map(|&c| [normal.x * c, normal.y * c, normal.z * c]).collect();
                 rows.add(row, difference.dot(normal), 10.0)?;
             }
         }
         if order == 0 || !station.differential || target.corner {
             continue;
         }
-        let normal = target
-            .normal
-            .normalized()
-            .ok_or_else(|| bad("Match support has no normal"))?;
-        let tangent = (target.tangent * station.direction)
-            .normalized()
-            .ok_or_else(|| bad("Match support has no boundary tangent"))?;
-        let leave = normal
-            .cross(tangent)
-            .normalized()
-            .ok_or_else(|| bad("Match support has no transverse tangent"))?;
+        let normal = target.normal.normalized().ok_or_else(|| bad("Match support has no normal"))?;
+        let tangent = (target.tangent * station.direction).normalized().ok_or_else(|| bad("Match support has no boundary tangent"))?;
+        let leave = normal.cross(tangent).normalized().ok_or_else(|| bad("Match support has no transverse tangent"))?;
         let [u, v] = station.across;
         let before = original.du * u + original.dv * v;
         let scale = before.len();
@@ -358,16 +276,9 @@ pub fn step(
             return Err(bad("the source opening has no transverse extent"));
         }
         let projected = before - normal * before.dot(normal);
-        let desired = if projected.dot(leave) < scale * 0.25 {
-            leave * scale
-        } else {
-            projected
-        };
+        let desired = if projected.dot(leave) < scale * 0.25 { leave * scale } else { projected };
         let across = jet.du * u + jet.dv * v;
-        let coefficients = response
-            .iter()
-            .map(|&[_, du, dv, ..]| du * u + dv * v)
-            .collect::<Vec<_>>();
+        let coefficients = response.iter().map(|&[_, du, dv, ..]| du * u + dv * v).collect::<Vec<_>>();
         let mut normal_row = Vec::with_capacity(columns);
         for &c in &coefficients {
             normal_row.extend([normal.x * c, normal.y * c, normal.z * c]);
@@ -380,52 +291,23 @@ pub fn step(
         if order < 2 {
             continue;
         }
-        let sign = if target
-            .support
-            .normal()
-            .ok_or_else(|| bad("singular Match support"))?
-            .dot(normal)
-            < 0.0
-        {
-            -1.0
-        } else {
-            1.0
-        };
-        let transverse = normal
-            .cross(tangent)
-            .normalized()
-            .ok_or_else(|| bad("invalid support tangent plane"))?;
-        let curvature_scale = [
-            (tangent, tangent),
-            (tangent, transverse),
-            (transverse, transverse),
-        ]
-        .into_iter()
-        .map(|(a, b)| target.support.curvature(a, b).map_or(0.0, f64::abs))
-        .fold(1.0 / diagonal.max(1e-6), f64::max);
-        for (field, a, b, actual) in [
-            (3, jet.du, jet.du, jet.duu),
-            (4, jet.du, jet.dv, jet.duv),
-            (5, jet.dv, jet.dv, jet.dvv),
-        ] {
-            let desired = target
-                .support
-                .curvature(a, b)
-                .ok_or_else(|| bad("support curvature is unavailable"))?
-                * sign;
+        let sign = if target.support.normal().ok_or_else(|| bad("singular Match support"))?.dot(normal) < 0.0 { -1.0 } else { 1.0 };
+        let transverse = normal.cross(tangent).normalized().ok_or_else(|| bad("invalid support tangent plane"))?;
+        let curvature_scale = [(tangent, tangent), (tangent, transverse), (transverse, transverse)]
+            .into_iter()
+            .map(|(a, b)| target.support.curvature(a, b).map_or(0.0, f64::abs))
+            .fold(1.0 / diagonal.max(1e-6), f64::max);
+        for (field, a, b, actual) in [(3, jet.du, jet.du, jet.duu), (4, jet.du, jet.dv, jet.duv), (5, jet.dv, jet.dv, jet.dvv)] {
+            let desired = target.support.curvature(a, b).ok_or_else(|| bad("support curvature is unavailable"))? * sign;
             let residual = desired - normal.dot(actual);
             // An already qualified curvature component must not amplify tiny
             // fitting noise in a natural boundary's nearly-null second derivative.
-            if residual.abs()
-                <= curvature_tolerance * 0.25 * curvature_scale * (a.len() * b.len()).max(1e-12)
-            {
+            if residual.abs() <= curvature_tolerance * 0.25 * curvature_scale * (a.len() * b.len()).max(1e-12) {
                 continue;
             }
             let mut row = Vec::with_capacity(columns);
             for c in response {
-                let c = *c
-                    .get(field)
-                    .ok_or_else(|| bad("invalid Match derivative column"))?;
+                let c = *c.get(field).ok_or_else(|| bad("invalid Match derivative column"))?;
                 row.extend([normal.x * c, normal.y * c, normal.z * c]);
             }
             rows.add(row, residual, 1.0)?;
@@ -435,132 +317,45 @@ pub fn step(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn closest_station_wraps_and_preserves_callback_failure() {
-        let selected = closest(
-            Vec3::new(0.3, 0.0, 0.0),
-            [0.9, 0.5],
-            |t| Ok::<_, &'static str>(Vec3::new(t, 0.0, 0.0)),
-            |p| *p,
-        )
-        .unwrap();
+        let selected = closest(Vec3::new(0.3, 0.0, 0.0), [0.9, 0.5], |t| Ok::<_, &'static str>(Vec3::new(t, 0.0, 0.0)), |p| *p).unwrap();
         assert!(selected.distance(Vec3::new(0.3, 0.0, 0.0)) < 1e-9);
-        let failed = closest(
-            Vec3::ZERO,
-            [0.0, 1.0],
-            |_| Err::<Vec3, _>("missing source"),
-            |p| *p,
-        );
+        let failed = closest(Vec3::ZERO, [0.0, 1.0], |_| Err::<Vec3, _>("missing source"), |p| *p);
         assert_eq!(failed, Err("missing source"));
-        assert_eq!(
-            quadratic_extension(
-                Vec3::new(4.0, 0.0, 0.0),
-                Vec3::new(1.0, 0.0, 0.0),
-                Vec3::ZERO
-            )
-            .unwrap(),
-            Vec3::new(9.0, 0.0, 0.0)
-        );
-        assert!(
-            quadratic_extension(Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO).is_err()
-        );
+        assert_eq!(quadratic_extension(Vec3::new(4.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO).unwrap(), Vec3::new(9.0, 0.0, 0.0));
+        assert!(quadratic_extension(Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO).is_err());
     }
 
     #[test]
     fn residual_measures_position_plane_angle_and_oriented_curvature() {
-        let flat = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
-        };
-        let target = Target {
-            corner: false,
-            point: Vec3::Z * 2.0,
-            tangent: Vec3::X,
-            normal: Vec3::Z,
-            support: flat,
-        };
-        let curved = SurfaceJet {
-            duu: Vec3::Z * 0.5,
-            dvv: Vec3::Z * 0.25,
-            ..flat
-        };
+        let flat = SurfaceJet { point: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y, duu: Vec3::ZERO, duv: Vec3::ZERO, dvv: Vec3::ZERO };
+        let target = Target { corner: false, point: Vec3::Z * 2.0, tangent: Vec3::X, normal: Vec3::Z, support: flat };
+        let curved = SurfaceJet { duu: Vec3::Z * 0.5, dvv: Vec3::Z * 0.25, ..flat };
         let [position, angle, curvature] = residual(curved, target, 2, 4.0).unwrap();
         assert_eq!(position, 2.0);
         assert_eq!(angle, 0.0);
         assert!((curvature - 0.3125_f64.sqrt() * 4.0).abs() < 1e-12);
-        let tilted = SurfaceJet {
-            dv: Vec3::Y + Vec3::Z,
-            ..flat
-        };
+        let tilted = SurfaceJet { dv: Vec3::Y + Vec3::Z, ..flat };
         assert!((residual(tilted, target, 1, 4.0).unwrap()[1] - 45.0).abs() < 1e-12);
-        assert!(residual(
-            SurfaceJet {
-                dv: Vec3::X,
-                ..flat
-            },
-            target,
-            1,
-            4.0
-        )
-        .is_err());
+        assert!(residual(SurfaceJet { dv: Vec3::X, ..flat }, target, 1, 4.0).is_err());
     }
 
     #[test]
     fn interior_curve_match_can_slide_along_its_tangent() {
-        let jet = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
-        };
-        let target = Target {
-            corner: false,
-            point: Vec3::new(9.0, 3.0, -2.0),
-            tangent: Vec3::X,
-            normal: Vec3::Z,
-            support: jet,
-        };
-        let station = Station {
-            across: [0.0, 1.0],
-            differential: false,
-            direction: 1.0,
-            vertex: false,
-        };
-        let delta = step(
-            std::iter::once((station, target, jet, jet)),
-            &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]],
-            None,
-            0,
-            0.01,
-            3.0,
-        )
-        .unwrap();
-        assert!(
-            matches!(delta.as_slice(), [point] if point.distance(Vec3::new(0.0, 3.0, -2.0)) < 1e-10)
-        );
+        let jet = SurfaceJet { point: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y, duu: Vec3::ZERO, duv: Vec3::ZERO, dvv: Vec3::ZERO };
+        let target = Target { corner: false, point: Vec3::new(9.0, 3.0, -2.0), tangent: Vec3::X, normal: Vec3::Z, support: jet };
+        let station = Station { across: [0.0, 1.0], differential: false, direction: 1.0, vertex: false };
+        let delta = step(std::iter::once((station, target, jet, jet)), &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]], None, 0, 0.01, 3.0).unwrap();
+        assert!(matches!(delta.as_slice(), [point] if point.distance(Vec3::new(0.0, 3.0, -2.0)) < 1e-10));
 
-        let station = Station {
-            vertex: true,
-            ..station
-        };
+        let station = Station { vertex: true, ..station };
         let mirror = MirrorColumns::new(vec![0], 0).unwrap();
-        let incompatible = step(
-            std::iter::once((station, target, jet, jet)),
-            &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]],
-            Some(&mirror),
-            0,
-            0.01,
-            3.0,
-        );
+        let incompatible = step(std::iter::once((station, target, jet, jet)), &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]], Some(&mirror), 0, 0.01, 3.0);
         assert!(incompatible.is_err());
     }
 }

@@ -30,7 +30,6 @@ pub mod footprint;
 pub mod form_cage;
 pub mod form_curves;
 pub mod form_fill;
-pub mod form_match;
 pub mod form_pipe;
 pub mod form_surface_replace;
 pub mod geom_utility;
@@ -55,7 +54,6 @@ pub mod polar_box;
 pub mod polyline;
 pub mod polynomial;
 pub mod pseudo_box;
-pub mod regularized_fit;
 /// Outward-rounded gap bounds between rational rims: `cad-nurbs`, shared with the applications.
 pub use cad_nurbs::rim_coincidence;
 pub mod segment_band;

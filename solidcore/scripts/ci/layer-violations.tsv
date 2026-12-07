@@ -69,8 +69,6 @@ crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::plan::uv	3
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/regularity.rs	eval::ray_spline	4
 crates/solidcore-kernel/src/geom/form_fill/regularity.rs	eval::ray_tensor	4
-crates/solidcore-kernel/src/geom/form_match.rs	eval::plan::differential	1
-crates/solidcore-kernel/src/geom/form_match.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe/junction.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_pipe/sweep.rs	eval::vec	1
