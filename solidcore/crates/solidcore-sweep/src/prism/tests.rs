@@ -2669,8 +2669,7 @@ mod recognition {
                         assert!((arc.major.length_hypot() - 3.0).abs() < 1e-12, "{arc:?}");
                         assert!((arc.ratio - 2.0 / 3.0).abs() < 1e-12, "{arc:?}");
                         assert!(
-                            ((arc.end - arc.start).abs() - std::f64::consts::FRAC_PI_2).abs()
-                                < 1e-12,
+                            ((arc.end - arc.start).abs() - FRAC_PI_2).abs() < 1e-12,
                             "{arc:?}"
                         );
                     }
