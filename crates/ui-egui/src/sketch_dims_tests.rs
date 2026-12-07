@@ -1815,6 +1815,10 @@ fn right_click(h: &mut Harness, at: [f64; 3]) {
     h.frames(2);
 }
 
+fn menu_open(h: &Harness) -> bool {
+    h.app.viewport.context_menu.is_some()
+}
+
 fn switch_item(h: &Harness) -> crate::ui_kit::Item {
     crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(0)
 }
@@ -1824,7 +1828,7 @@ fn click_switch_row(h: &mut Harness) {
     assert_eq!(switch_item(h).id, "ui.togglePlacementDiameter");
     h.step(&json!({"click": {"handle": "menu:ui.togglePlacementDiameter"}})).unwrap();
     h.frames(2);
-    assert!(h.app.viewport.context_menu.is_none(), "the row closes the menu");
+    assert!(!menu_open(h), "the row closes the menu");
 }
 
 fn box_labels(h: &Harness) -> Vec<&'static str> {
@@ -1844,7 +1848,7 @@ fn right_click_while_drawing_a_circle_keeps_it_and_offers_radius() {
     let mut h = drawing("sketch.circle.center");
     right_click(&mut h, [20.0, 10.0, 0.0]);
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the tool and its first point stay");
-    assert!(h.app.viewport.context_menu.is_some());
+    assert!(menu_open(&h));
     assert_eq!(h.app.menu.target, crate::context_menu::Target::Viewport);
     let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     assert_eq!((menu[0].id.as_str(), menu[0].label.as_str()), ("ui.togglePlacementDiameter", "Switch to Radius"));
@@ -1894,10 +1898,10 @@ fn right_click_while_drawing_a_center_arc_offers_diameter() {
 fn closing_the_placement_menu_does_not_place_a_point_and_escape_exits_in_steps() {
     let mut h = drawing("sketch.circle.center");
     right_click(&mut h, [20.0, 10.0, 0.0]);
-    assert!(h.app.viewport.context_menu.is_some());
+    assert!(menu_open(&h));
     h.step(&json!({"click": {"world": [-30, -30, 0]}})).unwrap();
     h.frames(2);
-    assert!(h.app.viewport.context_menu.is_none());
+    assert!(!menu_open(&h));
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "no circle was placed");
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
@@ -1905,7 +1909,7 @@ fn closing_the_placement_menu_does_not_place_a_point_and_escape_exits_in_steps()
     right_click(&mut h, [20.0, 10.0, 0.0]);
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
-    assert!(h.app.viewport.context_menu.is_none(), "Escape closes the menu");
+    assert!(!menu_open(&h), "Escape closes the menu");
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "and only the menu");
     h.step(&json!({"key": "Escape"})).unwrap();
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0));
