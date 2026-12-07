@@ -535,6 +535,20 @@ pub(super) fn surface_edit_solved<T>(
         solidcraft_doc::surface_sketch::SurfaceAttachment::Lost { message } => return Err(EngineError::Other(message)),
     };
     let out = f(&mut sk, &mut doc)?;
+    // Across a periodic chart direction a line has many images: take the one nearest its start,
+    // so the drawn line goes the short way round the seam instead of a whole turn the long way.
+    if let Some(period) = chart.period()[0] {
+        for curve in &sk.curves {
+            let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
+            let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
+            let turns = ((pb.x - pa.x) / period).round();
+            if turns != 0.0
+                && let Some(point) = sk.points.get_mut(b)
+            {
+                point.pos.x -= turns * period;
+            }
+        }
+    }
     // A curve drawn in the chart is only meaningful where the surface carries it: a circle whose
     // centre and radius are on the face can still run past the face's edge, and is refused here
     // rather than lifted into a shape the face does not have.
