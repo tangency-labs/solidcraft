@@ -675,6 +675,13 @@ pub struct PipeParams {
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else every body in the active component (an intersect removes
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
@@ -764,6 +771,11 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
+    /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
+    /// saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -814,6 +826,11 @@ pub struct SurfaceSweepParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
+    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// span, as surface sweeps saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

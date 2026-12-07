@@ -158,7 +158,7 @@ fn inspect_says_where_each_setting_comes_from() {
     let chained = inspect_view(&mut s, top);
     assert_eq!(chained["settings"]["visual_style"], json!({"value": "visible_hidden", "from": "parent", "parent": front_id, "set": null}));
     assert!(chained["direction"].get("named").is_none(), "the right view's top view is no named view: {chained}");
-    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 5);
+    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 6, "every style in VisualStyle::ALL, unlit_visible included");
     assert_eq!(chained["choices"]["scale"][0], "50:1");
     assert!(s.execute(INSPECT, &json!({"view": ids::encode(99)})).unwrap_err().to_string().contains("no view"));
 }
@@ -3237,7 +3237,7 @@ fn a_row_that_cant_be_put_on_the_design_is_a_placeholder() {
     edit_view(&mut s, front, json!({"configuration": "Long"}));
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let row = s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap();
+    let row = std::sync::Arc::make_mut(s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap());
     row.cells[0] = "1/".into();
     assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
     run(&mut s, "drawing.open", json!({"drawing": drawing}));

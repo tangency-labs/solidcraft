@@ -733,7 +733,7 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
         }
     }
     for g in orders {
-        g.built_by(Construction::Bridge)?;
+        crate::continuity_order::built_by(g, Construction::Bridge)?;
     }
     let stations = a.len();
     let n = orders[0].conditions() + orders[1].conditions() - 1;
@@ -954,7 +954,8 @@ pub fn blend_between(
         }
         Ok(())
     };
-    if crate::route::held_by_active(a) && crate::route::held_by_active(b) {
+    if let Some(asked) = crate::route::asked_holds(&[a, b], "blend") {
+        asked?;
         checked()?;
         let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
         let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {

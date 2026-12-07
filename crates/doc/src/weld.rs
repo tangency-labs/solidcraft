@@ -7,8 +7,9 @@ pub const MAX_WELDS: usize = 1000;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
-/// pick, only with a backing root ([`BACKING_ROOTS`]).
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing"];
+/// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
+/// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
@@ -378,6 +379,11 @@ impl WeldSettings {
         {
             return Err("a backing pick is one face of a butt weld with a backing strip root".into());
         }
+        if let Some(start) = self.picks.get("start")
+            && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
+        {
+            return Err("a start pick is one face".into());
+        }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
         }
@@ -445,10 +451,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

@@ -188,6 +188,9 @@ pub struct ModelBody {
     /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
     /// shared like the mesh.
     sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
+    /// Unresolved repair defect on a body produced by [`FeatureKind::Repair`] while SMLib still
+    /// refuses it or its check still fails (`FaceSource::Imported` is cleared by repair).
+    pub(crate) repair_issue: Option<Arc<kernel::ImportIssue>>,
     /// Counts `ModelBody::clone` calls in evaluation-cost tests.
     #[cfg(test)]
     _clone_counter: cost_tests::CountedBodyClone,
@@ -403,6 +406,7 @@ impl ModelBody {
             iso: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
+            repair_issue: None,
             #[cfg(test)]
             _clone_counter: Default::default(),
         }
@@ -3268,6 +3272,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }) {
+        // Saved tapped holes predating the skipped-thread note must rebuild once.
+        "hole-thread-note".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
@@ -3716,8 +3724,10 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
 /// Hash [`feature_json`] of `f` into `h`. Every evaluation fingerprints every feature, and in a
 /// design built command by command almost all of them are the same as last time: the text of a
 /// feature is kept (by id) with the feature it was written from, and written again only when the
-/// feature differs. Embedded imports also depend on their content digests, so their small
-/// metadata-and-digest representation is written each time without comparing large arrays.
+/// feature differs. An Import's text also depends on the digests of its STEP text and records:
+/// [`hash_import_json`] keeps it with them, and writes it again only when they or another field
+/// differ. A mesh import's small metadata-and-digest representation is written each time, without
+/// comparing its large arrays.
 ///
 /// The texts are shared by every thread: a command evaluated ahead runs on a new worker thread
 /// each time (the desktop's deferred commands and delete checks, the control channel's ahead
@@ -3728,7 +3738,11 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
 fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) -> Option<Arc<(Feature, String, Vec<String>)>> {
     type Written = std::collections::HashMap<u64, Arc<(Feature, String, Vec<String>)>>;
     static WRITTEN: std::sync::LazyLock<std::sync::Mutex<Written>> = std::sync::LazyLock::new(Default::default);
-    if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+    if let FeatureKind::Import { step, records, .. } = &f.kind {
+        hash_import_json(f, step, records.as_ref(), steps, h);
+        return None;
+    }
+    if matches!(f.kind, FeatureKind::MeshImport { .. }) {
         feature_json(f, steps).hash(h);
         return None;
     }
@@ -3750,6 +3764,138 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
     }
     written.insert(f.id, entry.clone());
     Some(entry)
+}
+
+/// An Import feature as it was written out to be fingerprinted: the feature without its STEP text
+/// and records (held by their digests, as the fingerprint holds them: the text is not kept alive
+/// by this store), those digests, and the text written.
+struct WrittenImport {
+    light: Feature,
+    text_len: usize,
+    digest: u64,
+    of_records: Option<u64>,
+    json: String,
+}
+
+/// Hash the fingerprint text of the Import `f` into `h`, writing it out again only when it can
+/// differ from the one last written for `f.id`. The text is a function of the feature (its
+/// STEP text and records only by their digests and the text's length, its requested body names
+/// not at all) and of those digests, so it is the same exactly while every other field is
+/// [`same_import_but_text`] and the digests and length are: the digests are read as the
+/// evaluation reads them (the same cache, else the text itself), so a changed text, or a file read
+/// again as other text, is another fingerprint. Without this each evaluation copied the
+/// feature, with its linked face names and body names, and wrote them out as JSON, once for
+/// every import of the design.
+fn hash_import_json(f: &Feature, step: &Arc<str>, records: Option<&kernel::SharedRecords>, steps: &ImportDigests, h: &mut impl Hasher) {
+    static WRITTEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Arc<WrittenImport>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
+    let of_records = records.map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
+    let seen = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get(&f.id).cloned();
+    if let Some(seen) = seen
+        && seen.digest == digest
+        && seen.text_len == step.len()
+        && seen.of_records == of_records
+        && same_import_but_text(&seen.light, f)
+    {
+        seen.json.hash(h);
+        return;
+    }
+    let (light, json) = import_json(f, step, digest, of_records);
+    json.hash(h);
+    let entry = Arc::new(WrittenImport { light, text_len: step.len(), digest, of_records, json });
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if written.len() >= 1 << 15 {
+        written.clear();
+    }
+    written.insert(f.id, entry);
+}
+
+/// Whether the Imports `a` and `b` are the same in everything their fingerprint text holds besides
+/// their STEP text and records (and the requested body names, which it leaves out). Every field
+/// is named, so a field added to a feature or to an import cannot be forgotten here: this stops
+/// compiling until it is compared.
+fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
+    let Feature {
+        id,
+        name,
+        suppressed,
+        body_names,
+        requested_body_names: _,
+        param_names,
+        component,
+        started_component,
+        edge_refs,
+        edge_names,
+        face_names,
+        plain_face_names,
+        participants,
+        shell_piece_order,
+        kernel_piece_order,
+        least_face_piece_order,
+        section_face_order,
+        pattern_names_in_order,
+        inserted,
+        link_faces,
+        link_threads,
+        touching,
+        profile_frame,
+        plate_face_history,
+        kind,
+    } = a;
+    let (
+        FeatureKind::Import { file, step: _, components, skip, records: _, body_index },
+        FeatureKind::Import { file: file_b, step: _, components: components_b, skip: skip_b, records: _, body_index: body_index_b },
+    ) = (kind, &b.kind)
+    else {
+        return false;
+    };
+    *id == b.id
+        && *name == b.name
+        && *suppressed == b.suppressed
+        && *body_names == b.body_names
+        && *param_names == b.param_names
+        && *component == b.component
+        && *started_component == b.started_component
+        && *edge_refs == b.edge_refs
+        && *edge_names == b.edge_names
+        && *face_names == b.face_names
+        && *plain_face_names == b.plain_face_names
+        && *participants == b.participants
+        && *shell_piece_order == b.shell_piece_order
+        && *kernel_piece_order == b.kernel_piece_order
+        && *least_face_piece_order == b.least_face_piece_order
+        && *section_face_order == b.section_face_order
+        && *pattern_names_in_order == b.pattern_names_in_order
+        && *inserted == b.inserted
+        && *link_faces == b.link_faces
+        && *link_threads == b.link_threads
+        && *touching == b.touching
+        && *profile_frame == b.profile_frame
+        && *plate_face_history == b.plate_face_history
+        && file == file_b
+        && components == components_b
+        && skip == skip_b
+        && body_index == body_index_b
+}
+
+/// The text an Import is fingerprinted by, with the feature it was written from (its STEP text
+/// and records stood in for by their digests). Written for each fingerprint of an import by
+/// [`feature_json`], and by [`hash_import_json`] only when it must be.
+fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64>) -> (Feature, String) {
+    #[cfg(test)]
+    import_fingerprint_tests::count_written();
+    let mut g = f.clone();
+    g.requested_body_names.clear();
+    if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
+        *kept = None;
+        *text = match of_records {
+            Some(r) => Arc::from(format!("{digest:016x}:{}:records:{r:016x}", step.len())),
+            None => Arc::from(format!("{digest:016x}:{}", step.len())),
+        };
+    }
+    let json = serde_json::to_string(&g).unwrap_or_default();
+    (g, json)
 }
 
 fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
@@ -3783,18 +3929,10 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
         return serde_json::to_string(&(g, digests)).unwrap_or_default();
     }
     if let FeatureKind::Import { step, records, .. } = &f.kind {
-        let mut g = f.clone();
-        if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
-            let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-            // Records stand in by their digest, as the STEP text does.
-            let of_records = records.as_ref().map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
-            *kept = None;
-            *text = match of_records {
-                Some(r) => Arc::from(format!("{digest:016x}:{}:records:{r:016x}", step.len())),
-                None => Arc::from(format!("{digest:016x}:{}", step.len())),
-            };
-        }
-        return serde_json::to_string(&g).unwrap_or_default();
+        let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
+        // Records stand in by their digest, as the STEP text does.
+        let of_records = records.as_ref().map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
+        return import_json(f, step, digest, of_records).1;
     }
     if let FeatureKind::Sketch { .. } = &f.kind {
         let mut g = f.clone();
@@ -4963,6 +5101,19 @@ fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 
     if any { h.finish() } else { 0 }
 }
 
+/// What the kind of plane its sketch lies on adds to the keys of a hole at points of a sketch:
+/// a spot inside a body stays where the sketch puts it on a derived plane and moves back to the
+/// surface otherwise ([`hole_from_inside`]), and the sketch's key holds its solved plane and
+/// geometry, not which kind of plane that is. Nothing for a hole whose spots move back.
+fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
+    if hole_from_inside(doc, f) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "hole starts at its sketch's plane".hash(&mut h);
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4984,7 +5135,8 @@ impl EvalKey {
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
             ^ depth_digest(st)
-            ^ missing_sketches_digest(doc, f, st);
+            ^ missing_sketches_digest(doc, f, st)
+            ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
@@ -17037,6 +17189,21 @@ fn centered_extrude(
     named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
 }
 
+/// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
+/// or ellipse (and of lines in one straight line) is one wall, as Extrude's walls are (#11687): a
+/// profile with a fit spline through five points made four walls of it, each joint an edge. A
+/// sweep saved before keeps a wall per segment, so its stored face names resolve.
+fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &kernel::SweepControl, whole_curves: bool) -> Result<Body> {
+    if !whole_curves {
+        return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
+    }
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+        curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
+    };
+    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+}
+
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
 /// to `end` along `plane`'s normal.
 fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: crate::lineage::ProfileRoles<'_>) -> Result<Vec<Traced>> {
@@ -18788,10 +18955,27 @@ fn feature_tools_with_constructor(
             }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).
-            let body = if let Some(line) = centerline {
+            // One guide rail through the middle of every section, touching none of their
+            // outlines, cannot guide the loft: it is the loft's centerline, and the loft follows
+            // it as one (T-5169). A rail on the outlines stays a guide.
+            let rail_centerline = match (centerline, &rails[..]) {
+                (None, [only])
+                    if connectors.is_empty()
+                        && !crate::LoftEndLeave::any_set(leave)
+                        && *continuity == [kernel::Continuity::G0; 2]
+                        && secs.iter().all(|(_, r)| r.holes.is_empty()) =>
+                {
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
+                    polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
+                }
+                _ => None,
+            };
+            let body = if let Some(line) = centerline.as_ref().or(rail_centerline) {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
-                if !rails.is_empty() {
+                if rail_centerline.is_none() && !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
                 if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
@@ -18842,7 +19026,21 @@ fn feature_tools_with_constructor(
             };
             Ok(vec![roles.tool(body)])
         }
-        FeatureKind::Sweep { sketch, profiles, path_sketch, path, path_body, path_edges, orientation, twist, scale, rails, rail_fit, .. } => {
+        FeatureKind::Sweep {
+            sketch,
+            profiles,
+            path_sketch,
+            path,
+            path_body,
+            path_edges,
+            orientation,
+            twist,
+            scale,
+            rails,
+            rail_fit,
+            whole_curves,
+            ..
+        } => {
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
@@ -18853,7 +19051,7 @@ fn feature_tools_with_constructor(
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect();
+                return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect();
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
             // may join the curves of several sketches (#16168). The profile and the path are read
@@ -18885,7 +19083,7 @@ fn feature_tools_with_constructor(
             if let Some(path) = points {
                 return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
             }
-            regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect()
+            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
@@ -27574,7 +27772,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend } => {
+        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend, whole_curves } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
             let input = mb.traced();
@@ -27599,7 +27797,7 @@ fn eval_feature_kind(
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
                             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
-                            let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend)?;
+                            let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend, *whole_curves)?;
                             // A surface body, even split by one straight line, is cut into its
                             // regions, each a surface body, as by a whole surface body tool
                             // (#22525): a sheet has no sides to keep, so its regions come in the
@@ -28771,7 +28969,9 @@ fn eval_feature_kind(
                         let traced = moved_copy(&mb, nb, 1);
                         let name = copy_body_name(st, f, output, &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
-                        st.bodies.push(ModelBody::traced_new(name, traced, f.id));
+                        let mut copy_mb = ModelBody::traced_new(name, traced, f.id);
+                        copy_mb.repair_issue = mb.repair_issue.as_ref().map(|issue| retarget_repair_issue(issue, &mb.name, &copy_mb.name));
+                        st.bodies.push(copy_mb);
                     } else if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = moved_in_place(&mb, nb, &motion);
                     }
@@ -28874,19 +29074,10 @@ fn eval_feature_kind(
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let (repaired, report) = kernel::repair(&source.body, &kernel::RepairOptions { gap, patch_holes: *patch_holes, heal_first: heal })?;
             let repaired = repaired.with_color(source.body.color());
-            let result = ModelBody::new(source.name.clone(), repaired, source.feature);
-            let mut left: Vec<String> =
-                report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
-            left.extend(
-                report
-                    .holes
-                    .iter()
-                    .filter(|h| !h.patched)
-                    .map(|h| h.why.clone().unwrap_or_else(|| format!("a hole of {} edges is left open", h.edges.len()))),
-            );
-            if !left.is_empty() {
-                *warning = Some(left.join("; "));
-            }
+            let mut result = ModelBody::new(source.name.clone(), repaired, source.feature);
+            let (repair_warning, repair_issue) = repair_outcome_notes(&source.name, &result.body, &report);
+            result.repair_issue = repair_issue;
+            *warning = repair_warning;
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             *repair = Some(Arc::new(report));
@@ -28965,6 +29156,70 @@ fn eval_feature_kind(
             Ok(())
         }
     }
+}
+
+/// Retargets a carried `NeedsRepair` body defect when `Move` copies the body under `to_name`.
+fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_name: &str) -> Arc<kernel::ImportIssue> {
+    if from_name == to_name {
+        return Arc::clone(issue);
+    }
+    let mut updated = (**issue).clone();
+    updated.part = to_name.to_string();
+    for kind_word in ["solid", "surface"] {
+        let old_prefix = format!("{kind_word} '{from_name}':");
+        if let Some(rest) = updated.detail.strip_prefix(&old_prefix) {
+            updated.detail = format!("{kind_word} '{to_name}':{rest}");
+            return Arc::new(updated);
+        }
+    }
+    Arc::new(updated)
+}
+
+/// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
+fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
+    let mut refusal_notes: Vec<String> =
+        report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
+    if !report.modelling && refusal_notes.is_empty() {
+        refusal_notes
+            .push(repaired.smlib_refused().map_or_else(|| "SMLib still refuses it".to_string(), |r| format!("SMLib still refuses it: {}", r.why)));
+    }
+    let kind_word = if repaired.is_surface() { "surface" } else { "solid" };
+    let issue = if let Some(check) = &report.check {
+        Some(Arc::new(kernel::ImportIssue {
+            kind: kernel::IssueKind::NeedsRepair,
+            item: None,
+            part: name.to_string(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: format!("{kind_word} '{name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
+        }))
+    } else if !report.modelling {
+        Some(Arc::new(kernel::ImportIssue {
+            kind: kernel::IssueKind::NeedsRepair,
+            item: None,
+            part: name.to_string(),
+            paths: Vec::new(),
+            faces: report.refused.len(),
+            times: 1,
+            detail: format!("{kind_word} '{name}': needs repair before it can be modelled: {}", refusal_notes.join("; ")),
+        }))
+    } else {
+        None
+    };
+
+    let mut left = refusal_notes;
+    if let Some(check) = &report.check {
+        left.push(format!("SMLib's check still fails it: {check}"));
+    }
+    left.extend(
+        report
+            .holes
+            .iter()
+            .filter(|h| !h.patched)
+            .map(|h| h.why.clone().unwrap_or_else(|| format!("a hole of {} edges is left open", h.edges.len()))),
+    );
+    ((!left.is_empty()).then(|| left.join("; ")), issue)
 }
 
 /// An import's warning on its feature: its first three warnings, and how many more.
@@ -29120,6 +29375,7 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     let mut out = body.remade(Traced::step(moved, &[&body.traced()]));
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
+    out.repair_issue = body.repair_issue.clone();
     out
 }
 
@@ -29611,6 +29867,7 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
         let mut moved = ModelBody::new(b.name.clone(), kernel::transform_matrix(&b.body, back)?, b.feature);
         moved.component = b.component;
         moved.transferred = b.transferred;
+        moved.repair_issue = b.repair_issue.clone();
         moved.names = crate::naming::NameCell::same(b);
         if let Some(slot) = shown.bodies.get_mut(i) {
             *slot = moved;
@@ -30152,6 +30409,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
     moved.imported = b.imported.clone();
+    moved.repair_issue = b.repair_issue.clone();
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
     moved.names = crate::naming::NameCell::same(b);
@@ -30338,6 +30596,7 @@ fn world_state_placed(
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();
+            placed.repair_issue = b.repair_issue.clone();
             // Placement preserves topology: face ownership remains that of the
             // source model, including modifiers on component instances.
             placed.names = crate::naming::NameCell::same(b);
@@ -31275,6 +31534,10 @@ mod chain_tests {
 pub(crate) mod cost_tests;
 
 #[cfg(test)]
+#[path = "eval_import_fingerprint_tests.rs"]
+mod import_fingerprint_tests;
+
+#[cfg(test)]
 mod body_name_tests {
     use super::*;
 
@@ -31472,7 +31735,7 @@ fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) 
 /// from the chain run backwards, so its back is the side a straight line's plane puts first (the
 /// line's direction crossed with the sketch's normal) and the pieces come in the plane's order.
 /// Two continued ends that cross each other are refused: the sheet would cut itself.
-fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bool) -> Result<Body> {
+fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bool, whole_curves: bool) -> Result<Body> {
     let mut chains = surface::curve_chains(ss, ids)?.into_iter();
     let (Some(mut chain), None) = (chains.next(), chains.next()) else {
         return Err(DocError::Invalid("the sketch curves must join end to end into one chain".into()));
@@ -31523,7 +31786,7 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         chain.push(tail_line);
     }
     let backwards: Vec<cad_values::Seg2> = chain.iter().rev().map(|s| s.reversed()).collect();
-    Ok(kernel::extrude_sheet(&ss.plane, &[backwards], below - pad, above + pad)?)
+    surface::sheet_walls(ss, &[backwards], below - pad, above + pad, whole_curves)
 }
 
 /// The plane a straight sketch line sweeps along its sketch's normal: through the line, its x
@@ -32213,5 +32476,23 @@ mod blend_failing_edge_diagnostic_tests {
         let msg = "SMLib chamfer: operation: the blend failed (status 1001): failed: a blend past its faces does not sew into the body along its creases and rails, at the edge at (40.000, 10.000, 10.000)";
         let annotated = annotate_failing_pick(msg, &plate, &picks).unwrap();
         assert!(annotated.contains("[pick #2/3 at (40.000, 10.000, 10.000)]"), "{annotated}");
+    }
+
+    #[test]
+    fn move_copy_retargets_repair_issue_to_copy_name() {
+        let issue = Arc::new(kernel::ImportIssue {
+            kind: kernel::IssueKind::NeedsRepair,
+            item: None,
+            part: "A".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "solid 'A': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests".into(),
+        });
+        let same = retarget_repair_issue(&issue, "A", "A");
+        assert!(Arc::ptr_eq(&same, &issue));
+        let copied = retarget_repair_issue(&issue, "A", "B");
+        assert_eq!(copied.part, "B");
+        assert_eq!(copied.detail, "solid 'B': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests");
     }
 }

@@ -373,20 +373,69 @@ pub(super) enum Healed {
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
 pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
-    let (body, heal) = match crate::tolerance_heal::heal_given_check(&part.body, own) {
-        Ok(Some(healed)) => healed,
-        Ok(None) => return Healed::NotKept,
+    let mut cur_body = None;
+    let mut notes = Vec::new();
+    let mut latest_check: Option<crate::CheckFailure> = None;
+    let mut face_source: Option<Vec<usize>> = None;
+
+    match crate::tolerance_heal::heal_given_check(&part.body, own) {
+        Ok(Some((b, h))) => {
+            notes.push(h.summary());
+            latest_check = h.check;
+            face_source = Some(h.face_source);
+            cur_body = Some(b);
+        }
+        Ok(None) => {}
         Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
         Err(e) => return Healed::CouldNotRun(e),
+    }
+
+    if cur_body.is_none() || latest_check.is_some() {
+        let target = cur_body.as_ref().unwrap_or(&part.body);
+        let target_own = if cur_body.is_some() { latest_check.as_ref() } else { own };
+        match crate::tolerance_heal::heal_curve_cusps_given_check(target, target_own) {
+            Ok(Some((b2, h2))) => {
+                notes.push(h2.summary());
+                latest_check = h2.check;
+                face_source = Some(match face_source {
+                    Some(prev) => {
+                        let Some(mapped) = h2.face_source.iter().map(|&f| prev.get(f).copied()).collect::<Option<Vec<usize>>>() else {
+                            return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                                "the curve cusp heal of item #{item} named a face the part does not have"
+                            ))));
+                        };
+                        mapped
+                    }
+                    None => h2.face_source,
+                });
+                cur_body = Some(b2);
+            }
+            Ok(None) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e) => {
+                if cur_body.is_none() {
+                    return Healed::CouldNotRun(e);
+                }
+                if matches!(e, KernelError::Internal(_)) {
+                    log::warn!(target: "step", "the curve cusp heal of item #{item} failed after stage-1 heal: {e}");
+                } else {
+                    log::debug!(target: "step", "the curve cusp heal of item #{item} could not run after stage-1 heal: {e}");
+                }
+            }
+        }
+    }
+
+    let (Some(body), Some(face_source)) = (cur_body, face_source) else {
+        return Healed::NotKept;
     };
-    let Some(face_origin) = heal.face_source.iter().map(|&f| part.face_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+    let Some(face_origin) = face_source.iter().map(|&f| part.face_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
         return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
             "the heal of item #{item} named a face the part does not have"
         ))));
     };
     let healed =
         Part { body, closed: part.closed, file_faces: part.file_faces, face_origin, refused: part.refused.clone(), split_edges: part.split_edges };
-    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", heal.summary()), heal.check, heal.face_source)
+    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", notes.join("; ")), latest_check, face_source)
 }
 
 /// The part's body where its instance goes: the very same body at the identity (it keeps the
