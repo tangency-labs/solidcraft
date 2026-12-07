@@ -7,9 +7,9 @@ use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::HeldSurface;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -567,6 +567,17 @@ pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Whether every face beside the planar face `face` of `b` is a straight wall square to it: the
+/// walls a loft end square to the face meets with G1, G2 and G3 exactly (#20545). solidcore reads
+/// it off the record (`solidcore_ops::face_surface::walls_square_to`). `None` when `face` is not
+/// a plane (or out of range, or of a mesh body).
+pub fn walls_square_to(b: &Body, face: usize) -> Option<bool> {
+    if b.is_mesh() {
+        return None;
+    }
+    solidcore_ops::face_surface::walls_square_to(b.record(), face)
 }
 
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)

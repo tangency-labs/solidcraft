@@ -833,7 +833,7 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) {
+        if let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()) {
             let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
@@ -846,6 +846,45 @@ fn span_of(record: &Brep) -> f64 {
     }
     let d = if bounds.is_empty() { 0.0 } else { bounds.diagonal() };
     if d.is_finite() && d > 0.0 { d } else { 0.0 }
+}
+
+/// [`span_of`] of a body another kernel holds, from what its kernel gives: its topology's
+/// vertices and three points along each edge's curve. `None` when the kernel gives no topology,
+/// or no point or curve where it is asked (the record's would have to be made); an edge whose
+/// curve it cannot evaluate is passed over, as [`span_of`] passes over one in a record.
+fn held_span(body: &dyn solidcraft_kernel_api::HeldBody) -> Option<f64> {
+    use solidcraft_kernel_api::{HeldLoop, HeldShell};
+    let topology = body.topology()?.ok()?;
+    let mut vertices: std::collections::BTreeSet<u64> = topology.edges.iter().flat_map(|e| e.vertices).collect();
+    for face in &topology.faces {
+        vertices.extend(face.loops.iter().filter_map(|l| match l {
+            HeldLoop::Vertex(v) => Some(*v),
+            HeldLoop::Edges(_) => None,
+        }));
+    }
+    for region in &topology.regions {
+        vertices.extend(region.shells.iter().filter_map(|s| match s {
+            HeldShell::Vertex { vertex } => Some(*vertex),
+            HeldShell::Faces { .. } | HeldShell::Wire { .. } => None,
+        }));
+    }
+    let mut bounds = Aabb3::EMPTY;
+    for v in vertices {
+        bounds.add(v3(body.vertex_point(v)?.ok()?));
+    }
+    for e in &topology.edges {
+        let Ok(c) = body.edge_curve(e.id)? else { continue };
+        let [t0, t1] = c.interval();
+        for i in 1..4 {
+            if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(v3)
+                && p.is_finite()
+            {
+                bounds.add(p);
+            }
+        }
+    }
+    let d = if bounds.is_empty() { 0.0 } else { bounds.diagonal() };
+    Some(if d.is_finite() && d > 0.0 { d } else { 0.0 })
 }
 
 /// Equal shared values: the same allocation (a clone of the body), else equal contents.
@@ -1252,13 +1291,15 @@ impl Body {
 
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
-    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]),
-    /// and its size is that box's diagonal (a solidcore body's is its vertices' box's, a little
-    /// smaller when a face bulges past its corners).
+    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
+    /// Its size is measured as a solidcore body's is (the box of its vertices and of three
+    /// points along each edge, [`span_of`]) from what its kernel gives, so the same shape has the
+    /// same size, and so the same tolerances and display mesh, on any kernel; that box's
+    /// diagonal when its kernel gives no topology or curves.
     pub fn held(body: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Body {
         let bounds =
             body.bounds().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).filter(|b| b.min.is_finite() && b.max.is_finite() && !b.is_empty());
-        let size = bounds.map_or(0.0, |b| b.diagonal()).max(0.0);
+        let size = held_span(&*body).unwrap_or_else(|| bounds.map_or(0.0, |b| b.diagonal()).max(0.0));
         Body {
             record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(body))),
             size: if size.is_finite() { size } else { 0.0 },
@@ -1401,7 +1442,7 @@ impl Body {
         }
         let record = self.record.arc();
         let e = record.edges.get(edge)?;
-        let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
@@ -3346,9 +3387,6 @@ impl Body {
         if self.is_mesh() {
             return Ok(Vec::new());
         }
-        // The crossing test below sweeps the segments along u, so its cost follows the segments
-        // that overlap in u, not every pair: the cap only bounds hostile input.
-        const MAX_SEGMENTS: usize = 100_000;
         let size = self.size();
         let tol = (size * 1e-6).max(1e-9);
         let chord = (size * 1e-3).max(1e-4);
@@ -3356,13 +3394,15 @@ impl Body {
         for (fi, f) in self.record.faces.iter().enumerate() {
             let Some(plane) = self.planar_face(fi) else { continue };
             let (o, u, v) = (plane.origin, plane.x, plane.y);
+            let edge_count: usize = f.loops.iter().map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 0 }).sum();
+            let max_segments = crossed_segment_budget(edge_count);
             let flat = |p: Vec3| {
                 let d = p - o;
                 (d.dot(u), d.dot(v))
             };
             // The face's boundary segments, in its plane: each edge followed at its own chord
             // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
-            // chord. A face too large for either is not checked.
+            // chord. A face too large for either counts as crossed (below).
             let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
                 let mut segs = Vec::new();
                 for l in &f.loops {
@@ -3371,7 +3411,7 @@ impl Body {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
                         let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
                         segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
-                        if segs.len() > MAX_SEGMENTS {
+                        if segs.len() > max_segments {
                             return Ok(None);
                         }
                     }
@@ -3413,6 +3453,24 @@ impl Body {
                 Some(s) => Some(s),
                 None => segments(0.0)?,
             }) else {
+                // Too large to check even at the body's chord: counted as crossed, not passed
+                // unchecked, as when following it closer would pass the cap (below). It is placed
+                // at the mean of its edges' ends, whichever way each edge runs: the same for a face
+                // an operation carried over unchanged, so a fillet is refused only for one it made.
+                let mut sum = Vec3::ZERO;
+                let mut k = 0usize;
+                for l in &f.loops {
+                    let Loop::Edges { edges } = l else { continue };
+                    for use_ in edges {
+                        let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
+                        for &v in &e.vertices {
+                            let end = self.record.vertices.get(v as usize).ok_or_else(|| KernelError::Invalid("vertex reference".into()))?;
+                            sum += v3(end.point);
+                            k += 1;
+                        }
+                    }
+                }
+                crossed.push(sum * (1.0 / k.max(1) as f64));
                 continue;
             };
             if !crosses(&all) {
@@ -3585,13 +3643,13 @@ impl Body {
     /// bodies return `None`; drawing measurements must not measure a flattened image.
     ///
     /// The big nets (more than 4096 controls) of all `indices` share one budget
-    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
+    /// ([`solidcore_ops::spline_projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
-        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+        self.planar_edges_within(plane, indices, &mut { solidcore_ops::spline_projection::NET_WORK })
     }
 
     /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
-    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// reads its edges in several calls starts at [`solidcore_ops::spline_projection::NET_WORK`] and passes to
     /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
     /// share).
     pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
@@ -3614,7 +3672,7 @@ impl Body {
 
     /// Edge `edge` (canonical index) projected into `plane` exactly as sketch geometry: a
     /// cylinder's rim read along its axis ([`Body::cylinder_edge_projection`]), else the
-    /// router's projection of the edge's exact curve ([`crate::projection::projected_edge`]).
+    /// kernel's projection of the edge's exact curve ([`solidcraft_kernel_api::Projections::projected_edge`]).
     /// `Ok(None)` for a mesh body, and where the edge is not projected exactly. A body another
     /// kernel holds reads its record (counted) only for an edge its kernel does not give all of
     /// ([`Body::projection_record`]).
@@ -3624,13 +3682,13 @@ impl Body {
         edge: usize,
         limit: usize,
         max_coord: f64,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
         self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
     }
 
     /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
     /// `nets`, the budget a caller that reads many edges of one body starts at
-    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    /// [`solidcore_ops::spline_projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
     pub fn projected_edge_within(
         &self,
         plane: &solidcore_record::Plane,
@@ -3638,7 +3696,8 @@ impl Body {
         limit: usize,
         max_coord: f64,
         nets: &mut usize,
-    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+    ) -> std::result::Result<Option<Vec<solidcore_record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused> {
+        use solidcraft_kernel_api::Projections as _;
         if self.is_mesh() {
             return Ok(None);
         }
@@ -3650,8 +3709,8 @@ impl Body {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
-            Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
+            Some(pieces) => crate::backend::Solidcore.classify_pieces(plane, &pieces, limit, max_coord).map(Some),
+            None => crate::backend::Solidcore.projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 
@@ -3718,7 +3777,7 @@ impl Body {
         faces: &[usize],
         tol: f64,
     ) -> Option<Vec<solidcore_record::Seg2>> {
-        use solidcraft_geom::brep::eval::CurveEval;
+        use solidcraft_kernel_services::brep::eval::CurveEval;
         const SAMPLES: u16 = 32;
         let e = record.edges.get(edge)?;
         let curve = CurveEval::new(e.parameters()).ok()?;
@@ -4024,9 +4083,9 @@ impl Body {
     pub fn classify_points_with_normals(
         &self,
         points: &[Vec3],
-        face: Option<crate::points::PointNormalFace>,
-    ) -> Result<Vec<crate::points::ClassifiedPoint>> {
-        use crate::points::{ClassifiedPoint, PointNormalFace, UnitNormal};
+        face: Option<solidcraft_kernel_api::points::PointNormalFace>,
+    ) -> Result<Vec<solidcraft_kernel_api::points::ClassifiedPoint>> {
+        use solidcraft_kernel_api::points::{ClassifiedPoint, PointNormalFace, UnitNormal};
         let form = self.ops_body_result("point classification", || KernelError::Invalid("point classification needs an exact body".into()))?;
         let (body, order) = &*form;
         let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
@@ -4861,7 +4920,7 @@ pub struct EdgeCurve(EdgeCurveForm);
 #[derive(Debug)]
 enum EdgeCurveForm {
     /// The record's curve, evaluated here: edge `edge` of `record`.
-    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    Record { curve: solidcraft_kernel_services::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -5066,11 +5125,30 @@ fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
     polyline_mid(points)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only (least, per edge) for [`crossed_segment_budget`] on this thread.
+    pub(crate) static CROSSED_SEGMENT_BUDGET: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most boundary segments [`Body::crossed_faces`] follows on a face of `edges` edges: 64 an
+/// edge, and never fewer than 100,000. It grows with the face, so a face of many small loops (a
+/// grille of thousands of holes) is followed whole, while the work stays bounded by the input's
+/// own size: each edge is followed at most [`edge_points`]'s 4096 points. Its crossing test sweeps
+/// the segments along u, so its cost follows the segments that overlap in u, not every pair.
+fn crossed_segment_budget(edges: usize) -> usize {
+    #[cfg(test)]
+    if let Some((least, per_edge)) = CROSSED_SEGMENT_BUDGET.with(std::cell::Cell::get) {
+        return least.max(per_edge.saturating_mul(edges));
+    }
+    100_000usize.max(64usize.saturating_mul(edges))
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     if let Curve::Line { .. } = e.curve {
@@ -5106,7 +5184,7 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
-            if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
+            if let Ok(e) = solidcraft_kernel_services::brep::eval::CurveEval::new(c) {
                 let [t0, t1] = interval;
                 for i in 0..=16 {
                     if let Some(p) = e.point(t0 + (t1 - t0) * f64::from(i) / 16.0) {

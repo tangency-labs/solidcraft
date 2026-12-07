@@ -269,8 +269,7 @@ impl crate::Document {
         }
         let on_plane = corners.map(|p| plane.to_local(p));
         let [bl, br, _, tl] = on_plane;
-        let image =
-            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2::polygon(&on_plane).ccw(), holes: Vec::new() };
+        let image = cad_values::Region2 { outer: cad_values::Loop2::polygon(&on_plane).ccw(), holes: Vec::new() };
         let shown = solidcraft_kernel::planar_regions_boolean(&face, &[image], solidcraft_kernel::BoolOp::Intersect, tol).ok()?;
         // Plane coordinates to image coordinates: the inverse of the map taking (s, t) to
         // bl + s (br - bl) + t (tl - bl).

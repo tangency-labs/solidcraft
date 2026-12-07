@@ -2364,8 +2364,8 @@ impl Sketch {
         if unmapped.get() {
             return false;
         }
-        self.points = points;
-        self.curves = curves;
+        self.points = points.into();
+        self.curves = curves.into();
         if let Some(c) = constraints {
             self.constraints = c;
         }
