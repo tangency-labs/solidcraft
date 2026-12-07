@@ -523,6 +523,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    if let Kind::Gear(g) = &d.kind {
+        crate::dialogs_gear::overlay(painter, proj, g);
+    }
     if crate::dialogs_sheet::overlay(app, painter, proj.rect, &d) {
         app.dialog = Some(d);
         return;

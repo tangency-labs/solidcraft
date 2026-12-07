@@ -79,6 +79,10 @@ pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
+pub mod dialogs_gear;
+pub mod dialogs_gear_items;
+pub mod dialogs_gear_links;
+pub mod dialogs_gear_view;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
 mod dialogs_hole;
@@ -957,6 +961,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// A sketch opened from the Gears dialog: the dialog comes back on it once it is finished.
+    pub gear_after_sketch: Option<dialogs_gear::AfterSketch>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1428,6 +1434,7 @@ impl SolveApp {
             design_properties: None,
             sketch_report: None,
             design_report: None,
+            gear_after_sketch: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -4021,6 +4028,14 @@ impl SolveApp {
             self.edit_sketch(id);
             return;
         }
+        // A gear set's own feature (the Gears feature: its id is the set's): the Gears dialog on
+        // the set.
+        if let Some(set) = dialogs_gear::set_of_feature(self, id) {
+            if let Err(why) = dialogs_gear::open_set(self, set) {
+                self.set_status(why, true);
+            }
+            return;
+        }
         // Nothing here knows what it holds: it says so, and waits for the build that does.
         if let FeatureKind::NewerFileFeature { raw } = &f.kind {
             let why = raw.why();
@@ -5803,6 +5818,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        dialogs_gear::tick(self);
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

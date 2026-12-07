@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "cmd.gear_from_axes": "تروس من المحاور",
+    "cmd.gear_update": "تحديث التروس",
+    "cmd.gear_inspect": "فحص التروس",
+    "cmd.gear_sketch": "رسم التروس"
+  },
+  "de": {
+    "cmd.gear_from_axes": "Zahnräder aus Achsen",
+    "cmd.gear_update": "Zahnräder aktualisieren",
+    "cmd.gear_inspect": "Zahnräder untersuchen",
+    "cmd.gear_sketch": "Zahnradskizze"
+  },
+  "en": {
+    "cmd.gear_from_axes": "Gears From Axes",
+    "cmd.gear_update": "Update Gears",
+    "cmd.gear_inspect": "Inspect Gears",
+    "cmd.gear_sketch": "Gear Sketch"
+  },
+  "he": {
+    "cmd.gear_from_axes": "גלגלי שיניים מצירים",
+    "cmd.gear_update": "עדכון גלגלי שיניים",
+    "cmd.gear_inspect": "בדיקת גלגלי שיניים",
+    "cmd.gear_sketch": "סקיצת גלגלי שיניים"
+  },
+  "ja": {
+    "cmd.gear_from_axes": "軸から歯車",
+    "cmd.gear_update": "歯車を更新",
+    "cmd.gear_inspect": "歯車を調べる",
+    "cmd.gear_sketch": "歯車スケッチ"
+  },
+  "ko": {
+    "cmd.gear_from_axes": "축에서 기어",
+    "cmd.gear_update": "기어 업데이트",
+    "cmd.gear_inspect": "기어 검사",
+    "cmd.gear_sketch": "기어 스케치"
+  },
+  "vi": {
+    "cmd.gear_from_axes": "Bánh răng từ các trục",
+    "cmd.gear_update": "Cập nhật bánh răng",
+    "cmd.gear_inspect": "Kiểm tra bánh răng",
+    "cmd.gear_sketch": "Phác thảo bánh răng"
+  },
+  "zh": {
+    "cmd.gear_from_axes": "由轴线生成齿轮",
+    "cmd.gear_update": "更新齿轮",
+    "cmd.gear_inspect": "检查齿轮",
+    "cmd.gear_sketch": "齿轮草图"
+  }
+}
