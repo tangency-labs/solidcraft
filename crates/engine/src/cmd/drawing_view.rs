@@ -1665,7 +1665,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
     if view.settings.scale.is_none() {
-        let room = Room::on(&crate::drawing_view::paper(&staged, sheet, BASE)?, BASE)?;
+        let room = Room::on(crate::drawing_view::paper(&staged, sheet, BASE)?.as_ref(), BASE)?;
         // Fitted to the box it is placed by, its overlays included.
         let drawn = crate::drawing_view::DrawnView::new(s, resolved.clone());
         let measured = crate::drawing_view::measured(&shown, &drawn).ok();
@@ -2069,7 +2069,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         off[i] = boundary.center() - centre;
     }
     let paper = crate::drawing_view::sheet(&staged, sheet, STANDARD)?;
-    let room = Room::on(&crate::drawing_view::paper(&staged, sheet, STANDARD)?, STANDARD)?;
+    let room = Room::on(crate::drawing_view::paper(&staged, sheet, STANDARD)?.as_ref(), STANDARD)?;
     let width = paper.sheet.size_mm().map_err(|e| bad(STANDARD, e.to_string()))?.x;
     let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
     let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
@@ -2367,7 +2367,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
     let flat = crate::drawing_view::flat_from(&reply, turn, view.rotation, FLAT)?;
     if request.scale.is_none() {
         let model = flat.model;
-        let room = Room::on(&crate::drawing_view::paper(&staged, sheet, FLAT)?, FLAT)?;
+        let room = Room::on(crate::drawing_view::paper(&staged, sheet, FLAT)?.as_ref(), FLAT)?;
         view.settings.scale = Some(fit(&Extents { model, error_mm: 0.0, bodies: 1 }, model, position, room, FLAT)?);
     }
     s.edit_drawing(FLAT, |d| {
@@ -2441,7 +2441,7 @@ fn shifted(b: Aabb2, by: Vec2) -> Aabb2 {
 /// left out: it takes no paper to keep clear of.
 fn others_on_sheet(sessions: &mut ViewSessions, staged: &Drawing, id: u64, cmd: &str) -> Result<(Vec<Aabb2>, Room)> {
     let sheet = find(staged, id, cmd)?.sheet;
-    let room = Room::on(&crate::drawing_view::paper(staged, sheet, cmd)?, cmd)?;
+    let room = Room::on(crate::drawing_view::paper(staged, sheet, cmd)?.as_ref(), cmd)?;
     let ids: Vec<u64> = staged.views.iter().filter(|v| v.sheet == sheet && v.id != id).map(|v| v.id).collect();
     let others = ids.into_iter().filter_map(|other| crate::drawing_view::on_sheet_from(sessions, staged, other, cmd).ok()).map(|on| on.boundary);
     Ok((others.collect(), room))

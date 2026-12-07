@@ -296,8 +296,8 @@ pub struct SheetLayout {
     /// The sheet's size as its label writes it: `A3`, `Letter`, `210 x 297 mm`.
     pub size_label: String,
     pub grid_border: Aabb2,
-    zone_label_cap_mm: f64,
-    zone_label_min_cap_mm: f64,
+    pub(crate) zone_label_cap_mm: f64,
+    pub(crate) zone_label_min_cap_mm: f64,
     /// Bottom, top, left and right: each from the grid reference border to the drawing border, or
     /// as far inside it as the profile asks.
     pub centring_marks: Vec<[Vec2; 2]>,

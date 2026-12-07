@@ -1054,10 +1054,12 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
 
 #[test]
 fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
-    let mut profile = crate::drafting_profile::DraftingProfile::default();
-    profile.id = "shop_rules".into();
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
     profile.number.trailing_zeros = false;
-    profile.trailing_zeros_outside_mm = true;
     let mut saved = file(&bare());
     saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
     let drawing = read(&saved).unwrap();

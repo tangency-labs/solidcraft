@@ -182,7 +182,7 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
     // else is held to the paper, whose box is display data, as the scene's boxes are: it decides
     // nothing in the model.
     let record = crate::drawing_view::sheet(d, sheet, cmd)?;
-    let room = Room::on(&d.resolved_sheet(record).map_err(|error| bad(cmd, error.to_string()))?, cmd)?;
+    let room = Room::on(d.resolved_sheet(record).map_err(|error| bad(cmd, error.to_string()))?.as_ref(), cmd)?;
     let size = record.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
     let paper = Aabb2 { min: Vec2::ZERO, max: size }.inflated(EPS);
     let off = |bounds: Aabb2| !(paper.contains(bounds.min) && paper.contains(bounds.max));
