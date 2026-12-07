@@ -56,10 +56,8 @@ crates/solidcore-kernel/src/geom/form_curves.rs	eval::pcurve	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_curves/sampling.rs	eval::ray_tensor	3
-crates/solidcore-kernel/src/geom/form_fill/basis.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::plan::partials	2
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::surface	1
-crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::planar_tensor	1
