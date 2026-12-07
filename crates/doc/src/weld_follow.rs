@@ -1,9 +1,11 @@
 //! Welds that follow their parts (T80, #15130): a weld's face and edge picks are saved with their
 //! persistent names ([`WeldPick::name`]), and after its parts change, [`follow_weld`] finds each
 //! name again, moves the pick onto the face or edge it finds and builds the weld there through
-//! [`build_weld`], the one place that dispatches on the weld type. What comes out is the weld's
+//! [`crate::weld_build::build_weld`], the one place that dispatches on the weld type. What comes out is the weld's
 //! [`WeldStatus`]: built, no longer fitting (with the size that fits), lost, or ambiguous (a face
-//! split into pieces, offered to pick from).
+//! split into pieces, offered to pick from). [`follow_document`] does it for every weld of a
+//! design on its final model, saves the followed picks back, and tells a weld whose part or face
+//! a suppressed or rolled back feature makes ([`WeldStatus::Suppressed`]) from a lost one.
 //!
 //! A pick saved without a name (a design from before names were saved) is named from its part as
 //! it is now, where its saved point still lies on the face or edge its index names, so it follows
@@ -13,17 +15,26 @@
 //! notice until its picks are made again (Q24); the caller keeps that shape, this module builds
 //! nothing for it.
 
-use solidcraft_kernel::api::record::Vec3;
+use std::collections::BTreeMap;
 
-use crate::ModelBody;
+use cad_values::Vec3;
+use solidcraft_feature_weld::edge_place::{self, FaceEdge};
+
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
-use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_weld};
+use crate::persistent_name::{EdgeName, FaceName, FeatureId};
+use crate::weld::{FromEdges, WeldPick, WeldSettings};
+use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_saving_start};
+use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
+use crate::weld_groove::GrooveRefusal;
+use crate::weld_groove_bent::BentRefusal;
+use crate::weld_groove_revolved::RevolvedRefusal;
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
+use crate::weld_surfacing::SurfacingRefusal;
+use crate::{Document, Feature, ModelBody, ModelState};
 
 /// Where a weld stands with its parts after they changed.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +53,10 @@ pub enum WeldStatus {
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
+    /// A part, face or edge it was picked on is made by a feature the design leaves out now
+    /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
+    /// it keeps its last good shape and builds nothing ([`follow_document`]).
+    Suppressed(String),
 }
 
 /// A weld followed onto its parts as they are now.
@@ -58,12 +73,22 @@ pub struct FollowedWeld {
 /// Follows the weld `settings` describe onto `parts` as they are now, each found by its name:
 /// every face or edge pick is found again by its saved name, then the weld is built there.
 pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWeld {
-    let now = match follow_picks(settings, parts) {
+    follow(settings, parts).0
+}
+
+/// [`follow_weld`], and the pick (as saved) whose face, edge or part was not found, when one was
+/// not.
+fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
+    let mut now = match follow_picks_from(settings, parts) {
         Ok(now) => now,
-        Err(status) => return FollowedWeld { settings: settings.clone(), status, built: None },
+        Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    match build_weld(&now, &named) {
+    // a start its intermittent lengths chose afresh is saved with the picks (T345), named against
+    // the parts as they are now, so it follows them when they next move
+    let result = build_saving_start(&mut now, &named);
+    name_new_picks(&mut now, parts);
+    let followed = match result {
         Ok(built) => FollowedWeld { settings: now, status: WeldStatus::Built, built: Some(built) },
         Err(refusal) => {
             let status = match size_that_fits(&refusal) {
@@ -72,7 +97,91 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
             };
             FollowedWeld { settings: now, status, built: None }
         }
+    };
+    (followed, None)
+}
+
+/// A weld of a design followed onto its model ([`follow_document`]).
+pub struct DocumentWeld {
+    /// The weld's [`WeldRecord::id`](crate::weld::WeldRecord::id).
+    pub id: u64,
+    /// Where it stands; worked out on every evaluation, never saved.
+    pub status: WeldStatus,
+    /// The weld built ([`WeldStatus::Built`] only).
+    pub built: Option<BuiltWeld>,
+    /// Its saved settings changed: its picks were named or moved where their names are now.
+    pub saved: bool,
+}
+
+/// Follows every weld of `doc` onto `state`, its model at the end of its timeline (welds are
+/// built on the final model, Q283), and saves each weld's followed picks back into `doc`. A weld
+/// that would be lost because the pick it lost is made by a feature that is suppressed or rolled
+/// back is [`WeldStatus::Suppressed`] instead. A lost, ambiguous or suppressed weld keeps what it
+/// saved. Returns each weld's status and bodies, in the order of `doc.welds`.
+pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWeld> {
+    let parts: Vec<&ModelBody> = state.bodies.iter().collect();
+    let out = left_out(&doc.features, doc.marker);
+    let mut followed = Vec::with_capacity(doc.welds.len());
+    for record in &mut doc.welds {
+        let (f, lost) = follow(&record.settings, &parts);
+        // only the pick that was lost says why: another pick's feature being left out does not
+        let status = match (f.status, lost) {
+            (WeldStatus::Lost(why), Some(pick)) => match left_out_by(&pick, &out, &parts) {
+                Some(by) => WeldStatus::Suppressed(by),
+                None => WeldStatus::Lost(why),
+            },
+            (other, _) => other,
+        };
+        let saved = f.settings != record.settings;
+        if saved {
+            record.settings = f.settings;
+        }
+        followed.push(DocumentWeld { id: record.id, status, built: f.built, saved });
     }
+    followed
+}
+
+/// The features `features` leaves out of its model, by id: each with why (suppressed, or rolled
+/// back by the timeline `marker`).
+fn left_out(features: &[Feature], marker: Option<usize>) -> BTreeMap<u64, (&Feature, &'static str)> {
+    let rolled_back = |i: usize| marker.is_some_and(|m| i >= m);
+    features
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let why = if f.suppressed {
+                "suppressed"
+            } else if rolled_back(i) {
+                "rolled back"
+            } else {
+                return None;
+            };
+            Some((f.id, (f, why)))
+        })
+        .collect()
+}
+
+/// Why `pick`, lost, is left out with a feature in `out`: its part is not among `parts` and a left
+/// out feature keeps its name (another feature may make a body of that name while the left out
+/// one is off), or its face or edge name has a left out feature in it.
+fn left_out_by(pick: &WeldPick, out: &BTreeMap<u64, (&Feature, &'static str)>, parts: &[&ModelBody]) -> Option<String> {
+    if out.is_empty() {
+        return None;
+    }
+    let gone = pick.body.as_deref().filter(|part| !parts.iter().any(|b| b.name == *part));
+    let maker = gone.and_then(|part| Some((part, out.values().find(|(f, _)| f.body_names.iter().any(|n| n == part))?)));
+    if let Some((part, (f, why))) = maker {
+        return Some(format!("part `{part}` is made by `{}`, which is {why}", f.name));
+    }
+    let name = pick.name.as_deref()?;
+    let features: Vec<FeatureId> = if pick.edge.is_some() {
+        EdgeName::parse(name).map(|e| e.faces.iter().flat_map(FaceName::features).collect()).unwrap_or_default()
+    } else {
+        FaceName::parse(name).map(|f| f.features()).unwrap_or_default()
+    };
+    let (f, why) = features.iter().find_map(|id| out.get(&id.0))?;
+    let what = if pick.edge.is_some() { "edge" } else { "face" };
+    Some(format!("{what} `{name}` is made by `{}`, which is {why}", f.name))
 }
 
 /// The weld's settings with every face and edge pick found again on `parts` by its saved name
@@ -82,20 +191,43 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 /// [`WeldStatus::Lost`] when a part it names is not among `parts` or a name finds no face or edge;
 /// [`WeldStatus::Ambiguous`] when a face's name finds the pieces it was split into.
 pub fn follow_picks(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<WeldSettings, WeldStatus> {
+    follow_picks_from(settings, parts).map_err(|(status, _)| status)
+}
+
+/// [`follow_picks`], its error with the pick (as saved) that was not found.
+fn follow_picks_from(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<WeldSettings, (WeldStatus, Box<WeldPick>)> {
     let mut now = settings.clone();
     let seam = now.weld_type == "seam";
     for (kind, picks) in &mut now.picks {
         // picks whose points are the weld's places: a spot's, a stud's, a seam path's corners
         let places = kind == "point" || (seam && kind == "line");
         for pick in picks.iter_mut() {
-            follow_pick(pick, places, parts)?;
+            let saved = pick.clone();
+            follow_pick(pick, places, parts).map_err(|status| (status, Box::new(saved)))?;
         }
     }
     Ok(now)
 }
 
-/// One pick found again (see [`follow_picks`]). A face pick's point is kept where the builder
-/// takes it as on its face (within [`TOUCH`]); else a place (`place`: a spot's, a seam corner's)
+/// The picks of `settings` the builder added without a name (a start its intermittent lengths
+/// chose afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved
+/// before names. A pick it cannot name stays as the builder saved it.
+fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
+    let seam = settings.weld_type == "seam";
+    for (kind, picks) in &mut settings.picks {
+        let places = kind == "point" || (seam && kind == "line");
+        for pick in picks.iter_mut().filter(|p| p.name.is_none()) {
+            let mut named = pick.clone();
+            if follow_pick(&mut named, places, parts).is_ok() {
+                *pick = named;
+            }
+        }
+    }
+}
+
+/// One pick found again (see [`follow_picks`]). A place (`place`: a spot's, a seam corner's) kept
+/// by two edges of its face ([`WeldPick::from_edges`]) goes where they put it. Else a face pick's
+/// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
 /// moves to the nearest point of the face, so the places keep their layout, and a pick that only
 /// says which face moves to the middle of the face's roomiest part, clear of its edges, so it
 /// cannot read as the face beside it.
@@ -150,17 +282,96 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         });
     };
     pick.index = Some(hit.face);
-    if let Some(at) = pick.face {
-        // kept only where the builder takes it as on the face: the lookup's own tolerance grows
-        // with the part (1e-3 of its size), the builder's does not
-        let on_face = part.body.point_lies_on_face(hit.face, Vec3::from(at), TOUCH).ok().flatten().is_some();
-        if !on_face {
-            let moved = if place { nearest_on(part, hit.face, Vec3::from(at)) } else { inside(part, hit.face) };
-            let moved = moved.unwrap_or(hit.point);
-            pick.face = Some([moved.x, moved.y, moved.z]);
-        }
+    let Some(saved) = pick.face else {
+        return Ok(());
+    };
+    let at = Vec3::from(saved);
+    // a place kept by its two edges goes where they put it now, so a face that slides in its own
+    // plane takes it along
+    let by_edges = if place { pick.from_edges.as_ref().and_then(|from| placed_from(part, hit.face, from, at)) } else { None };
+    let now = match by_edges {
+        Some(p) if edge_place::same_place([p.x, p.y, p.z], saved) => at,
+        Some(p) => p,
+        // else kept only where the builder takes it as on the face: the lookup's own tolerance
+        // grows with the part (1e-3 of its size), the builder's does not
+        None if on_face(part, hit.face, at) => at,
+        None if place => nearest_on(part, hit.face, at).unwrap_or(hit.point),
+        None => inside(part, hit.face).unwrap_or(hit.point),
+    };
+    pick.face = Some([now.x, now.y, now.z]);
+    // a place not kept by its edges yet (the first time, or one of them is gone) is kept by the
+    // two nearest straight edges of its face from now on; a curved face has none
+    if place && by_edges.is_none() {
+        pick.from_edges = from_edges_at(part, hit.face, now);
     }
     Ok(())
+}
+
+/// Whether face `face` of `part` is flat: a plane, or a spline the kernel finds flat at the face's
+/// own tolerance ([`solidcraft_kernel::Body::planar_face`]). Only a flat face keeps a place by its
+/// edges: on a curved one, two straight boundaries can give back a point that is on the face
+/// after a move without being where the place was on it.
+fn flat(part: &ModelBody, face: usize) -> bool {
+    part.body.planar_face(face).is_some()
+}
+
+/// Whether `p` lies on face `face` of `part` as the builder takes it ([`TOUCH`]).
+fn on_face(part: &ModelBody, face: usize, p: Vec3) -> bool {
+    part.body.point_lies_on_face(face, p, TOUCH).ok().flatten().is_some()
+}
+
+/// Edge `edge` of `part` as a straight edge of its face `face`: a point on it and the direction
+/// into the face; `None` for a curved edge or one that does not bound the face.
+fn face_edge(part: &ModelBody, edge: usize, face: usize) -> Option<FaceEdge> {
+    let (origin, _) = solidcraft_kernel::datum::edge_line(&part.body, edge).ok()?;
+    let inward = part.body.edge_inward(edge, face).ok()?;
+    Some(FaceEdge { origin: [origin.x, origin.y, origin.z], inward })
+}
+
+/// Where `from` puts a place on face `face` of `part` now: its two edges found by name near `at`,
+/// the place their distances give, if it lies on the face (a flat one).
+fn placed_from(part: &ModelBody, face: usize, from: &FromEdges, at: Vec3) -> Option<Vec3> {
+    if !flat(part, face) {
+        return None;
+    }
+    let [a, b] = &from.edges;
+    let a = face_edge(part, locate_edge(part, a, at).ok()?.edge, face)?;
+    let b = face_edge(part, locate_edge(part, b, at).ok()?.edge, face)?;
+    let p = Vec3::from(edge_place::place(a, b, from.inward)?);
+    on_face(part, face, p).then_some(p)
+}
+
+/// The two nearest straight edges of face `face` of `part` to `p` that are not parallel, and
+/// `p`'s distances in from them; `None` when the face has no two such edges with names, or `p`
+/// is not on the face their distances give back (a curved face).
+fn from_edges_at(part: &ModelBody, face: usize, p: Vec3) -> Option<FromEdges> {
+    if !flat(part, face) {
+        return None;
+    }
+    let names = edge_names(part);
+    let on = u32::try_from(face).ok()?;
+    let mut edges: Vec<(f64, usize, FaceEdge)> = part
+        .body
+        .edge_faces_and_points()
+        .iter()
+        .enumerate()
+        .filter(|(e, (faces, _))| faces.contains(&on) && names.get(*e).is_some_and(|n| !n.is_empty()))
+        .filter_map(|(e, _)| {
+            let edge = face_edge(part, e, face)?;
+            let far = solidcraft_kernel::point_closest(p, &part.body, solidcraft_kernel::Members::Edges(&[e])).ok()??;
+            Some((far.distance, e, edge))
+        })
+        .collect();
+    edges.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (_, ea, a) = *edges.first()?;
+    let (_, eb, b) = *edges.iter().skip(1).find(|(_, _, b)| edge_place::crossing(a, *b))?;
+    let at = [p.x, p.y, p.z];
+    let inward = [edge_place::distance_in(a, at), edge_place::distance_in(b, at)];
+    let back = edge_place::place(a, b, inward)?;
+    if !edge_place::same_place(back, at) {
+        return None;
+    }
+    Some(FromEdges { edges: [names.get(ea)?.clone(), names.get(eb)?.clone()], inward })
 }
 
 /// Whether `pick`'s saved point lies on edge or face `index` of `part`, within what the builder
@@ -207,6 +418,13 @@ fn size_that_fits(refusal: &WeldBuildRefusal) -> Option<(&'static str, f64)> {
         WeldBuildRefusal::Seam(r) | WeldBuildRefusal::Stake(StakeRefusal::Path(r)) => seam(r),
         WeldBuildRefusal::Fusion(r) | WeldBuildRefusal::Stake(StakeRefusal::Fusion(r)) => fusion(r),
         WeldBuildRefusal::Stake(StakeRefusal::PastFaceEdge { fits, .. }) => Some(("w", *fits)),
+        // a groove's or a fillet's face the fill cannot take: the face's height or depth that builds
+        WeldBuildRefusal::Groove(GrooveRefusal::Fill { fit, .. })
+        | WeldBuildRefusal::Bent(BentRefusal::Groove(GrooveRefusal::Fill { fit, .. }))
+        | WeldBuildRefusal::Revolved(RevolvedRefusal::Groove(GrooveRefusal::Fill { fit, .. }))
+        | WeldBuildRefusal::FilletApart(ApartRefusal::Fill { fit, .. }) => fit.map(|f| ("h", f)),
+        // the weld is built as one layer, so the thickness of all the layers is its thickness
+        WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits }) => Some(("t", *fits)),
         _ => None,
     }
 }

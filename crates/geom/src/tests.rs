@@ -1,5 +1,5 @@
 use crate::*;
-use solidcore_record::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 fn cube_mesh(s: f64) -> Mesh {
     let p = |x: f64, y: f64, z: f64| Vec3::new(x * s, y * s, z * s);
@@ -998,7 +998,7 @@ fn bench_surface_patch_and_circular_rim_ab() {
 
 #[test]
 fn cubic_and_conic_segments_measure_exactly() {
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     // An ellipse (a = 5, b = 3) as four quarter conics: area π a b.
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let (a, b) = (5.0, 3.0);
@@ -1053,7 +1053,7 @@ fn cubic_and_conic_segments_measure_exactly() {
 
 #[test]
 fn split_at_and_closest_param() {
-    use solidcore_record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let quarter = Seg2::Conic { a: Vec2::new(10.0, 0.0), apex: Vec2::new(10.0, 10.0), b: Vec2::new(0.0, 10.0), w };
     for t in [0.2, 0.5, 0.8] {
@@ -1211,6 +1211,26 @@ fn mass_properties_are_translation_invariant_about_the_centroid() {
         for c in 0..3 {
             assert!((moved.inertia[r][c] - at_origin.inertia[r][c]).abs() <= 1e-9 * at_origin.inertia[0][0], "{r}{c}");
         }
+    }
+}
+
+#[test]
+fn a_distant_tetrahedron_keeps_its_centroidal_inertia() {
+    let base = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let (a, b, c) = (4.0, 8.0, 12.0);
+    let mesh = Mesh {
+        positions: vec![base, base + Vec3::X * a, base + Vec3::Y * b, base + Vec3::Z * c],
+        triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        ..Default::default()
+    };
+    let m = mesh.mass_properties().unwrap();
+    let volume = a * b * c / 6.0;
+    assert!(close(m.volume, volume, 1e-12), "{m:?}");
+    assert!((m.centroid - (base + Vec3::new(a, b, c) / 4.0)).len() < 1e-9, "{m:?}");
+    // For a uniform right tetrahedron Var(x) = 3a²/80 and Cov(x,y) = -ab/80.
+    let expected = [[3.0 * (b * b + c * c), a * b, a * c], [a * b, 3.0 * (a * a + c * c), b * c], [a * c, b * c, 3.0 * (a * a + b * b)]];
+    for (got, want) in m.inertia.iter().flatten().zip(expected.iter().flatten()) {
+        assert!(close(*got, volume * want / 80.0, 1e-10), "{m:?}");
     }
 }
 
@@ -1754,11 +1774,11 @@ fn a_similarity_moves_each_kind_of_segment_exactly() {
     }
 }
 
-/// The display mesh and its levels of detail are solidcore-tess's own types, not copies: a mesh
-/// the kernel's tessellation makes is the one the viewport draws, with nothing converted.
+/// The display mesh and its levels of detail are the shared types, not copies: a mesh the kernel's
+/// tessellation makes is the one the viewport draws, with nothing converted.
 #[test]
-fn the_display_mesh_and_its_levels_are_solidcore_tess_types() {
-    let mesh: solidcore_tess::Mesh = crate::Mesh { positions: vec![Vec3::X], ..Default::default() };
-    let level: solidcore_tess::simplify::Level = crate::simplify::Level { error: 0.5, ..Default::default() };
+fn the_display_mesh_and_its_levels_are_the_shared_types() {
+    let mesh: cad_mesh::Mesh = crate::Mesh { positions: vec![Vec3::X], ..Default::default() };
+    let level: solidcraft_kernel_services::simplify::Level = crate::simplify::Level { error: 0.5, ..Default::default() };
     assert_eq!((mesh.positions, level.error), (vec![Vec3::X], 0.5));
 }

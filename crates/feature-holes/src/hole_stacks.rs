@@ -8,9 +8,10 @@
 //! partial walls of one radius and extent whose openings face each other across a gap are the
 //! ends of an obround slot; a countersink or a chamfer that opens out of a wall's end is a
 //! coaxial `Cone` face whose narrow rim is the wall's own circle, and the wall's extent runs on
-//! through it. Axes, radii and rims come from the faces' analytic data, extents from the faces'
-//! `v` domains held to the `v` their loops' pcurves' control points bound (the height along the
-//! axis, the analytic surfaces' own parameter), the rest from
+//! through it. A cylinder with two whole circular rims gets its axial extent from the
+//! rim planes, even when the face's NURBS swaps U and V. Other extents use the faces'
+//! `v` domains held to the `v` their loops' pcurves' control points bound. Axes, radii
+//! and rims come from the faces' analytic data, the rest from
 //! the boundary edges' evaluated ends and middles. Nothing here meshes the body, and no `u`
 //! parameter or edge interval value is read for its own meaning: an interval only says where
 //! an edge's points are.
@@ -32,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Face, Frame, Loop, Shell, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
@@ -233,7 +234,7 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     for (face, (f, forward)) in record.faces.iter().zip(forward).enumerate() {
         match &f.surface {
             Surface::Cylinder { frame, radius } if material_outside(forward) => {
-                if let Some(w) = wall(face, f, frame, *radius, &edges) {
+                if let Some(w) = wall(face, f, frame, *radius, &record.edges, &edges) {
                     walls.push(w);
                 }
             }
@@ -258,6 +259,17 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
         }
     }
     through_cones(&mut walls, &cones);
+    Ok(pair_walls(&walls))
+}
+
+/// The bores the walls make: the halves of one cylinder close into round holes, facing slot ends
+/// pair into slots, the pieces a keyway interrupts group, and a whole wall is a bore of its own.
+/// Each pass takes, for each wall in order, the lowest unused later wall the exact test
+/// ([`one_cylinder`], [`slot_of`]) accepts; [`Mates`] only leaves out later walls those tests
+/// are certain to refuse.
+fn pair_walls(walls: &[Wall]) -> Vec<Bore> {
+    let mates = Mates::new(walls);
+    let is_used = |used: &[bool], i: usize| used.get(i).copied().unwrap_or(true);
     let mut out = Vec::new();
     let mut used = vec![false; walls.len()];
     // Pieces of one cylinder: the sheet model cuts a hole's wall as two half faces, each with
@@ -266,22 +278,19 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     // halves of two different holes cannot pair as a slot across the gap between them.
     for (i, a) in walls.iter().enumerate() {
         let Some(oa) = a.opening else { continue };
-        if used.get(i).copied().unwrap_or(true) {
+        if is_used(&used, i) {
             continue;
         }
-        for (j, b) in walls.iter().enumerate().skip(i + 1) {
-            if used.get(i).copied().unwrap_or(true) || used.get(j).copied().unwrap_or(true) {
-                continue;
-            }
+        for j in mates.cylinder(walls, i) {
+            let Some(b) = walls.get(j) else { continue };
             let Some(ob) = b.opening else { continue };
-            if !one_cylinder(a, b) || oa.dot(ob) > -0.9 {
+            if is_used(&used, j) || !one_cylinder(a, b) || oa.dot(ob) > -0.9 {
                 continue;
             }
-            if let Some(x) = used.get_mut(i) {
-                *x = true;
-            }
-            if let Some(y) = used.get_mut(j) {
-                *y = true;
+            for k in [i, j] {
+                if let Some(x) = used.get_mut(k) {
+                    *x = true;
+                }
             }
             out.push(Bore {
                 point: a.point,
@@ -292,28 +301,30 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
                 faces: union(&a.faces, &b.faces),
                 rims: union(&a.rims, &b.rims),
             });
+            break; // `a` is used: every later wall would be skipped
         }
     }
     for (i, a) in walls.iter().enumerate() {
         let Some(oa) = a.opening else { continue };
-        if used.get(i).copied().unwrap_or(true) {
+        if is_used(&used, i) {
             continue;
         }
-        for (j, b) in walls.iter().enumerate().skip(i + 1) {
-            if used.get(i).copied().unwrap_or(true) || used.get(j).copied().unwrap_or(true) {
+        for j in mates.sized(walls, i) {
+            let Some(b) = walls.get(j) else { continue };
+            let Some(ob) = b.opening else { continue };
+            if is_used(&used, j) {
                 continue;
             }
-            let Some(ob) = b.opening else { continue };
             let Some((point, axis, t, slot)) = slot_of(a, oa, b, ob) else {
                 continue;
             };
-            if let Some(x) = used.get_mut(i) {
-                *x = true;
-            }
-            if let Some(y) = used.get_mut(j) {
-                *y = true;
+            for k in [i, j] {
+                if let Some(x) = used.get_mut(k) {
+                    *x = true;
+                }
             }
             out.push(Bore { point, axis, d: 2.0 * a.radius, t, slot: Some(slot), faces: union(&a.faces, &b.faces), rims: union(&a.rims, &b.rims) });
+            break;
         }
     }
     // The pieces of a hole a keyway or notch interrupts: coaxial partial walls of one radius
@@ -322,12 +333,16 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     // half a turn looks like a slot's end.
     let loose = |w: &Wall| w.piece || w.opening.is_some();
     for (i, a) in walls.iter().enumerate() {
-        if !loose(a) || used.get(i).copied().unwrap_or(true) {
+        if !loose(a) || is_used(&used, i) {
             continue;
         }
         let mut members = vec![i];
-        for (j, b) in walls.iter().enumerate().skip(i + 1) {
-            if loose(b) && !used.get(j).copied().unwrap_or(true) && one_cylinder(a, b) {
+        for j in mates.cylinder(walls, i) {
+            if let Some(b) = walls.get(j)
+                && loose(b)
+                && !is_used(&used, j)
+                && one_cylinder(a, b)
+            {
                 members.push(j);
             }
         }
@@ -350,29 +365,202 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
         out.push(Bore { point: a.point, axis: a.axis, d: 2.0 * a.radius, t: a.t, slot: None, faces, rims });
     }
     for (i, w) in walls.iter().enumerate() {
-        if w.opening.is_some() || w.piece || used.get(i).copied().unwrap_or(true) {
+        if w.opening.is_some() || w.piece || is_used(&used, i) {
             continue; // an unpaired partial wall is not a bore
         }
         out.push(Bore { point: w.point, axis: w.axis, d: 2.0 * w.radius, t: w.t, slot: None, faces: w.faces.clone(), rims: w.rims.clone() });
     }
-    Ok(out)
+    out
+}
+
+/// Fewer partial walls than this are paired by scanning them all.
+const MATES_MIN: usize = 16;
+/// Fewer slots than this are scanned whole for each line.
+const SLOT_INDEX_MIN: usize = 16;
+/// The index only trusts coordinates, extents and sizes up to this, in mm: past it (and for
+/// any value that is not finite) the exact tests run over every candidate, as they always did.
+const COORD_LIMIT: f64 = 1e6;
+/// Above the sine of the angle two axes make when they pass [`PARALLEL`] (4.5e-3).
+const TILT: f64 = 5e-3;
+/// Slack on the extent length two walls that pass [`one_cylinder`] or [`slot_of`] share: their
+/// ends each sit within [`COAXIAL`] of each other, so the lengths do within twice that.
+const LENGTH_SLACK: f64 = 2.0 * COAXIAL + 1e-6;
+
+/// A line's foot: its nearest point to the origin.
+fn feet_of(point: Vec3, axis: Vec3) -> Vec3 {
+    point - axis * point.dot(axis)
+}
+
+/// Ids kept by the foot of their line, in buckets of one `cell`: a pre-filter, never a verdict.
+struct FeetGrid {
+    cell: f64,
+    cells: BTreeMap<[i64; 3], Vec<usize>>,
+}
+
+impl FeetGrid {
+    fn new(cell: f64) -> Self {
+        Self { cell, cells: BTreeMap::new() }
+    }
+
+    fn key(&self, foot: Vec3) -> Option<[i64; 3]> {
+        foot.is_finite().then(|| [bucket(foot.x, self.cell), bucket(foot.y, self.cell), bucket(foot.z, self.cell)])
+    }
+
+    fn insert(&mut self, id: usize, foot: Vec3) -> bool {
+        let Some(k) = self.key(foot) else { return false };
+        self.cells.entry(k).or_default().push(id);
+        true
+    }
+
+    /// The ids in the bucket of `foot` and its neighbours, ascending.
+    fn near(&self, foot: Vec3) -> Option<Vec<usize>> {
+        let here = self.key(foot)?;
+        let mut out = Vec::new();
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                for dz in -1i64..=1 {
+                    let (Some(x), Some(y), Some(z)) = (here[0].checked_add(dx), here[1].checked_add(dy), here[2].checked_add(dz)) else {
+                        continue;
+                    };
+                    if let Some(ids) = self.cells.get(&[x, y, z]) {
+                        out.extend_from_slice(ids);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        Some(out)
+    }
+
+    /// The slots that can lie within the axis tolerance of the line through `p` along `axis`.
+    fn near_line(&self, p: Vec3, axis: Vec3) -> Option<Vec<usize>> {
+        if p.is_finite() && axis.is_finite() && (axis.len() - 1.0).abs() <= 1e-6 { self.near(feet_of(p, axis)) } else { None }
+    }
+}
+
+/// What can mate with a wall: [`one_cylinder`] and [`slot_of`] pair partial walls (an opening
+/// or a piece), so only those are indexed. Two walls one test accepts have radii within
+/// [`NEAR`], extents of one length (within [`LENGTH_SLACK`]) and, for [`one_cylinder`], lines
+/// whose feet lie within the grid's cell of each other (a point of one line sits within
+/// [`COAXIAL`] of the other, along a tilt under [`TILT`], at a distance along the line the
+/// extents bound); for [`slot_of`] the first two hold. Anything the bounds do not cover (a value
+/// that is not finite or past [`COORD_LIMIT`], a short list) is not indexed: every later partial
+/// wall is a candidate.
+struct Mates {
+    /// The partial walls (`opening` or `piece`), ascending.
+    loose: Vec<usize>,
+    grid: Option<MateGrid>,
+}
+
+struct MateGrid {
+    feet: FeetGrid,
+    sizes: BTreeMap<[i64; 2], Vec<usize>>,
+}
+
+/// The bucket of a wall's radius and extent length, both fine enough that two walls a test
+/// accepts sit in neighbouring buckets.
+fn size_key(w: &Wall) -> [i64; 2] {
+    [bucket(w.radius, 4.0 * NEAR), bucket(w.t[1] - w.t[0], 4.0 * COAXIAL)]
+}
+
+impl Mates {
+    fn new(walls: &[Wall]) -> Self {
+        let loose: Vec<usize> = walls.iter().enumerate().filter(|(_, w)| w.piece || w.opening.is_some()).map(|(i, _)| i).collect();
+        let grid = if loose.len() >= MATES_MIN { Self::grid(walls, &loose) } else { None };
+        Self { loose, grid }
+    }
+
+    fn grid(walls: &[Wall], loose: &[usize]) -> Option<MateGrid> {
+        let (mut max_p, mut max_t) = (0.0f64, 0.0f64);
+        for &i in loose {
+            let w = walls.get(i)?;
+            let sane = w.point.is_finite()
+                && w.axis.is_finite()
+                && (w.axis.len() - 1.0).abs() <= 1e-6
+                && w.radius.is_finite()
+                && w.radius <= COORD_LIMIT
+                && w.t.iter().all(|t| t.is_finite() && t.abs() <= COORD_LIMIT)
+                && w.point.len() <= COORD_LIMIT;
+            if !sane {
+                return None;
+            }
+            max_p = max_p.max(w.point.len());
+            max_t = max_t.max(w.t[0].abs()).max(w.t[1].abs());
+        }
+        // `q`, the point of one line nearest the other's point, lies `along` from its own wall's
+        // point, and `along` is bounded by the two extents that agree to within COAXIAL.
+        let reach = COAXIAL + TILT * (max_p + 2.0 * max_t + 1.0);
+        let mut feet = FeetGrid::new(4.0 * reach);
+        let mut sizes: BTreeMap<[i64; 2], Vec<usize>> = BTreeMap::new();
+        for &i in loose {
+            let w = walls.get(i)?;
+            if !feet.insert(i, feet_of(w.point, w.axis)) {
+                return None;
+            }
+            sizes.entry(size_key(w)).or_default().push(i);
+        }
+        Some(MateGrid { feet, sizes })
+    }
+
+    /// The partial walls after `i`, ascending.
+    fn after(&self, i: usize) -> Vec<usize> {
+        let k = self.loose.partition_point(|&j| j <= i);
+        self.loose.get(k..).unwrap_or(&[]).to_vec()
+    }
+
+    /// The later partial walls [`one_cylinder`] can accept with wall `i`, ascending.
+    fn cylinder(&self, walls: &[Wall], i: usize) -> Vec<usize> {
+        let (Some(g), Some(a)) = (&self.grid, walls.get(i)) else {
+            return self.after(i);
+        };
+        let Some(near) = g.feet.near(feet_of(a.point, a.axis)) else {
+            return self.after(i);
+        };
+        near.into_iter()
+            .filter(|&j| {
+                j > i
+                    && walls
+                        .get(j)
+                        .is_some_and(|b| (a.radius - b.radius).abs() <= NEAR && ((a.t[1] - a.t[0]) - (b.t[1] - b.t[0])).abs() <= LENGTH_SLACK)
+            })
+            .collect()
+    }
+
+    /// The later partial walls [`slot_of`] can accept with wall `i`, ascending.
+    fn sized(&self, walls: &[Wall], i: usize) -> Vec<usize> {
+        let (Some(g), Some(a)) = (&self.grid, walls.get(i)) else {
+            return self.after(i);
+        };
+        let [r, l] = size_key(a);
+        let mut out = Vec::new();
+        for dr in -1i64..=1 {
+            for dl in -1i64..=1 {
+                let (Some(r), Some(l)) = (r.checked_add(dr), l.checked_add(dl)) else { continue };
+                if let Some(ids) = g.sizes.get(&[r, l]) {
+                    out.extend(ids.iter().copied().filter(|&j| j > i));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
 }
 
 /// The wall of one cylinder face, `face` of the record: a whole turn, a slot's end (two sides on
 /// one diameter, with an opening between them), or a piece of a hole a keyway or notch
 /// interrupts (any other partial wall; it counts only with its neighbours, see [`KEYWAY_OVER`]).
 /// `None` when its sides or rim cannot be read.
-fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
+fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let (point, axis) = frame_axis(frame)?;
-    let t = frame_extent(f)?;
     let x = Vec3::from(frame.x_axis);
     let y = Vec3::from(frame.y_axis);
     // The edges of the face's loops, each with how many times this face uses it.
     let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
+    let t = circular_rim_extent(&uses, raw_edges, point, axis, radius).or_else(|| frame_extent(f))?;
     let mut sides = Vec::new();
     let mut rim = None;
     for (e, n) in &uses {
@@ -443,6 +631,42 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec
     Some(whole(covered, false, Some(-radial)))
 }
 
+/// For a wall bounded by one seam and two whole circular rims, project the two
+/// circle centres onto the axis. The face domain is in NURBS parameters and may
+/// put its angular coordinate in V (an extruded washer's bore does).
+fn circular_rim_extent(uses: &BTreeMap<usize, usize>, edges: &[Edge], point: Vec3, axis: Vec3, radius: f64) -> Option<[f64; 2]> {
+    if uses.len() != 3 || uses.values().filter(|&&n| n == 2).count() != 1 {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (&i, &n) in uses {
+        if n == 2 {
+            continue;
+        }
+        if n != 1 {
+            return None;
+        }
+        let edge = edges.get(i)?;
+        let Curve::Circle { frame, radius: rim_radius } = &edge.curve else { return None };
+        let (centre, normal) = frame_axis(frame)?;
+        let delta = centre - point;
+        let z = delta.dot(axis);
+        if !z.is_finite()
+            || !rim_radius.is_finite()
+            || (rim_radius - radius).abs() > NEAR
+            || (delta - axis * z).len() > NEAR
+            || normal.cross(axis).len() > NEAR
+            || edge.vertices[0] != edge.vertices[1]
+        {
+            return None;
+        }
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    (lo < hi).then_some([lo, hi])
+}
+
 /// The frame's axis: its origin, on the axis, and its unit z.
 pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
     let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).normalized()?;
@@ -450,7 +674,7 @@ pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
     (point.is_finite() && axis.is_finite()).then_some((point, axis))
 }
 
-/// The face's extent along its surface's axis: the `v` span of its loops. The `v` domain is a
+/// The conventional axial extent fallback: the `v` span of the face's loops. The `v` domain is a
 /// rectangle around the loops, and a body rebuilt later in a design's timeline can hold it
 /// looser than the face's own boundary, so the loops' pcurves' control points bound it too
 /// (a spline or rational spline lies within its control points' `v`, held inside the domain):
@@ -504,6 +728,8 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
 /// extent. (A slot whose ends sit closer than [`COAXIAL`] apart also passes, and closes into
 /// a round hole: at that stride the slot is a hole anyway.)
 fn one_cylinder(a: &Wall, b: &Wall) -> bool {
+    #[cfg(test)]
+    probe::tick(probe::ONE_CYLINDER);
     if a.axis.dot(b.axis).abs() < PARALLEL || (a.radius - b.radius).abs() > NEAR {
         return false;
     }
@@ -519,6 +745,8 @@ fn one_cylinder(a: &Wall, b: &Wall) -> bool {
 /// The slot two facing partial walls make: its centre, axis, extent and shape. `None` when
 /// they are not one slot.
 fn slot_of(a: &Wall, oa: Vec3, b: &Wall, ob: Vec3) -> Option<(Vec3, Vec3, [f64; 2], Slot)> {
+    #[cfg(test)]
+    probe::tick(probe::SLOT_OF);
     if a.axis.dot(b.axis).abs() < PARALLEL || (a.radius - b.radius).abs() > NEAR {
         return None;
     }
@@ -645,6 +873,7 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         }
     }
     // Each line of round holes, and the slots its axis runs through.
+    let slot_feet = slot_grid(&slots, bore, o.axis_tolerance, false);
     let mut threaded = vec![false; refs.len()];
     let mut lines: Vec<Line> = Vec::new();
     for members in groups(&mut parent, &rounds) {
@@ -653,14 +882,16 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         };
         let (p, axis) = (first.point, canonical(first.axis));
         let mut members = members;
-        for &s in &slots {
-            crosses += 1;
-            if crosses > MAX_CROSSES {
-                return Err(too_many());
-            }
+        // Every slot is one comparison for every line, counted whole; only the slots the line
+        // can reach (`slot_feet`) are then compared, in the same order, by the same test.
+        crosses += slots.len() as u64;
+        if crosses > MAX_CROSSES {
+            return Err(too_many());
+        }
+        let reachable = slot_feet.as_ref().and_then(|g| g.near_line(p, axis)).unwrap_or_else(|| slots.clone());
+        for s in reachable {
             if let Some(sl) = bore(s)
-                && parallel(sl.axis, axis)
-                && offset(p, axis, sl) <= o.axis_tolerance
+                && line_takes_slot(sl, axis, p, o.axis_tolerance)
             {
                 // The slot joins the line only where a round bore could actually run
                 // with it: a bore far along the axis never reaches the slot's stretch,
@@ -686,13 +917,22 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
     // Slots that no round hole runs through, on one centre line: the axis through the middle
     // of the length they share.
     let free: Vec<usize> = slots.iter().copied().filter(|&s| !threaded.get(s).copied().unwrap_or(true)).collect();
+    // Every pair of free slots is one comparison, counted whole; only the pairs whose lines lie
+    // close enough (`pair_feet`) are compared, in the same order, by the same test.
+    let free_count = free.len() as u64;
+    crosses += free_count * free_count.saturating_sub(1) / 2;
+    if crosses > MAX_CROSSES {
+        return Err(too_many());
+    }
+    let pair_feet = slot_grid(&free, bore, o.axis_tolerance, true);
     for (k, &i) in free.iter().enumerate() {
-        for &j in free.iter().skip(k + 1) {
-            crosses += 1;
-            if crosses > MAX_CROSSES {
-                return Err(too_many());
-            }
-            if let (Some(a), Some(b)) = (bore(i), bore(j))
+        let Some(a) = bore(i) else { continue };
+        let later = match pair_feet.as_ref().and_then(|g| g.near_line(a.point, a.axis)) {
+            Some(near) => near.into_iter().filter(|&j| j > i).collect(),
+            None => free.iter().skip(k + 1).copied().collect::<Vec<usize>>(),
+        };
+        for j in later {
+            if let Some(b) = bore(j)
                 && same_slot_line(a, b, o.axis_tolerance)
             {
                 join(&mut parent, i, j);
@@ -831,6 +1071,49 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
     Ok(Stacks { stacks: out, lone })
 }
 
+/// The slots `ids` kept by the foot of their axis line, to find those that can lie close to a line
+/// (`pairs` false: the line of a round hole, within `tol` across) or to each other (`pairs` true:
+/// [`same_slot_line`], within `tol` across and the slots' lengths and `tol` along). A slot's centre
+/// is within `tol` plus its half length times its `along` of the line, so its axis line's foot is
+/// within that, plus the tilt ([`TILT`] times its distance from the origin) of the line's own
+/// foot. `None` (every slot is compared) when there are few, or any value is not finite, too
+/// large, or an axis is not a unit vector.
+fn slot_grid<'a>(ids: &[usize], bore: impl Fn(usize) -> Option<&'a Bore>, tol: f64, pairs: bool) -> Option<FeetGrid> {
+    if ids.len() < SLOT_INDEX_MIN || !(0.0..=COORD_LIMIT).contains(&tol) {
+        return None;
+    }
+    let (mut max_p, mut max_half, mut max_u) = (0.0f64, 0.0f64, 0.0f64);
+    for &i in ids {
+        let h = bore(i)?;
+        let s = h.slot?;
+        let sane = h.point.is_finite()
+            && h.axis.is_finite()
+            && (h.axis.len() - 1.0).abs() <= 1e-6
+            && s.along.is_finite()
+            && s.along.len() <= 2.0
+            && s.length.is_finite()
+            && h.d.is_finite()
+            && s.length.abs() <= COORD_LIMIT
+            && h.d.abs() <= COORD_LIMIT
+            && h.point.len() <= COORD_LIMIT;
+        if !sane {
+            return None;
+        }
+        max_p = max_p.max(h.point.len());
+        max_half = max_half.max(((s.length - h.d) / 2.0).max(0.0));
+        max_u = max_u.max(s.along.len());
+    }
+    let across = if pairs { tol * (1.0 + max_u) + 2.0 * max_u * max_half } else { tol + max_u * max_half };
+    let mut grid = FeetGrid::new(2.02 * (across + TILT * max_p) + 1e-3);
+    for &i in ids {
+        let h = bore(i)?;
+        if !grid.insert(i, feet_of(h.point, h.axis)) {
+            return None;
+        }
+    }
+    Some(grid)
+}
+
 /// A line's foot: its nearest point to the origin, as bucket indices of side `cell`.
 fn foot(b: &Bore, cell: f64) -> Option<[i64; 3]> {
     let p = b.point - b.axis * b.point.dot(b.axis);
@@ -927,8 +1210,17 @@ fn apart(a: &Bore, b: &Bore) -> f64 {
     at(a.t[0]).max(at(a.t[1])).max(at(b0)).max(at(b1))
 }
 
+/// Whether a slot lies along the line through `p` along `axis`: parallel, within `tol` across.
+fn line_takes_slot(sl: &Bore, axis: Vec3, p: Vec3, tol: f64) -> bool {
+    #[cfg(test)]
+    probe::tick(probe::LINE_SLOT);
+    parallel(sl.axis, axis) && offset(p, axis, sl) <= tol
+}
+
 /// Two slots on one axis line: parallel, the same way across, one centre line, and overlapping.
 fn same_slot_line(a: &Bore, b: &Bore, tol: f64) -> bool {
+    #[cfg(test)]
+    probe::tick(probe::SAME_SLOT_LINE);
     let (Some(sa), Some(sb)) = (a.slot, b.slot) else {
         return false;
     };
@@ -960,6 +1252,41 @@ fn canonical(a: Vec3) -> Vec3 {
 fn too_many() -> Refused {
     Refused { operation: OP, reason: "too many nearly-coaxial holes: narrow the call with fewer bodies or diameter ranges" }
 }
+
+/// Counts of the expensive comparisons, per thread, for the tests that show the index's gain.
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    pub(super) const ONE_CYLINDER: usize = 0;
+    pub(super) const SLOT_OF: usize = 1;
+    pub(super) const LINE_SLOT: usize = 2;
+    pub(super) const SAME_SLOT_LINE: usize = 3;
+
+    thread_local! {
+        static COUNTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    }
+
+    pub(super) fn tick(kind: usize) {
+        COUNTS.with(|c| {
+            let mut a = c.get();
+            if let Some(x) = a.get_mut(kind) {
+                *x += 1;
+            }
+            c.set(a);
+        });
+    }
+
+    /// The counts since the last call, then zero.
+    pub(super) fn take() -> [u64; 4] {
+        COUNTS.with(|c| c.replace([0; 4]))
+    }
+}
+
+/// The implementations before the index, the tests' reference.
+#[cfg(test)]
+#[path = "hole_stacks_ref.rs"]
+mod reference;
 
 #[cfg(test)]
 #[path = "hole_stacks_tests.rs"]

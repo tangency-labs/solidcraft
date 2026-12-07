@@ -13,6 +13,7 @@
 //! ([`Region2::extent_along`], at most the kernel's piece limit).
 
 use super::layout::loop_box;
+use super::prune;
 use super::{Joint, JointKind, Lap, Sheet, Zone};
 use cad_values::Vec2;
 use cad_values::{Region2, Seg2};
@@ -88,38 +89,59 @@ pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f
 #[must_use]
 pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
     let e = way(zone)?;
-    let lines = |r: &Region2| -> Vec<(Vec2, Vec2)> {
-        r.loops()
-            .flat_map(|l| &l.segs)
-            .filter_map(|s| match *s {
-                Seg2::Line { a, b } => Some((a, b)),
-                _ => None,
-            })
-            .collect()
+    let (mine, others) = (lines(a), lines(b));
+    // A pair counts only where their lines lie within `ON_LINE` of each other, so a pair whose
+    // boxes lie further apart than that (the sweep grows them by more) is passed over: `prune`
+    // only pre-filters, and keeps the full loop's order. Past a few pairs, or with a coordinate
+    // it cannot bound, the full loop runs.
+    let pairs = if mine.len().saturating_mul(others.len()) <= 4 {
+        None
+    } else {
+        let boxes = |l: &[(Vec2, Vec2)]| l.iter().map(|&(a, b)| prune::seg_box(&Seg2::Line { a, b })).collect::<Vec<_>>();
+        prune::candidates(&boxes(&mine), &boxes(&others), 2.0 * ON_LINE)
     };
-    let others = lines(b);
+    Some(shared_edge_ways_of(&mine, &others, e, &pairs.unwrap_or_else(|| prune::all_pairs(mine.len(), others.len()))))
+}
+
+/// The straight edges of `r`'s loops, as their ends.
+fn lines(r: &Region2) -> Vec<(Vec2, Vec2)> {
+    r.loops()
+        .flat_map(|l| &l.segs)
+        .filter_map(|s| match *s {
+            Seg2::Line { a, b } => Some((a, b)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`shared_edge_ways`] over the pairs of edges given (an index into `mine`, one into `others`),
+/// in the order they are read, along a bend whose way is `e`.
+fn shared_edge_ways_of(mine: &[(Vec2, Vec2)], others: &[(Vec2, Vec2)], e: Vec2, pairs: &[(usize, usize)]) -> (f64, f64) {
     let (mut along, mut across) = (0.0, 0.0);
-    for (p, q) in lines(a) {
+    for &(ia, ib) in pairs {
+        let (Some(&(p, q)), Some(&(u, v))) = (mine.get(ia), others.get(ib)) else {
+            continue;
+        };
         let Some(d) = (q - p).normalized() else {
             continue;
         };
         let len = p.dist(q);
-        for &(u, v) in &others {
-            if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
-                continue;
-            }
-            let (s, t) = ((u - p).dot(d), (v - p).dot(d));
-            let common = s.max(t).min(len) - s.min(t).max(0.0);
-            if common > ON_LINE {
-                if d.cross(e).abs() < SQUARE {
-                    along += common;
-                } else if d.dot(e).abs() < SQUARE {
-                    across += common;
-                }
+        #[cfg(test)]
+        prune::count::pair();
+        if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
+            continue;
+        }
+        let (s, t) = ((u - p).dot(d), (v - p).dot(d));
+        let common = s.max(t).min(len) - s.min(t).max(0.0);
+        if common > ON_LINE {
+            if d.cross(e).abs() < SQUARE {
+                along += common;
+            } else if d.dot(e).abs() < SQUARE {
+                across += common;
             }
         }
     }
-    Some((along, across))
+    (along, across)
 }
 
 /// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
@@ -160,4 +182,168 @@ pub fn rip_gap_limit(before: &Sheet, joint: &Joint, t: f64) -> Option<(f64, f64,
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flat::prune::{self, sample};
+    use cad_values::Loop2;
+
+    /// [`shared_edge_ways`] as it was written before the sweep, kept as it stood.
+    fn shared_edge_ways_old(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+        let e = way(zone)?;
+        let lines = |r: &Region2| -> Vec<(Vec2, Vec2)> {
+            r.loops()
+                .flat_map(|l| &l.segs)
+                .filter_map(|s| match *s {
+                    Seg2::Line { a, b } => Some((a, b)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let others = lines(b);
+        let (mut along, mut across) = (0.0, 0.0);
+        for (p, q) in lines(a) {
+            let Some(d) = (q - p).normalized() else {
+                continue;
+            };
+            let len = p.dist(q);
+            for &(u, v) in &others {
+                prune::count::pair();
+                if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
+                    continue;
+                }
+                let (s, t) = ((u - p).dot(d), (v - p).dot(d));
+                let common = s.max(t).min(len) - s.min(t).max(0.0);
+                if common > ON_LINE {
+                    if d.cross(e).abs() < SQUARE {
+                        along += common;
+                    } else if d.dot(e).abs() < SQUARE {
+                        across += common;
+                    }
+                }
+            }
+        }
+        Some((along, across))
+    }
+
+    fn region(segs: Vec<Seg2>) -> Region2 {
+        Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+    }
+
+    fn zone(n0: Vec2, n1: Vec2) -> Zone {
+        Zone { joint: 0, region: Region2::default(), near: [n0, n1], far: [n0, n1], panels: [0, 1] }
+    }
+
+    fn line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
+        Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
+    }
+
+    fn filler(n: usize, at: f64) -> Vec<Seg2> {
+        (0..n).map(|i| line((at + i as f64, at), (at + i as f64 + 0.5, at + 0.25))).collect()
+    }
+
+    /// The old loops and the new give the same to the bit; returns `(old pairs, new pairs)`.
+    fn same(a: &Region2, b: &Region2, z: &Zone) -> (u64, u64) {
+        let bits = |r: Option<(f64, f64)>| r.map(|(x, y)| (x.to_bits(), y.to_bits()));
+        prune::count::reset();
+        let old = shared_edge_ways_old(a, b, z);
+        let (old_pairs, _) = prune::count::get();
+        prune::count::reset();
+        let new = shared_edge_ways(a, b, z);
+        let (new_pairs, _) = prune::count::get();
+        assert_eq!(bits(old), bits(new), "a: {a:?}\nb: {b:?}");
+        assert!(new_pairs <= old_pairs);
+        (old_pairs, new_pairs)
+    }
+
+    #[test]
+    fn shared_edges_of_random_regions_are_those_of_the_full_loop_to_the_bit() {
+        let mut r = sample::Rng(0xD1B5_4A32_D192_ED03);
+        let mut shared = 0;
+        for round in 0..400 {
+            let (na, nb) = (r.below(30), r.below(30));
+            let (a, b) = (region(sample::segs(&mut r, na, round % 4 == 0)), region(sample::segs(&mut r, nb, round % 5 == 0)));
+            let (n0, n1) = (sample::point(&mut r), sample::point(&mut r));
+            let z = zone(n0, n1);
+            same(&a, &b, &z);
+            if shared_edge_ways(&a, &b, &z).is_some_and(|(x, y)| x + y > 0.0) {
+                shared += 1;
+            }
+        }
+        assert!(shared > 10, "the random regions share too seldom to say anything: {shared}");
+    }
+
+    #[test]
+    fn shared_edges_at_the_tolerance_overlapping_zero_length_and_duplicate_are_the_full_loops() {
+        let z = zone(Vec2::ZERO, Vec2::new(1.0, 0.0));
+        for gap in [0.0, ON_LINE * 0.5, ON_LINE * 0.999, ON_LINE, ON_LINE * 1.001, ON_LINE * 2.0, 1e-3] {
+            for b in [
+                line((0.5, gap), (3.0, gap)),
+                line((0.5, -gap), (3.0, -gap)),
+                line((-1.0, gap), (2.0, 0.0)),
+                line((1.0 - ON_LINE * 0.5, 0.0), (3.0, gap)),
+                line((1.0 + ON_LINE, 0.0), (3.0, 0.0)),
+                line((1.0 + ON_LINE * 1.5, 0.0), (3.0, 0.0)),
+                line((0.5, 0.0), (0.5, 0.0)),
+                line((0.5, gap), (0.5, 4.0)),
+            ] {
+                let (mut aa, mut bb) = (vec![line((0.0, 0.0), (1.0, 0.0)), line((0.0, 0.0), (0.0, 0.0)), line((1.0, 0.0), (0.0, 0.0))], vec![b, b]);
+                aa.extend(filler(4, 100.0));
+                bb.extend(filler(4, 200.0));
+                same(&region(aa), &region(bb), &z);
+            }
+        }
+        // Edges that do share a stretch are summed, in order, the same: along and across.
+        let a = region([vec![line((0.0, 0.0), (4.0, 0.0)), line((4.0, 0.0), (4.0, 3.0))], filler(5, 50.0)].concat());
+        let b = region([vec![line((1.0, 0.0), (6.0, 0.0)), line((4.0, 1.0), (4.0, 5.0)), line((1.0, 0.0), (6.0, 0.0))], filler(5, 70.0)].concat());
+        let (along, across) = shared_edge_ways(&a, &b, &z).expect("a zone with a length");
+        assert!((along - 6.0).abs() < 1e-9 && (across - 2.0).abs() < 1e-9, "{along} {across}");
+        same(&a, &b, &z);
+    }
+
+    #[test]
+    fn shared_edges_of_regions_that_are_not_numbers_or_huge_run_the_full_loop() {
+        let z = zone(Vec2::ZERO, Vec2::new(1.0, 0.0));
+        for s in [
+            line((f64::NAN, 0.0), (1.0, 0.0)),
+            line((0.0, 0.0), (f64::INFINITY, 0.0)),
+            line((0.0, 0.0), (1e12, 0.0)),
+            line((-1e300, 0.0), (1e300, 0.0)),
+        ] {
+            let (mut aa, mut bb) = (vec![s, line((0.0, 0.0), (2.0, 0.0))], vec![line((1.0, 0.0), (3.0, 0.0))]);
+            aa.extend(filler(5, 0.0));
+            bb.extend(filler(5, 0.0));
+            same(&region(aa.clone()), &region(bb.clone()), &z);
+            same(&region(bb), &region(aa), &z);
+        }
+        // A zone of no length has no way.
+        assert!(shared_edge_ways(&region(filler(5, 0.0)), &region(filler(5, 0.0)), &zone(Vec2::ZERO, Vec2::ZERO)).is_none());
+    }
+
+    /// Counts the work on a development of many pieces: two runs of cells side by side, the
+    /// second a cell on, that share the sides of the cells they have in common. Prints the pairs
+    /// of lines the predicate was asked about, before the sweep and after.
+    /// `cargo test --profile profiling -p solidcraft-feature-sheet-metal --lib -- --ignored --nocapture shared_edges_count`
+    #[test]
+    #[ignore = "prints counts; run by hand"]
+    fn shared_edges_count_before_and_after_on_a_long_unfolding() {
+        let z = zone(Vec2::ZERO, Vec2::new(1.0, 0.0));
+        for n in [50_usize, 200, 800] {
+            let cell = |i: usize, y: f64| {
+                let x = i as f64 * 2.0;
+                [
+                    line((x, y), (x + 2.0, y)),
+                    line((x + 2.0, y), (x + 2.0, y + 1.0)),
+                    line((x + 2.0, y + 1.0), (x, y + 1.0)),
+                    line((x, y + 1.0), (x, y)),
+                ]
+            };
+            let a = region((0..n).flat_map(|i| cell(i, 0.0)).collect());
+            let b = region((0..n).flat_map(|i| cell(i + 1, 1.0)).chain((0..n).flat_map(|i| cell(i, 0.0))).collect());
+            let (old, new) = same(&a, &b, &z);
+            println!("{} x {} lines: pairs tested {old} -> {new}, shared {:?}", 4 * n, 8 * n, shared_edge_ways(&a, &b, &z));
+        }
+    }
 }

@@ -241,6 +241,18 @@ impl MoveBound {
         }
     }
 
+    /// Upper bounds of `|S_u|` and `|S_v|` over the box `[u0, u1] x [v0, v1]` (rounding
+    /// included), or `None` where they are not proved ([`MoveBound::lipschitz`]'s cases: a box
+    /// outside an offset's net, or holding a C0 knot of it, or weights or `|N|` not proved
+    /// positive). Read by [`crate::intersect::trace_refit`] to turn a 3D budget into a UV one.
+    #[must_use]
+    pub fn speed_over(&self, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<(f64, f64)> {
+        if !(u0 <= u1 && v0 <= v1) {
+            return None;
+        }
+        self.lipschitz(Ivl::new(u0, u1), Ivl::new(v0, v1))
+    }
+
     /// Upper bounds of `|S_u|` and `|S_v|` over the box: the net's first partials, and for
     /// an offset `S + d n` also `|d| |N_u| / |N|` and `|d| |N_v| / |N|` (`N = S_u x S_v`,
     /// `n_u` is `N_u` less its part along `n`, over `|N|`), from its second partials;

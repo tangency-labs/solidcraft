@@ -46,18 +46,18 @@ fn create(s: &mut Session, name: Option<&str>) -> Result<u64> {
     reply.get("component").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the new component has no id".into()))
 }
 
-/// Runs the extrude constructor `build`, in a new component when `p` asks for one.
-pub(super) fn construct(s: &mut Session, p: &Value, build: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
-    let cmd = "solid.extrude";
+/// Runs the constructor `build` of the command `cmd` (`solid.extrude` or `solid.revolve`), in a
+/// new component when `p` asks for one.
+pub(super) fn construct(s: &mut Session, p: &Value, cmd: &str, build: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     if request(p, cmd)? != Some(true) {
         return build(s, p);
     }
     let active = s.active_component;
     let path = s.active_occurrence_path.clone();
     let made = create(s, component_name(p)).and_then(|component| {
-        let first = s.doc.features.len();
         let mut reply = build(s, p)?;
-        for feature in s.doc_mut().features.iter_mut().skip(first).filter(|f| f.component == component) {
+        // The component is new, so only the feature just made belongs to it, wherever the history marker put it.
+        for feature in s.doc_mut().features.iter_mut().filter(|f| f.component == component) {
             feature.started_component = component;
         }
         if let Some(map) = reply.as_object_mut() {
@@ -114,7 +114,7 @@ pub(super) fn plan(doc: &Document, id: u64, params: &mut Value, cmd: &str) -> Re
 /// A change that keeps New Body (New Component to or from New Body) only moves ownership, so it
 /// is refused when it would give any body another shape or place, or break a later feature.
 pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: Option<solidcraft_doc::Mat>, cmd: &str) -> Result<()> {
-    let new_body = matches!(trial.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Extrude { operation: Operation::NewBody, .. }));
+    let new_body = trial.doc.feature(id).is_some_and(|f| f.kind.can_start_component());
     match change {
         Change::Stay(None) => Ok(()),
         Change::Stay(Some((component, name))) => {

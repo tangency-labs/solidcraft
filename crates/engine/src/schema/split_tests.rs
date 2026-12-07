@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "tool_faces",
             "tool_plane",
             "tool_sheet",
+            "whole_curves",
         ],
     );
     assert_keys(

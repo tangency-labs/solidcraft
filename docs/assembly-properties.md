@@ -12,7 +12,8 @@ tab-separated values at full precision, in the units shown, ready to paste into 
 or code. The window for the whole design is titled just **Properties**; one opened on a
 component, placement or bodies carries its name. Bodies the kernel could not measure, which
 every total leaves out, are named under the totals with the measurement's warnings; the bodies
-whose mesh does not close, which leave the moment of inertia unknown, are named under it.
+whose inertia is unknown (a mesh body whose mesh does not close, or a body whose exact
+integration failed), which leave the moment of inertia unknown, are named under it.
 
 While the window is open it follows the selection: selecting another component placement shows
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
@@ -61,7 +62,7 @@ null center of mass and bounding box. A body the kernel cannot measure (a degene
 zero-volume import) is left out of every figure (volume, mass, area, center of mass, bounding
 box and counts) and of `bodies`, and named in `unmeasured_bodies` and in `warnings`, so the
 others still add up; a failed perforation correction still returns an error instead of an
-uncorrected total. When a closed body's mesh does not close, `total.inertia_g_mm2`
+uncorrected total. When a closed body's inertia is unknown, `total.inertia_g_mm2`
 stays null and `total.partial_inertia_g_mm2` gives the tensor of the other closed bodies about
 the same center of mass (that of all the closed bodies), with `total.inertia_omitted_bodies`
 naming the rest. These commands leave geometry, pending placements and undo history unchanged.
@@ -98,12 +99,16 @@ the moments of inertia (Ixx = ∫ (y² + z²) dm …), and the off-diagonal term
 products of inertia (Ixy = −∫ x y dm …), the convention URDF and most dynamics libraries take. For
 kg·m², divide by 10⁹.
 
-The tensor is integrated over each body's welded export mesh, the one URDF export takes its
-inertia from. It is then scaled to the body's measured mass, so it agrees with the mass and center
-of mass shown. Planar bodies are exact. A round body is within about 0.1% at the standard export
-quality. Each body is tessellated once, however many times the assembly places it; each placement
-turns its tensor. A closed body whose mesh does not close has `inertia_g_mm2: null`, and so does
-the total. Open bodies have no volume, so they have no tensor either, and the total leaves them
+The tensor of a body the kernel integrates is worked out on its exact surfaces, in the same pass
+as its volume and center of mass, so a round body's moments are as accurate as its volume. A mesh
+body (an imported STL, say) has its tensor summed instead over the tetrahedra its welded mesh's
+triangles make with one of the mesh's own vertices, scaled to the body's measured mass so it agrees
+with the mass and center of mass shown; planar mesh bodies are exact. Either way a body far from
+the origin keeps its digits. (URDF, SDF and MJCF export still take
+their inertia from the welded export mesh.) Each body is measured once, however many times the
+assembly places it; each placement turns its tensor. A closed body whose inertia is unknown (a
+mesh body whose mesh does not close, or a body whose exact integration failed, which a warning
+names) has `inertia_g_mm2: null`, and so does the total. Open bodies have no volume, so they have no tensor either, and the total leaves them
 out.
 
 ## Per occurrence and per rigid group
@@ -127,7 +132,8 @@ part, measured as above, in kg, mm and kg·mm²:
   or a grounded occurrence. An unsuppressed rigid joint (Rigid Group makes them) puts its two
   occurrences in one group, and a nested occurrence that no joint places goes with the
   occurrence it sits in, since the joint solver leaves it where its parent puts it.
-- When a closed body's mesh does not close, its inertia is unknown and the tensor of its
+- When a closed body's inertia is unknown (a mesh body whose mesh does not close, or an exact
+  integration that failed), the tensor of its
   occurrence (and of the group holding it) stays `null`, as it always was. The reply then adds
   `inertia_omitted_bodies` (the bodies' names) on the occurrence or group, and
   `mass.partial_inertia_world_kg_mm2` / `mass.partial_inertia_local_kg_mm2`: the tensor of the
@@ -135,7 +141,7 @@ part, measured as above, in kg, mm and kg·mm²:
   tensor (`center_of_mass_mm`, the centre of all the closed bodies, the omitted ones included).
   The full tensor is that one plus the omitted bodies' terms about the same point. It is a
   partial value, never a substitute for `inertia_*`; nothing is added when every body has one.
-- `warnings`: open bodies (no mass), closed bodies whose mesh does not close (`inertia_*: null`),
+- `warnings`: open bodies (no mass), closed bodies whose inertia is unknown (`inertia_*: null`),
   scaled placements (no tensor in their own axes) and subassemblies placed more than once (the
   occurrences inside them are listed at the first placement, where joints place them).
 
