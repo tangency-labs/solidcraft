@@ -151,18 +151,7 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     }
 }
 
-/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
-/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
-/// no surface is recognised in another (a flat spline is a spline).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FaceLabel {
-    /// A plane whose outward side the kernel reads.
-    Plane,
-    /// A B-spline or NURBS surface.
-    Spline,
-    /// Any other surface, a face of a mesh body, or an index past the body's faces.
-    Other,
-}
+pub use solidcraft_kernel_api::body_values::FaceLabel;
 
 /// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
 /// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
