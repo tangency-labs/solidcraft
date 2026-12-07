@@ -203,6 +203,7 @@ pub mod messages;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
+pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
