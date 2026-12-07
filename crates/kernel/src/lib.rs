@@ -7,8 +7,10 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`curves`], [`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`points`],
-//! [`probe`], [`profiles`], [`projection`], [`runtime`], [`sections`], [`tessellate`], [`threads`]),
+//! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
+//! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
+//! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
+//! primitives, [`box_solid`] and its kind),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -26,17 +28,31 @@ pub use solidcraft_kernel_solidcore::*;
 
 #[cfg(feature = "solidcore")]
 pub mod affine;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
+#[cfg(feature = "solidcore")]
+mod exchange;
+#[cfg(feature = "solidcore")]
+pub use exchange::{step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+#[cfg(feature = "solidcore")]
+mod modelling;
+#[cfg(feature = "solidcore")]
+pub use modelling::{box_solid, cylinder, sphere, torus, wedge};
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+pub use solidcraft_kernel_api::validation::Validation;
+/// kernel-api's value types the application names at the root, in every build: the same items the
+/// solidcore adapter re-exports, so the stub build has them too.
+pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 #[cfg(feature = "solidcore")]
 pub mod nets;
@@ -49,6 +65,8 @@ pub mod probe;
 pub mod profiles;
 #[cfg(feature = "solidcore")]
 pub mod projection;
+#[cfg(feature = "solidcore")]
+pub mod query;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
@@ -60,6 +78,7 @@ pub mod tessellate;
 #[cfg(feature = "solidcore")]
 pub mod threads;
 
+pub use continuity::{Builds, built_by, continuity_levels};
 pub use runtime::stop_token;
 
 use solidcraft_kernel_api::OpKind;

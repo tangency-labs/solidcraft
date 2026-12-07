@@ -97,6 +97,25 @@ const STEPS: usize = 32;
 /// `lBisections`: the bisection (and half the golden-section) steps.
 const BISECTIONS: usize = 40;
 
+/// Not the fork's: how far below a constant ball's least limit found so far (relative) a
+/// section, or the stretch about the least one, is first tried at. A section whose ball of
+/// that radius is regular has its limit bisected only between there and the least (a few
+/// solves); the least itself is bisected in full once per solver. Where the stretch about the
+/// least holds at that radius, that radius is the size named: the largest one shown regular at
+/// every section tried, never a bisection's upper end or a probe that was not tried. Some 450
+/// rounding units: above the noise of a section's solves (a ball a few units over a face's own
+/// radius can read as regular), far below any tolerance a size is read to.
+const LIMIT_SLACK: f64 = 1.0e-13;
+
+/// Not the fork's: the relative width the bisection of a section's limit within
+/// [`LIMIT_SLACK`] of the least stops at, a sixteenth of what the [`BISECTIONS`] halvings of a
+/// whole limit's bracket end at.
+const RESOLUTION: f64 = 1.0 / (1u64 << (BISECTIONS + 4)) as f64;
+
+/// Not the fork's: the sections the stretch about the failing section is tried at, a ball of
+/// the least limit less [`LIMIT_SLACK`], before its golden-section search.
+const REFINE_PROBES: usize = 16;
+
 /// `smos_Max` of two doubles.
 fn smos_max(a: f64, b: f64) -> f64 {
     if a > b {
@@ -1135,6 +1154,11 @@ fn ball_is_regular_scan(
     };
     let mut worst_t = 0.0;
     let mut worst_near = Near::default();
+    // the section of the ball of the least limit found last (at a section skipped below, or the
+    // bisected one), the guess for the next section's try at that radius
+    let floor_near = std::cell::RefCell::new(Near::default());
+    // the least limit as bisected (before any slack is taken off it)
+    let bisected = std::cell::Cell::new(0.0_f64);
 
     // the radius that works at a failing section t (judged `fail`), from a regular one at
     // `pass_t` below it (`pass`) for a law, the solves continuing from `near`
@@ -1182,11 +1206,49 @@ fn ball_is_regular_scan(
             }
             return Ok(());
         }
+        // the least limit so far, a constant ball's, bisected once: a section whose ball of that
+        // radius is regular has a limit no less, which leaves the least as it is, and one whose
+        // ball of that radius less the slack is regular is bisected within the slack only; its
+        // own whole bisection (some 40 section solves) is not needed
+        if first.check != BallCheck::Regular && first.works > 0.0 {
+            let mut probe = floor_near.borrow().clone();
+            let least = bisected.get();
+            let floor = least * (1.0 - LIMIT_SLACK);
+            // the ball of the least itself regular here: this section's limit is no less
+            if least > 0.0 && regular_at(k, target, solver, &curve, t, least, &mut probe)?.0 {
+                *floor_near.borrow_mut() = probe;
+                return Ok(());
+            }
+            let mut probe = floor_near.borrow().clone();
+            if floor > 0.0 && regular_at(k, target, solver, &curve, t, floor, &mut probe)?.0 {
+                // this section's limit lies at or above `floor`: bisected between `floor` and
+                // the least, to the bisection's own resolution, it lowers the least only by
+                // that slack at most (a few solves, not some 40)
+                *floor_near.borrow_mut() = probe.clone();
+                let (mut lo, mut hi) = (floor, bisected.get());
+                let mut i = 0;
+                while i < BISECTIONS && hi - lo > lo * RESOLUTION {
+                    let mid = 0.5 * (lo + hi);
+                    if regular_at(k, target, solver, &curve, t, mid, &mut probe)?.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                    i += 1;
+                }
+                if lo < first.works {
+                    first.works = lo;
+                }
+                return Ok(());
+            }
+        }
         let lo = limit_at(solver, target, t, fail, &mut near)?;
         if first.check == BallCheck::Regular || lo < first.works {
             *first = *fail;
             first.works = lo;
             *worst_t = t;
+            *floor_near.borrow_mut() = near.clone();
+            bisected.set(lo);
             *worst_near = near;
         }
         Ok(())
@@ -1218,6 +1280,35 @@ fn ball_is_regular_scan(
             let (_, station) = regular_at(k, target, solver, &curve, wrap(t), 0.0, &mut at)?;
             limit_at(solver, target, wrap(t), &station, &mut at)
         };
+        // a cheap test first: where the ball of the least limit (less the slack) is regular at
+        // sections spread over the stretch between the failing section's neighbours, the
+        // limit's least there is the least found, to the slack, and the search is not needed (a
+        // face as tight as the ball along the whole stretch, such as a narrow round: some
+        // 6,000 section solves per solver otherwise), and the size named is that radius, shown
+        // regular at every section tried. Anything else is searched as before.
+        let floor = smos_min(first.works, bisected.get() * (1.0 - LIMIT_SLACK));
+        let spacing = length / STEPS as f64;
+        let mut at = worst_near.clone();
+        let mut holds = floor > 0.0;
+        for i in 1..=REFINE_PROBES {
+            if !holds {
+                break;
+            }
+            let t = worst_t - spacing + 2.0 * spacing * i as f64 / (REFINE_PROBES + 1) as f64;
+            if !closed && (t < ivl.min() || t > ivl.max()) {
+                continue;
+            }
+            if !regular_at(k, target, solver, &curve, wrap(t), floor, &mut at)?.0 {
+                holds = false;
+                break;
+            }
+        }
+        if holds {
+            // the radius every section tried is regular at: the bisected least's own section and
+            // those skipped above hold at the least or above, the probes at `floor`
+            first.works = floor;
+            return Ok(());
+        }
         let own = first.radius;
         let (mut da, mut db) = (worst_t, worst_t);
         for side in 0..2 {
