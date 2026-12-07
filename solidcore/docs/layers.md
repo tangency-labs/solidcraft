@@ -78,7 +78,7 @@ Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask l
 ```
 cad-values         -> (none: serde only)
 cad-mesh           -> cad-values (serde, no geometry crate)
-cad-geom           -> (none)
+cad-geom           -> cad-values
 solidcore-failure  -> (none)
 solidcore-record   -> cad-values (no geometry crate)
 solidcore          -> the kernel's own crates (re-exports only, no code)
@@ -99,7 +99,7 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **`cad-mesh` belongs to no kernel either.** It depends only on `cad-values` (and serde), and tess re-exports its `Mesh`, so the mesh tess builds and the mesh an app draws are one type: an app that reaches its kernel through an interface takes the mesh shape from it, with no copy. The same holds for the display plan: an app reads tess's `TessPlan` through `cad_mesh::DisplayPlan`, its surfaces borrowed, with no copy.
-- **`cad-geom` belongs to no kernel, and computes.** It holds the placement maths an application needs even with no kernel behind its interface (a stub build still places and measures things), on plain arrays, with no dependency at all. Each function keeps the arithmetic of the kernel code it came from, so results are bit-identical; the kernel's `Transform` and `Vec3` call it for the same operations, so there is one implementation, and a test in `solidcore-kernel` pins the two together. It is a shared-maths exception to the rule above that kernel and application maths are two libraries.
+- **`cad-geom` belongs to no kernel, and computes.** It holds the placement maths an application needs even with no kernel behind its interface (a stub build still places and measures things), on plain arrays and on `cad-values`' points and planes, with no other dependency. Each function keeps the arithmetic of the kernel code it came from, so results are bit-identical; the kernel's `Transform` and `Vec3` call it for the same operations, so there is one implementation, and a test in `solidcore-kernel` pins the two together. It is a shared-maths exception to the rule above that kernel and application maths are two libraries.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.
 - **The kernel depends on no other layer.** Record ↔ kernel conversion is `solidcore-convert`'s job, so the kernel never sees the record.
 - **Tess calls the kernel's evaluator.** Its own fast evaluator is allowed only if it is private, display-only, and never reachable from ops or the apps. A display mesh never decides anything a model depends on.

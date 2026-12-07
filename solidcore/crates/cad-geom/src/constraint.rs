@@ -429,3 +429,75 @@ pub fn frame_arc_circle_points(
         det::atan2(dy, dx),
     )
 }
+
+/// The constraint recipes on the plain values a sketch holds (`cad_values`' points, directions and
+/// planes): the same arithmetic as the functions above, with the values converted field by field.
+/// The caller owns operand lookup and constraint state; these only select and convert.
+pub mod values {
+    use super::{Num, V};
+    use cad_values::{Plane, Vec2, Vec3};
+
+    pub use super::NoCorner;
+
+    /// A constant solver vector from a point or direction.
+    pub fn of<T: Num>(p: Vec3) -> V<T> {
+        V::of([p.x, p.y, p.z])
+    }
+
+    /// Point-on-curve residuals: two operands define a line, three a circle.
+    /// Malformed operand lists return a nonfinite residual for the solver to reject.
+    pub fn point_on_curve<T: Num>(p: V<T>, curve: &[V<T>]) -> Vec<T> {
+        match curve {
+            [a, b] => super::point_on_line(p, *a, *b).to_vec(),
+            [a, b, c] => super::point_on_circle(p, *a, *b, *c).to_vec(),
+            _ => vec![T::num(f64::NAN)],
+        }
+    }
+
+    /// The three solver operands of a circle in the given orthonormal frame.
+    pub fn circle_points(c: Vec3, x: Vec3, y: Vec3, radius: f64, from: f64) -> [Vec3; 3] {
+        super::circle_points(of(c), of(x), of(y), radius, from).map(|[x, y, z]| Vec3::new(x, y, z))
+    }
+
+    /// The arc of radius `radius` that rounds the corner at `corner` between the segments running
+    /// to `far_a` and `far_b`, tangent to both: its end on the first segment, its middle point and
+    /// its end on the second, and the length each segment loses.
+    pub fn corner_round(
+        corner: Vec3,
+        far_a: Vec3,
+        far_b: Vec3,
+        radius: f64,
+    ) -> Result<([Vec3; 3], f64), NoCorner> {
+        let (arc, setback) = super::corner_round(of(corner), of(far_a), of(far_b), radius)?;
+        Ok((arc.map(|[x, y, z]| Vec3::new(x, y, z)), setback))
+    }
+
+    /// The three solver operands of a 2D arc's circle through its sketch frame.
+    pub fn arc_circle_points(c: [f64; 2], start: [f64; 2], plane: &Plane) -> [Vec3; 3] {
+        super::frame_arc_circle_points(
+            c,
+            start,
+            plane.origin.into(),
+            plane.x.into(),
+            plane.y.into(),
+        )
+        .map(|[x, y, z]| Vec3::new(x, y, z))
+    }
+
+    /// The normal of an orthonormal plane.
+    pub fn plane_normal(plane: &Plane) -> Vec3 {
+        let [x, y, z] = super::frame_normal(plane.x.into(), plane.y.into());
+        Vec3::new(x, y, z)
+    }
+
+    /// A point of the sketch through its orthonormal plane.
+    pub fn plane_point(plane: &Plane, point: Vec2) -> Vec3 {
+        let [x, y, z] = super::frame_point(
+            plane.origin.into(),
+            plane.x.into(),
+            plane.y.into(),
+            [point.x, point.y],
+        );
+        Vec3::new(x, y, z)
+    }
+}
