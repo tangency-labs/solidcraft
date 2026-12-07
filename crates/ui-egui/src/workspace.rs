@@ -1208,6 +1208,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("inspect.zebra", "Zebra"),
     ("joint.as_built", "As-Built"),
     ("material.assign", "Material"),
+    // The drawing's Annotate tab says Note; the model's says the same.
+    ("note.add", "Note"),
     ("occurrence.move", "Move"),
     ("parameters.change", "Parameters"),
     ("parameters.graph", "Param. Graph"),
@@ -2327,6 +2329,8 @@ mod tests {
         let labels: Vec<_> =
             ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
         assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
+        assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
