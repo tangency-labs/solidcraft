@@ -382,9 +382,12 @@ const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
 /// The tool whose palette shows a Continuity row: `sketch.blend_curve`'s `continuity`.
 const BLEND_CURVE: &str = "sketch.blend_curve";
 
-/// The levels a sketch blend curve builds (`Construction::BlendCurve`): Tangent (G1) to Smooth
-/// curvature change (G4).
-pub(crate) const BLEND_CURVE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(1, 4);
+/// The levels a sketch blend curve offers: what the active kernel builds for one
+/// (`Construction::BlendCurve`), Tangent (G1) to Smooth curvature change (G4) in solidcore.
+pub(crate) fn blend_curve_levels() -> crate::ui_kit::continuity::Levels {
+    use solidcraft_engine::kernel::{Builds as _, Construction};
+    crate::dialogs_surface::levels(&Construction::BlendCurve.offered())
+}
 
 /// A Degree row's text as a degree: a whole number from 1 to 9, else none.
 fn degree_of(text: &str) -> Option<u8> {
@@ -720,7 +723,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if blend_curve {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-                crate::ui_kit::continuity::row_ui(ui, "Continuity", "blend_curve_continuity", &mut blend_level, BLEND_CURVE_LEVELS);
+                crate::ui_kit::continuity::row_ui(ui, "Continuity", "blend_curve_continuity", &mut blend_level, blend_curve_levels());
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1580,8 +1583,8 @@ mod tests {
         h.settle();
         assert!(h.widget("Continuity").is_some(), "Feature Options has a Continuity row");
         assert_eq!(h.app.ui.blend_curve_continuity, 1, "Tangent (G1), the command's default");
-        assert_eq!(BLEND_CURVE_LEVELS.labels().first(), Some(&"Tangent (G1)"));
-        assert_eq!(BLEND_CURVE_LEVELS.labels().last(), Some(&"Smooth curvature change (G4)"));
+        assert_eq!(blend_curve_levels().labels().first(), Some(&"Tangent (G1)"), "solidcore's levels, the default kernel");
+        assert_eq!(blend_curve_levels().labels().last(), Some(&"Smooth curvature change (G4)"));
         h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
         h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature change (G3)"}})).unwrap();
         h.settle();
