@@ -437,9 +437,9 @@ pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, ope
     labelled_row(host, id, &crate::dialogs::OP_LABELS, operation, auto)
 }
 
-/// Extrude's Operation row, which also offers New Component. The window never chooses that one
+/// The Operation row of Extrude and Revolve, which also offers New Component. The window never chooses that one
 /// by itself.
-pub fn extrude_op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+pub fn component_op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
     labelled_row(host, id, &crate::dialogs_new_component::LABELS, operation, auto)
 }
 

@@ -176,7 +176,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let given = params.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        // The save's notices are in the window's language, as an open's are.
+        let language = app.preferences.language.clone();
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+            let _language = solidcraft_ui_text::scope(&language);
             let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
             let _ = tx.send((copy, result));
         });
@@ -190,9 +193,23 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             return false;
         }
     }
-    let r = app.run(command, params);
+    let r = {
+        let _language = solidcraft_ui_text::scope(&app.preferences.language);
+        app.run(command, params)
+    };
     offer_container(app, &r);
     false
+}
+
+/// Run the same host save as [`start`], applying window preview and compression defaults.
+pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut params: Value) -> Result<(), String> {
+    let level =
+        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
+    if let Some(given) = params.as_object_mut() {
+        given.entry("preview").or_insert(Value::Bool(true));
+        given.entry("cache_level").or_insert(Value::from(level));
+    }
+    start_host(app, command, params, None, None)
 }
 
 /// Run the same save command as native on a snapshot, then ask the host to persist it.
@@ -261,10 +278,13 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
                 app.host_save_left_dirty.insert(owner.uid);
             }
         }
+        if let Some(path) = copy.path.as_deref() {
+            crate::edit_in_place::on_file_saved(app, path, &copy.doc);
+        }
         value
     });
     if active || result.is_err() {
-        app.finish_command(command, &result);
+        app.finish_host_command(command, &result);
         offer_container(app, &result);
     } else if let Some(path) = copy.path.as_deref() {
         app.home.add_recent(path);
@@ -790,8 +810,12 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
     show_warning(app, result);
 }
 
+/// Show the save's first warning as an error. An incomplete link check is not one: the save
+/// already said it as a Design links notice.
 fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
-    if let Some(first) = result.as_ref().ok().and_then(|v| v["warnings"].as_array()).and_then(|w| w.first()).and_then(Value::as_str) {
+    let Ok(v) = result else { return };
+    let links = v.get("link_warning").and_then(Value::as_str);
+    if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
         app.set_status(first, true);
     }
 }
@@ -1635,5 +1659,63 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// An assembly whose links are one past the link graph limit, opened in the window.
+    fn open_over_limit_assembly(h: &mut crate::scenario::Harness) {
+        let source = h.dir.join("assembly.sc");
+        let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+        let missing = solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() };
+        assembly.links = (1..=65_537).map(|id| (id, missing.clone())).collect();
+        std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+        h.app.run("doc.open", json!({"path": source.to_string_lossy()})).unwrap();
+    }
+
+    /// Save As to a new file whose link check stops at its limit says so as the Design links
+    /// notice an open of that file gives, not as an error.
+    #[test]
+    fn save_as_shows_an_incomplete_link_check_as_a_design_links_notice() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_over_limit_assembly(&mut h);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})), "Save As runs on a worker");
+        super::tick(&mut h.app, true);
+        assert!(copy.exists() && !h.app.session.is_dirty());
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error, "{text}");
+        assert_eq!(
+            text,
+            "Design links: The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."
+        );
+    }
+
+    /// The notice is in the window's language, though the save runs on a worker thread.
+    #[cfg(unix)]
+    #[test]
+    fn save_as_shows_an_incomplete_link_check_in_the_window_language() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        open_over_limit_assembly(&mut h);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error, "{text}");
+        assert!(text.starts_with("Konstruktionsverknüpfungen: Die Verknüpfungsprüfung für copy.sc "), "{text}");
+    }
+
+    /// Another save warning beside the link notice is still shown, as an error.
+    #[test]
+    fn another_save_warning_beside_the_link_notice_stays_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        let links = "The link check for copy.sc reached its limit.";
+        h.app.status = None;
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": [links], "link_warning": links})));
+        assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved.", links], "link_warning": links})));
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Model cache not saved.", true)));
     }
 }

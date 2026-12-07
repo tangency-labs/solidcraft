@@ -57,6 +57,22 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Whether every triangle has one normal at its three corners (a mesh of flat facets, such
+    /// as an imported STL), so its simplified levels are lit flat too
+    /// ([`crate::simplify::Level::smoothed`] is for the other meshes). Normals are compared as
+    /// the renderer does: as `f32`, with `-0.0` and `0.0` the same.
+    #[must_use]
+    pub fn is_flat_lit(&self) -> bool {
+        self.triangles.iter().all(|t| {
+            let n = |i: u32| {
+                self.normals
+                    .get(i as usize)
+                    .map(|n| n.to_f32().map(|x| (x + 0.0).to_bits()))
+            };
+            n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
+        })
+    }
+
     /// Validate only buffer sizes, finite coordinates, indices and metadata
     /// shape. This performs no geometric measurement or construction.
     #[must_use]
@@ -177,6 +193,28 @@ impl Mesh {
         ])
     }
 
+    /// Each side of the triangles once, by its two corners: a side two triangles share is one
+    /// entry, though a display mesh may give every triangle corners of its own, and a side of no
+    /// length is left out. Triangles with an index out of range are skipped.
+    #[must_use]
+    pub fn triangle_sides(&self) -> Vec<[Vec3; 2]> {
+        let key = |p: Vec3| [p.x, p.y, p.z].map(|v| (v + 0.0).to_bits());
+        let mut seen = std::collections::HashSet::with_capacity(self.triangles.len() * 2);
+        let mut out = Vec::with_capacity(self.triangles.len() * 3 / 2);
+        for t in &self.triangles {
+            let Some([a, b, c]) = self.tri(t) else {
+                continue;
+            };
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (kp, kq) = (key(p), key(q));
+                if kp != kq && seen.insert(if kp < kq { (kp, kq) } else { (kq, kp) }) {
+                    out.push([p, q]);
+                }
+            }
+        }
+        out
+    }
+
     /// The triangles as the indexed mesh exchange formats carry: positions and triangles, no
     /// normals, edges or face ids.
     #[must_use]
@@ -224,6 +262,28 @@ mod tests {
             edge_faces: vec![vec![6, 7], vec![7]],
             ..Mesh::default()
         }
+    }
+
+    /// A side two triangles share is listed once, though each triangle has corners of its own
+    /// (as a mesh body's display mesh does), and a side of no length is left out.
+    #[test]
+    fn triangle_sides_lists_each_side_once() {
+        let (a, b, c, d) = (Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y);
+        let mesh = Mesh {
+            positions: vec![a, b, c, a, c, d, a, a, b],
+            triangles: vec![[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 1, 99]],
+            ..Mesh::default()
+        };
+        let sides = mesh.triangle_sides();
+        assert_eq!(
+            sides.len(),
+            5,
+            "the square's four sides and its diagonal: {sides:?}"
+        );
+        assert!(
+            sides.iter().any(|s| *s == [c, a] || *s == [a, c]),
+            "the shared diagonal"
+        );
     }
 
     #[test]
