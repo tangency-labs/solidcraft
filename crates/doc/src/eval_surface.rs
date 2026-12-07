@@ -208,7 +208,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             out.component = mb.component;
             out.transferred = mb.transferred || mb.component != f.component;
             out.source_name = mb.source_name;
-            out.source_transform = mb.source_transform;
+            out.source_transform = mb.source_transform.clone();
             if let Some(slot) = st.bodies.get_mut(first) {
                 *slot = out;
             }
@@ -756,7 +756,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
                 out.component = mb.component;
                 out.transferred = mb.transferred || mb.component != f.component;
-                out.source_transform = mb.source_transform;
+                out.source_transform = mb.source_transform.clone();
                 st.bodies.push(out);
             }
             // Keep the unstitched pieces at the source body's slot so re-stitching them

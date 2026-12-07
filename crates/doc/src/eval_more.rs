@@ -812,8 +812,8 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.component = mb.component;
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
-    next.source_transform = mb.source_transform;
-    next.support_frame = mb.support_frame;
+    next.source_transform = mb.source_transform.clone();
+    next.support_frame = mb.support_frame.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -951,7 +951,7 @@ fn convert_to_sheet(
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
-                tool.source_transform = mb.source_transform;
+                tool.source_transform = mb.source_transform.clone();
                 tool.imported = mb.imported.clone();
                 st.bodies.push(tool);
             }

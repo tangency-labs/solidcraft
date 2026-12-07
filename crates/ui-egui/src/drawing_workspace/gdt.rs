@@ -13,6 +13,7 @@
 //! with its symbol, drawn with #7362's own geometry, found by its name or a common alias, and greyed
 //! with the reason when the pick or the standard refuses it ([`choices`]).
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::{Controls, choices};
 use solidcraft_engine::doc::ids;
@@ -21,7 +22,6 @@ use solidcraft_engine::geom::gdt::{self, Characteristic, DatumReference, Feature
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
