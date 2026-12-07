@@ -473,7 +473,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     left || (e.live.is_none() && (r.has_focus() || row_state.focused) && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                 let field = if left && enter {
                     Some(true)
-                } else if crate::context_menu::dimension_placement_open(app) || (in_row && !left_click_outside) {
+                } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
                 } else if e.fresh > 0
                     || on_window
@@ -503,7 +503,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     e.typed = true;
                     answer = Some(true);
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc with the view's menu open over the placement closes only the menu.
+                if !super::MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                     escaped = true;
                 }

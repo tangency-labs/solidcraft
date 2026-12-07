@@ -3631,6 +3631,27 @@ impl CircularCrossSectionFsg {
         if sweep || revolve {
             return Ok(None);
         }
+        // a ball of one radius between a plane and a wall pushed straight out of it: the
+        // round on the profile's own parameter, its rows in closed form and its edges one
+        // compact spline each (`fillet_section::wall_plane`); anything else as before
+        let [uv_a, uv_b] = uv;
+        if law_curves.is_none() && solver_type == FilletSolverType::ConstRadius {
+            use crate::blend::fillet_section::wall_plane::wall_and_plane_round;
+            match wall_and_plane_round(
+                k,
+                approx_tol_3d,
+                center_line,
+                [&mut *rail1, &mut *rail2],
+                bases,
+                [&mut *uv_a, &mut *uv_b],
+                radius,
+            ) {
+                Ok(Some(s)) => return Ok(Some(s)),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
         let law_round = law_curves
             .as_ref()

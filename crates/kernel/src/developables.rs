@@ -2,14 +2,14 @@
 //! chart at a depth, curves of its parameters carried through it, and the cubic pieces that
 //! follow a curve carried into the flat.
 
-use solidcore_record::brep::{Curve, Curve2, Surface};
-use solidcore_record::{Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
+use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{Developables, OpKind};
 
 pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The relative rounding a cubic piece's control points carry ([`cubic`]): the kernel's. This
 /// build holds solidcore only, so it is solidcore's, known when it is compiled.

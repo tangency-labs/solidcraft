@@ -903,10 +903,19 @@ fn check_case_in(
     // The largest edge or vertex tolerance the results carry (mm): the gap their kernel had to
     // declare, the comparison table's accuracy measure (`docs/design/kernel-layer.md` §8).
     let mut worst_tolerance = 0.0f64;
+    // The largest gap the shared check measures in the results (mm), whatever they declare: the
+    // table's measured accuracy. `None` once a result cannot be measured.
+    let mut worst_gap = Some(0.0f64);
     for b in &world.bodies {
         let record = b.body.record();
         let declared = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
         worst_tolerance = declared.filter(|t| t.is_finite()).fold(worst_tolerance, f64::max);
+        if !b.body.is_mesh() {
+            worst_gap = match solidcraft_engine::kernel::largest_gap(&b.body) {
+                Ok(gap) => worst_gap.map(|w| gap.map_or(w, |g| if g.is_nan() { f64::INFINITY } else { w.max(g) })),
+                Err(_) => None,
+            };
+        }
         for f in &record.faces {
             kinds.insert(surface_word(&f.surface));
             // A blend's or a sweep's net is its NURBS form: the spline check reads its degrees there.
@@ -1090,6 +1099,7 @@ fn check_case_in(
     out["status"] = json!(if c.pass { "pass" } else { "fail" });
     out["checks"] = json!(c.list);
     out["worst_tolerance"] = json!(worst_tolerance);
+    out["worst_gap"] = json!(worst_gap);
     out
 }
 

@@ -85,6 +85,8 @@ mod join_pieces;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
+pub use annotation::PlaneNow;
+pub use annotation::plane_now as annotation_plane_now;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;

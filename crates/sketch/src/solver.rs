@@ -403,7 +403,9 @@ impl State<'_> {
                     let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
-                    let Some((_, tangent)) = solidcraft_geom::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter)) else {
+                    let Some((_, tangent)) =
+                        solidcraft_kernel::services::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter))
+                    else {
                         return f64::INFINITY;
                     };
                     let delta = q - Vec2::new(hit.point[0], hit.point[1]);

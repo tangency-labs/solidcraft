@@ -3,14 +3,14 @@
 //! faces, a face's outward normal, whether a point lies on a face and whether a point is in the
 //! material; a surface evaluated by its parameters.
 
-use solidcore_record::brep::Surface;
+use solidcraft_kernel_api::record::brep::Surface;
 use solidcraft_kernel_api::{OpKind, Probes};
 
 pub use solidcraft_kernel_api::probe::{BodyProbe, PointMaterial, ProbeHit, SplineNet};
 
-use super::{Which, which};
 use crate::Result;
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// A surface made ready for evaluation ([`surface_eval`]), in the form of the kernel answering
 /// queries (solidcore's: this build holds that kernel only).

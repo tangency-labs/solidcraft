@@ -17,6 +17,7 @@ layer that needs another layer's job calls that layer; it never carries its own 
 | Kernel | `solidcore`, a facade over `solidcore-kernel` | Bodies, curves and surfaces, and every computation on them: build, evaluate, measure, intersect, fit | **build:** skin, sweep, blend, fillet, offset, booleans, trim, sew, curves and surfaces from control points and knots; **evaluate:** points, derivatives, normals, curvature, frames, normal sections, projection; **measure:** distance, angle, area, volume, mass properties, continuity across an edge (gap, normal angle, curvature difference); **intersect:** curve/surface, surface/surface, ray/body; **fit:** knot insertion and removal, degree elevation, Greville, interpolation, approximation, constrained fits (an edge row matched to a target at G0/G1/G2); **check** | anything app-specific: defaults, command shapes, UI, and a feature's own maths (below) |
 | Neutral values | `cad-values` | Plain values no kernel owns: `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` (the record re-exports them under its own paths) | points, sketch planes, profiles; serde | any maths; any kernel or record type |
 | Neutral mesh | `cad-mesh` | The display mesh a kernel hands its applications: `Mesh` (positions, normals, triangles and their faces, edge polylines and their display flags) and `MeshBufferLimits`, and the display plan a GPU evaluates as data a viewport reads: `FacePlan`, `PoleNode`, `PoleRule` and the `DisplayPlan` trait with its borrowed `PlanSurface`/`PlanCurve` views (tess re-exports the types under its own paths and implements the trait for its `TessPlan`) | the mesh and plan to draw; serde | any maths; any kernel or record type |
+| Neutral maths | `cad-nurbs` | The plain-number spline maths kernels and applications share: the knot span at a parameter (with the domain-end rounding, `find_span`), the basis functions on it and their derivatives, a rational tensor's point (`tensor`), the ordered Cholesky and Schur solves of a spline fit (`ordered_solve`), clamped global interpolation (`interpolation`), Boehm knot insertion and the exact cut of a spline to a piece of its domain (`knot_cut`), a spline's knots and weights reversed (`reversed_metadata`), the check that a knot vector is clamped (`clamped`), clamped spline spaces with confluent (Hermite) interpolation in them, their exact embedding in a larger space and the monotone cubic of a reparameterisation (`spline_space`), one local basis split by a knot and its Bernstein coefficients on a knot-free interval (`parameter_line`), the outward-rounded gap bound between two rational rims (`rim_coincidence`) and the one-ulp steps it rounds with (`next_up`, `next_down`), on plain knots and homogeneous controls (the kernel re-exports them under its own paths) | evaluating and comparing splines the same way on both sides of a kernel interface | any kernel or record type; anything that needs a body, a surface record or the kernel's error |
 | Failure | `solidcore-failure` | The plain data of a failure, shared by the kernel, ops and the applications' kernel interface | `ErrorKind` (the stable kinds, with the registry of their codes), `Response` | any maths; any kernel or record type |
 | Record | `solidcore-record` | Geometry as data | `Brep`, `Surface`, `Curve`; serde; structural validation (counts, indices, finite numbers); the neutral STEP model and its parser | any maths |
 | Convert | `solidcore-convert` | The one record ↔ kernel conversion, used by ops and tess | record `Surface`, `Curve`, `Curve2`, `Frame`, `Plane`, `Vec3` to the kernel's values and back, field by field | any maths |
@@ -77,13 +78,14 @@ Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask l
 ```
 cad-values         -> (none: serde only)
 cad-mesh           -> cad-values (serde, no geometry crate)
+cad-nurbs          -> (none)
 solidcore-failure  -> (none)
 solidcore-record   -> cad-values (no geometry crate)
 solidcore          -> the kernel's own crates (re-exports only, no code)
 solidcore-offset   -> solidcore-blend, solidcore-sweep, solidcore-kernel
 solidcore-blend    -> solidcore-sweep, solidcore-kernel
 solidcore-sweep    -> solidcore-kernel
-solidcore-kernel   -> solidcore-failure
+solidcore-kernel   -> solidcore-failure, cad-nurbs
 solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
 solidcore-tess     -> solidcore, solidcore-record, solidcore-convert, cad-mesh
@@ -97,6 +99,7 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **`cad-mesh` belongs to no kernel either.** It depends only on `cad-values` (and serde), and tess re-exports its `Mesh`, so the mesh tess builds and the mesh an app draws are one type: an app that reaches its kernel through an interface takes the mesh shape from it, with no copy. The same holds for the display plan: an app reads tess's `TessPlan` through `cad_mesh::DisplayPlan`, its surfaces borrowed, with no copy.
+- **`cad-nurbs` belongs to no kernel, and computes.** It holds spline maths on plain numbers (the B-spline basis and its span search, a local basis's knot splits and Bernstein coefficients, the rational rim gap bound), with no dependency at all. The kernel's plan evaluator calls it and re-exports it, so the kernel and an application that evaluates its own splines run one implementation. It is the only neutral crate without the no-geometry ban: shared maths is its job.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.
 - **The kernel depends on no other layer.** Record ↔ kernel conversion is `solidcore-convert`'s job, so the kernel never sees the record.
 - **Tess calls the kernel's evaluator.** Its own fast evaluator is allowed only if it is private, display-only, and never reachable from ops or the apps. A display mesh never decides anything a model depends on.
