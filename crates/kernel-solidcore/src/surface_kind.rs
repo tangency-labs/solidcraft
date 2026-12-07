@@ -569,6 +569,17 @@ pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
     out
 }
 
+/// Whether every face beside the planar face `face` of `b` is a straight wall square to it: the
+/// walls a loft end square to the face meets with G1, G2 and G3 exactly (#20545). solidcore reads
+/// it off the record (`solidcore_ops::face_surface::walls_square_to`). `None` when `face` is not
+/// a plane (or out of range, or of a mesh body).
+pub fn walls_square_to(b: &Body, face: usize) -> Option<bool> {
+    if b.is_mesh() {
+        return None;
+    }
+    solidcore_ops::face_surface::walls_square_to(b.record(), face)
+}
+
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)
 /// lies on, if its curve is a circle or an arc of one: exactly from a circle record, and for any
 /// other curve when its points all lie on one circle (a circle held as a rational spline). `None`
