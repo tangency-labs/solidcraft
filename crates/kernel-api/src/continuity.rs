@@ -146,8 +146,11 @@ impl Construction {
     }
 }
 
-/// The orders the kernel we ship (solidcore) builds for each construction: what an order the
-/// active kernel does not build falls back to. The adapter answers with this table
+/// The shipped kernel's (solidcore's) table: the orders it builds for each construction. It is
+/// only the fallback for when no registered kernel answers, or when the active one does not build
+/// an order. It is here, not in solidcore's adapter, only so `Continuity::built_by` can be
+/// kernel-api's own method. It goes once the router always answers (`docs/design/kernel-layer.md`
+/// §3, step 6): kernel-api should hold no single kernel's data. The adapter answers with it
 /// (`solidcraft_kernel_solidcore::solidcore_levels`).
 ///
 /// HAND-OFF POINT: when solidcore learns a higher order for a construction, raise its `highest`
