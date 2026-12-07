@@ -20,9 +20,9 @@ use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFac
 use crate::schema::features::SweepParams;
 use crate::schema::features::{
     AppliedRadius, BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams,
-    ExtrudeParams, FeatureNotice, FeatureResult, FilletParams, FilletResult, FingerJointParams, MirrorParams, MoveParams, MoveResult, NoticeAction,
-    OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams, SphereParams,
-    TorusParams, WedgeParams,
+    ExtrudeParams, FeatureNotice, FeatureResult, FilletParams, FilletResult, FingerJointParams, MirrorParams, MirrorResult, MoveParams, MoveResult,
+    NoticeAction, OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams,
+    SphereParams, TorusParams, WedgeParams,
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
@@ -343,10 +343,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SOLID", "CREATE")
         .icon("mirror")
         .contract(&MIRROR_CONTRACT)
-        .output(output_schema_for::<FeatureResult>)
+        .output(output_schema_for::<MirrorResult>)
         .params(concat!(
             "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
-            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
+            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
+            "components: [component or occurrence names] places whole components again as their mirror image (plane not a face; as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
         .at("SOLID", "CREATE")
@@ -5191,6 +5192,18 @@ fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Pla
 
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
+    let given = |key: &&str| p.get(*key).is_some_and(|v| !v.is_null());
+    if !string_list(cmd, p, "components")?.is_empty() {
+        let other = ["features", "bodies", "placements", "combine", "touching", "name", "body_name", "body_names", "participants"];
+        if let Some(key) = other.into_iter().find(given) {
+            return Err(bad(cmd, format!("`{key}` does not go with `components`")));
+        }
+        // Placed again as the mirror image; the plane is in the active component's frame.
+        return super::component::mirror::mirror(s, p, cmd, s.active_component);
+    }
+    if let Some(key) = ["as", "symmetry", "follow"].into_iter().find(given) {
+        return Err(bad(cmd, format!("`{key}` needs `components`")));
+    }
     let bodies = string_list(cmd, p, "bodies")?;
     let explicit_placements = body_placements(p, cmd)?;
     if !explicit_placements.is_empty() && bodies.is_empty() {

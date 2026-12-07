@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::whole;
+use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
@@ -1137,8 +1138,10 @@ pub struct PlaneAtAngleParams {
 }
 
 /// Copy features or bodies across a plane: the features replayed mirrored, or the bodies copied
-/// mirrored, each copy a body of its own unless `combine` joins it to its original. Give
-/// `features` or `bodies`: a call with neither is the handler's to refuse, with its message.
+/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or place
+/// whole components again as their mirror image (`components`, as `component.mirror` does). Give
+/// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
+/// message.
 /// Whether each name exists is the handler's to check.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1155,6 +1158,25 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
+    /// Whole components to mirror: occurrence or component names or ids. Not with `features`,
+    /// `bodies` or what only those take. The plane is then an origin plane, a construction plane
+    /// or an explicit plane (not a face), in the active component's frame.
+    #[serde(default)]
+    pub components: Option<StringList>,
+    /// With `components`: `instance` (the same part, the default) or `opposite_hand` (a new
+    /// `<name> (mirror)` part). See `component.mirror`.
+    #[serde(default, rename = "as", deserialize_with = "mirror_as", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorAsSchema")]
+    pub as_: Option<crate::cmd::MirrorAs>,
+    /// With `components`: the part's own mid-plane the placement reflects it in: auto (the
+    /// default), X, Y or Z.
+    #[serde(default, deserialize_with = "mirror_symmetry", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorSymmetrySchema")]
+    pub symmetry: Option<Option<usize>>,
+    /// With `components`: keep each mirrored occurrence at the mirror image of its source.
+    /// Default: true.
+    #[serde(default)]
+    pub follow: Option<bool>,
     /// The plane to mirror across. A picked planar face, construction plane or an explicit
     /// plane's origin given as length expressions is followed on rebuild.
     pub plane: PlaneOrFace,
@@ -2550,6 +2572,16 @@ pub struct ThreadFeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `solid.mirror` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MirrorResult {
+    /// With `features` or `bodies`: the Mirror feature.
+    Feature(Box<FeatureResult>),
+    /// With `components`: the mirrored occurrences.
+    Components(MirrorComponentsResult),
 }
 
 /// What a feature command returns.
