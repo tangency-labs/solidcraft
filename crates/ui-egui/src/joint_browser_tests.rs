@@ -1006,6 +1006,66 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
 }
 
+/// RFC 0025 §5.2: the Annotations folder's menu shows or hides one kind of annotation at a time,
+/// one undo step each, and the view leaves out the kind it hides.
+#[test]
+fn the_annotations_folder_menu_hides_one_kind_at_a_time() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap();
+    h.app
+        .run(
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [90, 20], "characteristic": "flatness", "tolerance_mm": 0.1}),
+        )
+        .unwrap();
+    h.frames(3);
+    let labels = |h: &Harness| crate::model_annotations::folder_items(&h.app, 0).into_iter().take(3).map(|i| i.label).collect::<Vec<_>>();
+    assert_eq!(labels(&h), ["Hide Dimensions", "Hide Frames", "Hide Datums"]);
+    let frames = crate::model_annotations::folder_items(&h.app, 0).swap_remove(1);
+    let steps = h.app.session.undo.len();
+    h.app.run(&frames.id, frames.params.unwrap_or_default()).unwrap();
+    assert!(h.app.session.folder_hidden("c0/annotations/frames"));
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert_eq!(labels(&h), ["Hide Dimensions", "Show Frames", "Hide Datums"]);
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    let shown: Vec<_> = crate::model_annotations::placed(&h.app)
+        .iter()
+        .filter(|p| crate::model_annotations::hit(&h.app, &proj, crate::model_annotations::screen_rect(p, &proj).unwrap().center()).is_some())
+        .map(|p| p.kind)
+        .collect();
+    assert_eq!(shown, [crate::model_annotations::Kind::Datum], "the frame is left out, the datum stays");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.folder_hidden("c0/annotations/frames"));
+}
+
+/// RFC 0025 §5.2: notes sit in the root's Annotations folder, after the planes. A hidden note keeps
+/// its row, and its eye brings it back (no more undo to see it again); the Notes eye hides them all.
+#[test]
+fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr all edges\nafter cutting"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_some(), "a note alone shows the folder");
+    assert!(crate::scenario::handle_at("row:Notes").is_some());
+    assert!(crate::scenario::handle_at("row:Deburr all edges…").is_some(), "{:?}", crate::browser::drawn_rows());
+    h.app.run("note.update", json!({"note": note, "hidden": true})).unwrap();
+    h.frames(3);
+    click(&mut h, "eye:Deburr all edges…");
+    assert!(!h.app.session.doc.notes[0].hidden, "its row's eye shows it again");
+    assert!(crate::model_annotations::notes_shown(&h.app));
+    click(&mut h, "eye:Notes");
+    assert!(!crate::model_annotations::notes_shown(&h.app), "the Notes eye hides them all");
+    assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

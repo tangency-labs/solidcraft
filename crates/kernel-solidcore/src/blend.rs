@@ -1597,58 +1597,54 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 
 /// `seeds` (edges in the record's order, each once), then every other edge that continues one
 /// of them tangentially, as [`tangent_chain`] follows them; `hidden` marks the edges a pick
-/// passes over.
+/// passes over. The walk is solidcore's ([`solidcore_ops::tangent_chain_with`]): edges continue
+/// within [`solidcraft_geom::TANGENT_CHAIN`], an edge is smooth within [`TANGENT`], and a chain
+/// stops where the crease of two curved faces closes.
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
-    let mut chain = seeds.to_vec();
-    // Which edges `chain` holds, beside it, so the walk asks in one step rather than scanning the
-    // chain for every edge it looks at, which made it slow down with the square of the chain's
-    // length (#19245).
-    let mut in_chain = vec![false; rec.rec.edges.len()];
-    for &s in seeds {
-        if let Some(slot) = in_chain.get_mut(s) {
-            *slot = true;
-        }
-    }
-    // Each edge's smoothness, decided once.
-    let mut smooth: Vec<Option<bool>> = vec![None; rec.rec.edges.len()];
-    let mut smooth_at = |f: usize| -> Result<bool> {
-        if let Some(known) = smooth.get(f).copied().flatten() {
-            return Ok(known);
-        }
-        let s = smooth_join(rec, f)?;
-        if let Some(slot) = smooth.get_mut(f) {
-            *slot = Some(s);
-        }
-        Ok(s)
+    let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
+    let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    let form = match rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into())) {
+        Ok(form) => form,
+        // A record solidcore-ops' own import refuses (a plane whose axes a shear left skew): the
+        // same walk on the body's SMLib form, whose import reads such a face as its spline.
+        Err(refused) => return chain_on_smlib(&rec.body, seeds, &passed_over, angles).map_err(|_| refused),
     };
-    let leaving = |e: usize, v: u32| leaving(&rec.rec, e, v);
-    let cos = solidcraft_geom::TANGENT_CHAIN.cos();
-    let convex = |e: usize, v: u32| convex_at(rec, e, v);
-    let mut k = 0;
-    while k < chain.len() {
-        let Some(&e) = chain.get(k) else { break };
-        k += 1;
-        let Some(edge) = rec.rec.edges.get(e) else { continue };
-        for v in edge.vertices {
-            let Some(d) = leaving(e, v) else { continue };
-            for (f, other) in rec.rec.edges.iter().enumerate() {
-                let passed_over = hidden.get(f).copied().unwrap_or(false);
-                let held = in_chain.get(f).copied().unwrap_or(true);
-                if passed_over || held || other.uses.len() < 2 || !other.vertices.contains(&v) || smooth_at(f)? {
-                    continue;
-                }
-                // the same two faces past a point where they touch: the crease turned over
-                if same_faces(rec, e, f) && closes_at(rec, e, v) {
-                    continue;
-                }
-                let turns_over = matches!((convex(e, v), convex(f, v)), (Some(a), Some(b)) if a != b);
-                if !turns_over && leaving(f, v).is_some_and(|g| d.dot(g) < -cos) {
-                    if let Some(slot) = in_chain.get_mut(f) {
-                        *slot = true;
-                    }
-                    chain.push(f);
-                }
-            }
+    let (ops, order) = &*form;
+    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
+        .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
+    Ok(chain.members)
+}
+
+/// [`chain_of`] on `body`'s SMLib form ([`solidcraft_smlib::Brep::tangent_chain_with`]): the record's
+/// edges `seeds` and `passed` taken to the form's by its numbering, the chain's back to the
+/// record's, each once, in the order they joined. An error where the form numbers no edge of
+/// the record's.
+fn chain_on_smlib(body: &Body, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<Vec<usize>> {
+    let (brep, order) = crate::native::smlib_body_ordered(body)?;
+    let unnumbered = || KernelError::Invalid("the body's SMLib form does not number its record's edges".into());
+    let order = order.ok_or_else(unnumbered)?;
+    let identity = order.edges.is_empty() && order.pieces.is_empty();
+    let native = |e: usize| {
+        if identity {
+            return Some(e);
+        }
+        order.pieces.iter().find(|p| p.canonical == e).map(|p| p.edge).or_else(|| order.edges.iter().position(|&r| r == e))
+    };
+    let record = |m: usize| {
+        if identity {
+            return Some(m);
+        }
+        order.pieces.iter().find(|p| p.edge == m).map(|p| p.canonical).or_else(|| order.edges.get(m).copied())
+    };
+    let seeds: Vec<usize> = seeds.iter().map(|&e| native(e)).collect::<Option<_>>().ok_or_else(unnumbered)?;
+    let passed: Vec<usize> = passed.iter().filter_map(|&e| native(e)).collect();
+    let (members, _) = brep.tangent_chain_with(&seeds, &passed, angles).map_err(|e| KernelError::smlib("tangent chain", e))?;
+    let mut chain = Vec::with_capacity(members.len());
+    let mut seen = BTreeSet::new();
+    for m in members {
+        let e = record(m).ok_or_else(unnumbered)?;
+        if seen.insert(e) {
+            chain.push(e);
         }
     }
     Ok(chain)
@@ -3308,9 +3304,17 @@ mod tests {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
             }
-            assert!(matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && **error == e && note.is_empty()), "{made:?}");
+            assert!(
+                matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && *error == crate::call_error(&e) && note.is_empty()),
+                "{made:?}"
+            );
+            // The words stay the wrapper's error's own, byte for byte (KernelError into kernel-api, A3).
+            assert_eq!(made.to_string(), format!("the operation failed: {CALL}: {e}"));
             let continued = with_continuation(made.clone(), Some(Vec3::new(1.0, 2.0, 3.0)));
-            assert!(matches!(&continued, KernelError::Wrapper { error, note, .. } if **error == e && !note.is_empty()), "{continued:?}");
+            assert!(
+                matches!(&continued, KernelError::Wrapper { error, note, .. } if *error == crate::call_error(&e) && !note.is_empty()),
+                "{continued:?}"
+            );
             for err in [&made, &continued] {
                 assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
                 assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
@@ -3847,6 +3851,26 @@ mod tests {
     /// the chain is the one the scanning walk gives, edge for edge. Where the number of edges is
     /// known it is checked too (0: not checked). On a flat pyramid, where two edges run on from
     /// one vertex, it is checked from every lateral edge and every pair of them.
+    /// A box's top front edge rounded curvature-continuous r 3, then the top side edge: at the
+    /// corner it runs on tangentially into the round's end curve on the side face, between the
+    /// G2 round and the side face standing square to it. solidcore's walk decides that edge (the
+    /// round's definition is not one the certificate encloses, so the face is read by its net)
+    /// and runs on into it, as the fillet rig's
+    /// every-fillet-after-fillet-curvature-front-then-side-r3-partial-chain needs.
+    #[test]
+    fn a_chain_runs_on_into_a_curvature_rounds_end_curve() {
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let rounded = fillet_g2(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
+        let (_, chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
+        assert_eq!(picked, 1);
+        assert!(chain.len() >= 2, "the side edge runs on into the round's end curve: {chain:?}");
+        let form = rounded.ops_body().unwrap();
+        let (ops, order) = &*form;
+        let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+        let walked = solidcore_ops::tangent_chain_with(ops, Some(order), &chain[..1], &[], angles).unwrap();
+        assert!(walked.undecided.is_empty(), "undecided: {:?}", walked.undecided);
+    }
+
     #[test]
     fn a_tangent_chain_keeps_its_edges_and_their_order() {
         let (prism, pick) = polygon_prism(240);
