@@ -178,13 +178,81 @@ fn spine_of(mesh: &Mesh, tris: &[usize], s: &Surface) -> Option<(Vec<V3>, bool, 
     }
 }
 
+/// Open spine ends by (turned, cell of one size), each as the slot its piece had on entry to `chain`.
+type Ends = std::collections::HashMap<(bool, [i64; 3]), Vec<usize>>;
+
+#[cfg(test)]
+thread_local! {
+    /// How many pieces `chain` ran its full match on, on this thread, for the parity and count tests.
+    static CHAIN_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "guide_chain_tests.rs"]
+mod chain_tests;
+
+/// The cell of `p` at cell size `size`, or none when it is not finite or too far out to count cells exactly.
+fn cell_of(p: V3, size: f64) -> Option<[i64; 3]> {
+    let c = p.map(|x| (x / size).floor());
+    c.iter().all(|v| v.abs() < 1e15).then(|| c.map(|v| v as i64))
+}
+
+/// The entry slots of the pieces with an end within `reach` of `head` or `tail` (and maybe others), or none when the
+/// grid cannot answer exactly and the full scan must: its cells are at least twice `reach` wide.
+fn near_slots(
+    grids: &mut std::collections::HashMap<i32, Option<Ends>>,
+    (pieces, ids): (&[Piece], &[usize]),
+    reach: f64,
+    at: [V3; 2],
+) -> Option<Vec<usize>> {
+    let exp = (reach.log2().ceil() + 1.0) as i32;
+    let size = 2f64.powi(exp);
+    if !(reach > 0.0 && size.is_finite() && size >= 2.0 * reach) {
+        return None;
+    }
+    let grid = grids.entry(exp).or_insert_with(|| {
+        let mut ends = Ends::new();
+        for (p, &id) in pieces.iter().zip(ids).filter(|(p, _)| !p.closed) {
+            for &e in p.points.first().into_iter().chain(p.points.last()) {
+                ends.entry((p.turned, cell_of(e, size)?)).or_default().push(id);
+            }
+        }
+        Some(ends)
+    });
+    let ends = grid.as_ref()?;
+    let mut slots = Vec::new();
+    for e in at {
+        let c = cell_of(e, size)?;
+        for d in 0..27 {
+            let k = [c[0] + d % 3 - 1, c[1] + d / 3 % 3 - 1, c[2] + d / 9 - 1];
+            slots.extend(ends.get(&(false, k)).into_iter().chain(ends.get(&(true, k))).flatten());
+        }
+    }
+    Some(slots)
+}
+
 /// Spines that meet end to end (within `tol`, and a little of their radius) with one radius, chained into runs: each
-/// run its pieces in order, each piece turned to run along it, and whether it closes on itself.
+/// run its pieces in order, each piece turned to run along it, and whether it closes on itself. The piece taken is the
+/// first in `pieces` that matches; a grid of the open ends only narrows which pieces are matched.
 fn chain(mut pieces: Vec<Piece>, tol: f64) -> Vec<(Vec<Piece>, bool)> {
     let mut runs: Vec<(Vec<Piece>, bool)> = Vec::new();
-    while let Some(first) = pieces.pop() {
+    // `ids[i]` is the slot `pieces[i]` had on entry, and `slot[id]` where that piece is now (`usize::MAX` once taken)
+    let mut ids: Vec<usize> = (0..pieces.len()).collect();
+    let mut slot = ids.clone();
+    let mut grids = std::collections::HashMap::new();
+    let take = |pieces: &mut Vec<Piece>, ids: &mut Vec<usize>, slot: &mut Vec<usize>, i: usize| {
+        let id = ids.swap_remove(i);
+        slot[id] = usize::MAX;
+        if let Some(&moved) = ids.get(i) {
+            slot[moved] = i;
+        }
+        pieces.swap_remove(i)
+    };
+    while let Some(last) = pieces.len().checked_sub(1) {
+        let first = take(&mut pieces, &mut ids, &mut slot, last);
         let (radius, turned) = (first.radius, first.turned);
-        let near = |a: V3, b: V3| norm(sub(a, b)) <= tol.max(1e-3 * radius) * 10.0;
+        let reach = tol.max(1e-3 * radius) * 10.0;
+        let near = |a: V3, b: V3| norm(sub(a, b)) <= reach;
         let mut closed = first.closed;
         let mut run = vec![first];
         while !closed {
@@ -192,14 +260,20 @@ fn chain(mut pieces: Vec<Piece>, tol: f64) -> Vec<(Vec<Piece>, bool)> {
             else {
                 break;
             };
-            let found = pieces.iter().position(|p| {
+            let matches = |p: &Piece| {
+                #[cfg(test)]
+                CHAIN_TESTS.with(|c| c.set(c.get() + 1));
                 !p.closed
                     && p.turned == turned
                     && (p.radius - radius).abs() <= tol
                     && p.points.first().zip(p.points.last()).is_some_and(|(&a, &b)| [a, b].iter().any(|&e| near(e, head) || near(e, tail)))
-            });
+            };
+            let found = match near_slots(&mut grids, (&pieces, &ids), reach, [head, tail]).filter(|_| tol > 0.0) {
+                Some(slots) => slots.into_iter().map(|id| slot[id]).filter(|&i| pieces.get(i).is_some_and(matches)).min(),
+                None => pieces.iter().position(matches),
+            };
             let Some(i) = found else { break };
-            let mut p = pieces.swap_remove(i);
+            let mut p = take(&mut pieces, &mut ids, &mut slot, i);
             let (Some(&a), Some(&b)) = (p.points.first(), p.points.last()) else { break };
             if near(a, tail) {
                 run.push(p);
