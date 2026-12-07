@@ -18430,7 +18430,7 @@ fn feature_tools_with_constructor(
             // 95 faces, each ring between two of them an edge (#27291). A Revolve saved before
             // `join_profile_arcs` keeps a face per piece, as it keeps its arcs' pieces.
             let curves = crate::config::ExactSketchCurves::new(&ss);
-            let one_curve = |s: &solidcore_record::Seg2, t: &solidcore_record::Seg2| {
+            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
                 curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
             };
             let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
