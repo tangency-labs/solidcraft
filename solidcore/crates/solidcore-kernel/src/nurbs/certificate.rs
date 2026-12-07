@@ -2197,3 +2197,71 @@ mod seam_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod halving_tests {
+    #![allow(clippy::unwrap_used)] // test helpers
+    use super::*;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+
+    /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in 64 even spans along u.
+    fn plane() -> Surface {
+        let mut u = vec![0.0];
+        u.extend((0..=64_u32).map(|i| f64::from(i) / 64.0));
+        u.push(1.0);
+        let net = (0..=64_u32)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / 64.0;
+                vec![
+                    CPoint::new(x, 0.0, 0.0, NOW),
+                    CPoint::new(x, 10.0, 0.0, NOW),
+                ]
+            })
+            .collect();
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The line y = 5 on the plane, from x = 0 to 100, with x = 50 t + 50 t^2: a rail whose
+    /// parameter runs at a speed of its own, 50 at its start and 150 at its end.
+    fn rail() -> NurbCurve {
+        let pw = [[0.0, 5.0], [25.0, 5.0], [100.0, 5.0]]
+            .iter()
+            .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
+    /// the rail's parameter at its own, so the correspondence slides along the rail by
+    /// `100 tau - (50 tau + 50 tau^2) = 50 tau (1 - tau)`, 12.5 at its middle. The piece is cut
+    /// at each of the plane's 63 knot lines, and each cut's node, on the line and at the rail's
+    /// parameter there, is off the rail by that slide: every piece has an end farther than the
+    /// tolerance from the rail. A piece's bound holds the distance at its ends, so no
+    /// halving brings such a piece within the tolerance: the bound is of the pieces as cut, at
+    /// least the 12.5 of the middle node and finite, not the budget of pieces spent on
+    /// halvings that cannot lower it (#25084: a four-rail loft's skin, its knot lines close
+    /// together along its rails, spent the budget on such spans round after round).
+    #[test]
+    fn a_piece_with_an_end_off_the_rail_is_not_halved() {
+        let k = Kernel::default();
+        let surf = plane();
+        let nurb = rail();
+        let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let start = Point3::new(0.0, 5.0, 0.0);
+        let spans = RailSpans::about(&nurb, start).unwrap();
+        let a = Node {
+            t: 0.0,
+            uv: Point2::new(0.0, 0.5),
+        };
+        let b = Node {
+            t: 1.0,
+            uv: Point2::new(1.0, 0.5),
+        };
+        let bound = span_bound(&k, &surf, &rail_curve, &spans, start, a, b, 0.01).unwrap();
+        assert!(bound.is_finite(), "the halvings spent the budget");
+        assert!(bound >= 12.5, "below the middle node's distance: {bound}");
+    }
+}
