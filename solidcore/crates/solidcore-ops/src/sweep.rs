@@ -4180,10 +4180,12 @@ mod tests {
                 start: 0.0,
                 end: 2.0 * PI,
             }];
-            let body = revolve(&circle, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true)
-                .unwrap_or_else(|error| panic!("centre {centre}, reference {reference:?}: {error}"));
-            body.check_solid()
-                .unwrap_or_else(|error| panic!("centre {centre}, reference {reference:?}: {error}"));
+            let body = revolve(&circle, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap_or_else(
+                |error| panic!("centre {centre}, reference {reference:?}: {error}"),
+            );
+            body.check_solid().unwrap_or_else(|error| {
+                panic!("centre {centre}, reference {reference:?}: {error}")
+            });
             assert_eq!(body.solid_count().expect("solid count"), 1);
             let volume = body.volume(1.0e-3).expect("volume");
             let expected = 2.0 * PI * PI * centre.abs() * radius * radius;
