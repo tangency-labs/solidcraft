@@ -3487,7 +3487,7 @@ mod tests {
             .into_iter()
             .find(|&f| {
                 matches!(
-                    face::p2::surface(&cylinder, f).unwrap().map(|s| s.kind()),
+                    face::p2::surface(&cylinder, f).unwrap().map(Surface::kind),
                     Some(SurfaceKind::Cone(_))
                 )
             })

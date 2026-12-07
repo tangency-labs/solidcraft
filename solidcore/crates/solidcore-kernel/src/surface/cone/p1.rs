@@ -1282,7 +1282,7 @@ impl Cone {
         let (da, db) = (a - origin, b - origin);
         let (ra, rb) = (self.radius(da.dot(z)), self.radius(db.dot(z)));
         // (the radius is linear along the axis: between the ends' radii when both have one sign)
-        if !(ra * rb > 0.0) {
+        if (ra * rb).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return false;
         }
         let (ra, rb) = (ra.abs(), rb.abs());
