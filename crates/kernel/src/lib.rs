@@ -152,7 +152,6 @@ pub use surface_ops::{
 };
 #[cfg(feature = "solidcore")]
 pub mod tessellate;
-#[cfg(feature = "solidcore")]
 pub mod threads;
 
 pub use continuity::{Builds, built_by, continuity_levels};
