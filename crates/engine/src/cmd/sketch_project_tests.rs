@@ -1422,7 +1422,8 @@ fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave"}));
     let wave = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [9.5, 12], [30.5, 7], [52, 15]]}))["curves"])[0].clone();
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "surface.extrude", json!({"sketch": "Wave", "curves": [wave], "distance": "wall_h", "body_name": "Wall"}));
+    // A wall per span, as Surface Extrudes saved before #27717 have: what #9009 is about.
+    run(&mut s, "surface.extrude", json!({"sketch": "Wave", "curves": [wave], "distance": "wall_h", "body_name": "Wall", "whole_curves": false}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Roof"}));
     // XZ sketch y is world -Z, so the arc peaks at world z = 15.
     let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [50, 0], "through": [25, -15]}))["created"]["curves"][0]
