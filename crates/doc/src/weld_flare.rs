@@ -183,14 +183,21 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
     // skin under that strip, `SKIN` of the rod's radius deep below the plate's face, less the
     // plate (the kernel's exact boolean) leaves nothing up at the plate's face only where nothing
     // is missing; any end, edge or hole under the strip leaves skin reaching up to the face. A
-    // plate thinner than the skin leaves only skin below its far side, which is not missing
+    // plate thinner than the skin leaves only skin below its far side, which is not missing. The
+    // skin is laid on the picked plate face itself, not at the rod (which may stand off it or
+    // lean to it within the allowance): its section square to the rod's run along the face, its
+    // top in the face, and its reach read from the face
     let d = r * SKIN;
     let [lo, hi] = if s > 0.0 { [0.0, r] } else { [-r, 0.0] };
     let corners = [Vec2::new(lo, -d), Vec2::new(hi, -d), Vec2::new(hi, 0.0), Vec2::new(lo, 0.0)];
     let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
-    let skin = extrude_planar_regions(&frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, length)?;
+    let on_face = affine::parallelogram_point(origin, n, o, -affine::distance_along(q, n, origin), 0.0);
+    let run = affine::parallelogram_point(a, n, o, -affine::distance_along([0.0; 3], n, a), 0.0);
+    let [sx, sy] = affine::frame_axes(run, n)?;
+    let skin_frame = Plane { origin: Vec3::from(on_face), x: Vec3::from(sx), y: Vec3::from(sy) };
+    let skin = extrude_planar_regions(&skin_frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, length)?;
     if let Some(left) = boolean(&skin, plate, BoolOp::Cut)? {
-        let [_, top] = levels_along_direction(&left, Vec3::from(origin), Vec3::from(n))?;
+        let [_, top] = levels_along_direction(&left, Vec3::from(on_face), Vec3::from(n))?;
         if top > -zone {
             return Err(FlareRefusal::PlateShort);
         }
@@ -403,7 +410,8 @@ mod tests {
     /// CodeRabbit on #27469: a hole through the plate under the bead's strip between the rod's
     /// ends and middle (at x = 30, y 30.5 to 34.5), a pinhole of radius 0.1 on the toe line, and a
     /// plate edge slanting under the toe each refuse the +y side, and the −y side, whose plate is
-    /// whole, still builds; a whole plate thinner than the skin it is read with builds. A point on
+    /// whole, still builds; a whole plate thinner than the skin it is read with builds, and so does a
+    /// rod standing off a whole plate within the allowance. A point on
     /// the rod's rim (its side and its end both within reach) reads the side. Half a bar (its side trimmed at its axis), and a bar with a pocket in
     /// its side between whole rims, are not rounds.
     #[test]
@@ -432,6 +440,13 @@ mod tests {
         let thin = box_solid(Vec3::new(0.0, 0.0, 9.97), Vec3::new(100.0, 60.0, 10.0)).unwrap();
         for at in [PLUS_Y, MINUS_Y] {
             rod_on_plate(&rod, at, &thin, ON_PLATE, &FLUSH).unwrap_or_else(|e| panic!("thin plate, {at:?}: {e}"));
+        }
+        // a rod standing off a whole plate by 4 zone tolerances (within the allowance): it lies on
+        // it, and the plate is read at its own face, so both sides build
+        let lift = 4.0 * profiles::zone_tolerance().unwrap();
+        let (lifted, plate) = rod_and_plate(lift, 60.0);
+        for y in [35.0, 25.0] {
+            rod_on_plate(&lifted, [50.0, y, 15.0 + lift], &plate, ON_PLATE, &FLUSH).unwrap_or_else(|e| panic!("lifted {lift}, y {y}: {e}"));
         }
         let rim = rod_on_plate(&rod, [10.0, 35.0, 15.0], &plate, ON_PLATE, &FLUSH).unwrap();
         close(rim.body.volume_at(1e-9).unwrap(), 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0, "picked on the rim");
