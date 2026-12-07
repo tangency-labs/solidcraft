@@ -839,6 +839,12 @@ impl<'a> SurfaceToSurfaceMap<'a> {
                 {
                     return Ok(None);
                 }
+                // For directional projection, prove `map_point` takes this root and not another.
+                if let Some((e1, e2, _)) = self.dir_frame {
+                    if !self.prove_direction_hit_in_box(k, x, &c_inv, y, (e1, e2))? {
+                        return Ok(None);
+                    }
+                }
 
                 let Some(jet_root) = surface_jet_ivl(k, self.base, root_u, root_v, order)? else {
                     return Ok(None);
@@ -957,6 +963,138 @@ impl<'a> SurfaceToSurfaceMap<'a> {
         }
         Ok(true)
     }
+
+    /// Prove that for every `P ∈ x` the hit [`Self::project_direction`] returns lies by the
+    /// root the Krawczyk box `y` holds (tangency-labs/solidcraft#27930).
+    ///
+    /// `map_point` takes the root Newton reaches from the nearest node of its grid, which
+    /// across a tie between nodes need not be the root `enclose_base_uv` proved from the
+    /// middle of `x`. So: a box `big` around `y`, widened by a few tolerances' worth of
+    /// parameter, holds one root for every `P` (`q < 1` over it makes the residual
+    /// one-to-one there), and every point of `base_domain` outside `big` misses every
+    /// `P ∈ x` by more than `options.tolerance`, the residual `project_direction` accepts.
+    /// An accepted hit then lies in `big`, within the tolerance of this root. `false`
+    /// (refuse) when either part can't be shown: a possible second hit, or the budget spent.
+    fn prove_direction_hit_in_box(
+        &self,
+        k: &Kernel,
+        x: [Ivl; 3],
+        c_inv: &[[f64; 2]; 2],
+        y: [Ivl; 2],
+        (e1, e2): (Vec3, Vec3),
+    ) -> Result<bool> {
+        let u0 = self.base_domain.u_min();
+        let u1 = self.base_domain.u_max();
+        let v0 = self.base_domain.v_min();
+        let v1 = self.base_domain.v_max();
+        let tol = self.options.tolerance;
+        // Parameter moved per unit of residual, as the preconditioner sees it.
+        let c_norm =
+            (c_inv[0][0].abs() + c_inv[0][1].abs()).max(c_inv[1][0].abs() + c_inv[1][1].abs());
+        let reach = round_up(4.0 * tol * c_norm);
+        if !reach.is_finite() {
+            return Ok(false);
+        }
+        let widen = |i: Ivl, lo: f64, hi: f64| {
+            let by = reach.max(0.5 * (i.hi - i.lo));
+            Ivl::new((i.lo - by).max(lo), (i.hi + by).min(hi))
+        };
+        let big = [widen(y[0], u0, u1), widen(y[1], v0, v1)];
+
+        let e1v = v3_vec(e1);
+        let e2v = v3_vec(e2);
+        let Some(jet) = self.base_jet(k, big[0], big[1], 1)? else {
+            return Ok(false);
+        };
+        let jac_rows = [
+            [v3_dot(jet.su, e1v), v3_dot(jet.sv, e1v)],
+            [v3_dot(jet.su, e2v), v3_dot(jet.sv, e2v)],
+        ];
+        let (_, q) = contraction(c_inv, &jac_rows);
+        if q.is_nan() || q >= 1.0 {
+            return Ok(false);
+        }
+
+        let xp = V3 {
+            x: x[0],
+            y: x[1],
+            z: x[2],
+        };
+        // Least squared residual of the surface points `s` against every `P ∈ x`.
+        let least2 = |s: V3<Ivl>| {
+            let r = v3_sub(s, xp);
+            let m1 = Ivl::from(v3_dot(r, e1v).mig());
+            let m2 = Ivl::from(v3_dot(r, e2v).mig());
+            (m1 * m1 + m2 * m2).lo
+        };
+        // `map_point` compares its residual with the tolerance in floats: leave it room.
+        let miss2 = round_up(tol * tol * (1.0 + 1e-6));
+        let inside = |pc: [f64; 4]| {
+            pc[0] >= big[0].lo && pc[1] <= big[0].hi && pc[2] >= big[1].lo && pc[3] <= big[1].hi
+        };
+        let overlaps = |pc: [f64; 4]| {
+            pc[0] < big[0].hi && pc[1] > big[0].lo && pc[2] < big[1].hi && pc[3] > big[1].lo
+        };
+
+        let mut work = vec![[u0, u1, v0, v1]];
+        let mut budget: usize = 1024;
+        while let Some(pc) = work.pop() {
+            if inside(pc) {
+                continue;
+            }
+            let Some(rem) = budget.checked_sub(1) else {
+                return Ok(false);
+            };
+            budget = rem;
+            let [pu0, pu1, pv0, pv1] = pc;
+            if overlaps(pc) {
+                // Cut along `big`'s edges; the part inside it is dropped when popped.
+                for (ua, ub) in cut_at(pu0, pu1, big[0]) {
+                    for (va, vb) in cut_at(pv0, pv1, big[1]) {
+                        work.push([ua, ub, va, vb]);
+                    }
+                }
+                continue;
+            }
+            let (pu, pv) = (Ivl::new(pu0, pu1), Ivl::new(pv0, pv1));
+            let Some(piece) = self.base_jet(k, pu, pv, 0)? else {
+                return Ok(false);
+            };
+            if least2(piece.p) > miss2 {
+                continue;
+            }
+            // Its middle may be a second hit for some `P ∈ x`: refuse rather than search on.
+            let um = 0.5 * (pu0 + pu1);
+            let vm = 0.5 * (pv0 + pv1);
+            let Some(at_mid) = self.base_jet(k, Ivl::from(um), Ivl::from(vm), 0)? else {
+                return Ok(false);
+            };
+            if least2(at_mid.p) <= miss2 {
+                return Ok(false);
+            }
+            work.extend([
+                [pu0, um, pv0, vm],
+                [pu0, um, vm, pv1],
+                [um, pu1, pv0, vm],
+                [um, pu1, vm, pv1],
+            ]);
+        }
+        Ok(true)
+    }
+}
+
+/// `[lo, hi]` cut at the ends of `at` that fall strictly inside it.
+fn cut_at(lo: f64, hi: f64, at: Ivl) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(3);
+    let mut from = lo;
+    for t in [at.lo, at.hi] {
+        if t > from && t < hi {
+            out.push((from, t));
+            from = t;
+        }
+    }
+    out.push((from, hi));
+    out
 }
 
 impl SpaceMap for SurfaceToSurfaceMap<'_> {

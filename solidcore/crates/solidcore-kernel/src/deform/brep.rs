@@ -1446,6 +1446,50 @@ mod tests {
         Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)))
     }
 
+    /// `B(u, v) = ((u - a)², v, u)` on `[0, 1]²`, a sheet folded over `x`: a line along `+Z`
+    /// through a small enough `x > 0` meets it twice, at `u = a ± √x`.
+    fn folded_sheet(a: f64) -> Surface {
+        let xs = [a * a, a * a - a, (1.0 - a) * (1.0 - a)];
+        let mut grid = Vec::new();
+        for (x, z) in xs.into_iter().zip([0.0, 0.5, 1.0]) {
+            let mut row = Vec::new();
+            for iv in 0..=1_i32 {
+                row.push(CPoint::from_point(Vec3::new(x, f64::from(iv), z)));
+            }
+            grid.push(row);
+        }
+        let nurb = NurbSurface::new(
+            grid,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)))
+    }
+
+    /// A bilinear sheet over `[0, 1]²` through `corner(s, t)` at `s, t ∈ {0, 1}`.
+    fn bilinear_sheet(corner: impl Fn(f64, f64) -> Vec3) -> Surface {
+        let mut grid = Vec::new();
+        for iu in 0..=1_i32 {
+            let mut row = Vec::new();
+            for iv in 0..=1_i32 {
+                row.push(CPoint::from_point(corner(f64::from(iu), f64::from(iv))));
+            }
+            grid.push(row);
+        }
+        let nurb = NurbSurface::new(
+            grid,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)))
+    }
+
     #[test]
     fn identity_surface_map_preserves_box_volume() {
         let mut k = Kernel::new(&KernelOptions::default());
@@ -1846,5 +1890,77 @@ mod tests {
         .unwrap();
         let vol = brep_volume_default(&k, &mut out, 1e-9).unwrap();
         assert!((vol - 4.0 * root2).abs() < 1e-6, "volume {vol}");
+    }
+
+    /// tangency-labs/solidcraft#27930: along `+Z` onto a sheet folded over `x`, `map_point`
+    /// takes the root Newton reaches from the nearest node of its 10 × 10 grid, and at
+    /// `v = 4/9` the nodes `u = 2/9` and `u = 7/9` nearly tie: just above the tie in `x` it
+    /// takes `u ≈ 0.222`, just below it `u ≈ 0.778`. A box over the tie was enclosed around
+    /// its middle's root alone, so a fit through that root could be certified while
+    /// `map_point` sent part of the cell half a unit away. The second hit now refuses the
+    /// enclosures, and the fit is not certified.
+    #[test]
+    fn directional_projection_refuses_a_box_where_map_point_takes_another_root() {
+        let k = Kernel::new(&KernelOptions::default());
+        let a = 0.500_001;
+        let base = folded_sheet(a);
+        let control = flat_sheet_surface(1.0, 1.0);
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let map = SurfaceToSurfaceMap::new(
+            &base,
+            dom,
+            &control,
+            dom,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+
+        // The `x` where the nodes `u = 2/9` and `u = 7/9` tie at `v = 4/9`.
+        let (d2, d7) = (2.0 / 9.0 - a, 7.0 / 9.0 - a);
+        let tie = 0.5 * (d2 * d2 + d7 * d7);
+        let y = 4.0 / 9.0;
+        // Translate onto `C(u, v) = (u, v, 0)` sends `P` to `(u, P.y, P.z - u)`.
+        let above = map.map_point(&k, Point3::new(tie + 1e-4, y, 0.5)).unwrap();
+        let below = map.map_point(&k, Point3::new(tie - 1e-4, y, 0.5)).unwrap();
+        let root_above = a - (tie + 1e-4).sqrt();
+        let root_below = a + (tie - 1e-4).sqrt();
+        assert!((above.x - root_above).abs() < 1e-6, "{above:?}");
+        assert!((below.x - root_below).abs() < 1e-6, "{below:?}");
+
+        let (x0, y0) = (tie - 1e-4, y - 1e-4);
+        let cell = [(x0, tie + 3e-4), (y0, y + 1e-4), (0.5, 0.5)];
+        assert!(
+            map.enclose_box(&k, cell).unwrap().is_none(),
+            "box enclosure"
+        );
+        assert!(
+            map.enclose_jet(&k, cell).unwrap().is_none(),
+            "jet enclosure"
+        );
+
+        // A fit through the `u ≈ 0.222` root, the one the cell's middle (above the tie) takes.
+        let corner = |s: f64, t: f64| Vec3::new(x0 + 4e-4 * s, y0 + 2e-4 * t, 0.5);
+        let orig = bilinear_sheet(corner);
+        let fitted = bilinear_sheet(|s, t| {
+            let p = corner(s, t);
+            let u = a - p.x.sqrt();
+            Vec3::new(u, p.y, p.z - u)
+        });
+        // Below the tie `map_point` takes the other root, half a unit from the fit.
+        let p = orig.evaluate_point(&k, Point2::new(0.0, 0.5)).unwrap();
+        let q = fitted.evaluate_point(&k, Point2::new(0.0, 0.5)).unwrap();
+        let off = (map.map_point(&k, p).unwrap() - q).length();
+        assert!(off > 0.5, "map_point is {off} from the fit there");
+        let span = [0.0, 1.0];
+        let outcome = certify_surface_fit(&k, &orig, &fitted, &span, &span, &map, 1e-3);
+        assert!(
+            !matches!(outcome, Ok(CertOutcome::Certified(_))),
+            "a fit over two roots was certified"
+        );
     }
 }
