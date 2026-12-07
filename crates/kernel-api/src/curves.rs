@@ -18,6 +18,27 @@ use crate::Backend;
 #[error("{0}")]
 pub struct CurveRefused(pub String);
 
+/// A rational B-spline borrowed for a continuous gap query.
+#[derive(Clone, Copy, Debug)]
+pub struct RationalCurveRef<'a> {
+    pub degree: usize,
+    pub knots: &'a [f64],
+    /// Homogeneous coefficients `[x*w, y*w, z*w, w]`.
+    pub controls: &'a [[f64; 4]],
+}
+
+/// A fitted restriction and the interval it covers on its logical rim.
+pub type RimPiece<'a> = ([f64; 2], RationalCurveRef<'a>);
+
+/// A rim proof refused its input or exhausted the caller's work allowance.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RimError {
+    #[error("invalid spline: {0}")]
+    Invalid(String),
+    #[error("spline too large: {0}")]
+    TooLarge(String),
+}
+
 /// Point and unit tangent sampled along a free curve at a given arc length.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurveSample {
@@ -77,6 +98,27 @@ impl CurveAt {
 
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
+    /// Certify the maximum gap across both complete fitted rims. Each flag reverses the
+    /// corresponding rim. `None` means the given tolerance could not be certified.
+    fn rational_rim_gap(
+        &self,
+        first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError>;
+    /// As [`Self::rational_rim_gap`], against a native unit-domain spline whose
+    /// interior knots need not form Bézier spans. Both queries debit the same caller budget.
+    fn rational_rim_to_native_gap(
+        &self,
+        fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        native: RationalCurveRef<'_>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError>;
+
     /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
     fn piece_plane_crossings(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `curve` over `interval` meets `plane`: lying in it, or its isolated points and parts.
@@ -125,9 +167,10 @@ pub trait Curves: Backend {
     /// spans) the removals are exact but for rounding, and the spline holds as few control points
     /// as its smoothness allows; a corner's knot stays. Its ends do not move.
     fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused>;
-    /// `curve` (a clamped, unweighted spline) with the joints it does not need taken out: at each
-    /// knot held as many times as its degree, copies removed one at a time while the kernel's
-    /// certified bounds of the moves add up to at most `tolerance`. On its own knots, so only
+    /// `curve` (a clamped spline or rational spline) with the joints it does not need taken out: at
+    /// each knot held as many times as its degree, copies removed one at a time while the kernel's
+    /// certified bounds of the moves (a rational curve's bounding its own points, not the
+    /// homogeneous ones) add up to at most `tolerance`. On its own knots, so only
     /// joints the curve crosses with one derivative in its own parameter lose copies.
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused>;
     /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within

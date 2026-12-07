@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.57.0"
+version = "0.58.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -108,6 +108,8 @@ solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
 cad-mesh = { path = "solidcore/crates/cad-mesh" }
+# The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+cad-geom = { path = "solidcore/crates/cad-geom" }
 # The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-nurbs = { path = "solidcore/crates/cad-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
