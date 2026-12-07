@@ -484,7 +484,7 @@ pub(crate) fn stored_net_distance(
 
 /// The net's Bezier pieces over the definition's (s, t), each net ordered by increasing s
 /// and t.
-pub(super) fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
+pub(super) fn pieces(pb: &ProceduralBlend, ld: usize, degree_s: usize) -> Result<Vec<Piece>> {
     let not_its = || SolidError::invalid_input(OP, "the net is not of its definition's degrees");
     let d = pb.definition();
     let nurb = pb.net().gw_nurb().ok_or_else(|| {
@@ -502,7 +502,7 @@ pub(super) fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
             let (p, q) = patch.degrees();
             // (p, q) along (u, v); s is u unless the map is swapped
             let (ds, dt) = if d.swapped { (q, p) } else { (p, q) };
-            if ds != 3 || dt + 1 != ld {
+            if ds != degree_s || dt + 1 != ld {
                 return Err(not_its());
             }
             let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
@@ -698,7 +698,7 @@ fn recertify_in_frame(
     };
 
     // each piece's span
-    let pieces = pieces(pb, ld)?;
+    let pieces = pieces(pb, ld, 3)?;
     let floor = precision_floor(k, faces, d.order, pb.net())?;
     let mut span_of = Vec::new();
     let mut used = vec![false; sigma.len()];

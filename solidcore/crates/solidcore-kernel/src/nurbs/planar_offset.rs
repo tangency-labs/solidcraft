@@ -1,4 +1,4 @@
-//! The offset of a planar polynomial B-spline curve as one compact cubic B-spline, with a
+//! The offset of a planar polynomial B-spline curve as one compact quintic B-spline, with a
 //! certified bound on its distance from the exact offset.
 //!
 //! Upstream: none (not upstream; solidcore-native).
@@ -15,11 +15,14 @@
 //! `MAX_BOUND_SPLITS` (6) levels, the spans at [`MAX_OFFSET_SPANS`].
 //!
 //! The offset of `B(t)` by `d` is `O(t) = B(t) + d n(t)`, `n` the unit normal to the right
-//! of `B'` in the plane. It is not a polynomial curve, so it is fitted: one cubic Hermite
-//! piece per span through `O` and `O'` at the span's ends, a span halved only where its
-//! piece is not proved within the tolerance. The pieces join with one derivative (a double
-//! knot), so the fit is one clamped cubic B-spline. Its breakpoints include every knot of
-//! `B` (where `O` is only as smooth as `B'`), and nothing else is forced.
+//! of `B'` in the plane. It is not a polynomial curve, so it is fitted: one quintic Hermite
+//! piece per span through `O`, `O'` and `O''` at the span's ends, a span halved only where
+//! its piece is not proved within the tolerance (its error falls with the sixth power of the
+//! span, a cubic's with the fourth: about three times fewer spans at part tolerances). The
+//! pieces join with one derivative (a knot four times), so the fit is one clamped quintic
+//! B-spline; it is then refitted on fewer knots ([`fit_planar_offset`]). Its breakpoints
+//! include every knot of `B` (where `O` is only once differentiable for a cubic `B`: `O''`
+//! takes `B'''`), and nothing else is forced.
 //!
 //! # The certificate
 //!
@@ -60,10 +63,15 @@ const SEARCH_SPLITS: u32 = 2;
 /// The relative rounding allowance on every bound formed from coefficients.
 const ROUNDING: f64 = 1.0e-12;
 
-/// A cubic B-spline in the plane: clamped, `knots` the full knot vector.
+/// The degree of a fitted offset.
+pub const FIT_DEGREE: usize = 5;
+
+/// A polynomial B-spline in the plane: `knots` the full knot vector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanarSpline {
-    /// The full knot vector (degree 3, clamped).
+    /// The degree.
+    pub degree: usize,
+    /// The full knot vector.
     pub knots: Vec<f64>,
     /// The control points.
     pub points: Vec<Point2>,
@@ -73,7 +81,7 @@ pub struct PlanarSpline {
 /// at the same parameter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OffsetFit {
-    /// The offset, a clamped cubic B-spline with a double knot at every breakpoint.
+    /// The offset, a clamped B-spline of [`FIT_DEGREE`].
     pub curve: PlanarSpline,
     /// The breakpoints (the curve's distinct knots), the ends included.
     pub breaks: Vec<f64>,
@@ -81,15 +89,15 @@ pub struct OffsetFit {
     pub bound: f64,
 }
 
-/// One cubic Bezier piece of the profile on `[a, b]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// One Bezier piece of a planar B-spline on `[a, b]` (of the profile, or of a fit).
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProfilePiece {
     /// The span's start.
     pub a: f64,
     /// The span's end.
     pub b: f64,
-    /// Its Bezier control points.
-    pub cps: [Point2; 4],
+    /// Its Bezier control points (degree + 1 of them).
+    pub cps: Vec<Point2>,
 }
 
 // ----- small Bernstein helpers (degree-generic on slices, no indexing) -----
@@ -191,6 +199,37 @@ pub(crate) fn restrict(c: &[Point2], t0: f64, t1: f64) -> Vec<Point2> {
     left
 }
 
+/// A Bezier (points) raised to `degree` (exact: the same polynomial); as it is when it is
+/// already of that degree or higher.
+#[must_use]
+pub fn elevate_points(c: &[Point2], degree: usize) -> Vec<Point2> {
+    let mut cur = c.to_vec();
+    while !cur.is_empty() && cur.len() < degree + 1 {
+        let n = cur.len(); // the new degree
+        let mut next = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let w = i as f64 / n as f64;
+            let a = if i == 0 {
+                None
+            } else {
+                cur.get(i - 1).copied()
+            };
+            let b = cur.get(i).copied();
+            next.push(match (a, b) {
+                (Some(a), Some(b)) => {
+                    Point2::new(w * a.x + (1.0 - w) * b.x, w * a.y + (1.0 - w) * b.y)
+                }
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => Point2::new(f64::NAN, f64::NAN),
+            });
+        }
+        cur = next;
+    }
+    cur
+}
+
 /// The hodograph (derivative in the Bezier's own `[0, 1]`).
 fn hodograph(c: &[Point2]) -> Vec<Point2> {
     let n = c.len().saturating_sub(1) as f64;
@@ -239,6 +278,10 @@ fn piece_bound(
         let r = piece_bound(&br, &fr, d, tol, depth + 1, max_depth)?;
         Some(l.max(r))
     };
+    // (the two on one degree: the profile's piece raised to the fit's, or the other way)
+    let degree = bz.len().max(fz.len()).saturating_sub(1);
+    let (bz_e, fz_e) = (elevate_points(bz, degree), elevate_points(fz, degree));
+    let (bz, fz) = (bz_e.as_slice(), fz_e.as_slice());
     let db: Vec<Point2> = fz
         .iter()
         .zip(bz)
@@ -288,24 +331,27 @@ fn piece_bound(
     Some(bound)
 }
 
-/// The proved bound of `|F - O|` (module notes) for the profile's cubic Bezier piece `bz`
-/// and a cubic Bezier `fz` on the same span (their own `[0, 1]`), offset `d`: split while
+/// The proved bound of `|F - O|` (module notes) for the profile's Bezier piece `bz` and a
+/// Bezier `fz` on the same span (their own `[0, 1]`), offset `d`: split while
 /// over `tol`, as a fit's pieces are proved. `None` where `F` is not proved on the offset's
 /// side or the offset regular ([`MIN_SPEED_RATIO`]) within the splits.
 #[must_use]
 pub fn certify_offset_piece(bz: &[Point2], fz: &[Point2], d: f64, tol: f64) -> Option<f64> {
-    if bz.len() != 4 || fz.len() != 4 || !d.is_finite() || d == 0.0 || tol.is_nan() {
+    if bz.len() < 2 || fz.len() < 2 || !d.is_finite() || d == 0.0 || tol.is_nan() {
         return None;
     }
     piece_bound(bz, fz, d, tol, 0, MAX_BOUND_SPLITS)
 }
 
-/// The exact offset point and its derivative at the start (`end = false`) or end of the
-/// profile piece `bz` on `[a, b]`.
-fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<(Point2, Point2)> {
+/// The exact offset's point and its first two derivatives (in t) at the start (`end = false`)
+/// or end of the profile piece `bz` on `[a, b]`: `O' = B' k`, `k = 1 + d kappa`, and
+/// `O'' = B'' k + B' d kappa'`, with `kappa = c / |B'|^3`, `c = B' x B''`,
+/// `kappa' = (B' x B''') / |B'|^3 - 3 c (B' . B'') / |B'|^5`.
+fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<[Point2; 3]> {
     let h = b - a;
     let b1 = hodograph(bz);
     let b2 = hodograph(&b1);
+    let b3 = hodograph(&b2);
     let pick = |c: &[Point2]| {
         if end {
             c.last().copied()
@@ -314,11 +360,15 @@ fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<(Point
         }
     };
     let p = pick(bz)?;
-    let v = pick(&b1)?; // in the piece's own parameter: / h for t
+    // in the piece's own parameter, / h per derivative for t (a line or a parabola has no
+    // third derivative: zero)
+    let v = pick(&b1)?;
     let w = pick(&b2)?;
-    let (v, w) = (
+    let z = pick(&b3).unwrap_or(Point2::new(0.0, 0.0));
+    let (v, w, z) = (
         Point2::new(v.x / h, v.y / h),
         Point2::new(w.x / (h * h), w.y / (h * h)),
+        Point2::new(z.x / (h * h * h), z.y / (h * h * h)),
     );
     let s = v.x * v.x + v.y * v.y;
     if s <= 0.0 || !s.is_finite() {
@@ -327,36 +377,52 @@ fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<(Point
     let len = s.sqrt();
     let n = Point2::new(v.y / len, -v.x / len);
     let c = v.x * w.y - v.y * w.x;
-    let k = 1.0 + d * c / (s * len);
+    let kappa = c / (s * len);
+    let k = 1.0 + d * kappa;
     // the offset folds (or nearly) here: no fit
     if k < MIN_SPEED_RATIO || k.is_nan() {
         return None;
     }
-    Some((
+    let c1 = v.x * z.y - v.y * z.x;
+    let vw = v.x * w.x + v.y * w.y;
+    let kappa1 = c1 / (s * len) - 3.0 * c * vw / (s * s * len);
+    Some([
         Point2::new(p.x + d * n.x, p.y + d * n.y),
         Point2::new(v.x * k, v.y * k),
-    ))
+        Point2::new(w.x * k + v.x * d * kappa1, w.y * k + v.y * d * kappa1),
+    ])
 }
 
-/// The Hermite piece through the offset's jets at the ends of `[a, b]` (the profile piece
-/// `bz` there, in its own `[0, 1]`).
-fn hermite(bz: &[Point2], a: f64, b: f64, d: f64) -> Option<[Point2; 4]> {
-    let (p0, v0) = offset_jet(bz, a, b, false, d)?;
-    let (p1, v1) = offset_jet(bz, a, b, true, d)?;
-    let h = (b - a) / 3.0;
-    Some([
+/// The quintic Hermite piece through the offset's jets at the ends of `[a, b]` (the profile
+/// piece `bz` there, in its own `[0, 1]`): `P1 = P0 + h/5 O'`, `P2 = P0 + 2h/5 O' + h^2/20 O''`,
+/// mirrored at the end.
+fn hermite(bz: &[Point2], a: f64, b: f64, d: f64) -> Option<Vec<Point2>> {
+    let [p0, v0, a0] = offset_jet(bz, a, b, false, d)?;
+    let [p1, v1, a1] = offset_jet(bz, a, b, true, d)?;
+    let h = b - a;
+    let (f, g) = (h / 5.0, h * h / 20.0);
+    Some(vec![
         p0,
-        Point2::new(p0.x + h * v0.x, p0.y + h * v0.y),
-        Point2::new(p1.x - h * v1.x, p1.y - h * v1.y),
+        Point2::new(p0.x + f * v0.x, p0.y + f * v0.y),
+        Point2::new(
+            p0.x + 2.0 * f * v0.x + g * a0.x,
+            p0.y + 2.0 * f * v0.y + g * a0.y,
+        ),
+        Point2::new(
+            p1.x - 2.0 * f * v1.x + g * a1.x,
+            p1.y - 2.0 * f * v1.y + g * a1.y,
+        ),
+        Point2::new(p1.x - f * v1.x, p1.y - f * v1.y),
         p1,
     ])
 }
 
 /// The offset by `d` of the profile given as its Bezier pieces (consecutive, each on its own
 /// span, the profile's knots at their joins), fitted within `tol` of the exact offset at the
-/// same parameter: one clamped cubic B-spline. The Hermite pieces through the offset's jets
-/// (a double knot at each breakpoint) are refitted on as few of their knots as hold it, each
-/// knot of the profile held twice, and kept when the refit is proved within `tol` of the exact
+/// same parameter: one clamped B-spline of [`FIT_DEGREE`]. The Hermite pieces through the
+/// offset's jets (a knot four times at each breakpoint) are refitted on as few of their knots
+/// as hold it, each knot of the profile held four times (the offset is once differentiable
+/// there), and kept when the refit is proved within `tol` of the exact
 /// offset itself. `None` where it cannot be proved (the offset folds, a piece's speed vanishes) or needs more than
 /// [`MAX_OFFSET_SPANS`] spans.
 #[must_use]
@@ -372,18 +438,18 @@ pub fn fit_planar_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<Of
 /// (its bound is proved against the exact offset again, whole).
 const DENSE_SHARE: f64 = 0.4;
 
-/// [`fit_planar_offset`]'s first step: one cubic Hermite piece per span through the offset's
-/// jets, a span halved where its piece is not proved within `tol`, joined with a double knot.
+/// [`fit_planar_offset`]'s first step: one quintic Hermite piece per span through the offset's
+/// jets, a span halved where its piece is not proved within `tol`, joined with one derivative.
 fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit> {
     // each fitted piece: (a, b, its Bezier); a piece over tol is halved
-    let mut out: Vec<(f64, f64, [Point2; 4])> = Vec::new();
+    let mut out: Vec<(f64, f64, Vec<Point2>)> = Vec::new();
     for pc in pieces {
         if pc.b <= pc.a || pc.a.is_nan() || pc.b.is_nan() {
             return None;
         }
         // a stack of sub-spans of this piece, in its own [0, 1]
         let mut todo: Vec<(f64, f64)> = vec![(0.0, 1.0)];
-        let mut done: Vec<(f64, f64, [Point2; 4], f64)> = Vec::new();
+        let mut done: Vec<(f64, f64, Vec<Point2>, f64)> = Vec::new();
         while let Some((u0, u1)) = todo.pop() {
             if out.len() + done.len() + todo.len() > MAX_OFFSET_SPANS {
                 return None;
@@ -410,25 +476,29 @@ fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit
         }
     }
     out.sort_by(|x, y| x.0.total_cmp(&y.0));
-    // the B-spline: a double knot at each inner breakpoint (the joint point dropped: the
-    // pieces meet with one derivative there, both Hermite pieces taking O' at the joint)
+    // the B-spline: each inner breakpoint a knot FIT_DEGREE - 1 times (the joint point
+    // dropped: the pieces meet with one derivative there, both Hermite pieces taking O' at
+    // the joint)
     let first = out.first()?;
     let t0 = first.0;
-    let mut knots = vec![t0; 4];
-    let mut points = vec![first.2[0]];
+    let mut knots = vec![t0; FIT_DEGREE + 1];
+    let mut points = vec![*first.2.first()?];
     let mut breaks = vec![t0];
     for (i, (_, b, fz)) in out.iter().enumerate() {
-        points.push(fz[1]);
-        points.push(fz[2]);
+        points.extend(fz.iter().skip(1).take(FIT_DEGREE - 1));
         if i + 1 == out.len() {
-            points.push(fz[3]);
-            knots.extend([*b; 4]);
+            points.push(*fz.last()?);
+            knots.extend(core::iter::repeat_n(*b, FIT_DEGREE + 1));
         } else {
-            knots.extend([*b; 2]);
+            knots.extend(core::iter::repeat_n(*b, FIT_DEGREE - 1));
         }
         breaks.push(*b);
     }
-    let curve = PlanarSpline { knots, points };
+    let curve = PlanarSpline {
+        degree: FIT_DEGREE,
+        knots,
+        points,
+    };
     // the stored curve proved again, from its own control points (the dropped joints and
     // the knots as stored)
     let stored = bezier_pieces(&curve)?;
@@ -448,7 +518,7 @@ fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit
 }
 
 /// The dense fit refitted on fewer of its knots ([`fit_shared_knots`]: least squares, the ends
-/// and their derivatives held, every knot of the profile held twice), kept only when it has
+/// and their derivatives held, every knot of the profile held four times), kept only when it has
 /// fewer control points and is proved within `tol` of the exact offset ([`piece_bound`] on
 /// every span of the refit cut at the profile's knots).
 fn coarsened(pieces: &[ProfilePiece], d: f64, tol: f64, dense: &OffsetFit) -> Option<OffsetFit> {
@@ -479,13 +549,14 @@ fn coarsened_at(
         .iter()
         .map(|p| CPoint::new(p.x, p.y, NOZ, NOW))
         .collect();
-    let source = Curve::new(pw, 3, dense.curve.knots.clone()).ok()?;
+    let source = Curve::new(pw, dense.curve.degree, dense.curve.knots.clone()).ok()?;
     let profile_knots: Vec<f64> = pieces.iter().skip(1).map(|p| p.a).collect();
     let held: Vec<HeldKnot> = profile_knots
         .iter()
         .map(|&at| HeldKnot {
             at,
-            multiplicity: 2,
+            // (the offset is once differentiable there: O'' takes the profile's B''')
+            multiplicity: dense.curve.degree.saturating_sub(1).max(1),
         })
         .collect();
     let fit = fit_shared_knots(&[source], &[budget], &held, true).ok()?;
@@ -494,6 +565,7 @@ fn coarsened_at(
         return None;
     }
     let curve = PlanarSpline {
+        degree: dense.curve.degree,
         knots: c.knots().to_vec(),
         points: c.cpts().iter().map(|q| Point2::new(q.x, q.y)).collect(),
     };
@@ -522,10 +594,10 @@ fn coarsened_at(
     })
 }
 
-/// The blossom of the cubic Bezier `c` on `[a, b]` at `u`.
-fn bezier_blossom(c: &[Point2; 4], a: f64, b: f64, u: [f64; 3]) -> Point2 {
+/// The blossom of the Bezier `c` on `[a, b]` at `u` (as many arguments as its degree).
+fn bezier_blossom(c: &[Point2], a: f64, b: f64, u: &[f64]) -> Option<Point2> {
     let mut cur: Vec<Point2> = c.to_vec();
-    for uk in u {
+    for &uk in u {
         let s = (uk - a) / (b - a);
         cur = cur
             .iter()
@@ -533,28 +605,39 @@ fn bezier_blossom(c: &[Point2; 4], a: f64, b: f64, u: [f64; 3]) -> Point2 {
             .map(|(&p, &q)| Point2::new(p.x + s * (q.x - p.x), p.y + s * (q.y - p.y)))
             .collect();
     }
-    cur.first().copied().unwrap_or(c[0])
+    cur.first().copied()
 }
 
-/// The profile on the full cubic knot vector `knots` (clamped on the profile's domain, its
-/// breakpoints among them, each of the profile's knots at least once): its control points the
-/// blossoms of its polynomial pieces at three consecutive knots (exact, up to rounding: the
-/// profile lies in the spline space of `knots`). `None` for knots that do not hold it.
+/// The profile on the full knot vector `knots` of `degree` (clamped on the profile's domain,
+/// its breakpoints among them, each of the profile's knots as often as its smoothness needs):
+/// its control points the blossoms of its polynomial pieces, raised to `degree`, at `degree`
+/// consecutive knots (exact, up to rounding: the profile lies in the spline space of
+/// `knots`). `None` for knots that do not hold it.
 #[must_use]
-pub fn profile_on_knots(pieces: &[ProfilePiece], knots: &[f64]) -> Option<PlanarSpline> {
-    let n = knots.len().checked_sub(4)?;
+pub fn profile_on_knots(
+    pieces: &[ProfilePiece],
+    degree: usize,
+    knots: &[f64],
+) -> Option<PlanarSpline> {
+    let n = knots.len().checked_sub(degree + 1)?;
     let mut points = Vec::with_capacity(n);
     for i in 0..n {
-        let u = [*knots.get(i + 1)?, *knots.get(i + 2)?, *knots.get(i + 3)?];
-        // a span [K_l, K_l+1] of some length with i <= l <= i + 3: the piece of the profile there
-        let (a, b) = (i..=i + 3)
+        let u = knots.get(i + 1..=i + degree)?;
+        // a span [K_l, K_l+1] of some length with i <= l <= i + degree: the profile's piece there
+        let (a, b) = (i..=i + degree)
             .filter_map(|l| Some((*knots.get(l)?, *knots.get(l + 1)?)))
             .find(|(a, b)| b > a)?;
         let mid = 0.5 * (a + b);
         let pc = pieces.iter().find(|p| p.a <= mid && mid <= p.b)?;
-        points.push(bezier_blossom(&pc.cps, pc.a, pc.b, u));
+        points.push(bezier_blossom(
+            &elevate_points(&pc.cps, degree),
+            pc.a,
+            pc.b,
+            u,
+        )?);
     }
     Some(PlanarSpline {
+        degree,
         knots: knots.to_vec(),
         points,
     })
@@ -572,24 +655,22 @@ pub fn split_profile_at(pieces: &[ProfilePiece], breaks: &[f64]) -> Option<Vec<P
         let h = pc.b - pc.a;
         let u0 = ((a - pc.a) / h).clamp(0.0, 1.0);
         let u1 = ((b - pc.a) / h).clamp(0.0, 1.0);
-        let c = restrict(&pc.cps, u0, u1);
-        let cps: [Point2; 4] = [*c.first()?, *c.get(1)?, *c.get(2)?, *c.get(3)?];
+        let cps = restrict(&pc.cps, u0, u1);
         out.push(ProfilePiece { a: *a, b: *b, cps });
     }
     Some(out)
 }
 
-/// The blossom of a cubic B-spline (`knots` full, `points`) on the span starting at knot
-/// index `l` (`knots[l] <= x < knots[l + 1]`) at the arguments `u`.
-fn blossom(knots: &[f64], points: &[Point2], l: usize, u: [f64; 3]) -> Option<Point2> {
-    let p = 3;
+/// The blossom of a B-spline of degree `p` (`knots` full, `points`) on the span starting at
+/// knot index `l` (`knots[l] <= x < knots[l + 1]`) at the `p` arguments `u`.
+fn blossom(knots: &[f64], points: &[Point2], p: usize, l: usize, u: &[f64]) -> Option<Point2> {
     let mut d: Vec<Point2> = (0..=p)
-        .map(|j| points.get(l + j - p).copied())
+        .map(|j| points.get((l + j).checked_sub(p)?).copied())
         .collect::<Option<_>>()?;
     for (k, &uk) in (1..=p).zip(u.iter()) {
         // d_j (j = p down to k), knots t_{l - p + j} .. t_{l + j - k + 1}
         for j in (k..=p).rev() {
-            let ti = *knots.get(l + j - p)?;
+            let ti = *knots.get((l + j).checked_sub(p)?)?;
             let tk = *knots.get(l + j + 1 - k)?;
             let den = tk - ti;
             let alpha = if den == 0.0 { 0.0 } else { (uk - ti) / den };
@@ -601,15 +682,15 @@ fn blossom(knots: &[f64], points: &[Point2], l: usize, u: [f64; 3]) -> Option<Po
     d.get(p).copied()
 }
 
-/// A cubic B-spline (any knot vector of degree 3, clamped or not) as its Bezier pieces over
-/// its domain `[knots[3], knots[n]]`.
+/// A B-spline (any knot vector of its degree, clamped or not) as its Bezier pieces over its
+/// domain `[knots[p], knots[n]]`.
 ///
 /// `None` for a knot vector that does not fit the points.
 #[must_use]
 pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
-    let p = 3;
+    let p = c.degree;
     let n = c.points.len();
-    if n < p + 1 || c.knots.len() != n + p + 1 {
+    if p == 0 || n < p + 1 || c.knots.len() != n + p + 1 {
         return None;
     }
     let mut out = Vec::new();
@@ -619,12 +700,12 @@ pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
         if b <= a {
             continue;
         }
-        let cps = [
-            blossom(&c.knots, &c.points, l, [a, a, a])?,
-            blossom(&c.knots, &c.points, l, [a, a, b])?,
-            blossom(&c.knots, &c.points, l, [a, b, b])?,
-            blossom(&c.knots, &c.points, l, [b, b, b])?,
-        ];
+        let cps = (0..=p)
+            .map(|i| {
+                let u: Vec<f64> = (0..p).map(|j| if j < p - i { a } else { b }).collect();
+                blossom(&c.knots, &c.points, p, l, &u)
+            })
+            .collect::<Option<Vec<_>>>()?;
         out.push(ProfilePiece { a, b, cps });
     }
     Some(out)
@@ -640,7 +721,7 @@ mod tests {
         vec![ProfilePiece {
             a: 0.0,
             b: 1.0,
-            cps: [
+            cps: vec![
                 Point2::new(0.0, 0.0),
                 Point2::new(10.0, 0.0),
                 Point2::new(20.0, 10.0),
@@ -699,7 +780,7 @@ mod tests {
     fn the_profile_on_the_fits_knots_is_the_profile() {
         let pieces = circle_quarter_pieces(0.0);
         let fit = fit_planar_offset(&pieces, 2.0, 1.0e-6).expect("fit");
-        let on = profile_on_knots(&pieces, &fit.curve.knots).expect("profile");
+        let on = profile_on_knots(&pieces, fit.curve.degree, &fit.curve.knots).expect("profile");
         assert_eq!(on.knots, fit.curve.knots);
         assert_eq!(on.points.len(), fit.curve.points.len());
         let pc = pieces.first().expect("piece");

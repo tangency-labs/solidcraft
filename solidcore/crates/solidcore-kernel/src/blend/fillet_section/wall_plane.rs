@@ -7,8 +7,8 @@
 //! the ball centre's height, the arc's corner is the profile in the plane, and the foot on the
 //! plane is the profile's offset by the radius in the plane. The arc between the feet is the
 //! rational quadratic one, a quarter circle (wall and plane are square). So the round's net is
-//! three rows on one knot vector: two copies of the profile, exact, and the offset, fitted
-//! as one compact cubic B-spline with a proved bound
+//! three rows on one knot vector: two copies of the profile, exact (raised to the fit's
+//! degree), and the offset, fitted as one compact quintic B-spline with a proved bound
 //! ([`crate::nurbs::planar_offset::fit_planar_offset`]). Its edges are those rows: the edge on
 //! the wall is the profile, the edge on the plane the offset, each one B-spline of about the
 //! profile's size, where the traced build gives one cubic Hermite piece per station
@@ -48,8 +48,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::nurbs::planar_offset::{
-    bezier_pieces, certify_offset_piece, fit_planar_offset, profile_on_knots, restrict,
-    PlanarSpline, ProfilePiece,
+    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, profile_on_knots,
+    restrict, PlanarSpline, ProfilePiece,
 };
 use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -209,10 +209,11 @@ impl Wall {
     }
 }
 
-/// A cubic curve on the round's s from its control points (3D, or uv with z 0).
+/// A curve of `degree` on the round's s from its control points (3D, or uv with z 0).
 fn curve_like(
     model: &BSplineCurve,
     dim: u64,
+    degree: usize,
     cps: &[Point3],
     knots: &[f64],
     mults: &[usize],
@@ -220,7 +221,7 @@ fn curve_like(
     let mut c = model.clone();
     c.set_canonical(&CanonicalData {
         dim,
-        degree: 3,
+        degree,
         control_points: cps,
         form: BSplineCurveForm::Unspecified,
         knot_multiplicities: mults,
@@ -301,6 +302,7 @@ impl ClosedForm {
         let d = s_w * radius * along.signum() * flip;
         let to2 = |x: Point3| Point2::new((x - plane.o).dot(ex), (x - plane.o).dot(ey));
         let profile = PlanarSpline {
+            degree: 3,
             knots: wall.knots.clone(),
             points: wall.base.iter().map(|&b| to2(b)).collect(),
         };
@@ -394,8 +396,11 @@ pub fn wall_and_plane_round(
     };
     let (ta, tb) = (first.a, last.b);
     // a closed profile, and a loop of the round that starts at its start and runs its way
-    let p_start = first.cps[0];
-    let p_end = last.cps[3];
+    let (Some(&p_start), Some(&p_second), Some(&p_end)) =
+        (first.cps.first(), first.cps.get(1), last.cps.last())
+    else {
+        return Ok(None);
+    };
     let gap = Point2::new(p_end.x - p_start.x, p_end.y - p_start.y);
     if (gap.x * gap.x + gap.y * gap.y).sqrt() > tol * 1.0e-3 {
         return Ok(None);
@@ -409,10 +414,7 @@ pub fn wall_and_plane_round(
         return Ok(None);
     }
     let dr = rail_w.evaluate(c0, 1, false, false)?;
-    let d_prof = Point2::new(
-        first.cps[1].x - first.cps[0].x,
-        first.cps[1].y - first.cps[0].y,
-    );
+    let d_prof = Point2::new(p_second.x - p_start.x, p_second.y - p_start.y);
     let Some(dr) = dr.get(1).copied() else {
         return Ok(None);
     };
@@ -437,7 +439,8 @@ pub fn wall_and_plane_round(
     let Some(fit) = fit_planar_offset(pieces, d, FIT_SHARE * tol) else {
         return Ok(None);
     };
-    let Some(prof) = profile_on_knots(pieces, &fit.curve.knots) else {
+    let degree = fit.curve.degree;
+    let Some(prof) = profile_on_knots(pieces, degree, &fit.curve.knots) else {
         return Ok(None);
     };
     if prof.points.len() != fit.curve.points.len() {
@@ -476,7 +479,7 @@ pub fn wall_and_plane_round(
         wts.extend([ws, w * ws, ws]);
     }
     let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
-        u_degree: 3,
+        u_degree: degree,
         v_degree: 2,
         control_points: &cps,
         form: BSplineSurfaceForm::Unspecified,
@@ -494,8 +497,10 @@ pub fn wall_and_plane_round(
     let lin = cf.lin;
     let greville: Vec<f64> = (0..prof.points.len())
         .map(|i| {
-            let s: f64 = full_t.iter().skip(i + 1).take(3).sum();
-            s / 3.0
+            let s: f64 = full_t.iter().skip(i + 1).take(degree).sum();
+            #[allow(clippy::cast_precision_loss)]
+            let n = degree as f64;
+            s / n
         })
         .collect();
     let wall_uv: Vec<Point3> = greville
@@ -520,18 +525,26 @@ pub fn wall_and_plane_round(
     } else {
         (&*uv1, &*uv0)
     };
-    let new_wall_uv = curve_like(wall_uv_model, wall_uv_model.dim, &wall_uv, &s_knots, &mults)?;
+    let new_wall_uv = curve_like(
+        wall_uv_model,
+        wall_uv_model.dim,
+        degree,
+        &wall_uv,
+        &s_knots,
+        &mults,
+    )?;
     let new_plane_uv = curve_like(
         plane_uv_model,
         plane_uv_model.dim,
+        degree,
         &plane_uv,
         &s_knots,
         &mults,
     )?;
-    let new_wall_rail = curve_like(rail_w, 3, &wall_row, &s_knots, &mults)?;
+    let new_wall_rail = curve_like(rail_w, 3, degree, &wall_row, &s_knots, &mults)?;
     let plane_rail_model: &BSplineCurve = if ip == 0 { rail0 } else { rail1 };
-    let new_plane_rail = curve_like(plane_rail_model, 3, &plane_row, &s_knots, &mults)?;
-    let new_centre = curve_like(center, 3, &centre_row, &s_knots, &mults)?;
+    let new_plane_rail = curve_like(plane_rail_model, 3, degree, &plane_row, &s_knots, &mults)?;
+    let new_centre = curve_like(center, 3, degree, &centre_row, &s_knots, &mults)?;
     // the result evaluates back onto its faces: the uv curves on the faces are the rails
     // (rounding only), at every breakpoint and between (plain evaluations, cheap)
     let check_tol = 1.0e-3 * tol;
@@ -672,7 +685,8 @@ pub(super) fn closed_form_distance(
     // the leader: the profile at the centre's height, on an increasing affine map of its
     // parameter (each of its pieces the profile's cut to its range, to rounding)
     let lc = def.leader.canonical()?;
-    if lc.degree != 3 || lc.knots.len() != lc.knot_multiplicities.len() {
+    let p = lc.degree;
+    if p < 3 || lc.knots.len() != lc.knot_multiplicities.len() {
         return Ok(None);
     }
     if let Some(&w0) = lc.weights.first() {
@@ -696,6 +710,7 @@ pub(super) fn closed_form_distance(
         pts.push(p);
     }
     let Some(leader) = bezier_pieces(&PlanarSpline {
+        degree: p,
         knots: full,
         points: pts,
     }) else {
@@ -726,11 +741,17 @@ pub(super) fn closed_form_distance(
             return Ok(None);
         }
         let span = pc.b - pc.a;
-        let cut = restrict(
-            &pc.cps,
-            ((ua - pc.a) / span).clamp(0.0, 1.0),
-            ((ub - pc.a) / span).clamp(0.0, 1.0),
+        let cut = elevate_points(
+            &restrict(
+                &pc.cps,
+                ((ua - pc.a) / span).clamp(0.0, 1.0),
+                ((ub - pc.a) / span).clamp(0.0, 1.0),
+            ),
+            p,
         );
+        if cut.len() != lp.cps.len() {
+            return Ok(None);
+        }
         for (p, q) in cut.iter().zip(&lp.cps) {
             apart = apart.max(crate::math::det::hypot(p.x - q.x, p.y - q.y));
         }
@@ -740,7 +761,7 @@ pub(super) fn closed_form_distance(
     }
     // the net, piece by piece
     let floor = precision_floor(k, supports, 1, pb.net())?;
-    let Ok(net_pieces) = pieces(pb, 3) else {
+    let Ok(net_pieces) = pieces(pb, 3, p) else {
         return Ok(None);
     };
     let c = core::f64::consts::FRAC_1_SQRT_2;
@@ -772,7 +793,7 @@ pub(super) fn closed_form_distance(
         // the net's plane row over the whole section: the piece re-expressed (a reference
         // curve only: its own rounding is not the bound's)
         let (q0, q1) = ((0.0 - t0) / (t1 - t0), (1.0 - t0) / (t1 - t0));
-        let mut free = Vec::with_capacity(4);
+        let mut free = Vec::with_capacity(p + 1);
         for row in &piece.net {
             let (whole, _) = extrapolate_curve(row, q0, q1)?;
             let Some(&(p, w)) = whole.get(jf) else {
@@ -783,11 +804,11 @@ pub(super) fn closed_form_distance(
             }
             free.push(p * (1.0 / w));
         }
-        if free.len() != 4 || exact.len() != 4 {
+        if free.len() != p + 1 || exact.len() != p + 1 {
             return Ok(None);
         }
         // H over the section, then over the piece's range across
-        let mut h_net: Vec<Vec<Hpt>> = Vec::with_capacity(4);
+        let mut h_net: Vec<Vec<Hpt>> = Vec::with_capacity(p + 1);
         let mut rounding = 0.0_f64;
         for (&e, &f) in exact.iter().zip(&free) {
             let row: Vec<Hpt> = (0..3)
@@ -857,7 +878,10 @@ pub(super) fn closed_form_distance(
     if let Some(lp) = leader.first() {
         let s = 0.5 * (lp.a + lp.b);
         let cut = restrict(&lp.cps, 0.0, 0.5);
-        let (Some(&p), Some(&q)) = (cut.last(), cut.get(2)) else {
+        let (Some(&p), Some(&q)) = (
+            cut.last(),
+            cut.len().checked_sub(2).and_then(|i| cut.get(i)),
+        ) else {
             return Ok(None);
         };
         let (vx, vy) = (p.x - q.x, p.y - q.y);

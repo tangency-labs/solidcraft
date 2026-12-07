@@ -4954,8 +4954,11 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let lc = linked_curves(&si);
     assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
     let knots: Vec<f64> = lc[0]["knots"].as_array().unwrap().iter().map(|k| k.as_f64().unwrap()).collect();
-    let tripled = knots.windows(3).skip(4).take(knots.len().saturating_sub(10)).filter(|w| w[0] == w[1] && w[1] == w[2]).count();
-    assert_eq!(tripled, 0, "no interior knot three times: {knots:?}");
+    // (its pieces meet with at least one tangent: no interior knot as many times as the degree)
+    let p = knots.len() - lc[0]["points"].as_array().unwrap().len() - 1;
+    let inner = &knots[p + 1..knots.len() - p - 1];
+    let joints = inner.windows(p).filter(|w| w.iter().all(|k| *k == w[0])).count();
+    assert_eq!(joints, 0, "no interior knot {p} times: {knots:?}");
     // On the rim: every point of the projection against the rim edge's own curve drawn as
     // 200000 chords, each bulging from it by a few nanometres (spans 0.02 to 1.3 mm long on a
     // rim curving no tighter than about 2 mm), at 16 points a span.
@@ -5067,10 +5070,12 @@ fn a_design_saved_with_the_rim_in_two_pieces_keeps_them() {
     assert!(!top.sketch.links[0].lost, "the rim is read afresh, not kept from the file");
     let linked: Vec<&solidcraft_sketch::Curve> = top.sketch.curves.iter().filter(|c| c.link.is_some()).collect();
     assert_eq!(linked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
-    // The fresh reading, cut where the saved pieces met: no knot of either three times.
+    // The fresh reading, cut where the saved pieces met: no knot of either as many times as its
+    // degree (its pieces meet with at least one tangent).
     for c in &linked {
-        let solidcraft_sketch::CurveKind::Spline { nurbs: Some(n), .. } = &c.kind else { panic!("{:?}", c.kind) };
-        assert!(n.knots[4..n.knots.len() - 4].windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2])), "{}: {:?}", c.id, n.knots);
+        let solidcraft_sketch::CurveKind::Spline { nurbs: Some(n), degree, .. } = &c.kind else { panic!("{:?}", c.kind) };
+        let p = usize::from(*degree);
+        assert!(n.knots[p + 1..n.knots.len() - p - 1].windows(p).all(|w| !w.iter().all(|k| *k == w[0])), "{}: {:?}", c.id, n.knots);
     }
     let [area] = top.profiles.iter().map(|p| p.area).collect::<Vec<_>>()[..] else { panic!("one profile: {}", top.profiles.len()) };
     let boss = st.bodies.iter().find(|b| b.name == "Boss").unwrap();
