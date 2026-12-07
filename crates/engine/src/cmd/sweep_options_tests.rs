@@ -896,3 +896,41 @@ fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
     assert_eq!(after_2.shells, 1);
     assert!(after_2.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_2.volume);
 }
+
+/// A profile closed by a fit spline through five points and three lines, swept up the path: one
+/// wall over the spline, named after it, where it made one per span (four); `whole_curves: false`
+/// keeps a wall per span; a sweep saved before (no field) keeps its walls through a reopening and
+/// an Edit Feature; the solid is the same either way.
+#[test]
+fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SP"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 4], [0, -2], [5, 3], [10, 0]], "ids": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["s1.end", [10, -8], [-10, -8], "s1.start"], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let faces = |s: &Session, body: &str| s.world_state().unwrap().body(body).unwrap().body.face_count();
+    sweep(&mut s, "SP", "Whole", json!({"name": "WholeSweep"})).unwrap();
+    assert_eq!(faces(&s, "Whole"), 1 + 3 + 2, "one wall over the spline, the lines', the caps");
+    assert_eq!(face_names(&mut s, "Whole").iter().filter(|n| n.contains("side:s1")).count(), 1);
+    sweep(&mut s, "SP", "Spans", json!({"whole_curves": false})).unwrap();
+    assert_eq!(faces(&s, "Spans"), 4 + 3 + 2, "a wall per span when asked");
+    let (w, a) = (measure(&s, "Whole").volume, measure(&s, "Spans").volume);
+    assert!((w - a).abs() < 1e-6 * a, "{w} vs {a}");
+    // A design saved before the field: its sweep has none, and keeps a wall per span.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "sweep" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "a sweep saved before keeps its walls");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "WholeSweep", "command": "solid.sweep", "params": {"sketch": "SP", "path_sketch": "P", "path": ["up"], "operation": "new", "body_name": "Whole"}}),
+    );
+    assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "Edit Feature keeps the walls the sweep has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold, "Whole"), 1 + 3 + 2);
+}
