@@ -3264,8 +3264,11 @@ mod tests {
                 assert_eq!(p["knots"].as_array().unwrap().len(), 9);
                 assert!(p["start"].is_array());
             }
-            // Type is the one place the section is chosen: no second Continuity control.
-            assert!(scenario::handle_at("dialog:Continuity").is_none());
+            // The round's Continuity row goes with the constant round only (owner's decision of
+            // 2026-12-06): Constant radius at Tangent (G1) is the circular round, at Curvature (G2)
+            // `type: curvature`. Every other type chooses its section in Type alone.
+            let round = matches!(key, "constant" | "curvature");
+            assert_eq!(scenario::handle_at("dialog:Continuity").is_some(), round, "{label}");
         }
     }
 
