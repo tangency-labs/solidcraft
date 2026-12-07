@@ -65,6 +65,7 @@ use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
+use crate::query::distance_bound::BezierPatches;
 
 const OP: &str = "nurbs::gordon::gordon";
 
@@ -797,6 +798,8 @@ fn inputs_on(
     tol: f64,
 ) -> Result<f64> {
     let surf = crate::surface::surface::Surface::from(surface.clone());
+    // the surface's Bézier patches, decomposed on the first span and kept for every span after it
+    let mut patches: Option<BezierPatches> = None;
     let mut worst = 0.0_f64;
     // one family: each curve, its own crossing parameters, the common ones, and per curve and
     // site the surface's (u, v)
@@ -819,8 +822,23 @@ fn inputs_on(
             };
             for w in sites.windows(2) {
                 if let [a, b] = w {
-                    let bound =
-                        span_bound(k, &surf, &rail, &spans, start, node(*a)?, node(*b)?, tol)?;
+                    if patches.is_none() {
+                        patches = Some(BezierPatches::of(k, &surf)?);
+                    }
+                    let pat = patches
+                        .as_ref()
+                        .ok_or_else(|| bad("the surface's patches"))?;
+                    let bound = span_bound(
+                        k,
+                        &surf,
+                        pat,
+                        &rail,
+                        &spans,
+                        start,
+                        node(*a)?,
+                        node(*b)?,
+                        tol,
+                    )?;
                     worst = worst.max(bound);
                 }
             }

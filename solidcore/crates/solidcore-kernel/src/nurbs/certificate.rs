@@ -37,10 +37,10 @@
 //! **The coefficients' error** (Higham, *Accuracy and Stability of Numerical Algorithms*,
 //! 2nd ed., section 3.1, `gamma_n = n u / (1 - n u)`), carried as one absolute bound per
 //! homogeneous coefficient, as [`crate::query::distance_bound`] carries it:
-//! - the surface's patches: their own error from [`pieces_about`] (the form's, the
+//! - the surface's patches: their own error from [`BezierPatches::pieces_about`] (the form's, the
 //!   extraction's and the translation's);
 //! - the rail's spans: the extraction's where it inserts knots (`gamma_(16 r)` of the net's
-//!   largest coefficient, the bound [`pieces_about`] takes for a surface's), and the
+//!   largest coefficient, the bound [`BezierPatches::of`] takes for a surface's), and the
 //!   translation's, `gamma_2 (|x| + |p| w)` per coordinate;
 //! - each restriction: at most two de Casteljau splits each way, each adding
 //!   `gamma_(2 (du + dv) + 4)` of the largest coefficient and its error (the bound
@@ -104,7 +104,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::distance_bound::{BezierPatches, Piece};
 use crate::surface::surface::Surface;
 
 const OP: &str = "nurbs::certificate";
@@ -551,8 +551,10 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
     Some(out)
 }
 
-/// The proved bound of the distance between the surface `surf` and the rail `rail_curve`
-/// (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b` (module docs).
+/// The proved bound of the distance between the surface `surf` (its Bézier patches `patches`,
+/// [`BezierPatches::of`], decomposed once by a caller that bounds many spans on it) and the rail
+/// `rail_curve` (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b`
+/// (module docs).
 /// The correspondence starts as the line between them (the short way across a closed
 /// surface's seam where they lie on either side of it); a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
@@ -567,6 +569,7 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
 pub fn span_bound(
     k: &Kernel,
     surf: &Surface,
+    patches: &BezierPatches,
     rail_curve: &crate::curve::curve::Curve,
     rail: &RailSpans,
     p: Point3,
@@ -574,7 +577,7 @@ pub fn span_bound(
     b: Node,
     tol: f64,
 ) -> Result<f64> {
-    let (pieces, slack) = pieces_about(k, surf, None, p)?;
+    let (pieces, slack) = patches.pieces_about(None, p)?;
     let seams = seams(k, surf, &pieces, k.tolerances.zone_tol_3d)?;
     let bi = Binomials::new();
     let rail_knots = rail.knots();
@@ -2277,7 +2280,9 @@ mod halving_tests {
             t: 1.0,
             uv: Point2::new(1.0, 0.5),
         };
-        let bound = span_bound(&k, &surf, &rail_curve, &spans, start, a, b, 0.01).unwrap();
+        let patches = BezierPatches::of(&k, &surf).unwrap();
+        let bound =
+            span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap();
         assert!(bound.is_finite(), "the halvings spent the budget");
         assert!(bound >= 12.5, "below the middle node's distance: {bound}");
     }
