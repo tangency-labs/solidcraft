@@ -506,6 +506,7 @@ impl OffsetDefinition {
     /// `InvalidInput` for a net or base without a NURBS form; those of the certificate (a rational
     /// net, a net past the base's domain, a cancel).
     pub fn recertify(&self, k: &Kernel, net: &BSplineSurface) -> Result<f64> {
+        crate::profile::profile_scope!(k, "offset::recertify");
         proved_net_bound(k, &self.base, net, &self.map, self.distance)
     }
 

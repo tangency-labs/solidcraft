@@ -1794,7 +1794,11 @@ pub(crate) fn offset_net_bound(
             .find(|&t| at.lo <= t && t <= at.hi)
             .unwrap_or(0.5 * (at.lo + at.hi))
     };
-    let mut worst: f64 = 0.0;
+    // Every patch's own certificate first, in the net's order (so a refusal is the one the single
+    // pass gave), then the quarters of the few that can set the sheet's bound
+    // ([`worst_patch_bound`]).
+    let mut pieces: Vec<(&Patch, [f64; 4], &Bernstein3)> = Vec::new();
+    let mut wholes: Vec<f64> = Vec::new();
     for (iu, row) in gp.iter().enumerate() {
         let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
             return Err(invalid("net u breakpoint"));
@@ -1819,14 +1823,72 @@ pub(crate) fn offset_net_bound(
                 .get(ui)
                 .and_then(|r| r.get(vi))
                 .ok_or_else(|| invalid("no base patch under a net patch"))?;
-            // Both are certified upper bounds of one quantity, the distance of this patch of the net
-            // from the offset: the patch's own certificate, and the certificate over its four quarter
-            // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
-            // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
-            // same value.
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
+            wholes.push(forms.bound(d));
+            pieces.push((spatch, [a, bb, c, e], gpatch));
         }
+    }
+    // Both are certified upper bounds of one quantity, the distance of a patch of the net from
+    // the offset: the patch's own certificate, and the certificate over its four quarter
+    // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
+    // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
+    // same value.
+    worst_patch_bound(&wholes, |i| {
+        k.check_cancelled(OP)?;
+        let &(spatch, sub, gpatch) = pieces
+            .get(i)
+            .ok_or_else(|| invalid("no patch for a certificate"))?;
+        // (the forms the first pass made of the same numbers: they are not kept, a sheet's
+        // worth of them is large and few are asked for again)
+        Ok(error_forms_for_patch(spatch, sub, gpatch, d, &b)?
+            .quarter_bound(d)
+            .0)
+    })
+}
+
+/// Not upstream (#26513): the sheet's bound from each patch's own certificate (`wholes`, in the
+/// net's order) and its quarters' (`quarters(i)`, asked only where it can matter): what folding
+/// [`include_patch_bound`] over the patches in order gives, bit for bit, with fewer patches
+/// quartered. That fold is `max(0, max_i min(whole_i, quarters_i))` over numbers, whatever the
+/// order, and a patch whose `whole` is not above the maximum so far cannot raise it. Taking the
+/// patches by falling `whole` therefore quarters only those above the sheet's bound as it stands,
+/// and stops at the first that is not: the fold in the net's order also quarters every patch above
+/// whatever maximum it has reached by then. A `whole` that is NaN is the one case in which the
+/// order shows (the fold then takes that patch's quarters alone), so such a sheet is folded in the
+/// net's order as before.
+///
+/// # Errors
+///
+/// Those of `quarters`.
+fn worst_patch_bound(
+    wholes: &[f64],
+    mut quarters: impl FnMut(usize) -> Result<f64>,
+) -> Result<f64> {
+    let mut worst: f64 = 0.0;
+    if wholes.iter().any(|w| w.is_nan()) {
+        for (i, &whole) in wholes.iter().enumerate() {
+            if whole <= worst {
+                continue;
+            }
+            let quarter = quarters(i)?;
+            worst = include_patch_bound(worst, whole, || quarter);
+        }
+        return Ok(worst);
+    }
+    let mut order: Vec<usize> = (0..wholes.len()).collect();
+    order.sort_by(|&i, &j| match (wholes.get(i), wholes.get(j)) {
+        (Some(x), Some(y)) => y.total_cmp(x),
+        _ => core::cmp::Ordering::Equal,
+    });
+    for i in order {
+        let Some(&whole) = wholes.get(i) else {
+            continue;
+        };
+        if whole <= worst {
+            break;
+        }
+        let quarter = quarters(i)?;
+        worst = include_patch_bound(worst, whole, || quarter);
     }
     Ok(worst)
 }
@@ -4175,6 +4237,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #26513: taking the patches by falling bound gives the bits the fold in the net's order
+    /// gives, and quarters no more patches than it (here far fewer: the largest patch settles it).
+    #[test]
+    fn offset_certificate_by_falling_bound_is_the_fold_in_order() {
+        let fold = |wholes: &[f64], quarters: &[f64]| {
+            let (mut worst, mut asked) = (0.0, 0);
+            for (&whole, &quarter) in wholes.iter().zip(quarters) {
+                worst = include_patch_bound(worst, whole, || {
+                    asked += 1;
+                    quarter
+                });
+            }
+            (worst, asked)
+        };
+        let mut seed: u64 = 0x2651_3001;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let special = [f64::INFINITY, f64::NAN, 0.0, 1.0, 1.0];
+        for round in 0..400 {
+            let n = 1 + round % 23;
+            let mut wholes: Vec<f64> = (0..n).map(|_| next()).collect();
+            let mut quarters: Vec<f64> = wholes.iter().map(|w| w * 1.2 * next()).collect();
+            // (rounds 0..100 are plain numbers; later ones mix in infinities, NaN and ties)
+            if round >= 100 {
+                for (i, x) in special.iter().enumerate() {
+                    if next() < 0.3 {
+                        if let Some(w) = wholes.get_mut((round + i) % n) {
+                            *w = *x;
+                        }
+                    }
+                    if next() < 0.3 {
+                        if let Some(q) = quarters.get_mut((round + 2 * i) % n) {
+                            *q = *x;
+                        }
+                    }
+                }
+            }
+            let (want, in_order) = fold(&wholes, &quarters);
+            let mut asked = 0;
+            let got = worst_patch_bound(&wholes, |i| {
+                asked += 1;
+                Ok(quarters.get(i).copied().unwrap_or(f64::NAN))
+            })
+            .unwrap();
+            assert_eq!(got.to_bits(), want.to_bits(), "round {round}");
+            assert!(asked <= in_order, "round {round}: {asked} > {in_order}");
+        }
+        // rising bounds: the fold in order quarters each patch, the largest first quarters one
+        let wholes: Vec<f64> = (1..=50).map(f64::from).collect();
+        let quarters: Vec<f64> = wholes.iter().map(|w| w * 0.99).collect();
+        let mut asked = 0;
+        let got = worst_patch_bound(&wholes, |i| {
+            asked += 1;
+            Ok(quarters.get(i).copied().unwrap_or(f64::NAN))
+        })
+        .unwrap();
+        assert_eq!((got.to_bits(), asked), (49.5_f64.to_bits(), 1));
+        assert_eq!(fold(&wholes, &quarters), (49.5, 50));
+        // an error of the quarters is the caller's
+        assert!(worst_patch_bound(&[1.0], |_| Err(invalid("refused"))).is_err());
     }
 
     /// The quarter cylinder (radius 10) inset close to its radius, `det(I - d W) =
