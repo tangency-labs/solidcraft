@@ -240,8 +240,8 @@ pub(crate) mod imports {
         Some((got, made))
     }
 
-    /// What `kernel` made of `record` before, if it was asked.
-    #[cfg(test)]
+    /// What `kernel` made of `record` before, if it was asked (for the loopback's tests).
+    #[cfg(all(test, feature = "backend-loopback"))]
     pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
         let (at, _) = Record::of(record)?;
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
