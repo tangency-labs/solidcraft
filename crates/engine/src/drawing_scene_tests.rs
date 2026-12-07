@@ -2675,7 +2675,6 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
-            fonts: Vec::new(),
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3066,7 +3065,6 @@ fn a_views_box_is_what_it_draws() {
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
-            fonts: Vec::new(),
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3318,7 +3316,6 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             why: None,
             hatches: Vec::new(),
             chord_mm: None,
-            fonts: Vec::new(),
             fonts: Vec::new(),
         },
     )
