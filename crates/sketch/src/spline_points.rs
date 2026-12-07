@@ -257,6 +257,7 @@ impl Sketch {
         let id = curve.id.as_str();
         // An offset's side is taken along its sources' directions.
         let offset = self.freeform_offsets.iter().any(|o| o.source == id || o.output == id)
+            || self.freeform_chain_offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.outputs.iter().any(|out| out == id))
             || self.offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.owns_output(id));
         if offset {
             return Err(SketchError::Invalid("the spline is part of an offset; break the offset association first".into()));
