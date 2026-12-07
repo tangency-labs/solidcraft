@@ -94,6 +94,13 @@ impl Body {
         refused(what)
     }
 
+    /// What is wrong with the body as a solid: counted, and the stub's words, since the stub
+    /// checks no body (never empty, so no caller takes the body for a sound one).
+    #[must_use]
+    pub fn validity(&self) -> Vec<String> {
+        unanswered("Body::validity", vec![NO_KERNEL.to_owned()])
+    }
+
     /// Where `p` lies against the body, as its kernel classifies it.
     ///
     /// # Errors
@@ -490,6 +497,7 @@ mod tests {
         assert!(ops::join_pieces(vec![body.clone(), body.clone()]).is_err());
         assert!(!splitface::has_cap_at(&body, &Plane::XY, 0.0, 1.0));
         assert!(body.tolerance().is_nan());
+        assert_eq!(body.validity(), vec![NO_KERNEL.to_owned()]);
         assert_eq!(body.require_brep("a lip"), Err(KernelError::Failed(format!("a lip: {NO_KERNEL}"))));
         assert!(brep_record(&body).is_err() && shared_brep_record(&body).is_err());
         assert_eq!(guard("lip", || Ok(3)), Ok(3));
