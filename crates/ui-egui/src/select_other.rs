@@ -251,7 +251,7 @@ pub struct State {
     /// Keep the filter available through the release frame, after `area` is cleared.
     area_chips: bool,
     chip_rects: Vec<(AreaFilter, Rect)>,
-    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, egui::InputState)>,
+    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, Option<AreaFilter>, egui::InputState)>,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
@@ -319,6 +319,11 @@ pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
     })
 }
 
+/// No lift follows a lost contact. A new touch must be able to own the next chip.
+pub(crate) fn cancel_area_chip_touch(app: &mut SolveApp) {
+    app.viewport.select_other.chip_touch = None;
+}
+
 /// Reserve a contact that starts on a chip before Pencil mode or camera navigation sees it.
 /// Only a lift on the same chip counts; a slide or cancellation leaves the filter alone.
 pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
@@ -336,7 +341,7 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
             && s.chip_touch.is_none()
             && let Some((filter, _)) = s.chip_rects.iter().find(|(_, r)| r.contains(*pos))
         {
-            s.chip_touch = Some((*device_id, *id, *filter, egui::InputState::default()));
+            s.chip_touch = Some((*device_id, *id, Some(*filter), egui::InputState::default()));
         }
         let Some((device, contact, filter, input)) = s.chip_touch.as_mut() else { return true };
         if (*device, *contact) != (*device_id, *id) {
@@ -362,11 +367,12 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
         pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
         if *phase == egui::TouchPhase::End
             && s.area_chips
+            && let Some(filter) = *filter
             && input.pointer.could_any_button_be_click()
             && !input.pointer.is_decidedly_dragging()
-            && s.chip_rects.iter().any(|(f, r)| *f == *filter && r.contains(*pos))
+            && s.chip_rects.iter().any(|(f, r)| *f == filter && r.contains(*pos))
         {
-            picked = Some(*filter);
+            picked = Some(filter);
         }
         if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
             s.chip_touch = None;
@@ -389,6 +395,9 @@ pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(bx) = app.viewport.boxsel.as_ref().filter(|_| app.viewport.select_other.area_chips) else {
         app.viewport.select_other.area_chips = false;
         app.viewport.select_other.chip_rects.clear();
+        if let Some((_, _, filter, _)) = &mut app.viewport.select_other.chip_touch {
+            *filter = None;
+        }
         return;
     };
     let t = Tokens::get();
