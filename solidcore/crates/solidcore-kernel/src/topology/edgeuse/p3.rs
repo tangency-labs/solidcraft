@@ -2315,7 +2315,7 @@ fn compact_refused_trim(
     let CurveKind::BSpline(compact) = curve.kind() else {
         return Ok(created);
     };
-    if !(bound <= room) || !passes(compact)? {
+    if !bound.is_finite() || bound > room || !passes(compact)? {
         return Ok(created);
     }
     Ok(CreatedUvTrimCurve {
@@ -7187,7 +7187,8 @@ mod tests {
             let t = t0 + (t1 - t0) * f64::from(i) / 100.0;
             let a = made.curve.evaluate_point(&k, t).unwrap();
             let s = (t - t0) / (t1 - t0);
-            let gap = (a.x - (p0.x + s * (p1.x - p0.x))).hypot(a.y - (p0.y + s * (p1.y - p0.y)));
+            let gap =
+                crate::math::det::hypot(a.x - (p0.x + s * (p1.x - p0.x)), a.y - (p0.y + s * (p1.y - p0.y)));
             assert!(gap <= made.max_dist_to_surf + 1e-12, "at {t}: {gap:e}");
         }
         // the box's own trim passes the check and is kept to the bit
