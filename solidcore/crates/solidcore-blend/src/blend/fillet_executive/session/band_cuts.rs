@@ -2153,6 +2153,7 @@ pub(crate) fn band_sections(
     let mut all_crossings: Vec<PlaneCrossings> = Vec::new();
     let mut nears: Vec<Option<TsectPnt>> = Vec::new();
     let mut states: Vec<u8> = Vec::new();
+    let mut reaches: Vec<f64> = Vec::new();
     let mut near: Option<TsectPnt> = None;
     for j in 0..STEPS {
         let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
@@ -2168,6 +2169,7 @@ pub(crate) fn band_sections(
             all_crossings.push(PlaneCrossings::new(point, tangent));
             nears.push(None);
             states.push(2);
+            reaches.push(0.0);
             continue;
         }
         let normal = tangent.unitize()?;
@@ -2192,7 +2194,9 @@ pub(crate) fn band_sections(
         } else {
             2
         });
+        reaches.push(judged.reach);
     }
+    leave_foreign_sections_unjudged(&mut states, &reaches);
     let mut ends = [Point3::default(); 2];
     for (end, t) in ends.iter_mut().zip([ivl.min(), ivl.max()]) {
         *end = curve
@@ -2216,6 +2220,49 @@ pub(crate) fn band_sections(
         nears,
         states,
     }))
+}
+
+/// How many times farther from the edge's point than the band's sections either side of it a
+/// section's ball centre may lie and still be the band's own ([`leave_foreign_sections_unjudged`]).
+const FOREIGN_REACH: f64 = 2.0;
+
+/// Not the fork's (T-4812): a section that takes all of the part between its rails, but whose
+/// ball centre lies more than [`FOREIGN_REACH`] times as far from the edge's point as the
+/// centres of the nearest sections either side of it that keep material, is not the band's
+/// section there: it is a ball touching the faces' extensions far from the edge, another
+/// solution of the station's plane solve, which [`keeps_material_nearest`] could not leave by
+/// solving again from the neighbouring section. The band's section moves continuously along
+/// the edge (the ball rolls on both faces), so between stations 1/32 of the edge apart its
+/// centre's distance from the edge does not double past both neighbours; the station is left
+/// unjudged (`2`), as one whose section is not found. Its neighbours are those that keep
+/// material, so a run of such sections side by side is judged against the band either side
+/// of the run. A real cut keeps its run: a section that cuts through a bridge is the band's
+/// own, as far from the edge as the sections that keep material either side of it.
+fn leave_foreign_sections_unjudged(states: &mut [u8], reaches: &[f64]) {
+    let kept = |i: usize| states.get(i) == Some(&0);
+    let mut foreign: Vec<usize> = Vec::new();
+    for (i, (&state, &reach)) in states.iter().zip(reaches).enumerate() {
+        if state != 1 {
+            continue;
+        }
+        let before = (0..i).rev().find(|&j| kept(j)).and_then(|j| reaches.get(j));
+        let after = (i + 1..states.len())
+            .find(|&j| kept(j))
+            .and_then(|j| reaches.get(j));
+        let near = match (before, after) {
+            (Some(&a), Some(&b)) => smos_max(a, b),
+            (Some(&a), None) | (None, Some(&a)) => a,
+            (None, None) => continue,
+        };
+        if near > 0.0 && reach > FOREIGN_REACH * near {
+            foreign.push(i);
+        }
+    }
+    for i in foreign {
+        if let Some(s) = states.get_mut(i) {
+            *s = 2;
+        }
+    }
 }
 
 /// [`band_cuts_the_part`] from the blend's sections `s` ([`band_sections`]): the largest
