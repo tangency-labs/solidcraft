@@ -418,11 +418,11 @@ fn redundant_quadratic_grid_seed(
         if !unit(q) {
             return None;
         }
-        for axis in 0..3 {
-            constant[axis] &= q[axis] == first[axis];
+        for ((same, x), f) in constant.iter_mut().zip(q).zip(first) {
+            *same &= x == f;
         }
     }
-    let mut axes = (0..3).filter(|&i| constant[i]);
+    let mut axes = (0..3).filter(|&i| constant.get(i).copied().unwrap_or(false));
     let axis = axes.next()?;
     if axes.next().is_some() {
         return None;
@@ -440,8 +440,8 @@ fn redundant_quadratic_grid_seed(
     if [a, b, c].into_iter().any(|p| p[3] != 1.0) {
         return None;
     }
-    let plane = first[axis];
-    let [a0, a1, a2] = [a[axis], b[axis], c[axis]];
+    let plane = *first.get(axis)?;
+    let [a0, a1, a2] = [*a.get(axis)?, *b.get(axis)?, *c.get(axis)?];
     let eps = 128.0
         * f64::EPSILON
         * plane
