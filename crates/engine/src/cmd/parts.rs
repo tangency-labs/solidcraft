@@ -1359,6 +1359,18 @@ fn cyl(s: &mut Session, d: f64, z0: f64, z1: f64, op: &str) -> Result<()> {
 }
 
 /// A solid of revolution about z from a closed (r, z) outline, as one body or joined.
+/// The same, from points that may repeat once a detail is cut down to nothing: a repeated point is
+/// no line, and a sketch cannot hold a zero-length line.
+fn revolve_points(s: &mut Session, pts: impl IntoIterator<Item = (f64, f64)>, op: &str, body_name: Option<&str>) -> Result<()> {
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for p in pts {
+        if kept.last().is_none_or(|q| (q.0 - p.0).abs() > 1e-9 || (q.1 - p.1).abs() > 1e-9) {
+            kept.push(p);
+        }
+    }
+    revolve(s, &kept, op, body_name)
+}
+
 fn revolve(s: &mut Session, pts: &[(f64, f64)], op: &str, body_name: Option<&str>) -> Result<()> {
     revolve_outline(s, pts, None, op, body_name)
 }
@@ -1538,7 +1550,18 @@ const MAX_MODELED_TURNS: f64 = 80.0;
 
 /// The families whose parts have a metric thread, which `thread` acts on.
 fn threaded(family: &str) -> bool {
-    matches!(family, "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "hex_nut" | "set_screw")
+    matches!(
+        family,
+        "socket_head_cap_screw"
+            | "button_head_cap_screw"
+            | "countersunk_socket_screw"
+            | "hex_bolt"
+            | "hex_nut"
+            | "set_screw"
+            | "set_screw_cone"
+            | "set_screw_dog"
+            | "shoulder_screw"
+    )
 }
 
 /// `thread` as a call gives it, or `base` when it is left out.
@@ -1585,6 +1608,8 @@ fn modeled_turns(family: &str, sh: &Shape) -> Option<(f64, f64)> {
         }
         Shape::Rod { pitch: Some(p), len, .. } => Some((len, p)),
         Shape::Nut { pitch: Some(p), m, .. } => Some((m, p)),
+        // ISO 7379's thread is the size the shoulder is named by, and it is cut at the tip.
+        Shape::Shoulder { thread, thread_length, .. } => metric(&format!("M{thread}")).map(|(_, p)| (thread_length, p)),
         _ => None,
     }
 }
@@ -1709,7 +1734,7 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
         Shape::Shoulder {
             shoulder,
             len,
-            thread,
+            thread: thread_dia,
             thread_length,
             head_diameter,
             head_height,
@@ -1724,7 +1749,7 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
         } => {
             // The profile ISO 7379 draws, from the thread's chamfered tip up to the head's rounded top:
             // the thread, its relief, the ground shoulder, the relief under the head, and the head.
-            let (sr, t, dk, k) = (shoulder / 2.0, thread / 2.0, head_diameter / 2.0, head_height);
+            let (sr, t, dk, k) = (shoulder / 2.0, thread_dia / 2.0, head_diameter / 2.0, head_height);
             let (top, hc) = (len + thread_length, head_chamfer.clamp(0.0, (k / 2.0).min(dk / 4.0)));
             let outline = vec![
                 Seg::Line(vec![
@@ -1749,13 +1774,22 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
             ];
             revolve_profile(s, &outline, "new", body_name)?;
             hex(s, socket, k, k - socket_depth, "cut", None)?;
+            // The thread at the tip, over the tabled length, as every other threaded part records
+            // its own.
+            if let Some((t, p)) = metric(&format!("M{thread_dia}")) {
+                let at = Vec3::new(t / 2.0, 0.0, -len - thread_length / 2.0);
+                thread(s, mode, (t, p), at, Vec3::new(t / 2.0, 0.0, -top), Some(thread_length), true)?;
+            }
         }
         Shape::SpringWasher { inner, outer, width, thickness, free_height } => {
             // One turn of a spring washer, less the gap its ends leave: a rectangular section swept
             // along a helix that rises by the free height less the section's own thickness.
             let (mean, b, t) = ((inner + outer) / 4.0, width, thickness);
             run(s, "sketch.create", json!({"plane": "XZ"}))?;
-            let corners = vec![(mean - b / 2.0, -t / 2.0), (mean + b / 2.0, -t / 2.0), (mean + b / 2.0, t / 2.0), (mean - b / 2.0, t / 2.0)];
+            // The section starts on the seating plane, so the washer stands on it and rises by the
+            // free height less its own thickness, as every other part starts at z = 0. The sketch's
+            // y is −z, so the section runs from −t up to 0 there.
+            let corners = vec![(mean - b / 2.0, -t), (mean + b / 2.0, -t), (mean + b / 2.0, 0.0), (mean - b / 2.0, 0.0)];
             let points: Vec<[f64; 2]> = corners.iter().map(|(u, v)| [*u, *v]).collect();
             run(s, "sketch.line", json!({"points": points, "closed": true}))?;
             fix_all(s)?;
@@ -1808,33 +1842,43 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
         Shape::Rod { d, pitch, len, socket, foot } => {
             let r = d / 2.0;
             match foot {
-                Foot::Crowned { crown } if crown > 0.0 && crown < r => crowned_rod(s, d, len, crown, body_name)?,
-                Foot::Crowned { .. } => revolve(s, &[(0.0, -len), (r, -len), (r, 0.0), (0.0, 0.0)], "new", body_name)?,
+                // Both ends need a crown's depth each; a pin too short for them is left square.
+                Foot::Crowned { crown } if crown > 0.0 && crown < r && 2.0 * crown <= len => {
+                    crowned_rod(s, d, len, crown, body_name)?;
+                }
+                Foot::Crowned { .. } => revolve_points(s, [(0.0, -len), (r, -len), (r, 0.0), (0.0, 0.0)], "new", body_name)?,
                 Foot::Cone { flat, chamfer } => {
-                    // A cone from the shank down to a flat of `flat` across, then the socket end.
-                    let (c, f) = (chamfer.min(d / 4.0), (flat / 2.0).max(0.0).min(r));
-                    let cone = r - f;
-                    revolve(s, &[(0.0, -len), (f, -len), (r, -len + cone), (r, -c), (r - c, 0.0), (0.0, 0.0)], "new", body_name)?;
+                    // A cone from the shank down to a flat of `flat` across, then the socket end, as
+                    // tall as the length allows: a short screw is blunter rather than crossed.
+                    let c = chamfer.min(d / 4.0).max(0.0).min((len / 4.0).max(0.0));
+                    let f = (flat / 2.0).max(0.0).min(r);
+                    let cone = (r - f).min((len - c).max(0.0));
+                    revolve_points(s, [(0.0, -len), (f, -len), (r, -len + cone), (r, -c), (r - c, 0.0), (0.0, 0.0)], "new", body_name)?;
                 }
                 Foot::Dog { diameter, length, chamfer } => {
-                    // A short cylinder under the shank, joined to it by a cone.
-                    let (dd, dl, c) =
-                        ((diameter / 2.0).max(0.0).min(r), length.max(0.0).min(len), chamfer.min(d / 4.0).max(0.0).min(len - length.max(0.0)));
-                    revolve(
-                        s,
-                        &[(0.0, -len), (dd, -len), (dd, -len + dl), (r, -len + dl + (r - dd)), (r, -c), (r - c, 0.0), (0.0, 0.0)],
-                        "new",
-                        body_name,
-                    )?;
+                    // The chamfer, the dog and the cone it rises out of all have to fit in `len`, so
+                    // a short screw gets a shorter dog and a blunter cone rather than an outline that
+                    // turns back on itself.
+                    let c = chamfer.min(d / 4.0).max(0.0).min((len / 4.0).max(0.0));
+                    let room = (len - c).max(0.0);
+                    let want = (diameter / 2.0).max(0.0).min(r);
+                    let need = (r - want).max(0.0);
+                    let (dd, dl) = if need >= room { (r, room) } else { (want, length.max(0.0).min(room - need)) };
+                    let mut pts = vec![(0.0, -len), (dd, -len)];
+                    if dl > 0.0 {
+                        pts.push((dd, -len + dl));
+                    }
+                    if dd < r {
+                        pts.push((r, -len + dl + (r - dd)));
+                    }
+                    pts.extend([(r, -c), (r - c, 0.0), (0.0, 0.0)]);
+                    revolve_points(s, pts, "new", body_name)?;
                 }
                 Foot::Flat { chamfer } => {
-                    let c = chamfer.clamp(0.0, d / 4.0);
-                    let outline: Vec<(f64, f64)> = if c > 0.0 {
-                        vec![(0.0, -len), (r - c, -len), (r, -len + c), (r, -c), (r - c, 0.0), (0.0, 0.0)]
-                    } else {
-                        vec![(0.0, -len), (r, -len), (r, 0.0), (0.0, 0.0)]
-                    };
-                    revolve(s, &outline, "new", body_name)?;
+                    // Two chamfers on one rod: together they cannot take more than its length, so a
+                    // rod too short for them gets smaller ones.
+                    let c = chamfer.clamp(0.0, d / 4.0).min((len / 4.0).max(0.0));
+                    revolve_points(s, [(0.0, -len), (r - c, -len), (r, -len + c), (r, -c), (r - c, 0.0), (0.0, 0.0)], "new", body_name)?;
                 }
             }
             if let Some((af, t)) = socket {
@@ -3754,6 +3798,50 @@ mod tests {
         let (lo, hi) = bbox(&s, "Dowel Pin 2x8");
         assert!((lo.z + 8.0).abs() < 1e-6 && hi.z.abs() < 1e-6, "{lo:?} {hi:?}");
         assert!((hi.x - 1.0).abs() < 1e-6 && (lo.x + 1.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// A part starts on its seating plane, z = 0, and stays on its own side of it. The point
+    /// geometry, the rounded ends and the face chamfers are all cut to the part's length, so a
+    /// length too short for the standard's own would still build, only blunter.
+    #[test]
+    fn a_short_part_keeps_to_its_seating_plane() {
+        for (family, size, len) in [
+            ("set_screw", "M6", 0.5),
+            ("set_screw_cone", "M6", 1.0),
+            ("set_screw_dog", "M6", 2.0),
+            ("set_screw_dog", "M24", 3.0),
+            ("dowel_pin", "16", 3.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let name = s.doc.components.last().map(|c| c.name.clone()).unwrap_or_default();
+            let (lo, hi) = bbox(&s, &name);
+            assert!(hi.z <= 1e-6, "{family} {size} x {len} reaches above its seating plane: {hi:?}");
+            assert!(lo.z >= -len - 1e-6, "{family} {size} x {len} runs past its length: {lo:?} {hi:?}");
+            assert!(volume(&mut s).is_finite(), "{family} {size} x {len} does not measure");
+        }
+        // A spring washer stands on the plane and rises by its free height, not around it.
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "spring_washer", "size": "M6"}));
+        let (lo, hi) = bbox(&s, "Spring Washer");
+        assert!(lo.z.abs() < 1e-6 && (hi.z - 3.2).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// The families whose thread is their own take `thread: modeled` too, so the dialog offers it
+    /// and the turn limit applies. A shoulder screw records its thread on the tip, not the shoulder.
+    #[test]
+    fn the_new_families_take_a_modeled_thread() {
+        for (family, size, len) in [("set_screw_cone", "M6", 16), ("set_screw_dog", "M6", 16), ("shoulder_screw", "6", 20)] {
+            let mut plain = Session::default();
+            run(&mut plain, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let mut cut = Session::default();
+            run(&mut cut, "parts.insert", json!({"family": family, "size": size, "length": len, "thread": "modeled"}));
+            assert!(volume(&mut cut) < volume(&mut plain), "{family} takes no modeled thread");
+        }
+        // The cosmetic thread a shoulder screw is drawn with is recorded, as a screw's is.
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "shoulder_screw", "size": "6", "length": 20}));
+        assert_eq!(s.model.state().threads.len(), 1, "the shoulder screw records its thread");
     }
 
     /// `thread: modeled` cuts the thread into the shank instead of recording it: the screw loses
