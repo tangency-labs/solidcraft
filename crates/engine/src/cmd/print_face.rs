@@ -135,19 +135,18 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 }
 
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
-/// A body that is one of several parts of a 3MF object (`parts`, `objects: component`) stays as it
-/// lies, so the object keeps its shape: turning one part on its own would pull it out of the rest.
+/// The bodies that are parts of one 3MF object (`parts`, `objects: component`) move together, so
+/// the object keeps its shape: turning one part on its own would pull it out of the rest. The
+/// object is laid on the print face of its one part that has one (#27495); with print faces on
+/// several of its parts none says which way is down, and the object stays as it lies.
 pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
     let mut laid = Laid::default();
-    let mut moves = Vec::new();
+    // Each move: the bodies it turns, the one whose print face it is, and the transform.
+    let mut moves: Vec<(Vec<usize>, usize, [[f64; 4]; 4])> = Vec::new();
+    let mut object_faces: Vec<Vec<(usize, [[f64; 4]; 4])>> = vec![Vec::new(); parts.len()];
+    let sent = |name: &String| bodies.is_empty() || bodies.contains(name);
     for (i, b) in state.bodies.iter().enumerate() {
-        if !bodies.is_empty() && !bodies.contains(&b.name) {
-            continue;
-        }
-        if let Some((object, _)) = parts.iter().find(|(_, members)| members.contains(&b.name)) {
-            if s.doc.print_faces.contains_key(b.definition_name()) {
-                laid.warnings.push(format!("`{}` was exported as it lies: it is a part of the object `{object}`, which keeps its shape", b.name));
-            }
+        if !sent(&b.name) {
             continue;
         }
         let face = match s.doc.print_face(state, b) {
@@ -165,16 +164,41 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
                 continue;
             }
         };
-        moves.push((i, bed_matrix(face, centre)));
+        let m = bed_matrix(face, centre);
+        match parts.iter().position(|(_, members)| members.contains(&b.name)).and_then(|o| object_faces.get_mut(o)) {
+            Some(faces) => faces.push((i, m)),
+            None => moves.push((vec![i], i, m)),
+        }
     }
-    for (i, m) in moves {
-        let Some(b) = state.bodies.get_mut(i) else { continue };
-        match solidcraft_kernel::transform_matrix(&b.body, m) {
-            Ok(body) => {
-                b.body = body;
-                laid.bodies.push(b.name.clone());
+    for ((object, members), faces) in parts.iter().zip(&object_faces) {
+        if let [(with_face, m)] = faces.as_slice() {
+            let together = state.bodies.iter().enumerate().filter(|(_, b)| sent(&b.name) && members.contains(&b.name)).map(|(i, _)| i).collect();
+            moves.push((together, *with_face, *m));
+            continue;
+        }
+        for (i, _) in faces {
+            let Some(b) = state.bodies.get(*i) else { continue };
+            laid.warnings.push(format!(
+                "`{}` was exported as it lies: it is a part of the object `{object}`, which keeps its shape and has print faces on several parts",
+                b.name
+            ));
+        }
+    }
+    for (together, with_face, m) in moves {
+        // All of an object's parts or none: one part left behind would pull the object apart.
+        let turned: std::result::Result<Vec<_>, _> =
+            together.iter().filter_map(|i| state.bodies.get(*i)).map(|b| solidcraft_kernel::transform_matrix(&b.body, m)).collect();
+        let name = state.bodies.get(with_face).map(|b| b.name.clone()).unwrap_or_default();
+        match turned {
+            Ok(turned) => {
+                for (i, body) in together.into_iter().zip(turned) {
+                    if let Some(b) = state.bodies.get_mut(i) {
+                        b.body = body;
+                    }
+                }
+                laid.bodies.push(name);
             }
-            Err(e) => laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name)),
+            Err(e) => laid.warnings.push(format!("`{name}` was exported as it lies: {e}")),
         }
     }
     laid
@@ -240,21 +264,46 @@ mod tests {
         (a - b).abs() < 1e-6
     }
 
+    /// The bodies named: each one's box after `lay_on_print_faces` with `parts`, and what was reported.
+    fn laid_parts(s: &Session, parts: &[(String, Vec<String>)], names: &[&str]) -> (Vec<solidcraft_geom::Aabb3>, Laid) {
+        let mut state = s.doc.painted(&s.world_state().unwrap());
+        let laid = lay_on_print_faces(s, &mut state, &[], parts);
+        let boxes = names
+            .iter()
+            .map(|n| solidcraft_kernel::measure_mass(&state.bodies.iter().find(|b| b.name == *n).expect("the body").body).expect("measure").bbox)
+            .collect();
+        (boxes, laid)
+    }
+
     #[test]
     fn a_part_of_a_3mf_object_keeps_its_place_in_the_object() {
         // With `objects: component` the bodies of a component are the parts of one object:
-        // turning one of them on its own would pull it out of the others, so it stays as it lies.
+        // turning one of them on its own would pull it out of the others. The object is laid on
+        // the print face of its one part that has one, all its parts together (#27495): Bar,
+        // floating 3 mm above Block, is still 3 mm from it afterwards.
         let mut s = block();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 10, "height": 2, "corner": [0, 0, 8], "operation": "new", "body_name": "Bar"}));
         run(&mut s, "body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]}));
-        let mut state = s.doc.painted(&s.world_state().unwrap());
-        let parts = [("Bracket".to_string(), vec!["Block".to_string(), "Other".to_string()])];
-        let laid = lay_on_print_faces(&s, &mut state, &[], &parts);
+        let parts = [("Bracket".to_string(), vec!["Block".to_string(), "Bar".to_string()])];
+        let (boxes, laid) = laid_parts(&s, &parts, &["Block", "Bar"]);
+        assert_eq!(laid.bodies, ["Block"], "{:?}", laid.warnings);
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let [block, bar] = boxes.as_slice() else { panic!("two boxes") };
+        // Block's +X face is down: it stands 20 mm high on Z = 0, 5 mm thick along X.
+        assert!(near(block.min.z, 0.) && near(block.max.z, 20.) && near(block.max.x - block.min.x, 5.), "{block:?}");
+        // Bar went with it: still 3 mm beyond Block's top face (now a side), and as long as before.
+        let gap = (bar.min.x - block.max.x).max(block.min.x - bar.max.x);
+        assert!(near(gap, 3.) && near(bar.max.z - bar.min.z, 4.), "{bar:?} {block:?}");
+
+        // Print faces on two parts: neither says which way is down, so the object stays as it lies.
+        run(&mut s, "body.print_face", json!({"body": "Bar", "point": [4, 5, 9]}));
+        let (boxes, laid) = laid_parts(&s, &parts, &["Block", "Bar"]);
         assert!(laid.bodies.is_empty(), "{:?}", laid.bodies);
-        assert_eq!(laid.warnings.len(), 1, "{:?}", laid.warnings);
-        assert!(laid.warnings.first().is_some_and(|w| w.contains("Block") && w.contains("Bracket")), "{:?}", laid.warnings);
-        let block = state.bodies.iter().find(|b| b.name == "Block").expect("Block");
-        let bbox = solidcraft_kernel::measure_mass(&block.body).expect("measure").bbox;
-        assert!(near(bbox.min.x, 0.) && near(bbox.max.x, 20.) && near(bbox.max.z, 5.), "{bbox:?}");
+        assert_eq!(laid.warnings.len(), 2, "{:?}", laid.warnings);
+        assert!(laid.warnings.iter().all(|w| w.contains("Bracket") && w.contains("several parts")), "{:?}", laid.warnings);
+        let [block, bar] = boxes.as_slice() else { panic!("two boxes") };
+        assert!(near(block.min.x, 0.) && near(block.max.x, 20.) && near(block.max.z, 5.), "{block:?}");
+        assert!(near(bar.min.z, 8.) && near(bar.max.z, 10.), "{bar:?}");
     }
 
     #[test]
