@@ -806,28 +806,43 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     assert!((m.volume - 59989.479992).abs() < 1e-6, "{}", m.volume);
     assert_eq!(s.record().shells.len(), 2);
     let e = shell(&b, &[], 12.5).unwrap_err().to_string();
-    for words in ["the wall is too thick: it leaves no room inside the body", "a wall of 12.5 mm needs a point more than 12.50005 mm in"] {
+    for words in [
+        "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
+        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+    ] {
         assert!(e.contains(words), "{e}");
     }
     let deepest = e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
     assert!(deepest.is_some_and(|d| d > 12.499 && d <= 12.5), "{e}");
-    // the words for each kind of answer the room test gives: the kernel says which
+    // the words for each kind of answer the room test gives: the kernel says which. None of them
+    // proves there is no room, so all four share the one heading that says the wall may be too
+    // thick, the sizes, and the remedy; only what the search found differs.
     let words = |deepest, unproved| {
         let e = solidcraft_smlib::Error::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest, unproved };
         crate::offset_backend::refused("shell", Some(2.0), e).to_string()
     };
-    assert!(
-        words(Some(1.5), false).ends_with(
-            "a wall of 2 mm needs a point more than 2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); the deepest point the search found is 1.5 mm in"
-        ),
-        "{}",
-        words(Some(1.5), false)
-    );
+    let full = |found: &str| {
+        format!(
+            "invalid input: shell: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of 2 mm needs a point more than \
+             2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); {found}; try a thinner wall"
+        )
+    };
+    assert_eq!(words(Some(1.5), false), full("the deepest point the search found is 1.5 mm in"));
     // found past what was needed but not proved, and found short of it but between `wall` and
     // `needs` (no longer worded by comparing the two here)
-    assert!(words(Some(2.5), true).ends_with("; a point 2.5 mm in was found, but its distance from the faces could not be proved"));
-    assert!(words(Some(2.00002), false).ends_with("; the deepest point the search found is 2.00002 mm in"));
-    assert!(words(None, false).ends_with("; the search reached no point inside it"));
+    assert_eq!(words(Some(2.5), true), full("a point 2.5 mm in was found, but its distance from the faces could not be proved"));
+    assert_eq!(words(Some(2.00002), false), full("the deepest point the search found is 2.00002 mm in"));
+    assert_eq!(words(None, false), full("the search reached no point inside the body"));
+    // the bare refusals (no sizes) keep the same claim: "may", with the remedy
+    let bare = |op: &str| crate::offset_backend::refused(op, None, solidcraft_smlib::Error::NoRoom).to_string();
+    assert_eq!(
+        bare("thicken"),
+        "invalid input: thicken: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"
+    );
+    assert_eq!(
+        bare("offset faces"),
+        "invalid input: offset faces: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+    );
 }
 
 /// #14346: a loft through three sections whose corners lie on straight lines has flat sides.
@@ -4740,5 +4755,5 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
-    assert!(no_room.to_string().contains("the face moves in too far"), "{no_room}");
+    assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }

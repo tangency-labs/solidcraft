@@ -19,7 +19,7 @@ use crate::bspline::{HPoint, SplineError, SplineResult};
 use cad_values::Vec3;
 
 /// Most basis functions a space used for interpolation may have (its systems are solved densely).
-pub const MAX_SPACE_DIMENSION: usize = solidcraft_kernel_services::spline_space::MAX_SPACE_DIMENSION;
+pub const MAX_SPACE_DIMENSION: usize = cad_nurbs::spline_space::MAX_SPACE_DIMENSION;
 
 /// Values a spline can carry: numbers and points (vectors).
 pub trait Linear: Copy {
@@ -109,18 +109,21 @@ impl Linear for HPoint {
     }
 }
 
-pub(crate) fn failure(error: solidcraft_kernel_services::spline_space::SplineFailure) -> SplineError {
-    use solidcraft_kernel_services::spline_space::SplineFailure;
+/// The application's error for a spline-space refusal: the words it gave through the kernel's
+/// spline-space categories (degree -> unsupported, storage and memory -> too large, the rest
+/// invalid by kind).
+pub(crate) fn failure(error: cad_nurbs::spline_space::Refusal) -> SplineError {
+    use cad_nurbs::spline_space::Refusal;
     match error {
-        SplineFailure::InvalidInput => SplineError::Invalid("spline-space arguments are invalid".into()),
-        SplineFailure::InvalidKnots => SplineError::Invalid("the knot spaces are invalid or incompatible".into()),
-        SplineFailure::InvalidCount => SplineError::Invalid("control, condition, or matrix dimensions do not match".into()),
-        SplineFailure::InvalidParameter => SplineError::Invalid("an interpolation parameter is invalid".into()),
-        SplineFailure::Singular => SplineError::Invalid("the interpolation conditions do not determine a spline".into()),
-        SplineFailure::NonFinite => SplineError::Invalid("spline-space calculation did not give finite values".into()),
-        SplineFailure::UnsupportedDegree => SplineError::Unsupported("degree is unsupported for the requested spline-space operation".into()),
-        SplineFailure::TooLarge => SplineError::TooLarge("spline-space operation exceeds its dimension bound".into()),
-        SplineFailure::Allocation => SplineError::TooLarge("spline-space storage could not be allocated".into()),
+        Refusal::Input | Refusal::Index => SplineError::Invalid("spline-space arguments are invalid".into()),
+        Refusal::Knots => SplineError::Invalid("the knot spaces are invalid or incompatible".into()),
+        Refusal::CurveDefinition => SplineError::Invalid("control, condition, or matrix dimensions do not match".into()),
+        Refusal::Parameter => SplineError::Invalid("an interpolation parameter is invalid".into()),
+        Refusal::Singular => SplineError::Invalid("the interpolation conditions do not determine a spline".into()),
+        Refusal::Numerical => SplineError::Invalid("spline-space calculation did not give finite values".into()),
+        Refusal::Degree => SplineError::Unsupported("degree is unsupported for the requested spline-space operation".into()),
+        Refusal::Storage => SplineError::TooLarge("spline-space operation exceeds its dimension bound".into()),
+        Refusal::Memory => SplineError::TooLarge("spline-space storage could not be allocated".into()),
     }
 }
 fn raw<T: Linear>(values: &[T]) -> Vec<[f64; 4]> {
@@ -130,18 +133,18 @@ fn value<T: Linear>([x, y, z, w]: [f64; 4]) -> T {
     T::from_h(HPoint { x, y, z, w })
 }
 
-/// Opaque clamped space; numerical operators are owned by SolidCore.
+/// Opaque clamped space; its numerical operators are cad-nurbs'.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Space(solidcraft_kernel_services::spline_space::Space);
+pub struct Space(cad_nurbs::spline_space::Space);
 impl Space {
     pub fn new(degree: usize, knots: Vec<f64>) -> SplineResult<Self> {
-        solidcraft_kernel_services::spline_space::Space::new(degree, knots).map(Self).map_err(failure)
+        cad_nurbs::spline_space::Space::new(degree, knots).map(Self).map_err(failure)
     }
     pub fn polynomial(degree: usize, a: f64, b: f64) -> SplineResult<Self> {
-        solidcraft_kernel_services::spline_space::Space::polynomial(degree, a, b).map(Self).map_err(failure)
+        cad_nurbs::spline_space::Space::polynomial(degree, a, b).map(Self).map_err(failure)
     }
     pub fn with_breaks(degree: usize, breaks: &[f64]) -> SplineResult<Self> {
-        solidcraft_kernel_services::spline_space::Space::with_breaks(degree, breaks).map(Self).map_err(failure)
+        cad_nurbs::spline_space::Space::with_breaks(degree, breaks).map(Self).map_err(failure)
     }
     pub fn degree(&self) -> usize {
         self.0.degree()
@@ -162,27 +165,27 @@ impl Space {
         self.0.basis_left(t, der).map_err(failure)
     }
     pub fn eval<T: Linear>(&self, ctrl: &[T], t: f64, der: usize) -> SplineResult<T> {
-        self.0.eval(ctrl, t, der, |p| p.raw_components()).map(value).map_err(failure)
+        self.0.eval_mapped(ctrl, t, der, |p| p.raw_components()).map(value).map_err(failure)
     }
     pub fn refined(&self, breaks: &[f64]) -> SplineResult<Self> {
         self.0.refined(breaks).map(Self).map_err(failure)
     }
 }
-pub use solidcraft_kernel_services::spline_space::Cond;
+pub use cad_nurbs::spline_space::Cond;
 /// A factored interpolation operator retaining the application's borrowed-space interface.
 #[derive(Clone, Debug)]
 pub struct Interpolant {
     space: Space,
-    operator: solidcraft_kernel_services::spline_space::Interpolant,
+    operator: cad_nurbs::spline_space::Interpolant,
 }
 impl Interpolant {
     pub fn new(space: Space, conds: Vec<Cond>) -> SplineResult<Self> {
-        let operator = solidcraft_kernel_services::spline_space::Interpolant::new(space.0.clone(), conds).map_err(failure)?;
+        let operator = cad_nurbs::spline_space::Interpolant::new(space.0.clone(), conds).map_err(failure)?;
         Ok(Self { space, operator })
     }
     pub fn lowest(conds: Vec<Cond>, a: f64, b: f64) -> SplineResult<Self> {
-        let operator = solidcraft_kernel_services::spline_space::Interpolant::lowest(conds, a, b).map_err(failure)?;
-        let space = Space(operator.space());
+        let operator = cad_nurbs::spline_space::Interpolant::lowest(conds, a, b).map_err(failure)?;
+        let space = Space(operator.space().clone());
         Ok(Self { space, operator })
     }
     pub fn space(&self) -> &Space {
@@ -193,17 +196,17 @@ impl Interpolant {
     }
     pub fn fit<T: Linear>(&self, data: &[T]) -> SplineResult<Vec<T>> {
         if data.len() != self.conds().len() {
-            return Err(failure(solidcraft_kernel_services::spline_space::SplineFailure::InvalidCount));
+            return Err(failure(cad_nurbs::spline_space::Refusal::CurveDefinition));
         }
         self.operator.fit(&raw(data)).map(|v| v.into_iter().map(value).collect()).map_err(failure)
     }
 }
-/// Carry values into an exactly containing spline space through the kernel.
+/// Carry values into an exactly containing spline space (cad-nurbs).
 pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Vec<T>> {
     if ctrl.len() != from.count() {
-        return Err(failure(solidcraft_kernel_services::spline_space::SplineFailure::InvalidCount));
+        return Err(failure(cad_nurbs::spline_space::Refusal::CurveDefinition));
     }
-    solidcraft_kernel_services::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
+    cad_nurbs::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
 }
 
 #[cfg(test)]

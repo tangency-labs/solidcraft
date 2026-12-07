@@ -374,6 +374,7 @@ pub(crate) mod refused_part;
 mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
+mod review_pins;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -1021,6 +1022,8 @@ pub struct SolveApp {
     pub messages: messages::Messages,
     /// An editable local issue draft and optional captured app frame.
     pub issue_report: issue_report::ReportState,
+    /// Review pins over the view (`view.review`); window state, never saved in the design.
+    pub(crate) review: review_pins::State,
     /// Problem reports on the ticket server: sign-in, sending, the offline queue.
     pub tickets: tickets::Tickets,
     /// The Crash Reports window.
@@ -1506,6 +1509,7 @@ impl SolveApp {
             help: help::HelpState::default(),
             messages: messages::Messages::default(),
             issue_report: issue_report::ReportState::default(),
+            review: review_pins::State::default(),
             tickets: tickets::Tickets::new(),
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
@@ -2029,10 +2033,10 @@ impl SolveApp {
             .and_then(Value::as_array)
             .map(|a| {
                 // A path listed twice (saved by an older version, or written by two pages) is
-                // shown once (#23033).
+                // shown once (#23033), also when it is spelt two ways (#27583).
                 let mut recent: Vec<String> = Vec::new();
                 for p in a.iter().filter_map(Value::as_str) {
-                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| r == p) {
+                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p)) {
                         recent.push(p.to_string());
                     }
                 }
@@ -2587,6 +2591,7 @@ impl SolveApp {
                         browser::close_shared_panel(self, "browser");
                     }
                 }
+                "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "view.next_tab" | "view.previous_tab" => documents::cycle(self, id == "view.next_tab"),
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
                 "view.ribbon_tabs_only" => {
@@ -3391,6 +3396,17 @@ impl SolveApp {
             }
             return;
         }
+        // In Annotate mode, Dimension (its Annotate button, its key) dimensions on an annotation
+        // plane (RFC 0025): one Dimension command, as the shared controls have it.
+        if id == model_gdt::DIMENSION && model_gdt::dimensions_on_a_plane(self) {
+            // An open editor puts its timeline back first, then the mode begins.
+            if self.editing_state.is_some() || self.applying.is_some() {
+                dialogs::cancel(self);
+            }
+            model_gdt::enter_mode_for(self, id);
+            model_gdt::start_dimension(self);
+            return;
+        }
         // A drawing tool on the SKETCH tab kept shown outside a sketch (#7904) starts Create
         // Sketch, on the selected plane or planar face or else on the plane picked next, and then
         // the tool, as the tool's shortcut does outside a sketch (`keymap::press`).
@@ -3467,6 +3483,7 @@ impl SolveApp {
                 | "view.browser"
                 | "view.timeline"
                 | "view.parts_library"
+                | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
                 | "tab.view.open"
@@ -3846,6 +3863,9 @@ impl SolveApp {
         if interactive && (self.editing_state.is_some() || self.applying.is_some()) {
             dialogs::cancel(self);
         }
+        // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
+        // after an open editor is cancelled, so it puts its timeline back first.
+        model_gdt::enter_mode_for(self, id);
         let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
@@ -3960,6 +3980,10 @@ impl SolveApp {
             if t.kind == tools::Kind::Brush3d {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
+                // Started from the Annotate tab, it stays there: its panel has Done.
+                if self.ui.tab == "SKETCH" && self.ui.sketch_return_tab.as_deref() == Some("ANNOTATE") {
+                    self.ui.tab = "ANNOTATE".into();
+                }
             }
             t.classic = self.preferences.construction_line_classic;
             t.arc_modes = self.preferences.sketch_arc_tangent_snap;
@@ -6455,9 +6479,10 @@ impl SolveApp {
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
-        let report = issue_report::pending(self);
+        let report = issue_report::pending(self) || review_pins::pending(self);
         let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
         for (token, image) in shots {
+            review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);
         }
     }

@@ -611,7 +611,8 @@ fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_
         ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
         ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
         ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
-        // The wedge's volume is read from a plain one made the same way.
+        ("solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4}), f64::NAN),
+        // The coil's and the wedge's volumes are read from a plain one made the same way.
         ("solid.wedge", json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5}), f64::NAN),
     ];
     for (command, shape, volume) in cases {

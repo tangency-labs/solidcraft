@@ -121,10 +121,22 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                             }
                             // The fan's diagonals: the sides it adds inside the polygon, from
                             // its first corner to each corner the first triangle does not use.
-                            // A triangle face adds none.
+                            // A triangle face adds none. A pair that is a side of the polygon's
+                            // own perimeter is the outline, not a split's side (a face listing
+                            // its first corner again, as `f 1 2 3 1` does), so it is left out:
+                            // marking it would hide a boundary (#26924).
+                            let mut side = std::collections::HashSet::new();
+                            if p.len() > 3 {
+                                for i in 0..p.len() {
+                                    let (a, b) = (p[i].vertex, p[(i + 1) % p.len()].vertex);
+                                    if a != b {
+                                        side.insert((a.min(b), a.max(b)));
+                                    }
+                                }
+                            }
                             for k in 2..p.len() - 1 {
                                 let (a, b) = (p[0].vertex, p[k].vertex);
-                                if a != b {
+                                if a != b && !side.contains(&(a.min(b), a.max(b))) {
                                     diags.push([a.min(b), a.max(b)]);
                                 }
                             }
@@ -261,10 +273,13 @@ mod tests {
         let tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
         let (objs, _) = read_obj(tri.as_bytes(), "tri").unwrap();
         assert!(objs[0].fan_diagonals.is_empty());
-        // A face repeating one corner marks no side for the pair that collapsed onto it.
-        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 1\nf 1 1 1 1\n";
+        // A face repeating a corner marks no side for the pair that collapsed onto it, and
+        // none that is a side of the polygon's own perimeter: `f 1 2 3 1`'s split side is
+        // the closing boundary edge 2-0, and `f 1 2 1 3 4`'s fan side 0-2 is its perimeter
+        // 0-2, not a diagonal inside the face. Marking either would hide an outline.
+        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3 1\nf 1 1 1 1\nf 1 2 1 3 4\n";
         let (objs, _) = read_obj(rep.as_bytes(), "rep").unwrap();
-        assert_eq!(objs[0].fan_diagonals, [[0, 2]]);
+        assert!(objs[0].fan_diagonals.is_empty());
         // The diagonals name the same vertices as the triangles they came from.
         let (objs, _) = read_obj(src.as_bytes(), "quads").unwrap();
         let object = &objs[0];

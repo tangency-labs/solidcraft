@@ -3057,7 +3057,12 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
             .enumerate()
             .filter_map(|(i, c)| matches!(c, solidcraft_doc::config::Column::Material(_)).then_some(i))
             .collect();
+        // Rows another snapshot shares are copied only when one of their material cells is remapped.
         for row in &mut doc.configs.rows {
+            if !material_cols.iter().any(|&ci| row.cells.get(ci).is_some_and(|cell| remap.contains_key(&cell.trim().to_ascii_lowercase()))) {
+                continue;
+            }
+            let row = std::sync::Arc::make_mut(row);
             for &ci in &material_cols {
                 if let Some(cell) = row.cells.get_mut(ci)
                     && let Some((canon, ..)) = remap.get(&cell.trim().to_ascii_lowercase())
@@ -4986,10 +4991,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rebind_modified_doc = false;
     if !rebind_queue.is_empty() {
         let mut doc = (*s.doc).clone();
-        for (slot, feature, before) in rebind_queue {
-            if let (Some(before), Some(after)) = (before, s.model.result(feature).map(|r| r.state.clone())) {
-                link_warnings[slot].extend(doc.rebind_linked_faces(feature, &before, &after));
-            }
+        let queued: Vec<(usize, u64, std::sync::Arc<solidcraft_doc::ModelState>, std::sync::Arc<solidcraft_doc::ModelState>)> = rebind_queue
+            .into_iter()
+            .filter_map(|(slot, feature, before)| Some((slot, feature, before?, s.model.result(feature).map(|r| r.state.clone())?)))
+            .collect();
+        let links: Vec<(u64, &solidcraft_doc::ModelState, &solidcraft_doc::ModelState)> =
+            queued.iter().map(|(_, feature, before, after)| (*feature, &**before, &**after)).collect();
+        for ((slot, ..), notes) in queued.iter().zip(doc.rebind_linked_faces_batch(&links)) {
+            link_warnings[*slot].extend(notes);
         }
         if doc != *s.doc {
             s.set_doc(doc);

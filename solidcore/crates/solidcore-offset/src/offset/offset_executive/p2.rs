@@ -336,10 +336,7 @@ fn refuse_singular_or_folding_offset(
     offset: &crate::surface::offset_surface::OffsetSurface,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::offset::construction::sheets::{
-        certify_regular_knowing, certify_regular_on, check_reach, least_wall, singular_at,
-        Regularity,
-    };
+    use crate::offset::construction::sheets::{check_reach, least_wall, singular_at, Regularity};
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(());
     };
@@ -365,13 +362,7 @@ fn refuse_singular_or_folding_offset(
             .into_error());
         }
     }
-    // the fold over the face's own part of its parameter box (#20961), sized on the face;
-    // over the whole box, knowing its least radius, where its trims cannot be bounded
-    let regularity = match TrimmedFace::of(kernel, original, face, uv_box)? {
-        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
-        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
-    };
-    match regularity {
+    match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
         Regularity::Regular => Ok(()),
         Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
@@ -389,6 +380,26 @@ fn refuse_singular_or_folding_offset(
         )
         .into_error()),
     }
+}
+
+/// The fold test of [`refuse_singular_or_folding_offset`] for `face`, whose base `base` is
+/// offset by `distance` over `uv_box`: over the face's own part of its parameter box
+/// (#20961), sized on the face; over the whole box, knowing its least radius `least`, where
+/// its trims cannot be bounded.
+fn face_regularity(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    base: &crate::nurbs::srf_basic::Surface,
+    distance: f64,
+    uv_box: [f64; 4],
+    least: Option<f64>,
+) -> Result<crate::offset::construction::sheets::Regularity> {
+    use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
+    Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
+        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
+        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
+    })
 }
 
 /// Not upstream (#18239): refuses an inset of `wall` of the closed solid `original` (its
@@ -2982,6 +2993,16 @@ impl OffsetExecutive {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
             {
+                // Not upstream (T-5017): the first face whose offset folds refuses, naming its own
+                // least radius as the bound the wall must be under (sampled at points of the face
+                // where its trims can be bounded, [`face_regularity`]; over its parameter box, as
+                // its fold test, where they cannot). That is a true necessary condition however
+                // loose: a sample on the face is the radius at a point of it, so it is at or over
+                // the least radius over every face, and every wall at or past that folds. The other
+                // faces are not
+                // searched for a smaller one (a pass over every face's fold test cost T-5017's
+                // vase 2.0 s for the same rounded bound): the refusal states a bound, not a wall
+                // that builds, and a looser bound is still true.
                 refuse_singular_or_folding_offset(kernel, original, id, offset, operation)?;
             }
         }

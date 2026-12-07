@@ -150,7 +150,12 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     if text.is_empty() {
         return Err(tr!(app, "ui.note_type_first").into());
     }
-    Ok(vec![(ADD.into(), json!({"anchor": at, "text": text}))])
+    let mut params = json!({"anchor": at, "text": text});
+    // In Annotate mode, the note lies on the mode's plane, and is its component's.
+    if let Some(plane) = app.session.annotation_plane_active() {
+        params["plane"] = json!(plane);
+    }
+    Ok(vec![(ADD.into(), params)])
 }
 
 /// The note whose callout is drawn at `p` (screen), the top one where callouts overlap.
