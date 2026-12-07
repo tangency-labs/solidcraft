@@ -323,7 +323,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         }
     }
     angle_notices(weld, size, sagitta, &angles, &mut notices);
-    size_notices(weld, size, &sides, &mut notices);
+    size_notices(weld, size, sagitta, &sides, &mut notices);
     let (spans, start) = match weld.row {
         None => (weld.spans.clone(), None),
         Some(row) => {
@@ -485,31 +485,6 @@ fn run_is_tee(part: &Body, run: &Run) -> bool {
     is_tee(&[part], [0, 0], faces, p)
 }
 
-/// Whether the joint `meet` between two of `parts` is a T ([`is_tee`]), read at [`meet_point`].
-fn meet_is_tee(parts: &[&Body], meet: &Meet) -> bool {
-    meet_point(parts, meet).is_some_and(|p| is_tee(parts, meet.parts, meet.faces, p))
-}
-
-/// A point of the joint `meet` between two of `parts`: the middle of an edge of one face that lies
-/// on the other, on the edge's exact curve. `None` where no edge does or a read fails.
-fn meet_point(parts: &[&Body], meet: &Meet) -> Option<Vec3> {
-    let (Some(&a), Some(&b)) = (parts.get(meet.parts[0]), parts.get(meet.parts[1])) else { return None };
-    let [f, g] = meet.faces;
-    let reach = profiles::zone_tolerance().ok()?;
-    for (on, face, other, other_face) in [(a, f, b, g), (b, g, a, f)] {
-        for (edge, (faces, _)) in on.edge_faces_and_points().into_iter().enumerate() {
-            if !faces.contains(&(face as u32)) {
-                continue;
-            }
-            let Ok(Some(p)) = solidcraft_kernel::edge_middle(on, edge) else { continue };
-            if matches!(other.point_lies_on_face(other_face, p, reach), Ok(Some(_))) {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
 /// One bead's joint as the size notices read it: its joint (1-based), the angle between its faces
 /// (radians), a point on it, and the faces its legs lie on, each on its part, the first leg's
 /// first.
@@ -529,10 +504,12 @@ fn run_sides<'a>(part: &'a Body, run: &Run) -> Option<(Vec3, [(&'a Body, usize);
     Some((at, [(part, f), (part, g)]))
 }
 
-/// [`JointSides`]' point and faces for the joint `meet` between two of `parts` ([`meet_point`]).
-fn meet_sides<'a>(parts: &[&'a Body], meet: &Meet) -> Option<(Vec3, [(&'a Body, usize); 2])> {
+/// [`JointSides`]' point and faces for the joint `meet` between two of `parts`, at `middle`: the
+/// middle of the joint the kernel found ([`bead::MeetRead::middle`]), on the stretch the faces
+/// really meet along where one part ends before the other's edge does.
+fn meet_sides<'a>(parts: &[&'a Body], meet: &Meet, middle: Vec3) -> Option<(Vec3, [(&'a Body, usize); 2])> {
     let (Some(&a), Some(&b)) = (parts.get(meet.parts[0]), parts.get(meet.parts[1])) else { return None };
-    Some((meet_point(parts, meet)?, [(a, meet.faces[0]), (b, meet.faces[1])]))
+    Some((middle, [(a, meet.faces[0]), (b, meet.faces[1])]))
 }
 
 /// A plate under one leg of a fillet, read on the exact faces: how thick it is there, and whether
@@ -544,27 +521,48 @@ struct Plate {
     edge: bool,
 }
 
+/// How many times [`plate`] doubles its distance from the joint looking for the plate's other
+/// side: from half a leg to 64 legs out.
+const PLATE_TRIES: usize = 8;
+
+/// How far from -1 the cosine between a plate's face and the face its ray leaves by may be for
+/// [`plate`] to take that face as the plate's other side (parallel faces read -1 to rounding).
+const PLATE_PARALLEL: f64 = 1e-6;
+
 /// The plate under the leg `leg` on face `face` of `part`, at the point `at` of the joint, the
 /// face's outward normal `n` there and the other face's `m`. Half the leg along the face from the
 /// joint (square to it, away from it), the kernel's rays read the plate: through it, in along
 /// `-n` from 1 mm over the face, from the face to the plate's other side; across it, from the
 /// middle of that thickness on along the face, to the plate's far end. The thinner is the plate's
-/// thickness; the face is its edge where across is the thinner. `None` where a ray misses, the
-/// first face met over the point is not `face` (a very sharp corner), or a read fails.
+/// thickness; the face is its edge where across is the thinner. A ray that leaves by a face not
+/// parallel to `face` has met the plate's end at the joint (a plate leaning on another, its end
+/// cut square to the other): the read goes twice as far from the joint and tries again
+/// ([`PLATE_TRIES`]), so the thickness is the plate's, whatever the joint's angle. `None` where a
+/// ray misses, the first face met over the point is not `face` (a very sharp corner, or past the
+/// plate's far end), no try reaches the other side, or a read fails.
 fn plate(part: &Body, face: usize, leg: f64, at: [f64; 3], n: [f64; 3], m: [f64; 3], zone: f64) -> Option<Plate> {
     let o = [0.0; 3];
     // along the face, square to the joint, away from it: the other face's normal less its part along n
     let away = affine::directed_unit(affine::parallelogram_point(m, n, o, -affine::distance_along(o, n, m), 0.0))?;
-    let along = leg / 2.0;
-    let on = affine::parallelogram_point(at, away, o, along, 0.0);
-    let hits = part.face_hits_by_ray(affine::parallelogram_point(on, n, o, 1.0, 0.0), affine::parallelogram_point(o, n, o, -1.0, 0.0)).ok()?;
-    let through = match hits.as_slice() {
-        [top, under, ..] if top.face == face && under.distance - top.distance > zone => under.distance - top.distance,
-        _ => return None,
-    };
-    let middle = affine::parallelogram_point(on, n, o, -through / 2.0, 0.0);
-    let across = along + part.face_hits_by_ray(middle, away).ok()?.first()?.distance;
-    Some(Plate { thickness: through.min(across), edge: across < through })
+    let inward = affine::parallelogram_point(o, n, o, -1.0, 0.0);
+    let mut along = leg / 2.0;
+    for _ in 0..PLATE_TRIES {
+        let on = affine::parallelogram_point(at, away, o, along, 0.0);
+        let hits = part.face_hits_by_ray(affine::parallelogram_point(on, n, o, 1.0, 0.0), inward).ok()?;
+        let [top, under, ..] = hits.as_slice() else { return None };
+        if top.face != face {
+            return None;
+        }
+        let through = under.distance - top.distance;
+        let back = part.face_normal_at(under.face, Vec3::from(under.point)).ok().flatten()?;
+        if through > zone && affine::distance_along(o, n, [back.x, back.y, back.z]) <= PLATE_PARALLEL - 1.0 {
+            let middle = affine::parallelogram_point(on, n, o, -through / 2.0, 0.0);
+            let across = along + part.face_hits_by_ray(middle, away).ok()?.first()?.distance;
+            return Some(Plate { thickness: through.min(across), edge: across < through });
+        }
+        along *= 2.0;
+    }
+    None
 }
 
 /// AWS D1.1:2025 Table 7.7's minimum fillet weld size (leg, mm) for base metal `t` thick, in its
@@ -593,9 +591,11 @@ fn aws_edge_leg(t: f64) -> f64 {
 
 /// The size notices of each joint in `sides`, once per joint ([`FilletNotice::ThroatUnderMinimum`]
 /// in ISO documents, [`FilletNotice::LegUnderMinimum`] and [`FilletNotice::LegPastEdge`] in AWS
-/// ones), the legs and throat of `size` at the joint's angle. A plate that cannot be read gives no
-/// AWS notice and does not keep the ISO one back. None refuses.
-fn size_notices(weld: &FilletWeld, size: Size, sides: &[JointSides], notices: &mut Vec<FilletNotice>) {
+/// ones), the legs and throat of `size` with the profile `sagitta` at the joint's angle, as the
+/// kernel builds the bead ([`bead::legs_and_throat`]: a concave face's dip counted). Each plate is
+/// read on its own: one under 4 mm keeps the ISO notice back even where the other cannot be read,
+/// and plates that cannot be read do not keep it back; AWS notices need both. None refuses.
+fn size_notices(weld: &FilletWeld, size: Size, sagitta: f64, sides: &[JointSides], notices: &mut Vec<FilletNotice>) {
     let Ok(zone) = profiles::zone_tolerance() else { return };
     let mut told: Vec<usize> = Vec::new();
     for s in sides {
@@ -603,26 +603,26 @@ fn size_notices(weld: &FilletWeld, size: Size, sides: &[JointSides], notices: &m
             continue;
         }
         told.push(s.joint);
-        let Some((legs, throat)) = legs_and_throat(size, s.angle) else { continue };
+        let Some((legs, throat)) = bead::legs_and_throat(size, s.angle, sagitta) else { continue };
         let at = [s.at.x, s.at.y, s.at.z];
-        let plates = || -> Option<[Plate; 2]> {
+        let plates = || -> [Option<Plate>; 2] {
             let normal = |(part, face): (&Body, usize)| part.face_normal_at(face, s.at).ok().flatten().map(|v| [v.x, v.y, v.z]);
             let [first, second] = s.faces;
-            let (n, m) = (normal(first)?, normal(second)?);
-            Some([plate(first.0, first.1, legs[0], at, n, m, zone)?, plate(second.0, second.1, legs[1], at, m, n, zone)?])
+            let (Some(n), Some(m)) = (normal(first), normal(second)) else { return [None, None] };
+            [plate(first.0, first.1, legs[0], at, n, m, zone), plate(second.0, second.1, legs[1], at, m, n, zone)]
         };
         match weld.family {
             Family::Iso => {
                 let within = !outside(FILLET_CORNER_DEGREES, s.angle.to_degrees());
                 if within && throat < MIN_THROAT_MM - zone {
-                    let thin = plates().is_some_and(|[a, b]| a.thickness.min(b.thickness) < MIN_THROAT_PARTS - zone);
+                    let thin = plates().into_iter().flatten().any(|p| p.thickness < MIN_THROAT_PARTS - zone);
                     if !thin {
                         notices.push(FilletNotice::ThroatUnderMinimum { joint: s.joint, throat, minimum: MIN_THROAT_MM, source: MIN_THROAT });
                     }
                 }
             }
             Family::Aws => {
-                let Some([a, b]) = plates() else { continue };
+                let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
                 let minimum = aws_min_leg(thicker).min(a.thickness.min(b.thickness));
                 let leg = legs[0].min(legs[1]);
@@ -637,24 +637,6 @@ fn size_notices(weld: &FilletWeld, size: Size, sides: &[JointSides], notices: &m
                 }
             }
         }
-    }
-}
-
-/// The legs of `size` (the first along the corner's first face) and its effective throat, its
-/// faces at `angle` (radians): a throat `a` gives equal legs `a / cos(angle / 2)`; legs `z1`, `z2`
-/// the height of their triangle over its third side, `z1 z2 sin(angle) / w` ([`face_width`], EN
-/// 1993-1-8 4.5.2(1)). `None` for a size of another kind or a triangle of no width.
-fn legs_and_throat(size: Size, angle: f64) -> Option<([f64; 2], f64)> {
-    match size {
-        Size::Throat(a) => {
-            let z = a / (angle / 2.0).cos();
-            positive(z).then_some(([z, z], a))
-        }
-        Size::Legs([z1, z2]) => {
-            let w = face_width(size, angle);
-            if positive(w) { Some(([z1, z2], z1 * z2 * angle.sin() / w)) } else { None }
-        }
-        _ => None,
     }
 }
 
@@ -682,8 +664,9 @@ fn convexity(weld: &FilletWeld, size: Size, height: f64, angle: f64, joint: usiz
 fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let parts: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
     let reach = profiles::zone_tolerance()?;
-    // each joint, its pick, and the faces' angle where the pick's resolution read it
-    let mut placed: Vec<(Placed, usize, Option<f64>)> = Vec::new();
+    // each joint, its pick, and the faces' angle and the joint's middle where the pick's
+    // resolution read them
+    let mut placed: Vec<(Placed, usize, Option<(f64, Vec3)>)> = Vec::new();
     let mut notices = Vec::new();
     // the ends a part cuts on each meet's joints, told where the bead reaches them
     let mut cut_ends: Vec<([bool; 2], FilletNotice)> = Vec::new();
@@ -744,7 +727,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                     cut_ends.push((cut.ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
                 }
                 meet_joint = Some((read.joints, read.length, read.ends.map(Vec3::from)));
-                placed.push((Placed::Meet(meet), joint, Some(read.angle)));
+                placed.push((Placed::Meet(meet), joint, Some((read.angle, Vec3::from(read.middle)))));
             }
         }
     }
@@ -752,8 +735,9 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let mut sides = Vec::with_capacity(placed.len());
     for (joint_placed, joint, read) in &placed {
         let (angle, tee, on) = match (joint_placed, read) {
-            (Placed::Meet(meet), Some(angle)) => {
-                (*angle, outside(FILLET_T_DEGREES, angle.to_degrees()) && meet_is_tee(&parts, meet), meet_sides(&parts, meet))
+            (Placed::Meet(meet), Some((angle, middle))) => {
+                let tee = outside(FILLET_T_DEGREES, angle.to_degrees()) && is_tee(&parts, meet.parts, meet.faces, *middle);
+                (*angle, tee, meet_sides(&parts, meet, *middle))
             }
             (Placed::Run { part, run }, None) => {
                 let angle = bead::angle(parts[*part], run.edge, run.faces)?;
@@ -767,7 +751,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         }
     }
     angle_notices(weld, size, sagitta, &angles, &mut notices);
-    size_notices(weld, size, &sides, &mut notices);
+    size_notices(weld, size, sagitta, &sides, &mut notices);
     let (spans, start) = match weld.row {
         None => (weld.spans.clone(), None),
         Some(row) => {
@@ -1418,5 +1402,60 @@ mod tests {
         for (t, want) in [(5.0, 5.0), (5.999, 5.999), (6.0, 4.4), (10.0, 8.4)] {
             assert!((aws_edge_leg(t) - want).abs() < 1e-9, "{t}: {}", aws_edge_leg(t));
         }
+    }
+
+    /// The throat notices of `got`, as (joint, throat).
+    fn throats_told(got: &[FilletNotice]) -> Vec<(usize, f64)> {
+        got.iter()
+            .filter_map(|n| if let FilletNotice::ThroatUnderMinimum { joint, throat, .. } = n { Some((*joint, *throat)) } else { None })
+            .collect()
+    }
+
+    /// #28032 review: the size notices read the plates where the parts really meet. A web 10 thick
+    /// on a base 10 thick that starts at y = 80, so the web's foot meets it only along y = 80 to
+    /// 100 (the middle of the web's whole edge, y = 50, is off the base): a throat 2.5 is told.
+    #[test]
+    fn a_throat_under_3_mm_is_told_where_one_part_ends_before_the_other_s_edge() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 80.0, 0.0), Vec3::new(100.0, 180.0, 10.0)).unwrap();
+        let mut w = weld(&web, vec![FilletPick::Faces([[45.0, 90.0, 30.0], [30.0, 90.0, 10.0]])], FilletSize::Throat(2.5), FilletFace::Flat);
+        w.others = vec![&base];
+        let got = fillet_weld(&w).unwrap().notices;
+        assert!(matches!(throats_told(&got).as_slice(), [(1, t)] if (t - 2.5).abs() < 1e-12), "{got:?}");
+    }
+
+    /// #28032 review: a plate 8 thick leaning 60° on a base 8 thick, welded on its 120° side by a
+    /// throat 2 (legs 4). The ray square into the plate half a leg up from the joint leaves by the
+    /// plate's cut foot (3.46 in), not its far side; the read goes further up, finds 8, and the
+    /// throat is told (a plate read as 3.46 would keep it back).
+    #[test]
+    fn a_leaning_plate_s_thickness_is_read_past_its_cut_foot() {
+        let lean: f64 = 60.0;
+        let (plate, base) = leaning_at(lean, [-60.0, 60.0]);
+        let (h, (s, c)) = (half_foot_at(lean), lean.to_radians().sin_cos());
+        let side = [h - 20.0 * c, 0.0, 20.0 * s];
+        let mut w = weld(&plate, vec![FilletPick::Faces([side, [40.0, 0.0, 0.0]])], FilletSize::Throat(2.0), FilletFace::Flat);
+        w.others = vec![&base];
+        let got = fillet_weld(&w).unwrap().notices;
+        assert!(matches!(throats_told(&got).as_slice(), [(1, t)] if (t - 2.0).abs() < 1e-12), "{got:?}");
+    }
+
+    /// #28032 review: a concave face's dip counts, as the kernel builds the bead. ISO: legs 4.5 at
+    /// 90° on 10 mm parts, concave 0.5, have the throat 4.5 / sqrt 2 - 0.5 = 2.68 (flat: 3.18):
+    /// told. AWS: a throat 3.2, concave 0.5, builds legs (3.2 + 0.5) sqrt 2 = 5.23 (flat: 4.53),
+    /// past Table 7.7's 5 for 10 mm: silent.
+    #[test]
+    fn a_concave_fillet_s_dip_counts_in_its_size_notices() {
+        let (part, edge) = tee_of(10.0, 10.0);
+        let concave = FilletFace::Concave { depth: 0.5 };
+        let iso = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), concave)).unwrap().notices;
+        let want = 4.5 / 2.0_f64.sqrt() - 0.5;
+        assert!(matches!(throats_told(&iso).as_slice(), [(1, t)] if (t - want).abs() < 1e-6), "{iso:?}");
+        let mut w = weld(&part, vec![edge], FilletSize::Throat(3.2), concave);
+        w.family = Family::Aws;
+        let aws = fillet_weld(&w).unwrap().notices;
+        assert!(!aws.iter().any(|n| matches!(n, FilletNotice::LegUnderMinimum { .. })), "{aws:?}");
+        let flat = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), FilletFace::Flat)).unwrap().notices;
+        assert!(throats_told(&flat).is_empty(), "{flat:?}");
     }
 }
