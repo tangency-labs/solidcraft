@@ -95,7 +95,7 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
-Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
+Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
 feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
 default name (`Component1`, `Component2` and so on). When you edit the feature you can change

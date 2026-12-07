@@ -100,7 +100,8 @@
 //!   iso-curve against the solved middle section's envelope steer, and a span they pass
 //!   is kept only on a proved bound over its whole rectangle of the skin against the
 //!   interpolated ball family `R` through the solved sections about it (`skin_bound`,
-//!   Bernstein enclosures with their rounding), not against the round's true balls; a span
+//!   Bernstein enclosures with their rounding; with "Certify geometry" off the samples alone
+//!   keep it), not against the round's true balls; a span
 //!   over the tolerance, or not proved, takes its middle section as a station, and the
 //!   skin is built again. That `R` is the round's true family between its solved sections
 //!   is argued, not bounded, and the kept span is not marked certified: a peak or kink of
@@ -2354,7 +2355,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// [`EnvelopeCone`], the envelope of the section's ball family to first order, by its
     /// closed-form distance.
     ///
-    /// The samples only steer (they split a span, never keep one). A span they pass is
+    /// With "Certify geometry" off ([`Kernel::uncertified`]) the samples decide: a span they
+    /// pass is kept, as a round's nets are refined by sampling their definition then
+    /// (`docs/definitions-and-certificates.md` §4.7), and the bound below is not proved.
+    ///
+    /// With it on, the samples only steer (they split a span, never keep one). A span they pass is
     /// kept only where [`skin_bound::span_bound`] proves the skin over the span's whole
     /// rectangle within the tolerance of the interpolated ball family `R` through the solved
     /// balls about it (its stations, its middle and, past a station where the round goes on
@@ -2631,6 +2636,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             // the tolerance or not proved
             if let Some(slot) = mid_balls.get_mut(j) {
                 *slot = Some(section_ball(mid.crv_pos(), rails, at));
+            }
+            // ("Certify geometry" off, the samples decide: a span they pass is kept, as the
+            // nets of a round are refined by sampling their definition then, §4.7 of
+            // docs/definitions-and-certificates.md; the proof below runs only with it on)
+            if held && k.uncertified() {
+                continue;
             }
             if held {
                 let mut mid = mid;
