@@ -3335,6 +3335,48 @@ fn a_hole_at_sketch_points_reads_the_bodies_of_other_parts_about_its_axes() {
     assert_eq!(read_names(&model, &doc), ["Plate", "Block"], "the other part's block on an axis is read");
 }
 
+/// A blind hole at points of a sketch inside a body starts at the sketch's plane when the plane is
+/// a derived one, and at the body's surface when the plane is given outright
+/// ([`super::hole_from_inside`]). The sketch's key holds its solved plane and geometry, not which
+/// kind of plane it lies on: the hole's own key says so ([`super::hole_start_digest`]), and a
+/// sketch set on another kind of plane in the same place drills the hole again, whether the hole
+/// knows what it reads or not.
+#[test]
+fn a_hole_at_sketch_points_is_drilled_again_when_its_sketch_takes_another_kind_of_plane() {
+    // Naming the body it cuts (it knows what it reads), and cutting every body (it does not).
+    for cut in ["Plate", "*"] {
+        let mut doc = Document::new("Hole start");
+        block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 10.0]);
+        let mut sk = Sketch::new();
+        let point = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+        let ids = vec![sk.points[point].id.clone()];
+        let inside = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "6 mm".into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: inside, sketch: sk }, Some("Points")).unwrap();
+        let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5", "depth": "2",
+            "points": {"sketch": sketch, "ids": ids},
+        }))
+        .unwrap();
+        let hole = doc.add_feature(hole_kind, Some("Hole")).unwrap();
+        doc.feature_mut(hole).unwrap().participants = vec![cut.into()];
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{cut}: {:?}", model.results);
+        let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole));
+        assert_eq!(reads.is_some(), cut == "Plate", "{cut}: whether the hole knows what it reads");
+        let key = model.state().sketch_keys.get(&sketch).copied();
+
+        // The same plane, given outright: the sketch solves as it did, and the hole starts elsewhere.
+        let solved = model.state().sketch(sketch).unwrap().plane;
+        if let FeatureKind::Sketch { plane, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+            *plane = PlaneRef::Custom { plane: solved };
+        }
+        model.evaluate(&doc);
+        assert_eq!(model.state().sketch_keys.get(&sketch).copied(), key, "{cut}: the sketch's key does not tell the two planes apart");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "{cut}");
+    }
+}
+
 /// A cylinder body named `name` standing on `base` along Z.
 fn shaft(doc: &mut Document, name: &str, base: Vec3, radius: f64, height: f64) {
     let id = doc
@@ -9883,6 +9925,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 symmetric: false,
                 faced: true,
                 stays_surface: true,
+                whole_curves: false,
             },
             Some("SurfRevRoot"),
         )
@@ -11193,6 +11236,7 @@ fn planar_sweep_path_sketch_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11235,6 +11279,7 @@ fn planar_sweep_of_sketch_path_entry_in_moved_component_recomputes_and_matches_f
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11277,6 +11322,7 @@ fn planar_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11368,6 +11414,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 spline_as_samples: false,
                 stays_surface: true,
+                whole_curves: false,
             },
             None,
         )
@@ -11501,6 +11548,7 @@ fn moving_unrelated_component_preserves_planar_sweep_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11542,6 +11590,7 @@ fn moving_parent_assembly_containing_both_components_preserves_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11579,6 +11628,7 @@ fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cac
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )

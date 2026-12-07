@@ -73,9 +73,10 @@ fn a_round_past_a_full_round_is_refused_naming_the_largest_that_fits_and_its_edg
     let uprights = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
     for r in [3.001, 3.5] {
         let e = s.execute("solid.fillet", &json!({"edges": uprights, "radius": r})).unwrap_err().to_string();
-        assert!(e.contains("the largest radius that fits is 3 mm"), "{r}: {e}");
+        // 3, the full round, a radius solidcore built the rounds at
+        assert!(e.contains("it builds at a radius of 3 mm"), "{r}: {e}");
         assert!(e.contains("allow, at the edge at ("), "{r}: {e}");
-        assert_eq!(e.matches("that fits is").count(), 1, "{r}: {e}");
+        assert_eq!(e.matches("it builds at").count(), 1, "{r}: {e}");
     }
     assert!((volume(&mut s) - 840.0).abs() < 1e-6, "the part stays as it was");
 }
@@ -90,7 +91,7 @@ fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
     let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 3})).unwrap_err().to_string();
     assert!(e.contains("the largest distance that fits is 2 mm"), "{e}");
     let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 3})).unwrap_err().to_string();
-    assert!(e.contains("the largest radius that fits is 2 mm"), "{e}");
+    assert!(e.contains("it builds at a radius of 2 mm"), "{e}");
     assert!((volume(&mut s) - 3200.0).abs() < 1e-6, "the part stays as it was");
 }
 
@@ -147,7 +148,7 @@ fn shallow_ellipse_boss_on_plate() -> Session {
 }
 
 fn assert_shallow_boss_fillet_refusal(error: &str) {
-    assert!(error.contains("the largest radius that fits is 0.3 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -186,7 +187,7 @@ fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
     // A circular boss already refused through the rail-misses-edge fit, which keeps a margin of
     // a thousand edge tolerances below the 0.3 mm height, so it names 0.29 mm.
-    assert!(error.contains("the largest radius that fits is 0.29 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.29 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -762,10 +763,9 @@ fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
     let mut s = plate_with_cut_round_top();
     let error = s.execute("solid.fillet", &json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]]})).unwrap_err().to_string();
     assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
-    assert!(error.contains("the largest radius that fits is 0.3"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3"), "{error}");
     assert!(!error.contains("status 1001"), "{error}");
-    let named: f64 =
-        error.split_once("the largest radius that fits is ").and_then(|(_, r)| r.split(' ').next()).and_then(|r| r.parse().ok()).unwrap();
+    let named: f64 = error.split_once("it builds at a radius of ").and_then(|(_, r)| r.split(' ').next()).and_then(|r| r.parse().ok()).unwrap();
     assert!(named > 0.38 && named < 0.4, "{error}");
 }
 

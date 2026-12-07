@@ -1458,19 +1458,46 @@ pub fn extrude_sheet_whole_curves(
     }
     let base = plane.offset(lo);
     let n = crate::body::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
-    let joins =
-        |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t);
+    let joins = joining(one_curve);
     let pieces = numbered(chains)
         .into_iter()
         .map(|chain| {
-            let (curves, swept) = crate::smlib_sweeps::sheet_curves(&base, &runs_of(&chain, &joins))?;
-            let r = imp::extruded_curves(&curves, n, hi - lo)?;
-            let numbered: Vec<Numbered> = swept.iter().filter_map(|x| x.numbers.first().map(|k| (x.seg, *k))).collect();
-            let h = swept_from(&r, &base, &numbered, &whole_runs(&swept));
+            let swept = SweptChain::of(&base, &chain, Some(&joins))?;
+            let r = imp::extruded_curves(&swept.curves, n, hi - lo)?;
+            let h = swept_from(&r, &base, &swept.numbered, &swept.runs);
             Ok((r, h))
         })
         .collect::<Result<Vec<_>>>()?;
     sheet_of(pieces, false, &[])
+}
+
+/// When a sheet sweeps segment `t` after `s` as one curve with it: free-form segments of one
+/// degree that `one_curve` says are pieces of one curve (the Bezier spans of one spline or
+/// ellipse).
+fn joining(one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> impl Fn(&Seg2, &Seg2) -> bool + '_ {
+    move |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t)
+}
+
+/// One chain of a sheet as SMLib sweeps it: its curves on a plane, its segments in the order the
+/// curves run (with their numbers), and the numbers of each run of segments swept as one curve.
+struct SweptChain {
+    curves: Vec<solidcraft_smlib::sweeps::Curve>,
+    numbered: Vec<Numbered>,
+    runs: Vec<BTreeSet<usize>>,
+}
+
+impl SweptChain {
+    /// `chain` placed on `plane`: with `joins`, each run of segments it joins one curve
+    /// ([`runs_of`], [`crate::smlib_sweeps::sheet_curves`]); without, a curve a segment, as
+    /// sheets were swept before whole curves.
+    fn of(plane: &Plane, chain: &[Numbered], joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<SweptChain> {
+        let Some(joins) = joins else {
+            return Ok(SweptChain { curves: imp::curves(plane, chain)?, numbered: chain.to_vec(), runs: Vec::new() });
+        };
+        let (curves, swept) = crate::smlib_sweeps::sheet_curves(plane, &runs_of(chain, joins))?;
+        let numbered = swept.iter().filter_map(|x| x.numbers.first().map(|k| (x.seg, *k))).collect();
+        Ok(SweptChain { curves, numbered, runs: whole_runs(&swept) })
+    }
 }
 
 /// The segments of one chain as the pieces a sheet sweeps, each run of segments that `joins` the
@@ -1598,7 +1625,7 @@ pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crat
 /// with no caps, as its record: a surface builder's sector.
 pub(crate) fn revolved_record(plane: &Plane, segs: &[Seg2], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
     let chain: Vec<Numbered> = segs.iter().copied().zip(0..).collect();
-    imp::revolved(plane, &chain, origin, axis, angle)
+    imp::revolved(&imp::curves(plane, &chain)?, origin, axis, angle)
 }
 
 /// A surface revolved from chains of sketch segments on `plane` about the sketch line through
@@ -1612,17 +1639,41 @@ pub(crate) fn revolved_record(plane: &Plane, segs: &[Seg2], origin: Vec3, axis: 
 /// sketch normal, so out of a profile (its outer loop runs counter-clockwise about the normal, its
 /// holes clockwise), and the faces of one chain agree across the edges they share.
 pub fn revolve_sheet(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
-    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true)
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, None)
+}
+
+/// [`revolve_sheet`] with each run of free-form segments that `one_curve` says are pieces of one
+/// curve (the Bezier spans of one spline or ellipse) turned as that curve into one face, as
+/// [`extrude_sheet_whole_curves`] extrudes them: a spline through five points is one wall, not
+/// one per span. Each face's history names every segment of its run.
+pub fn revolve_sheet_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    start: f64,
+    sweep: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, Some(&joining(one_curve)))
 }
 
 /// [`revolve_sheet`] as designs saved before it faced its faces built it: each face along its
 /// surface's own normal (a plane's, a cylinder's outward one), whichever way the curve runs, so
 /// the faces of a profile can disagree.
 pub fn revolve_sheet_legacy_sides(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
-    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, false)
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, false, None)
 }
 
-fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): (Vec2, Vec2), start: f64, sweep: f64, faced: bool) -> Result<Body> {
+fn revolved_sheet(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    (axis_origin, axis_dir): (Vec2, Vec2),
+    start: f64,
+    sweep: f64,
+    faced: bool,
+    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+) -> Result<Body> {
     use std::f64::consts::TAU;
     if !crate::build::frame_ok(plane) || !axis_origin.is_finite() || !axis_dir.is_finite() {
         return Err(invalid("revolve frame is not finite and orthonormal"));
@@ -1661,9 +1712,10 @@ fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): 
         let turn = |v: Vec3| crate::build::rotate_about(v, Vec3::ZERO, a, start);
         let turned = Plane { origin: crate::build::rotate_about(plane.origin, origin, a, start), x: turn(plane.x), y: turn(plane.y) };
         let (k, angle) = if sweep < 0.0 { (a * -1.0, -sweep) } else { (a, sweep) };
-        let r = imp::revolved(&turned, &chain, origin, k, angle.min(TAU))?;
-        let r = if faced { faced_by_curves(r, &turned, &chain)? } else { r };
-        let h = swept_from(&r, &turned, &chain, &[]);
+        let swept = SweptChain::of(&turned, &chain, joins)?;
+        let r = imp::revolved(&swept.curves, origin, k, angle.min(TAU))?;
+        let r = if faced { faced_by_curves(r, &turned, &swept.numbered)? } else { r };
+        let h = swept_from(&r, &turned, &swept.numbered, &swept.runs);
         pieces.push((r, h));
     }
     sheet_of(pieces, false, &[])
@@ -1681,6 +1733,43 @@ pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg])
 /// chains at stations along the path by [`crate::sweep_path`]'s laws (each section the chain's
 /// exact image) for SMLib to skin the walls through.
 pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    swept_sheet(plane, chains, path, ctl, None)
+}
+
+/// [`sweep_sheet_with`] with each run of free-form segments that `one_curve` says are pieces of
+/// one curve (the Bezier spans of one spline or ellipse) swept as that curve into one wall, as
+/// [`extrude_sheet_whole_curves`] extrudes them; at a corner of the path the run's walls meet in
+/// one mitre. A twist, an end scale, guide rails or an orientation direction place the chains at
+/// stations along the path as [`sweep_sheet_with`] does, whatever `one_curve` says, as the solid
+/// sweep's walls ([`crate::sweep_whole_sides`]) are.
+pub fn sweep_sheet_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[crate::PathSeg],
+    ctl: &crate::SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    swept_sheet(plane, chains, path, ctl, Some(&joining(one_curve)))
+}
+
+/// [`sweep_sheet_point_path_with`] with whole curves ([`sweep_sheet_whole_curves`]).
+pub fn sweep_sheet_point_path_whole_curves(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &crate::PointPath,
+    ctl: &crate::SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    sweep_sheet_whole_curves(plane, chains, &path.segs()?, ctl, one_curve)
+}
+
+fn swept_sheet(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[crate::PathSeg],
+    ctl: &crate::SweepControl,
+    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+) -> Result<Body> {
     ctl.check()?;
     if !crate::build::frame_ok(plane) {
         return Err(invalid("sweep frame is not finite and orthonormal"));
@@ -1703,11 +1792,18 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::Path
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
-            pieces.extend(imp::cornered(plane, &chain, path, &runs, translate)?);
+            pieces.extend(imp::cornered(plane, &chain, path, &runs, translate, joins)?);
             continue;
         }
-        let r = if controlled { imp::swept_stations(plane, &chain, path, ctl)? } else { imp::swept(plane, &chain, path, translate)? };
-        let h = swept_from(&r, plane, &chain, &[]);
+        if controlled {
+            let r = imp::swept_stations(plane, &chain, path, ctl)?;
+            let h = swept_from(&r, plane, &chain, &[]);
+            pieces.push((r, h));
+            continue;
+        }
+        let swept = SweptChain::of(plane, &chain, joins)?;
+        let r = imp::swept(&swept.curves, path, translate)?;
+        let h = swept_from(&r, plane, &swept.numbered, &swept.runs);
         pieces.push((r, h));
     }
     sheet_of(pieces, runs.len() > 1, &[])
@@ -2640,7 +2736,7 @@ mod imp {
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
     }
 
-    fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
+    pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
         chain.iter().map(|(s, _)| crate::smlib_sweeps::curve(plane, s)).collect()
     }
 
@@ -2656,8 +2752,8 @@ mod imp {
         )
     }
 
-    pub(super) fn revolved(plane: &Plane, chain: &[Numbered], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
-        checked(&SmBrep::revolve(&curves(plane, chain)?, a3(origin), a3(axis), angle, false).map_err(sm("surface revolve"))?, "surface revolve")
+    pub(super) fn revolved(curves: &[Curve], origin: Vec3, axis: Vec3, angle: f64) -> Result<Brep> {
+        checked(&SmBrep::revolve(curves, a3(origin), a3(axis), angle, false).map_err(sm("surface revolve"))?, "surface revolve")
     }
 
     fn route(path: &[crate::PathSeg]) -> Result<Vec<Curve>> {
@@ -2670,8 +2766,8 @@ mod imp {
 
     /// The chain swept along the smooth `path`, turning with it, or only moving along it when
     /// `translate`.
-    pub(super) fn swept(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], translate: bool) -> Result<Brep> {
-        checked(&SmBrep::sweep(&curves(plane, chain)?, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?, "surface sweep")
+    pub(super) fn swept(curves: &[Curve], path: &[crate::PathSeg], translate: bool) -> Result<Brep> {
+        checked(&SmBrep::sweep(curves, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?, "surface sweep")
     }
 
     /// `q` moved by the motion `a`.
@@ -2766,6 +2862,7 @@ mod imp {
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
         translate: bool,
+        joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
     ) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
         let bad = || invalid("a path segment has no direction");
         let start = path.first().map(crate::PathSeg::start).ok_or_else(|| invalid("empty path"))?;
@@ -2807,9 +2904,10 @@ mod imp {
                 along.push(crate::PathSeg::Line { a: b1, b: b1 + t1 * post });
             }
             let from = Plane { origin: pose.origin - t0 * pre, ..pose };
+            let swept = super::SweptChain::of(&from, chain, joins)?;
             let (sheet, [_, _, at_last]) =
-                SmBrep::sweep_placed(&curves(&from, chain)?, &route(&along)?, frame(translate), false).map_err(sm("surface sweep"))?;
-            let prov = swept_from(&sheet.to_native().map_err(|e| failed(format!("SMLib surface sweep: {e}")))?, &from, chain, &[]);
+                SmBrep::sweep_placed(&swept.curves, &route(&along)?, frame(translate), false).map_err(sm("surface sweep"))?;
+            let prov = swept_from(&sheet.to_native().map_err(|e| failed(format!("SMLib surface sweep: {e}")))?, &from, &swept.numbered, &swept.runs);
             // Kept: after the entry mitre, before the exit one.
             let cuts: Vec<(Vec3, Vec3)> = entry.map(|(at, m, _)| (at, m * -1.0)).into_iter().chain(exit.map(|(m, _)| (b1, m))).collect();
             pieces.push(cut_back(&sheet, &prov, &cuts, size)?);
@@ -3189,6 +3287,57 @@ mod tests {
         let mut from = faces_from(&sheet);
         from.sort();
         assert_eq!(from, vec![vec![0, 1, 3], vec![2]]);
+    }
+
+    /// A Surface Revolve of a spline's spans (about the line y = -5, a quarter turn) is one face
+    /// over the whole curve when the caller says the spans are one curve, one face per span when
+    /// it does not (as sheets were made before); the joined face comes from every span and is the
+    /// same surface.
+    #[test]
+    fn revolve_sheet_whole_curves_turns_one_face_over_the_spans_of_one_curve() {
+        let chain = vec![three_spans().to_vec()];
+        let (o, d, quarter) = (Vec2::new(0.0, -5.0), Vec2::new(1.0, 0.0), std::f64::consts::FRAC_PI_2);
+        let apart = revolve_sheet(&Plane::XY, &chain, o, d, 0.0, quarter).unwrap();
+        assert_eq!(apart.record().faces.len(), 3);
+        let whole = revolve_sheet_whole_curves(&Plane::XY, &chain, o, d, 0.0, quarter, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 1);
+        assert_eq!(faces_from(&whole), vec![vec![0, 1, 2]]);
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        let kept = revolve_sheet_whole_curves(&Plane::XY, &chain, o, d, 0.0, quarter, &|_, _| false).unwrap();
+        assert_eq!(kept.record().faces.len(), 3, "spans not of one curve stay apart");
+    }
+
+    /// A Surface Sweep of a spline's spans along a straight path is one wall over the whole curve
+    /// when the spans are one curve; along a path with a corner, one wall each side of the mitre.
+    /// A twist places the curves at stations as the sweep without whole curves does, whatever the
+    /// caller says.
+    #[test]
+    fn sweep_sheet_whole_curves_sweeps_one_wall_over_the_spans_of_one_curve() {
+        let chain = vec![three_spans().to_vec()];
+        let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }];
+        let plain = crate::SweepControl::default();
+        let apart = sweep_sheet_with(&Plane::XY, &chain, &up, &plain).unwrap();
+        assert_eq!(apart.record().faces.len(), 3);
+        let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &plain, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 1);
+        assert_eq!(faces_from(&whole), vec![vec![0, 1, 2]]);
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        // A corner: up 10, then along -y 10 (away from the curve, which bulges toward +y).
+        let bent = [up[0], crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(0.0, -10.0, 10.0) }];
+        let apart = sweep_sheet_with(&Plane::XY, &chain, &bent, &plain).unwrap();
+        assert_eq!(apart.record().faces.len(), 6);
+        let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &bent, &plain, &|_, _| true).unwrap();
+        assert_eq!(whole.record().faces.len(), 2, "one wall each side of the mitre");
+        let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
+        assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
+        let twisted = crate::SweepControl { twist: 0.5, ..crate::SweepControl::default() };
+        let stations = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &twisted, &|_, _| true).unwrap();
+        let before = sweep_sheet_with(&Plane::XY, &chain, &up, &twisted).unwrap();
+        assert_eq!(stations.record().faces.len(), before.record().faces.len(), "a twist sweeps as before");
+        let (a, w) = (measure(&before).unwrap(), measure(&stations).unwrap());
+        assert!((a.area - w.area).abs() < 1e-9 * a.area, "the same sheet: {} and {}", a.area, w.area);
     }
 
     #[test]

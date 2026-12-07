@@ -53,6 +53,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "stays_surface",
             "symmetric",
+            "whole_curves",
         ],
     );
 }
