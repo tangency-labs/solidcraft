@@ -59,6 +59,18 @@ pub enum KernelError {
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(DatumRefusal),
+    /// An operation the route sends to another kernel (`kernel`) that it did not make (`why`:
+    /// it does not take it, failed, or an operand is not its body), refused because the run
+    /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
+    #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
+    Refused { op: String, kernel: String, why: String },
+}
+
+/// An order the kernels do not build (`Continuity::built_by`) is invalid input.
+impl From<crate::NotBuilt> for KernelError {
+    fn from(e: crate::NotBuilt) -> Self {
+        KernelError::Invalid(e.0)
+    }
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
@@ -160,6 +172,9 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
+            KernelError::Refused { op, kernel, why } => {
+                BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
+            }
         }
     }
 }
