@@ -245,11 +245,15 @@ fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     (!points.is_empty()).then(|| ss.plane.to_world(points.iter().fold(cad_values::Vec2::ZERO, |a, p| a + *p) * (1.0 / points.len() as f64)))
 }
 
-/// The value as written in its box: the design's unit for a length, degrees for an angle.
+/// The value as written beside its dimension, as a sketch dimension's is: the design's unit and
+/// the length decimals for a length, degrees and the angle decimals for an angle.
 fn shown_text(app: &SolveApp, input: &Input, value: f64) -> String {
     match input.kind {
-        Kind::Length => crate::length_input::shown(&app.session.doc, value),
-        Kind::Angle => format!("{}°", trimmed(value, app.preferences.angle_decimals)),
+        Kind::Length => {
+            let units = &app.session.doc.units;
+            format!("{} {units}", crate::prefs::length_number(value, units, app.preferences.length_decimals))
+        }
+        Kind::Angle => format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), value),
         _ => trimmed(value, 6),
     }
 }
