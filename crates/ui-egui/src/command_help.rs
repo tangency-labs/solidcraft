@@ -17,6 +17,7 @@ pub const DOCUMENTED: &[&str] = &[
     "annotation.datum.add",
     "annotation.finish",
     "annotation.frame.add",
+    "annotation.plane.add",
     "appearance.assign",
     "assembly.bom",
     "assembly.constraint.create",
