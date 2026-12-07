@@ -2412,9 +2412,20 @@ pub fn trim_raise_distance(
     // A bound above both twice the drop distance and the check's edge tolerance limit
     // falls back to the drop distance, so stop the enclosure there.
     let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
+    // (T349: where the kernel asks for it, a budget of the bisection's own piece limit closes
+    // every piece whose bound is at most the largest gap already evaluated, which no cut could
+    // lower the bound below: without one, each piece along the whole trim is cut until its
+    // second-order term is a thousandth of the fit tolerance, about a second a trim for a
+    // fillet bead's foot. A gap the pieces run out on while still possibly within `enough` is
+    // then not enclosed, so `upstream`. Elsewhere the bound is as before, to the last digit.)
+    let budget = k
+        .caches
+        .close_trim_proofs_at_largest_gap
+        .get()
+        .then_some(crate::query::curve_surface_gap::MAX_PIECES);
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
-        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], None),
+        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
     };
     // Reduce a raise only when the zone it leaves covers the new trim, its rounding,
     // and other trims or untrimmed faces that may rely on the larger zone.

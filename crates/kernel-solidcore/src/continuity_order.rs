@@ -6,11 +6,10 @@
 //! when no other kernel is active. A dialog offers what the active kernel builds
 //! ([`Builds::offered`]). A saved design's order outside it goes to solidcore, counted as a
 //! fallback, and only an order solidcore does not build either is refused, naming the kernel and
-//! the order ([`BuiltBy::built_by`]). Never a silent downgrade.
+//! the order (`Continuity::built_by`, kernel-api's). Never a silent downgrade.
 //!
 //! [`HeldKernel::continuity_levels`]: solidcraft_kernel_api::HeldKernel::continuity_levels
 
-use crate::Result;
 pub use solidcraft_kernel_api::{Construction, Continuity, ContinuityLevels};
 
 /// The orders solidcore builds for each construction: kernel-api's table of what the kernel we
@@ -50,21 +49,6 @@ impl Builds for Construction {
     }
 }
 
-/// The check every command and kernel entry point makes before building to an order, as a
-/// `KernelError`. `Continuity::built_by` (kernel-api's, an inherent method) is the same check and
-/// wins in method calls; this trait stays for callers that name it, until the next cleanup.
-pub trait BuiltBy: Sized {
-    /// This order if it can be built for `by`: by the active kernel, or else by solidcore, which
-    /// then builds it and counts the fallback. Otherwise a refusal naming the kernel and the order.
-    fn built_by(self, by: Construction) -> Result<Self>;
-}
-
-impl BuiltBy for Continuity {
-    fn built_by(self, by: Construction) -> Result<Continuity> {
-        Ok(Continuity::built_by(self, by)?)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -93,8 +77,8 @@ mod tests {
         assert!(e.contains("g1, g2 or g3"), "{e}");
         assert!(Continuity::G4.built_by(Construction::Bridge).is_err());
         assert!(Continuity::G4.built_by(Construction::BlendCurve).is_ok());
-        // The trait (named by callers) is the same check as kernel-api's method, as a KernelError.
-        let e = BuiltBy::built_by(Continuity::G3, Construction::Network).unwrap_err();
+        // A refusal is invalid input as a KernelError, in the same words.
+        let e = crate::KernelError::from(Continuity::G3.built_by(Construction::Network).unwrap_err());
         assert!(matches!(&e, crate::KernelError::Invalid(why) if why.contains("not supported yet")), "{e}");
         assert_eq!(Construction::Patch.offered(), Continuity::ALL.to_vec());
         assert_eq!(Construction::Network.offered(), vec![Continuity::G0, Continuity::G1, Continuity::G2]);
@@ -104,5 +88,11 @@ mod tests {
         for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
             assert_eq!(by.offered(), [Continuity::G1, Continuity::G2], "{by:?}");
         }
+        // A loft's ends: free to curvature change, square to the section, what Loft and Surface
+        // Loft offered when they counted under Bridge.
+        assert_eq!(Construction::LoftEnds.offered(), [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3]);
+        assert_eq!(Construction::LoftEnds.offered(), Construction::Bridge.offered());
+        let e = Continuity::G4.built_by(Construction::LoftEnds).unwrap_err().to_string();
+        assert!(e.contains("a loft's ends") && e.contains("g0, g1, g2 or g3"), "{e}");
     }
 }
