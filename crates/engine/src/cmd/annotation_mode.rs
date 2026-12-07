@@ -52,6 +52,9 @@ pub(crate) struct AnnotateEntry {
     doc: Arc<Document>,
     /// The newest undo step then: the mode's steps are the ones after it.
     undo_top: Option<Arc<Document>>,
+    /// How many undo steps there were then. Two steps can hold the same design (a visibility
+    /// change keeps it), so the entry is the newest step holding it at or before this place.
+    undo_len: usize,
     /// The active annotation plane, the one the tools put annotations on.
     pub(crate) plane: Option<u64>,
 }
@@ -109,6 +112,7 @@ fn begin(s: &mut Session, p: &Value) -> Result<Value> {
                 document_id: s.document_id.clone(),
                 doc: s.doc.clone(),
                 undo_top: s.undo.last().map(|step| step.doc.clone()),
+                undo_len: s.undo.len(),
                 plane: p.plane,
             });
         }
@@ -118,15 +122,33 @@ fn begin(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Where the mode's steps begin in the history, while it still leads back to where the mode was
-/// entered: the step after the newest one then, and every step since is the model's.
+/// entered: the step after the newest one then (found at or before its place, which the undo
+/// limit may have moved down), and every step since is the model's.
 fn steps_start(s: &Session, entry: &AnnotateEntry) -> Option<usize> {
     let start = match &entry.undo_top {
-        Some(top) => s.undo.iter().rposition(|step| Arc::ptr_eq(&step.doc, top))? + 1,
-        None => 0,
+        Some(top) => {
+            let before = s.undo.get(..entry.undo_len.min(s.undo.len()))?;
+            before.iter().rposition(|step| Arc::ptr_eq(&step.doc, top))? + 1
+        }
+        None if entry.undo_len == 0 => 0,
+        None => return None,
     };
     let since = s.undo.get(start..)?;
-    let first_is_entry = since.first().is_none_or(|step| Arc::ptr_eq(&step.doc, &entry.doc));
-    (first_is_entry && since.iter().all(|step| step.part.is_none())).then_some(start)
+    since.iter().all(|step| step.part.is_none()).then_some(start)
+}
+
+impl Session {
+    /// A computed session's Annotate mode, adopted with its result: an entry the worker began binds
+    /// to the live history it follows; one it ended ends here too.
+    pub(crate) fn adopt_annotating(&mut self, computed: Option<AnnotateEntry>) {
+        self.annotating = match (self.annotating.take(), computed) {
+            (Some(live), Some(worker)) => Some(AnnotateEntry { plane: worker.plane, ..live }),
+            (None, Some(worker)) => {
+                Some(AnnotateEntry { undo_top: self.undo.last().map(|step| step.doc.clone()), undo_len: self.undo.len(), ..worker })
+            }
+            (_, None) => None,
+        };
+    }
 }
 
 /// Leave the mode, its steps made one: the first step holds the design from before them all.
@@ -169,7 +191,8 @@ fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
         let left = Snapshot::of(s, STEP);
         s.undo.truncate(start);
         s.undo.push(left);
-        s.redo.clear();
+        // A drawing's undone steps stay; the model's are replaced, as by any model change.
+        s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
         s.selection.clear();
     }
