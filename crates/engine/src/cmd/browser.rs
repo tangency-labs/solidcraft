@@ -714,7 +714,7 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
     if component && parts.next() == Some("annotations") {
         let kind = parts.next();
-        return parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =

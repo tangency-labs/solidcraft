@@ -90,7 +90,9 @@ thread_local! {
     static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Each plane's plane when it was last found: a plane that can't be worked out any more stays
     /// there, lost, instead of vanishing with its annotations.
-    static LAST_PLANE: RefCell<std::collections::HashMap<u64, cad_values::Plane>> =
+    /// Keyed by the session (one open design, whatever edits replace its document) and plane id:
+    /// plane ids repeat from one design to the next.
+    static LAST_PLANE: RefCell<std::collections::HashMap<(u64, u64), cad_values::Plane>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
@@ -108,9 +110,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     for plane in &doc.annotations.planes {
         let found = doc.annotation_plane_frame(&vals, &state, plane).ok();
         if let Some(frame) = &found {
-            LAST_PLANE.with(|c| c.borrow_mut().insert(plane.id, *frame));
+            LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
         }
-        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&plane.id).copied()));
+        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&(app.session.uid, plane.id)).copied()));
         let plane_lost = found.is_none() || !matches!(doc.annotation_plane_status(&app.session.model, plane), Status::Ok);
         // The links are found again only on a plane that has some.
         let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
