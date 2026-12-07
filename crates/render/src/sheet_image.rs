@@ -24,7 +24,7 @@ use crate::texture_input::is_whole;
 
 #[cfg(test)]
 #[path = "sheet_image_tests.rs"]
-pub(crate) mod tests;
+mod tests;
 
 /// An image file's pixels: straight-alpha sRGB RGBA, top row first.
 #[derive(Clone, Debug, PartialEq)]

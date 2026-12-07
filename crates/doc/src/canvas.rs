@@ -5,7 +5,7 @@
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_render::image_orientation;
+use solidcraft_image_orientation as image_orientation;
 
 use crate::PlaneRef;
 

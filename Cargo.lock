@@ -6422,6 +6422,7 @@ dependencies = [
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
+ "solidcraft-image-orientation",
  "solidcraft-kernel",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6744,6 +6745,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-image-orientation"
+version = "0.58.0"
+dependencies = [
+ "image",
+ "png",
+]
+
+[[package]]
 name = "solidcraft-io"
 version = "0.58.0"
 dependencies = [
@@ -6954,6 +6963,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-image-orientation",
  "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",

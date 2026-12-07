@@ -15,6 +15,9 @@
 //!   orientation tag, and the `image` crate decodes the pixels as stored (#19138): everything that
 //!   reads a picture file to show it or to measure it goes through [`upright`] or [`decode_upright`].
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, Seek};
 
 use image::metadata::Orientation;
@@ -129,9 +132,12 @@ fn jpeg(b: &[u8]) -> Option<Header> {
 }
 
 #[cfg(test)]
+mod test_files;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sheet_image::tests::{app1, photo, tiff, with_segment};
+    use crate::test_files::{app1, photo, tiff, with_segment};
 
     /// A PNG of 32 by 16 pixels, with `exif` as an `eXIf` chunk, before or after its pixels.
     fn png(exif: Option<&[u8]>, after: bool) -> Vec<u8> {

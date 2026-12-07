@@ -11,7 +11,6 @@ mod curve_display;
 pub mod film;
 mod gif;
 pub mod glass_model;
-pub mod image_orientation;
 pub mod job;
 pub mod lighting;
 pub mod mapping;
@@ -32,6 +31,9 @@ pub mod texture_lod;
 pub mod texture_sampling;
 pub mod transmission;
 mod visual_style;
+
+/// A picture file's header and EXIF orientation, which a drawing's image reads too.
+pub use solidcraft_image_orientation as image_orientation;
 
 pub use apng::ApngEncoder;
 pub use apng::apng;
