@@ -12,7 +12,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
@@ -253,8 +253,8 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 /// The one control that chooses a continuity order, wherever one is chosen: the shared
 /// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
-/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
-/// `allowed` shows the first. Tokens: `row, dropdown`.
+/// and its code, "Curvature (G2)", and its hover text has a line per order. A saved value not in
+/// `allowed` (one the active kernel does not build) stays shown and kept. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
     continuity_row_noted(host, label, id, value, allowed, None)
 }
@@ -278,11 +278,26 @@ pub(crate) fn continuity_row_noted(
     allowed: &[Continuity],
     note: Option<&str>,
 ) {
-    let mut level = value.order();
     let levels = levels(allowed);
     let help = continuity_help(levels, note);
-    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
-    if let Some(chosen) = Continuity::from_order(level) {
+    let saved = value.order();
+    if levels.contains(saved) {
+        let mut level = saved;
+        continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+        if let Some(chosen) = Continuity::from_order(level) {
+            *value = chosen;
+        }
+        return;
+    }
+    // A saved level the active kernel does not offer stays shown and kept, never lowered: the
+    // router hands it to solidcore (counted) or refuses it, naming the kernel.
+    let mut options: Vec<usize> = levels.iter().collect();
+    options.push(saved);
+    options.sort_unstable();
+    let labels: Vec<&str> = options.iter().map(|level| continuity::label(*level)).collect();
+    let mut index = options.iter().position(|level| *level == saved).unwrap_or_default();
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(&help)]);
+    if let Some(chosen) = options.get(index).copied().and_then(Continuity::from_order) {
         *value = chosen;
     }
 }
@@ -1676,7 +1691,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
             (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity }, fill)
         }
-        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
+        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);
             let direction = match extent.direction {
                 Direction::Positive => 0,
@@ -2054,6 +2069,28 @@ mod tests {
     /// their construction builds. Every level reads as its friendly name with its code after it
     /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
     /// ones, its hover line names the code, and the kit's word for it is the kernel's.
+    /// A saved level the construction does not offer (one another kernel left out, or that a
+    /// design kept) stays shown in the row and kept, never lowered to the lowest offered: Match
+    /// offers G1 to G3, and a G4 stays G4 until another level is chosen.
+    #[test]
+    fn a_saved_level_that_is_not_offered_stays_shown_and_kept() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.start", json!({"command": "surface.match"}));
+        h.frames(3);
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+            *order = Continuity::G4;
+        }
+        h.frames(3);
+        assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+    }
+
     #[test]
     fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
