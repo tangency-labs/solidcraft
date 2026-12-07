@@ -2758,9 +2758,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     }
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
         .iter()
-        .zip(&sources)
-        .map(|((body_name, body), source)| {
-            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::body_import_issues(&part.model, source)
+        .map(|(body_name, body)| {
+            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(&part.model, body)
                 .into_iter()
                 .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
                 .cloned()
