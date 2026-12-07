@@ -1,6 +1,6 @@
 //! The transcendental functions, called through one module.
 //!
-//! The kernel calls these instead of `f64::sin`, `f64::exp`, `f64::powf` and the other
+//! solidcore (as `solidcore::math::det`) and cad-geom's own maths call these instead of `f64::sin`, `f64::exp`, `f64::powf` and the other
 //! transcendental methods of `std`. Each one calls the `std` method of the same name, so it
 //! returns the bits `std` returns. `std` calls the platform's C math library: Apple's libm, glibc
 //! (whose `x86_64` build picks an FMA variant by CPU), the MSVC CRT and wasm's libm round some

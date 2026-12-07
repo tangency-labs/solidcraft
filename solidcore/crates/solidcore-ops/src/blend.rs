@@ -612,6 +612,7 @@ impl From<Refusal> for Error {
                 at,
                 face,
                 why,
+                builds: false,
             },
             Refusal::SetbackTooShort {
                 vertex,
@@ -1051,6 +1052,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         kind,
         face,
         why,
+        builds,
         ..
     } = e
     else {
@@ -1065,6 +1067,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         at: edge_point(k, b, edge)?,
         face,
         why,
+        builds,
     })
 }
 
@@ -1737,6 +1740,7 @@ fn separated_end_passes(
                 at: edge_point(k, b, edge)?,
                 face: None,
                 why: Some(RoomReason::RailLeavesFace),
+                builds: false,
             })));
         }
         Ok(SeparateEndPlan::Ends(groups)) => groups,
@@ -2067,6 +2071,16 @@ fn overflow_first(
     }
     let mut goes_first = vec![false; edges.len()];
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
+        fresh.add_attribute(
+            EntityRef::Edge(to),
+            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+        )?;
+        // A non-overflowing edge coupled to another edge (e.g., a TightCorner bridge arc whose
+        // radius only builds together with its flanking straight rounds) cannot go first on its
+        // own and must not be probed alone without its coupled neighbours.
+        if !overflowing.contains(&e) && coupled.iter().any(|[a, z]| *a == e || *z == e) {
+            continue;
+        }
         let mut stopped = Stopped::default();
         let alone = Pass {
             edges: &[e],
@@ -2106,10 +2120,6 @@ fn overflow_first(
             Ok(_) => return Ok(Err(Error::Exception)),
             Err(Refused::Error(_)) => {}
         }
-        fresh.add_attribute(
-            EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
-        )?;
         if let Some(flag) = goes_first.get_mut(i) {
             *flag = (unclassified || stopped.overflow.is_some_and(|over| !over.is_empty()))
                 && overflowing.contains(&e);
@@ -2734,7 +2744,10 @@ pub fn blend_with_turns(
 
 /// [`blend`] and [`blend_ordered`]: the edges and setback vertices picked natively or through
 /// `order`, blended with every pass turning and chamfers closing as `options` says (or per-edge
-/// `edge_turns` when non-empty).
+/// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
+/// estimate of the largest that fits only where the blend builds at it, built once with the
+/// same `options` (its contract: the rigor the blend asked is built at); else it names none
+/// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
     body: &Body,
@@ -2747,7 +2760,7 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
-    blend_impl_in(
+    let made = blend_impl_in(
         body,
         order,
         kind,
@@ -2758,7 +2771,115 @@ fn blend_impl(
         corners,
         options,
         InTurn::No,
-    )
+    );
+    let Err(Error::TooLarge {
+        size: estimate,
+        kind: fit,
+        at,
+        face,
+        why,
+        builds: false,
+    }) = made
+    else {
+        return made;
+    };
+    let refused = || Error::TooLarge {
+        size: estimate,
+        kind: fit,
+        at,
+        face,
+        why,
+        builds: false,
+    };
+    // one size for every edge, and a size the blend's own size is (a two-sided chamfer's scale,
+    // a bead's leg, are not)
+    let asked = sizes
+        .first()
+        .copied()
+        .filter(|s| sizes.iter().all(|x| x == s));
+    let sized = matches!(
+        (kind, fit),
+        (Blend::Round | Blend::Curvature, FitKind::Radius)
+            | (Blend::Chord, FitKind::Chord)
+            | (Blend::Chamfer, FitKind::Distance)
+    );
+    let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
+        return Err(refused());
+    };
+    // The kernel's estimate, built once at the rigor of the blend asked (its contract): named
+    // where it builds, else no size at all. One blend more for a refusal, never a search.
+    if !(estimate.is_finite() && estimate > 0.0 && estimate < asked) {
+        return Err(refused());
+    }
+    // on a copy: a blend that builds changes the body it is given
+    let copied = match order {
+        Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
+        None => body.copy().map(|c| (c, None)),
+    };
+    let Ok((copy, mapped)) = copied else {
+        // a copy the kernel could not make: the refusal as the kernel gave it
+        return Err(refused());
+    };
+    let each = vec![estimate; sizes.len()];
+    match blend_impl_in(
+        &copy,
+        mapped.as_ref(),
+        kind,
+        edges,
+        &each,
+        edge_turns,
+        setbacks,
+        corners,
+        options,
+        InTurn::No,
+    ) {
+        Ok(_) => Err(Error::TooLarge {
+            size: estimate,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds: true,
+        }),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        // the estimate does not build: the refusal keeps where and why, and names no size
+        // (0) rather than one not shown to build
+        Err(_) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds: false,
+        }),
+    }
+}
+
+thread_local! {
+    /// [`with_estimated_sizes`] is running on this thread.
+    static ESTIMATED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_estimated_sizes`] is running on this thread.
+fn estimated_sizes() -> bool {
+    ESTIMATED_SIZES.with(std::cell::Cell::get)
+}
+
+/// `f`, with the blends it makes on this thread refused as too large naming the kernel's
+/// estimate of the largest size that fits ([`Error::TooLarge`] with `builds` false), as
+/// before any size is tried: for a caller that searches the sizes itself and reads the
+/// refusals only for where to look next, which would otherwise pay a blend more for each size
+/// it tries.
+pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            ESTIMATED_SIZES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
+    f()
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
@@ -6549,6 +6670,7 @@ fn chamfer_sides_impl(
                         at,
                         face,
                         why,
+                        builds,
                     },
                 ) => Error::TooLarge {
                     size: solidcore::prism::transform::scale_value(distance, size),
@@ -6556,6 +6678,7 @@ fn chamfer_sides_impl(
                     at,
                     face,
                     why,
+                    builds,
                 },
                 (_, e) => e,
             };
