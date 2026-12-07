@@ -6282,6 +6282,7 @@ dependencies = [
 name = "solidcraft-cadmpeg"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
@@ -6300,6 +6301,7 @@ dependencies = [
 name = "solidcraft-cli"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "image",
  "log",
  "serde",
@@ -6475,6 +6477,7 @@ dependencies = [
 name = "solidcraft-exchange"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcraft-doc",
@@ -6708,6 +6711,7 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -6894,6 +6898,7 @@ dependencies = [
 name = "solidcraft-render"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "flate2",
  "image",
  "moxcms",
@@ -6916,6 +6921,7 @@ dependencies = [
 name = "solidcraft-sketch"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "harfrust",
  "serde",
  "serde_json",
