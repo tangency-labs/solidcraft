@@ -6251,24 +6251,12 @@ mod tests {
         }
     }
 
-    /// A closed NURBS wall whose face box leaves out the stretch of the period an edge crosses
-    /// (an import's face before its seams are completed): the point-drop trim still covers the
-    /// whole edge, continuing across the seam, instead of the part inside the box.
-    #[test]
-    fn point_drop_over_a_face_box_narrower_than_the_edge_covers_the_whole_edge() {
-        use crate::nurbs::b_spline_curve::p1::{KnotType, NurbCircleParam};
+    /// A closed NURBS wall of radius 5 round the z axis, its seam at angle 0: the rational
+    /// circle in u (a quarter turn per knot span, u in [0, 4]), straight in v (v = z in [0, 3]).
+    fn closed_nurbs_wall() -> Surface {
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         use crate::nurbs::b_spline_surface::BSplineSurface;
-        use crate::primitive::api_primitives::create_cylinder;
 
-        let mut k = Kernel::default();
-        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
-        let (eu, e) = b
-            .edgeuses()
-            .iter()
-            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
-            .unwrap();
-        // The rational circle of radius 5 in u (a quarter turn per knot span), straight in v.
         let (r, w) = (5.0, std::f64::consts::FRAC_1_SQRT_2);
         let ring = [
             (r, 0.0, 1.0),
@@ -6289,7 +6277,7 @@ mod tests {
                 weights.push(weight);
             }
         }
-        let surface = Surface::from(
+        Surface::from(
             BSplineSurface::create_canonical(&CanonicalSurfaceData {
                 u_degree: 2,
                 v_degree: 1,
@@ -6304,7 +6292,25 @@ mod tests {
                 uv_domain: None,
             })
             .unwrap(),
-        );
+        )
+    }
+
+    /// A closed NURBS wall whose face box leaves out the stretch of the period an edge crosses
+    /// (an import's face before its seams are completed): the point-drop trim still covers the
+    /// whole edge, continuing across the seam, instead of the part inside the box.
+    #[test]
+    fn point_drop_over_a_face_box_narrower_than_the_edge_covers_the_whole_edge() {
+        use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = closed_nurbs_wall();
         // The rim at v = 0 from 10 degrees before the seam to 10 degrees past it.
         let curve = Curve::from(
             BSplineCurve::create_circle_segment(
@@ -6437,6 +6443,76 @@ mod tests {
             "the trim's slowest step is {slowest}, against {step} on average"
         );
         // and its distance from the surface is the edge's end, 0.025 under the border
+        assert!(
+            (made.max_dist_to_surf - 0.025).abs() < 1e-9,
+            "the trim's distance from the surface is {}",
+            made.max_dist_to_surf
+        );
+    }
+
+    /// The samples a point-drop trim fills in before its edge's end are measured at the
+    /// surface's own point, also where the edge has crossed the seam of a closed NURBS
+    /// wall and its lift runs below `u = 0`: an edge that winds round the wall from 10
+    /// degrees before the seam to 20 degrees past it, falling to `v = 0.1`, then drops
+    /// straight down to 0.025 below the face's lower border, so its last samples meet on
+    /// that border under it. Its distance from the surface is that 0.025, not the
+    /// distance from the point the NURBS's first span gives past its domain (at the end,
+    /// 17.5 degrees round instead of 20, 0.22 away).
+    #[test]
+    fn point_drop_filled_past_a_closed_walls_seam_measures_on_the_wall() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = closed_nurbs_wall();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        // round the wall a degree per unit of parameter, from 10 to -20 degrees and from
+        // z = 1 to 0.1; then down to z = -0.025 over the last 6 units
+        let mut points = Vec::new();
+        let mut knots = Vec::new();
+        for i in 0..=30_u32 {
+            let degrees = 10.0 - f64::from(i);
+            let (s, c) = degrees.to_radians().sin_cos();
+            points.push(Point3::new(5.0 * c, 5.0 * s, 1.0 - 0.03 * f64::from(i)));
+            knots.push(f64::from(i));
+        }
+        let (s, c) = (-20.0_f64).to_radians().sin_cos();
+        points.push(Point3::new(5.0 * c, 5.0 * s, -0.025));
+        knots.push(36.0);
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[knots.len() - 1] = 2;
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let interval = curve.natural_interval();
+        let mut fail = DropCurveFail::default();
+        let made = brute_force(
+            &k, &mut b, eu, e, &surface, &natural, &curve, &interval, false, true, &mut fail,
+        )
+        .unwrap();
+        // the trim ends where its edge ends, past the seam, on the face's lower border
+        let uv = made.curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(
+            uv.x < natural.u_min() && uv.y.abs() < 1e-9,
+            "the trim ends at {uv:?}"
+        );
         assert!(
             (made.max_dist_to_surf - 0.025).abs() < 1e-9,
             "the trim's distance from the surface is {}",
