@@ -3273,18 +3273,15 @@ mod tests {
     /// stalled trace's window walks 119.13 times its reach of 6.148e-6 after 927.6 of reach.
     #[test]
     fn a_coil_window_walks_ten_times_its_reach_and_is_not_stopped() {
+        use crate::math::{det, PI};
         let (r, pitch, n) = (5.0f64, 1.5f64, STALL_WINDOW_POINTS);
         let at = |i: usize| {
-            let t = 10.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64;
-            Point3::new(
-                r * t.cos(),
-                r * t.sin(),
-                pitch * t / (2.0 * std::f64::consts::PI),
-            )
+            let t = 10.0 * PI * i as f64 / (n - 1) as f64;
+            Point3::new(r * det::cos(t), r * det::sin(t), pitch * t / (2.0 * PI))
         };
         let path: f64 = (1..n).map(|i| at(i).distance(at(i - 1))).sum();
         let reach = (0..n).map(|i| at(i).distance(at(0))).fold(0.0f64, f64::max);
-        let length = 5.0 * (2.0 * std::f64::consts::PI * r).hypot(pitch);
+        let length = 5.0 * det::hypot(2.0 * PI * r, pitch);
         assert!((157.258..157.259).contains(&length), "{length}");
         assert!(path < length && path > 0.998 * length, "{path}");
         assert!((2.0 * r..=12.5).contains(&reach), "{reach}");
