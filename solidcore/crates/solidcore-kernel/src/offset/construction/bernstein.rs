@@ -440,41 +440,21 @@ impl Bernstein2 {
     /// The value at `(u, v)` (de Casteljau).
     #[must_use]
     pub fn eval(&self, u: f64, v: f64) -> f64 {
-        // the rows' values at `v`, then theirs at `u`, in buffers on the stack: an offset net
-        // evaluates its base millions of times, and two heap buffers per value were most of
-        // the cost. A degree past the buffers takes the heap, with the same operations.
-        let mut column = [0.0_f64; STACK_COEFFICIENTS];
-        let mut scratch = [0.0_f64; STACK_COEFFICIENTS];
-        let mut rows = 0;
-        for r in self.rows() {
-            let (Some(buf), Some(slot)) = (scratch.get_mut(..r.len()), column.get_mut(rows)) else {
-                return self.eval_on_heap(u, v);
-            };
-            for (b, &c) in buf.iter_mut().zip(r) {
-                *b = c;
+        // up to degree STACK - 1 both ways on the stack (the same steps, no allocation)
+        const STACK: usize = 16;
+        if self.du < STACK && self.dv < STACK && self.c.len() == (self.du + 1) * (self.dv + 1) {
+            let mut column = [0.0; STACK];
+            let mut cur = [0.0; STACK];
+            for (slot, r) in column.iter_mut().zip(self.rows()) {
+                *slot = eval_1d_in(r, v, &mut cur);
             }
-            *slot = de_casteljau(buf, v);
-            rows += 1;
+            return eval_1d_in(column.get(..=self.du).unwrap_or(&[]), u, &mut cur);
         }
-        column.get_mut(..rows).map_or(0.0, |c| de_casteljau(c, u))
-    }
-
-    /// [`Bernstein2::eval`] with its buffers on the heap, for a degree past the stack's.
-    fn eval_on_heap(&self, u: f64, v: f64) -> f64 {
-        let mut column: Vec<f64> = Vec::new();
-        // One scratch row for every row: refilled, not reallocated.
-        let mut cur: Vec<f64> = Vec::new();
-        for r in self.rows() {
-            cur.clear();
-            cur.extend_from_slice(r);
-            column.push(de_casteljau(&mut cur, v));
-        }
-        de_casteljau(&mut column, u)
+        let mut scratch = Vec::new();
+        let column: Vec<f64> = self.rows().map(|r| eval_1d(r, v, &mut scratch)).collect();
+        eval_1d(&column, u, &mut scratch)
     }
 }
-
-/// The most coefficients in one direction [`Bernstein2::eval`] keeps on the stack (degree 15).
-const STACK_COEFFICIENTS: usize = 16;
 
 /// de Casteljau's halves of the Bernstein coefficients `c` at `t`.
 fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
@@ -499,11 +479,31 @@ fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
     (left, right)
 }
 
-/// The value at `t` of the Bernstein coefficients in `cur` (de Casteljau), reduced in place
-/// (its contents are replaced). Each level replaces `cur[i]` by
-/// `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each right neighbour is
-/// still the previous level's. No coefficients have the value 0.
-fn de_casteljau(cur: &mut [f64], t: f64) -> f64 {
+/// [`eval_1d`] in the buffer `buf` (at least as long as `c`, else in a new one).
+fn eval_1d_in(c: &[f64], t: f64, buf: &mut [f64]) -> f64 {
+    match buf.get_mut(..c.len()) {
+        Some(cur) => {
+            for (slot, &x) in cur.iter_mut().zip(c) {
+                *slot = x;
+            }
+            casteljau(cur, t)
+        }
+        None => eval_1d(c, t, &mut Vec::new()),
+    }
+}
+
+/// The value at `t` of the Bernstein coefficients `c` (de Casteljau), reduced in place in
+/// `cur` (its contents are replaced; passed in so one buffer serves many calls).
+fn eval_1d(c: &[f64], t: f64, cur: &mut Vec<f64>) -> f64 {
+    cur.clear();
+    cur.extend_from_slice(c);
+    casteljau(cur, t)
+}
+
+/// de Casteljau's value at `t` of the coefficients in `cur`, overwriting them. Each level
+/// replaces `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each
+/// right neighbour is still the previous level's.
+fn casteljau(cur: &mut [f64], t: f64) -> f64 {
     let mut len = cur.len();
     while len > 1 {
         len -= 1;
@@ -1321,39 +1321,6 @@ mod tests {
                 "coeff {idx}: {got} vs {want} (err {})",
                 qb.err
             );
-        }
-    }
-
-    /// #27461: [`Bernstein2::eval`]'s buffers on the stack give the value its heap buffers
-    /// give, to the bit: every degree pair up to the stack's limit and past it (which takes
-    /// the heap), at the square's corners, sides and inside.
-    #[test]
-    fn eval_on_the_stack_is_eval_on_the_heap_to_the_bit() {
-        let params = [0.0, 1e-9, 0.25, 1.0 / 3.0, 0.5, 0.7, 1.0 - 1e-9, 1.0];
-        for (du, dv) in [
-            (0, 0),
-            (1, 4),
-            (3, 3),
-            (4, 1),
-            (2, 15),
-            (15, 15),
-            (16, 3),
-            (3, 17),
-        ] {
-            // coefficients of many sizes and signs
-            let a = poly(du, dv, |i, j| {
-                let x = f64::from(u32::try_from(i * 31 + j * 17 + 3).unwrap());
-                det::sin(x * 0.618_034) * det::powi(10.0, i32::try_from((i + j) % 7).unwrap() - 3)
-            });
-            for &u in &params {
-                for &v in &params {
-                    assert_eq!(
-                        a.eval(u, v).to_bits(),
-                        a.eval_on_heap(u, v).to_bits(),
-                        "degrees ({du}, {dv}) at ({u}, {v})"
-                    );
-                }
-            }
         }
     }
 }

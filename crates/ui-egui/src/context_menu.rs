@@ -88,6 +88,8 @@ pub enum Target {
     },
     /// View › Visual style: the four styles, the current one marked (#8868).
     VisualStyle,
+    /// Restore Named View started from the toolbar: the views to choose from (#28025).
+    RestoreView,
     /// View › Navigation tool: Orbit, Pan, Zoom; the latched one marked (#8868).
     ViewTool,
     /// Selection filter: Faces, Bodies, Components; the current one marked (#11505).
@@ -864,6 +866,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::RestoreView => crate::browser::STANDARD_VIEWS
+            .iter()
+            .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
+            .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
+            .collect(),
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
             .enumerate()
@@ -1906,6 +1913,14 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
                 Some(if item.id == "ui.export" { json!({"bodies": bodies, "component": placement.component}) } else { json!({"bodies": bodies}) });
             item.enabled = has_bodies && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
+        // The new group shows under this placement's row, which may not be the component's first.
+        "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),
+        // New Group makes a group for this component's bodies; no group holds placements. With
+        // several placements selected it is left out, as it would read as grouping them (#27732).
+        "ui.group.organize" if selected_paths.len() > 1 => {
+            item.children.retain(|c| c.id != "ui.newGroup");
+            item.enabled = item.children.iter().any(|c| c.enabled);
+        }
         // A flyout's row is on while any of its entries is, as `group` made it; the entries
         // above may have changed (each row is visited after its entries).
         id if id.starts_with("ui.group.") && !item.children.is_empty() => item.enabled = item.children.iter().any(|c| c.enabled),
@@ -2180,7 +2195,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     }
     v.push(zoom_item(bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect(), !bodies.is_empty()));
     v.push(Item::sep());
-    let mut organize = vec![act("ui.newGroup", "New Group", "folder").with(json!({ "component": id }))];
+    // New Group makes a group for this component's bodies; no group holds components. With several
+    // components selected, this one among them, it is left out: there it read as a way to group
+    // the selection, and added an empty group to this component instead (#27732).
+    let picked = &app.tree.picked_components;
+    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    let mut organize = Vec::new();
+    if !several {
+        organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
+    }
     if id != 0 {
         // Keep the component in the design but leave its features out of the History bar (#10393).
         let hidden = doc.component_history_hidden(id);
@@ -3563,6 +3586,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::VisualStyle
+        | Target::RestoreView
         | Target::ViewTool
         | Target::SelectionFilter
         | Target::SelectionMode
@@ -4276,6 +4300,37 @@ mod tests {
         let missing = h.call("engine.execute", json!({"command":"view.visual_style","params":{}}));
         assert_eq!(missing["ok"], false);
         assert!(h.app.viewport.context_menu.is_none());
+    }
+
+    /// Restore Named View from the toolbar sent `view.apply` with nothing to restore and showed
+    /// its refusal (#28025): it offers the views to choose from instead.
+    #[test]
+    fn restore_named_view_toolbar_start_offers_the_views_not_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.save", json!({"name": "Photo", "camera": h.app.cam})).unwrap();
+        let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
+        h.app.status = None;
+        h.call("ui.start", json!({"command":"view.apply"}));
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert_eq!(h.app.menu.target, Target::RestoreView);
+        let labels: Vec<_> = items(&h.app, &Target::RestoreView).iter().map(|i| i.label.clone()).collect();
+        assert_eq!(labels, ["Top", "Front", "Right", "Home", "Photo"]);
+        h.call("ui.menuPick", json!({"item":"Photo"}));
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert!(h.app.viewport.context_menu.is_none());
+        // A view saved under a standard view's name restores its own camera, not the standard one.
+        let mut camera = h.app.cam;
+        camera.yaw = 0.7;
+        camera.pitch = 0.3;
+        h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
+        let rows = items(&h.app, &Target::RestoreView);
+        let saved = rows.iter().filter(|i| i.label == "Top").nth(1).expect("the saved Top row");
+        run_item(&mut h.app, saved, egui::pos2(0.0, 0.0));
+        assert!(!error(&h), "{:?}", h.app.status);
+        // The view turns there: the end of the animation, or the camera itself without one.
+        let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
+        assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
     }
 
     #[test]

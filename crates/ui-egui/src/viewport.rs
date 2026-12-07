@@ -250,6 +250,9 @@ pub struct ViewportState {
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
+    /// World names of bodies a working sketch sits on, so each body asks once per change of the
+    /// design or of what is shown ([`work_sketch_host`]).
+    sketch_hosts: std::sync::Mutex<Option<SketchHosts>>,
     /// The model scene's blocks of bodies by key, from the last scene built.
     pub(crate) blocks: std::sync::Mutex<std::collections::HashMap<u64, CachedBlock>>,
     /// The triangles of each mesh the last scene drew as instances, by the mesh's address (the
@@ -1627,10 +1630,12 @@ pub(crate) enum WorkItem<'a> {
 /// Is `item` outside what you are working in? With a component active, everything outside it
 /// is: the view draws such bodies and sketches faded ([`faded_colour`]) and the Browser dims
 /// their rows. With a placement active, bodies and placements outside that placement are. What
-/// you work on always stays lit: the sketch being edited, and the body whose face it sits on,
-/// even when that body belongs to another component. While editing a sketch, the other sketches
-/// in the working component fade so the geometry being edited stands out. Sketches outside the
-/// working component follow the `fade_other_component_sketches` preference (on by default).
+/// you work on always stays lit: the sketch being edited, and a body a shown sketch of the
+/// working component sits on, even when that body belongs to another component. A sketch fill is
+/// see-through, so the same body drawn faded would make that sketch look faded too (#27654).
+/// While editing a sketch, the other sketches in the working component fade so the geometry
+/// being edited stands out. Sketches outside the working component follow the
+/// `fade_other_component_sketches` preference (on by default).
 pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
     let s = &app.session;
     let outside_component = |component: u64| s.active_component != 0 && !s.doc.component_within(component, s.active_component);
@@ -1638,13 +1643,7 @@ pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
         WorkItem::Component(id) => id != s.active_component && outside_component(id),
         // A placement inside the active one, or one holding it, is on the way to what you work in.
         WorkItem::Placement(path) => s.active_occurrence_path.as_ref().is_some_and(|p| !path.starts_with(p) && !p.starts_with(path)),
-        WorkItem::Body(b, active_bodies) => {
-            let outside = match active_bodies {
-                Some(names) => !names.contains(&b.name),
-                None => outside_component(b.component),
-            };
-            outside && !edited_sketch_host(app, b)
-        }
+        WorkItem::Body(b, active_bodies) => body_outside_work(app, b, active_bodies) && !work_sketch_host(app, b),
         WorkItem::Sketch(sid) => {
             let active = crate::sketch_view::active_sketch(app);
             active != Some(sid)
@@ -1657,19 +1656,111 @@ pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
     }
 }
 
-/// Is `b` the body whose face the sketch being edited is attached to: the body you are drawing
-/// on, so [`outside_work`] keeps it lit. Only the placement the sketch sits on counts, not the
-/// other placements of the same body. False with no sketch open, or one on a plane.
-fn edited_sketch_host(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
-    let Some(sid) = crate::sketch_view::active_sketch(app) else { return false };
-    let Some(solidcraft_engine::doc::FeatureKind::Sketch { plane, .. }) = app.session.doc.feature(sid).map(|f| &f.kind) else {
-        return false;
+/// Bodies the view keeps lit because a sketch you are working on is drawn on one of them.
+/// Held with the design and the model they were read from, so a later design cannot reuse
+/// their addresses and bring the old names back.
+struct SketchHosts {
+    doc: std::sync::Arc<solidcraft_engine::doc::Document>,
+    state: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    doc_revision: u64,
+    model_revision: u64,
+    active_component: u64,
+    occurrence: Option<Vec<u64>>,
+    editing: Option<u64>,
+    open_sketch: Option<u64>,
+    feature_edit: Option<u64>,
+    hidden_sketches: Vec<u64>,
+    shown_sketches: Vec<u64>,
+    hidden_occurrences: Vec<Vec<u64>>,
+    hidden_folders: Vec<String>,
+    names: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
+/// Is `b` a body the view keeps lit because a sketch you are working on is drawn on it?
+/// That is the sketch being edited, or a finished sketch of the active component that is still
+/// drawn. Only the placement the sketch sits on counts, not the other placements of the same
+/// body. A sketch on a plane has no such body.
+fn work_sketch_host(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    sketch_host_names(app).contains(b.name.as_str())
+}
+
+/// The world names [`work_sketch_host`] keeps lit. Naming every such body walks the design once
+/// ([`solidcraft_engine::doc::WorldNames`]); later bodies of the same view reuse that set until
+/// the design, the model, or what is shown changes.
+fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet<String>> {
+    let s = &app.session;
+    let state = s.model.state();
+    let editing = crate::sketch_view::active_sketch(app);
+    let same = |c: &SketchHosts| {
+        std::sync::Arc::ptr_eq(&c.doc, &s.doc)
+            && std::sync::Arc::ptr_eq(&c.state, &state)
+            && c.doc_revision == s.doc_revision()
+            && c.model_revision == s.model_revision()
+            && c.active_component == s.active_component
+            && c.occurrence == s.active_occurrence_path
+            && c.editing == editing
+            && c.open_sketch == s.active_sketch
+            && c.feature_edit == s.feature_edit_sketch
+            && c.hidden_sketches == s.visibility.hidden_sketches
+            && c.shown_sketches == s.visibility.shown_sketches
+            && c.hidden_occurrences == s.visibility.hidden_occurrences
+            && c.hidden_folders == s.visibility.hidden_folders
     };
-    let Some(anchor) = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane) else { return false };
-    // The definition first: naming the placement scans the design, so only a body that could be
-    // the host pays for it.
-    b.definition_name() == anchor.target.body
-        && app.session.doc.world_body_name(&app.session.model.state(), &anchor.target.body, anchor.component, &anchor.path) == b.name
+    if let Ok(cache) = app.viewport.sketch_hosts.lock()
+        && let Some(cached) = cache.as_ref()
+        && same(cached)
+    {
+        return cached.names.clone();
+    }
+    // Copied out first: deciding which sketches count borrows the design again.
+    let attached: Vec<(usize, u64, u64, String, u64, Vec<u64>)> = s
+        .doc
+        .features
+        .iter()
+        .enumerate()
+        .filter_map(|(index, f)| {
+            if f.suppressed {
+                return None;
+            }
+            let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &f.kind else { return None };
+            let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
+            Some((index, f.id, f.component, anchor.target.body.clone(), anchor.component, anchor.path.clone()))
+        })
+        .collect();
+    let named = solidcraft_engine::doc::WorldNames::new(&s.doc, &state);
+    let mut names = std::collections::HashSet::new();
+    for (index, id, component, body, anchor_component, path) in attached {
+        let open = editing == Some(id);
+        // A finished sketch past the history marker is not drawn. Lighting its body would leave
+        // that body solid with nothing on it. Moving the marker forward builds the sketch again.
+        let before_marker = s.doc.marker.is_none_or(|marker| index < marker);
+        let shown_in_work =
+            s.active_component != 0 && s.doc.component_within(component, s.active_component) && solidcraft_engine::view::sketch_shown(s, id);
+        if !open && (!before_marker || !shown_in_work) {
+            continue;
+        }
+        names.insert(named.name(&body, anchor_component, &path));
+    }
+    let names = std::sync::Arc::new(names);
+    if let Ok(mut cache) = app.viewport.sketch_hosts.lock() {
+        *cache = Some(SketchHosts {
+            doc: s.doc.clone(),
+            state: state.clone(),
+            doc_revision: s.doc_revision(),
+            model_revision: s.model_revision(),
+            active_component: s.active_component,
+            occurrence: s.active_occurrence_path.clone(),
+            editing,
+            open_sketch: s.active_sketch,
+            feature_edit: s.feature_edit_sketch,
+            hidden_sketches: s.visibility.hidden_sketches.clone(),
+            shown_sketches: s.visibility.shown_sketches.clone(),
+            hidden_occurrences: s.visibility.hidden_occurrences.clone(),
+            hidden_folders: s.visibility.hidden_folders.clone(),
+            names: names.clone(),
+        });
+    }
+    names
 }
 
 /// How opaque the view draws what lies outside what you are working in ([`outside_work`]).
@@ -1809,9 +1900,25 @@ pub(crate) fn body_shown(app: &SolveApp, name: &str) -> bool {
     app.body_drawn(name) || (app.preferences.isolate_others_pick && isolate_ghost(app, name).is_some())
 }
 
-/// With a component active, bodies outside it are drawn faded.
+/// Whether `b` lies outside the component or placement you are working in, before the lighting
+/// exception for a sketch drawn on it ([`work_sketch_host`]).
+fn body_outside_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
+    match active_bodies {
+        Some(names) => !names.contains(&b.name),
+        None => app.session.active_component != 0 && !app.session.doc.component_within(b.component, app.session.active_component),
+    }
+}
+
+/// With a component active, bodies outside it are drawn faded. A body a shown sketch sits on
+/// stays lit ([`outside_work`]).
 pub(crate) fn body_faded(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
     outside_work(app, WorkItem::Body(b, active_bodies))
+}
+
+/// Whether a click or a drag-box treats `b` as outside the part you are working in. Keeping that
+/// body lit so a sketch on it stays clear does not bring it into the selection.
+pub(crate) fn body_out_of_scope(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
+    body_outside_work(app, b, active_bodies)
 }
 
 /// How many times the viewport's pixels to draw this frame each way (#1288; 1: off): the
@@ -6107,6 +6214,10 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
 /// it out of `app.tool` (#25717). Excludes idle MID selection, matching hover while the tool is
 /// active.
 pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, proj: &Proj, pos: Pos2) -> Vec<Hit> {
+    // The row chosen in Select Other is what the tool picks, whatever lies on top of it.
+    if let Some(hit) = &app.viewport.select_other.forced {
+        return vec![hit.clone()];
+    }
     pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
@@ -13031,8 +13142,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
         let accept = crate::select_other::area_accept(app)
             .map_or_else(|| dialog_accept.unwrap_or(BODIES | PROFILES), |a| a & dialog_accept.unwrap_or(u32::MAX));
-        // Bulk body selection follows the active component, just like its unfaded bodies.
-        // Keep other dialogs and Move's reference inputs free to pick across components.
+        // Bulk body selection follows the active component. A body kept lit so a sketch on it
+        // stays clear is still outside that selection. Keep other dialogs and Move's reference
+        // inputs free to pick across components.
         let scoped_bodies =
             dialog_accept.unwrap_or(BODIES) == BODIES && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
         let active_bodies = if scoped_bodies { active_body_names(app) } else { None };
@@ -13042,7 +13154,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // walked. A box partly behind the eye has no screen box and is walked as before.
         let boxes = body_bounds(app, &st);
         for (i, b) in st.bodies.iter().enumerate() {
-            if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_faded(app, b, &active_bodies)) {
+            if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_out_of_scope(app, b, &active_bodies)) {
                 continue;
             }
             if let Some((name, aabb)) = boxes.get(i)
