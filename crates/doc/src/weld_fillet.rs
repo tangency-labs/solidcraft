@@ -621,6 +621,8 @@ fn size_notices(weld: &FilletWeld, size: Size, sagitta: f64, sides: &[JointSides
                     }
                 }
             }
+            // The 3 mm least throat is EN 1993-1-8's, a steel rule: aluminium welds get no throat notice.
+            Family::IsoAluminium => {}
             Family::Aws => {
                 let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
