@@ -27,7 +27,10 @@ serde = { workspace = true }
 rayon = { workspace = true, optional = true }
 
 [features]
-default = ["parallel", "mesh-convert"]
+default = ["parallel", "mesh-convert", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
 parallel = ["dep:rayon"]
 # Convert Mesh's Standard method and its Repair option (`mesh_reconstruction`, `ops::mesh`): the
 # certified rebuild still written on solidcore's own types, so it needs solidcore. Off in the
