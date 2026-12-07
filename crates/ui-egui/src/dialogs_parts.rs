@@ -392,7 +392,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         fields.push(Field::choice("pt_system", "Unit system", &mut system, &systems));
         fields.push(Field::choice("pt_family", "Type", &mut family, &refs));
     }
-    fields.push(Field::choice("pt_size", "Size", &mut size, &sizes));
+    // A pick of the size already shown is still a choice: the control reports its own pick, so a
+    // hole picked afterwards does not size the part over it.
+    let mut size_picked = false;
+    fields.push(Field::pick_choice("pt_size", "Size", &mut size, &sizes, &mut size_picked));
     if current_length.is_some() {
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
@@ -441,6 +444,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     } else {
         None
     };
+    if size_picked {
+        k.sized = true;
+    }
     if let Some(index) = next_family
         && let Some(next) = lib.get(index)
     {
@@ -530,9 +536,13 @@ mod tests {
             fn fields(&mut self, fields: Vec<Field<'_>>) {
                 for field in fields {
                     match (field.id, field.element) {
-                        ("pt_size", Element::Choice { selected, .. }) => {
+                        ("pt_size", Element::Choice { selected, picked, .. }) => {
                             if let Some(size) = self.next_size.take() {
                                 *selected = size;
+                                // The control reports its own pick, as a click does.
+                                if let Some(picked) = picked {
+                                    *picked = true;
+                                }
                             }
                         }
                         ("parts_picture", Element::Accessory(Accessory::ModelPreview { resource, .. })) => {
@@ -887,6 +897,39 @@ mod tests {
             sized: false,
         };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
+    }
+
+    /// A size picked in the list is the person's choice even when it is the one already shown: the
+    /// Size control reports its own pick, so a hole picked afterwards does not size the part over
+    /// it. The dialog opens on a socket head cap screw's default, M2, and the hole is M6's.
+    #[test]
+    fn a_size_picked_before_a_hole_stays() {
+        let chosen = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            commands(&h.app, k, &[]).unwrap()[0].1.clone()
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4})).unwrap();
+        h.app.start("parts.insert");
+        h.frames(3);
+        let name = chosen(&h)["size"].clone();
+        assert_eq!(name, json!("M2"), "the dialog opens on the family's default: {:?}", chosen(&h));
+        // The person picks that same size in the list: the control reports the pick.
+        crate::dialogs_thread::tests::choose(&mut h, "pt_size", "M2");
+        h.frames(3);
+        // Then a hole that would size the part to M6.
+        let body = crate::open_meshing::session_world(&h.app.session).bodies.first().map(|b| b.name.clone()).unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let solid = world.body(&body).unwrap();
+        let count = solid.body.faces(1e-6).map(|faces| faces.len()).unwrap_or(0);
+        let wall = (0..count)
+            .find(|i| matches!(solidcraft_engine::kernel::face_surface(&solid.body, *i), Some(solidcraft_engine::kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 3.2).abs() < 1e-6))
+            .expect("the hole's wall");
+        h.app.session.selection = vec![Sel::Face { body: body.clone(), index: wall, point: Vec3::new(23.2, 15.0, 5.0) }];
+        h.frames(4);
+        assert_eq!(chosen(&h)["size"], json!("M2"), "the picked size stays: {:?}", chosen(&h));
     }
 
     /// A Length picked after a hole sized the part stays picked (#24972): the sizing runs once, so
