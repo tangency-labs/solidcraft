@@ -1,5 +1,5 @@
 use super::intent::*;
-pub use super::roles::{command_search, status_line};
+pub use super::roles::{command_search, status_line, touch_status_line};
 pub use super::text::resolve;
 use super::text::{availability, label, reason, tone};
 use super::{PresentationState, Presenter, widget_id};
@@ -170,11 +170,26 @@ impl Presenter<'_> {
         }
         let controls = &self.focus_order[start..];
         let (Some(first), Some(last)) = (controls.first(), controls.last()) else { return };
+        let focused = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+        // Composite controls may focus their own editor in a popup. Its layer must belong
+        // to an actual control in this modal, not merely be above the modal's layer.
+        let popup_focus = focused.as_ref().is_some_and(|focused| {
+            controls.iter().any(|id| {
+                ui.ctx().read_response(*id).is_some_and(|owner| {
+                    let popup = egui::Popup::default_response_id(&owner);
+                    focused.layer_id == egui::LayerId::new(egui::Order::Foreground, popup) && egui::Popup::is_id_open(ui.ctx(), popup)
+                })
+            })
+        });
+        if popup_focus {
+            return;
+        }
+        let inside = focused.as_ref().is_some_and(|r| controls.contains(&r.id) || r.layer_id == ui.layer_id());
         let tab = ui.input(|i| i.key_pressed(egui::Key::Tab).then_some(i.modifiers.shift));
         let target = ui.memory(|m| match tab {
             Some(false) if m.had_focus_last_frame(*last) => Some(*first),
             Some(true) if m.had_focus_last_frame(*first) => Some(*last),
-            _ if !m.focused().is_some_and(|id| controls.contains(&id)) => Some(*first),
+            _ if !inside => Some(*first),
             _ => None,
         });
         if let Some(id) = target {

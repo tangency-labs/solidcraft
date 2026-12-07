@@ -150,7 +150,7 @@ fn row_height(item: &Item) -> f32 {
     let t = Tokens::get();
     item.detail.as_ref().map_or(t.control_height + t.space_2, |detail| super::ItemDetail::row_height(detail.lines.len()))
 }
-fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
+fn width(ctx: &Context, items: &[Item], screen: Rect, minimum: f32) -> f32 {
     let t = Tokens::get();
     let compact = ctx.fonts_mut(|fonts| {
         items
@@ -185,7 +185,7 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
         None => (compact, super::LIST_W * 1.5),
     };
     let room = (screen.width() - Menu::frame().total_margin().sum().x * 2.0).max(1.0);
-    width.min(room.min(cap))
+    width.max(minimum).min(room.min(cap))
 }
 pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
     let axis = |value: f32, size: f32, lo: f32, hi: f32| {
@@ -847,7 +847,7 @@ impl Menu {
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
     ) -> MenuOutput {
-        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, &mut |_, _| None)
+        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, 0.0, &mut |_, _| None)
     }
 
     /// Menu items with embedded kit controls. Navigation yields to a focused editor.
@@ -857,9 +857,10 @@ impl Menu {
         anchor: MenuAnchor,
         items: &[Item],
         just_opened: bool,
+        minimum_width: f32,
         control: &mut RowControl<'_>,
     ) -> MenuOutput {
-        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, control)
+        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, minimum_width, control)
     }
 
     fn render_controls(
@@ -873,6 +874,7 @@ impl Menu {
         order: egui::Order,
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
+        minimum_width: f32,
         control: &mut RowControl<'_>,
     ) -> MenuOutput {
         let embedded = inline.is_some();
@@ -1027,7 +1029,7 @@ impl Menu {
         let path = state.path.clone();
         let lists = levels(items, &path);
         let margin = Self::frame().total_margin().sum();
-        let root_width = width(ctx, items, screen);
+        let root_width = width(ctx, items, screen, minimum_width);
         let root_height = height(items).min((screen.height() - Tokens::get().space_8).max(1.0));
         let (at, root_bottom) = match anchor {
             MenuAnchor::Point(point) => {
@@ -1073,7 +1075,7 @@ impl Menu {
         let mut editing = false;
         for (depth, rows) in lists.iter().enumerate() {
             let picked_before = output.picked.clone();
-            let content_width = width(ctx, rows, screen);
+            let content_width = width(ctx, rows, screen, minimum_width);
             let estimated = vec2(content_width + margin.x, height(rows).min(screen.height()));
             let position = if depth == 0 {
                 at

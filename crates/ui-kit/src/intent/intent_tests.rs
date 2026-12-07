@@ -160,6 +160,298 @@ fn status_line_only_activates_enabled_actions() {
 }
 
 #[test]
+fn desktop_status_hidden_actions_have_no_text_accessibility_or_reserved_space() {
+    let mut disabled = action();
+    disabled["action"]["label"] = json!({"user":"Disabled status"});
+    disabled["action"]["availability"] = json!({"disabled":{"user":"Locked"}});
+    let mut hidden = action();
+    hidden["action"]["label"] = json!({"user":"Hidden status"});
+    hidden["action"]["availability"] = json!("hidden");
+    let mut test = Test::new(json!({"group":{"purpose":"toolbar","children":[
+        {"id":"test/enabled","kind":action()}, {"id":"test/hidden","kind":hidden}, {"id":"test/disabled","kind":disabled}
+    ]}}));
+    let draw = |test: &Test| {
+        solidcraft_ui_registry::clear_handles();
+        let sink = test.queue.sink(HostInstance::default());
+        raw_frame(&test.ctx, Default::default(), |ui| {
+            roles::status_line::show(ui, &test.d, &sink, &|_, _| None);
+        })
+    };
+    draw(&test);
+    let output = draw(&test);
+    assert!(!text_shapes(&output).any(|s| s.galley.text() == "Hidden status"));
+    assert!(text_shapes(&output).any(|s| s.galley.text() == "Disabled status"));
+    let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    assert!(!nodes.iter().any(|(_, n)| n.label() == Some("Hidden status")));
+    assert!(nodes.iter().any(|(_, n)| n.label() == Some("Disabled status") && n.is_disabled()));
+    assert!(solidcraft_ui_registry::rect_of("test/hidden").is_none());
+    let before = ["test/enabled", "test/disabled"].map(|id| solidcraft_ui_registry::rect_of(id).unwrap());
+    let NodeKind::Group { children, .. } = &mut test.d.root.kind else { panic!("status group") };
+    children.retain(|node| node.id.as_str() != "test/hidden");
+    draw(&test);
+    let after = ["test/enabled", "test/disabled"].map(|id| solidcraft_ui_registry::rect_of(id).unwrap());
+    assert_eq!(after, before, "a hidden action must reserve no space");
+    assert!(test.intents().is_empty());
+}
+
+fn touch_status_action(id: &str, label: &str) -> Value {
+    json!({"id":id,"kind":{"action":{"label":{"user":label},"action":{"ui":{"open_menu":{"target":id}}},
+        "availability":"enabled","pressed":false,"help":{"user":"Choose the document units"}}}})
+}
+
+fn touch_status_readout(id: &str, value: &str) -> Value {
+    json!({"id":id,"kind":{"status_item":{"label":{"user":"Current state"},"value":{"user":value},"severity":"info"}}})
+}
+
+fn touch_status_test(children: Vec<Value>) -> Test {
+    let mut test = Test::new(json!({"group":{"purpose":"toolbar","children":[]}}));
+    test.d = serde_json::from_value(json!({
+        "module":"status", "instance":{"module":"status","instance":37}, "role":"status_line",
+        "root":{"id":"status","kind":{"group":{"purpose":"toolbar","children":children}}}
+    }))
+    .unwrap();
+    test
+}
+
+impl Test {
+    fn touch_status_frame(&mut self, screen: egui::Rect, events: Vec<egui::Event>) -> egui::FullOutput {
+        solidcraft_ui_registry::clear_handles();
+        let input = egui::RawInput {
+            events,
+            focused: true,
+            time: Some(self.ctx.cumulative_frame_nr() as f64 / 60.0),
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let sink = self.queue.sink(HostInstance(3));
+        raw_frame(&self.ctx, input, |ui| {
+            roles::touch_status_line::show(ui, &self.d, &sink, &|id, shown| (id == "status/units").then(|| format!("Units: {shown}")));
+        })
+    }
+}
+
+fn status_finger(pos: egui::Pos2, phase: egui::TouchPhase) -> Vec<egui::Event> {
+    let mut events = match phase {
+        egui::TouchPhase::Start => pointer(pos, true),
+        egui::TouchPhase::End => pointer(pos, false),
+        _ => vec![egui::Event::PointerMoved(pos)],
+    };
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None });
+    if phase == egui::TouchPhase::End {
+        events.push(egui::Event::PointerGone);
+    }
+    events
+}
+
+#[test]
+fn touch_status_finger_lift_posts_one_commit_with_the_described_identity() {
+    let mut test = touch_status_test(vec![touch_status_action("status/units", "mm"), touch_status_action("status/navigation", "Touch")]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    for (node, alias) in [("status/units", "status:units"), ("status/navigation", "status:navigation")] {
+        let button = solidcraft_ui_registry::rect_of(alias).unwrap();
+        assert_eq!(Some(button), solidcraft_ui_registry::rect_of(&format!("intent:{node}")));
+        test.touch_status_frame(screen, status_finger(button.center(), egui::TouchPhase::Start));
+        assert!(test.intents().is_empty(), "a contact landing must not activate {node}");
+        test.touch_status_frame(screen, status_finger(button.center(), egui::TouchPhase::End));
+        assert_eq!(
+            test.intents(),
+            vec![Intent { node: NodeId::new(node).unwrap(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]
+        );
+        test.touch_status_frame(screen, vec![]);
+        test.touch_status_frame(screen, vec![]);
+        assert!(test.intents().is_empty(), "PointerGone and subsequent paint must not repeat {node}");
+    }
+}
+
+#[test]
+fn touch_status_disabled_and_hidden_actions_never_activate() {
+    let mut disabled = touch_status_action("status/navigation", "Navigation");
+    disabled["kind"]["action"]["availability"] = json!({"disabled":{"user":"Navigation is locked"}});
+    let mut hidden = touch_status_action("status/hidden", "Hidden action");
+    hidden["kind"]["action"]["availability"] = json!("hidden");
+    let mut test = touch_status_test(vec![touch_status_action("status/units", "mm"), disabled, hidden]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
+    test.touch_status_frame(screen, vec![]);
+    let output = test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("intent:status/hidden").is_none());
+    assert!(!text_shapes(&output).any(|s| s.galley.text() == "Hidden action"));
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Hidden action")));
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Navigation")).unwrap();
+    assert!(node.is_disabled());
+    assert_eq!(node.description(), Some("Navigation is locked"));
+    let at = solidcraft_ui_registry::rect_of("status:navigation").unwrap().center();
+    test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Start));
+    test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::End));
+    assert!(test.intents().is_empty());
+
+    let NodeKind::Group { children, .. } = &mut test.d.root.kind else { panic!("status group") };
+    let NodeKind::Action(action) = &mut children[0].kind else { panic!("units action") };
+    action.availability = Availability::Hidden;
+    let formerly_visible = solidcraft_ui_registry::rect_of("status:units").unwrap().center();
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:units").is_none(), "hidden aliases must not retain stale hit geometry");
+    test.touch_status_frame(screen, status_finger(formerly_visible, egui::TouchPhase::Start));
+    test.touch_status_frame(screen, status_finger(formerly_visible, egui::TouchPhase::End));
+    assert!(test.intents().is_empty());
+}
+
+#[test]
+fn touch_status_targets_stay_large_and_inside_resized_content_bounds() {
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt (vier Freiheitsgrade)"),
+        touch_status_readout("status/feature", "Bearbeitung: Befestigungslasche mit Langloch und Verstärkung"),
+    ]);
+    for width in [1024.0, 320.0, 768.0, 480.0, 1024.0] {
+        // A nonzero origin and a keyboard-reduced height must not move controls outside the content.
+        let screen = egui::Rect::from_min_size(egui::pos2(13.0, 24.0), egui::vec2(width, 301.0));
+        test.touch_status_frame(screen, vec![]);
+        test.touch_status_frame(screen, vec![]);
+        let bar = solidcraft_ui_registry::rect_of("status:bar").unwrap();
+        assert!(screen.contains_rect(bar), "{width}: {bar:?} outside {screen:?}");
+        assert_eq!((bar.left(), bar.right(), bar.bottom()), (screen.left(), screen.right(), screen.bottom()));
+        assert_eq!(bar.height(), roles::touch_status_line::height());
+        let buttons = ["status:units", "status:navigation"].map(|id| solidcraft_ui_registry::rect_of(id).unwrap());
+        for button in buttons {
+            assert!(button.width() >= 48.0 && button.height() >= 48.0, "{width}: touch target {button:?}");
+            assert!(bar.contains_rect(button), "{width}: {button:?} outside {bar:?}");
+        }
+        assert!(!buttons[0].intersects(buttons[1]), "{width}: targets overlap: {buttons:?}");
+    }
+    assert!(test.intents().is_empty(), "resizing never activates status actions");
+}
+
+#[test]
+fn touch_status_accessibility_keeps_node_identity_help_and_checked_state() {
+    let mut units = touch_status_action("status/units", "mm");
+    units["kind"]["action"]["checked"] = json!(true);
+    let mut test = touch_status_test(vec![units]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
+    let mut identity = None;
+    for (label, checked) in [("mm", true), ("Millimeter", false)] {
+        let NodeKind::Group { children, .. } = &mut test.d.root.kind else { panic!("status group") };
+        let NodeKind::Action(action) = &mut children[0].kind else { panic!("units action") };
+        action.label = Text::User(label.into());
+        action.checked = Some(checked);
+        let output = test.touch_status_frame(screen, vec![]);
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let spoken = format!("Units: {label}");
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(spoken.as_str())).unwrap();
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert!(!node.is_disabled());
+        assert_eq!(node.description(), Some("Choose the document units"), "help remains available without pointer hover");
+        assert_eq!(node.toggled(), Some(if checked { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }));
+        if let Some(first) = identity {
+            assert_eq!(*id, first, "a label/state change must not replace the accessible node");
+        }
+        identity = Some(*id);
+        let at = solidcraft_ui_registry::rect_of("intent:status/units").unwrap().center();
+        test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Start));
+        test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::End));
+        let intents = test.intents();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].node.as_str(), "status/units");
+        assert_eq!(intents[0].instance, test.d.instance);
+    }
+}
+
+#[test]
+fn touch_status_tab_reveals_an_offscreen_action_and_enter_commits_it_once() {
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt: Befestigungslasche mit Langloch und Verstärkung"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+    ]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:navigation").is_none(), "the second action must begin offscreen");
+    let release = |key| vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() }];
+    for node in ["status/units", "status/navigation"] {
+        let id = widget_id(&test.d.instance, &NodeId::new(node).unwrap());
+        test.touch_status_frame(screen, key(egui::Key::Tab));
+        test.touch_status_frame(screen, release(egui::Key::Tab));
+        assert!(test.ctx.memory(|m| m.has_focus(id)), "Tab must focus {node} even when initially clipped");
+        let mut revealed = false;
+        // Advance the actual scroll animation with frame time, never a wall-clock sleep.
+        for _ in 0..30 {
+            let output = test.touch_status_frame(screen, vec![]);
+            let response = test.ctx.read_response(id).unwrap();
+            let published = solidcraft_ui_registry::rect_of(&format!("intent:{node}"));
+            revealed = published == Some(response.rect)
+                && output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r)
+                        if r.rect == response.rect && r.stroke.width > 0.0 && shape.clip_rect.contains_rect(r.rect))
+                });
+            if revealed {
+                assert!(response.rect.width() >= 48.0 && response.rect.height() >= 48.0);
+                break;
+            }
+        }
+        assert!(revealed, "{node}: the entire target and its keyboard focus ring must scroll into the clip");
+        assert!(test.intents().is_empty(), "Tab and automatic scrolling must not activate {node}");
+    }
+    test.touch_status_frame(screen, key(egui::Key::Enter));
+    test.touch_status_frame(screen, release(egui::Key::Enter));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert_eq!(
+        test.intents(),
+        vec![Intent { node: NodeId::new("status/navigation").unwrap(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]
+    );
+}
+
+#[test]
+fn touch_status_horizontal_finger_drag_reveals_full_readouts_without_activation() {
+    let readout = "Bearbeitung: Befestigungslasche mit Langloch, Verstärkung und vollständig beschriebenem Abschluss";
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt (vier Freiheitsgrade)"),
+        touch_status_readout("status/feature", readout),
+    ]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:editing").is_none(), "the long readout must actually begin outside the viewport");
+    let bar = solidcraft_ui_registry::rect_of("status:bar").unwrap();
+    let start = solidcraft_ui_registry::rect_of("status:navigation").unwrap().center();
+    let y = start.y;
+    let mut reached_end = false;
+    for swipe in 0..12 {
+        let from = if swipe == 0 { start } else { egui::pos2(bar.right() - 24.0, y) };
+        let to = egui::pos2(bar.left() + 24.0, y);
+        test.touch_status_frame(screen, status_finger(from, egui::TouchPhase::Start));
+        let mut output = test.touch_status_frame(screen, status_finger(from.lerp(to, 1.0 / 6.0), egui::TouchPhase::Move));
+        for step in 2..=6 {
+            let at = from.lerp(to, step as f32 / 6.0);
+            output = test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Move));
+        }
+        test.touch_status_frame(screen, status_finger(to, egui::TouchPhase::End));
+        assert!(test.intents().is_empty(), "swiping from an action must scroll, never activate it");
+        reached_end = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == readout => {
+                assert!(!text.galley.elided, "the complete readout must survive overflow");
+                let painted = text.visual_bounding_rect();
+                shape.clip_rect.contains(egui::pos2(painted.right() - 1.0, painted.center().y))
+            }
+            _ => false,
+        });
+        if reached_end {
+            break;
+        }
+    }
+    assert!(reached_end, "horizontal finger dragging must expose the end of the full readout");
+    let visible = solidcraft_ui_registry::rect_of("status:editing").unwrap();
+    assert_eq!(Some(visible), solidcraft_ui_registry::rect_of("intent:status/feature"));
+    assert!(bar.contains_rect(visible));
+}
+
+#[test]
 fn action_click_and_accessible_name() {
     let mut test = Test::new(action());
     test.frame(vec![]);
@@ -242,6 +534,237 @@ fn a_gallery_command_inside_two_submenus_can_be_activated() {
     }
     test.frame(key(egui::Key::Enter));
     assert!(test.intents().iter().any(|i| i.node.as_str() == "test/family/menu/apply" && i.act == Act::Activate));
+}
+
+#[test]
+fn gallery_boolean_is_a_visible_checkbox_and_posts_its_value() {
+    let checkbox = json!({"value":{"label":{"user":"Show preview"},"ty":"bool","value":{"bool":false},
+        "revision":0,"availability":"enabled","commit":"on_submit"}});
+    let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[{"id":"test/preview","kind":checkbox}]}}));
+    open_menu(&mut test, "intent:test");
+    let output = test.frame(vec![]);
+    assert!(text_shapes(&output).any(|s| s.galley.text() == "Show preview"), "a boolean gallery must not become a blank icon tile");
+    assert!(output.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| {
+        n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Show preview") && n.toggled() == Some(egui::accesskit::Toggled::False)
+    }));
+    let id = NodeId::new("test/preview").unwrap();
+    let widget = test.state.modules[&test.d.module].widgets[&id];
+    let at = test.ctx.read_response(widget).unwrap().rect.center();
+    test.intents();
+    test.frame(pointer(at, true));
+    test.frame(pointer(at, false));
+    let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(sets, vec![Intent { node: id, instance: test.d.instance.clone(), act: Act::Set(ValueData::Bool(true)), phase: Phase::Commit }]);
+}
+
+#[test]
+fn gallery_readout_keeps_its_label_and_value_visible_without_hover() {
+    let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[
+        {"id":"test/volume","kind":{"readout":{"label":{"user":"Predicted volume"},"value":{"user":"123.50 mm³"}}}}
+    ]}}));
+    open_menu(&mut test, "intent:test");
+    let output = test.frame(vec![egui::Event::PointerGone]);
+    let text_bounds: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect, t.galley.elided)),
+            _ => None,
+        })
+        .collect();
+    for wanted in ["Predicted volume", "123.50 mm³"] {
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == wanted && !t.galley.elided && s.clip_rect.contains_rect(t.visual_bounding_rect()))),
+            "{wanted} must be painted in full, not hidden in a tile tooltip: {text_bounds:?}"
+        );
+    }
+    assert!(test.intents().is_empty(), "a readout has no action");
+}
+
+#[test]
+fn gallery_readout_and_its_flyout_fit_narrow_windows_without_clipping_the_value() {
+    for width in [240.0, 320.0] {
+        for nested in [false, true] {
+            let readout = json!({"id":"test/volume","kind":{"readout":{
+                "label":{"user":"Predicted volume"},"value":{"user":"123.50 mm³"}}}});
+            let entry = if nested { json!({"id":"test/details","kind":{"menu":{"label":{"user":"Details"},"children":[readout]}}}) } else { readout };
+            let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[entry]}}));
+            test.frame_at_width(width, vec![]);
+            let at = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+            test.frame_at_width(width, pointer(at, true));
+            test.frame_at_width(width, pointer(at, false));
+            for _ in 0..3 {
+                test.frame_at_width(width, vec![]);
+            }
+            if nested {
+                let at = solidcraft_ui_registry::rect_of("intent:test/details").unwrap().center();
+                test.frame_at_width(width, pointer(at, true));
+                test.frame_at_width(width, pointer(at, false));
+                for _ in 0..3 {
+                    test.frame_at_width(width, vec![]);
+                }
+            }
+            let output = test.frame_at_width(width, vec![egui::Event::PointerGone]);
+            let screen = test.ctx.content_rect();
+            let popup = widget_id(&test.d.instance, &test.d.root.id).with("menu");
+            for depth in 0..=usize::from(nested) {
+                let rect = crate::Menu::level_rect(&test.ctx, popup, depth).unwrap();
+                assert!(screen.contains_rect(rect), "{width}, nested={nested}, depth={depth}: {rect:?} outside {screen:?}");
+            }
+            let row = test.state.modules[&test.d.module].measured[&NodeId::new("test/volume").unwrap()];
+            assert!(screen.contains_rect(row), "{width}, nested={nested}: {row:?}");
+            assert!(
+                output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == "123.50 mm³" && !t.galley.elided
+                    && s.clip_rect.contains_rect(t.visual_bounding_rect()) && screen.contains_rect(t.visual_bounding_rect()))),
+                "{width}, nested={nested}: the value must remain fully visible in the narrow popup"
+            );
+            assert!(test.intents().is_empty(), "opening the readout's menu must not activate it");
+        }
+    }
+}
+
+#[test]
+fn described_tree_arrow_keys_expand_and_collapse_only_the_focused_branch() {
+    let mut test = Test::new(json!({"collection":{"shape":"tree","columns":[],"selection_actions":[],"total_rows":2,
+    "window":{"start":0,"rows":[
+        {"id":"test/body","depth":0,"label":{"user":"Body"},"expanded":false,"selected":false,"availability":"enabled","cells":[],"badges":[]},
+        {"id":"test/leaf","depth":0,"label":{"user":"Leaf"},"selected":false,"availability":"enabled","cells":[],"badges":[]}
+    ]}}}));
+    let tap_key = |key| {
+        vec![
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() },
+        ]
+    };
+    test.frame(vec![]);
+    test.frame(vec![]);
+    test.frame(tap_key(egui::Key::Tab));
+    test.frame(vec![]);
+    let body = NodeId::new("test/body").unwrap();
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &body))));
+    test.intents();
+    for (key, expanded) in [(egui::Key::ArrowRight, true), (egui::Key::ArrowLeft, false)] {
+        test.frame(tap_key(key));
+        assert_eq!(
+            test.intents(),
+            vec![Intent { node: body.clone(), instance: test.d.instance.clone(), act: Act::Expand(expanded), phase: Phase::Commit }]
+        );
+        let NodeKind::Collection(list) = &mut test.d.root.kind else { panic!("tree") };
+        list.window.rows[0].expanded = Some(expanded);
+        test.frame(vec![]);
+        test.frame(tap_key(key));
+        assert!(test.intents().is_empty(), "the branch is already in the requested state");
+    }
+    test.frame(tap_key(egui::Key::Tab));
+    test.frame(vec![]);
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &NodeId::new("test/leaf").unwrap()))));
+    test.intents();
+    test.frame(tap_key(egui::Key::ArrowRight));
+    test.frame(tap_key(egui::Key::ArrowLeft));
+    assert!(test.intents().is_empty(), "a leaf has no expansion state");
+}
+
+#[test]
+fn modal_color_hex_editor_keeps_focus_and_commits_typed_color() {
+    let color = json!({"value":{"label":{"user":"Color"},"ty":"color","value":{"color":[128,128,128,255]},
+        "revision":0,"availability":"enabled","commit":"on_submit"}});
+    let mut test = Test::new(json!({"modal":{"title":{"user":"Appearance"},"children":[
+        {"id":"test/first","kind":action()},{"id":"test/color","kind":color}
+    ]}}));
+    test.frame(vec![]);
+    test.frame(vec![]);
+    let at = solidcraft_ui_registry::rect_of("intent:test/color").unwrap().center();
+    test.frame(pointer(at, true));
+    test.frame(pointer(at, false));
+    test.frame(vec![]);
+    let format = solidcraft_ui_registry::handle_at("color:format:Hex").unwrap();
+    test.frame(pointer(format, true));
+    test.frame(pointer(format, false));
+    test.frame(vec![]);
+    let hex = solidcraft_ui_registry::rect_of("color:hex").unwrap();
+    test.frame(pointer(hex.center(), true));
+    test.frame(pointer(hex.center(), false));
+    test.frame(vec![]);
+    let focused = test.ctx.memory(|m| m.focused()).expect("the hex editor has keyboard focus");
+    assert_eq!(test.ctx.read_response(focused).unwrap().rect, hex, "the modal must not steal focus from its color popup");
+    test.intents();
+    test.replace_text("#12345680");
+    assert_eq!(test.ctx.memory(|m| m.focused()), Some(focused));
+    let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(
+        sets,
+        vec![Intent {
+            node: NodeId::new("test/color").unwrap(),
+            instance: test.d.instance.clone(),
+            act: Act::Set(ValueData::Color([18, 52, 86, 128])),
+            phase: Phase::Commit,
+        }]
+    );
+}
+
+fn count_test(value: i64) -> Test {
+    let mut kind = number("on_submit");
+    kind["value"]["ty"] = json!({"integer":{"min":0,"max":5}});
+    kind["value"]["value"] = json!({"integer":value});
+    Test::new(kind)
+}
+
+#[test]
+fn accessible_count_arrows_commit_the_requested_step_without_pointer_input() {
+    for (label, expected) in [("Depth +1", 4), ("Depth −1", 2)] {
+        let mut test = count_test(3);
+        test.frame(vec![]);
+        let output = test.frame(vec![]);
+        let (target, _) = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+            .unwrap();
+        assert!(test.ctx.memory(|m| m.focused()).is_none());
+        test.frame(vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_node: *target,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })]);
+        let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+        assert_eq!(
+            sets,
+            vec![Intent {
+                node: test.d.root.id.clone(),
+                instance: test.d.instance.clone(),
+                act: Act::Set(ValueData::Integer(expected)),
+                phase: Phase::Commit,
+            }],
+            "{label} is an explicit accessibility edit"
+        );
+    }
+}
+
+#[test]
+fn count_pointer_steps_commit_but_idle_clamping_does_not_change_the_document() {
+    let mut test = count_test(3);
+    test.frame(vec![]);
+    test.frame(vec![]);
+    let up = solidcraft_ui_registry::handle_at("dialog:Depth up").unwrap();
+    test.frame(pointer(up, true));
+    test.frame(pointer(up, false));
+    let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(
+        sets,
+        vec![Intent { node: test.d.root.id.clone(), instance: test.d.instance.clone(), act: Act::Set(ValueData::Integer(4)), phase: Phase::Commit }]
+    );
+    let mut out_of_range = count_test(99);
+    for _ in 0..3 {
+        out_of_range.frame(vec![]);
+    }
+    assert!(!out_of_range.intents().iter().any(|i| matches!(i.act, Act::Set(_))), "painting a saved out-of-range value must not commit a clamp");
 }
 
 #[test]

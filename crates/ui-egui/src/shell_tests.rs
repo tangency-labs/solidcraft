@@ -1803,6 +1803,42 @@ fn status_bar_spans_the_window_below_history_in_both_layouts_and_is_covered() {
     }
 }
 
+#[test]
+fn touch_status_bar_reserves_its_height_in_docked_and_floating_workspaces() {
+    for mode in [LayoutMode::Docked, LayoutMode::Floating] {
+        for (width, height) in [(320, 720), (768, 1024), (1024, 768)] {
+            let mut h = Harness::new();
+            h.app.set_ui_host(crate::UiHost::Touch);
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.call("ui.set", json!({"layout":mode}));
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            h.settle();
+            assert!(h.app.shell.status_bar.is_none(), "the preference stays off by default");
+            let render_domain = h.app.viewport.rect.unwrap();
+            h.call("ui.prefs", json!({"status_bar":true}));
+            let bar = crate::scenario::rect_of("status:bar").unwrap();
+            assert_eq!(bar.height(), h.app.module_status_height());
+            assert_eq!(bar.height(), 64.0);
+            assert_eq!(bar.left(), 0.0);
+            assert_eq!(bar.right(), width as f32);
+            assert_eq!(bar.bottom(), height as f32);
+            assert_eq!(h.app.viewport.rect.unwrap(), render_domain);
+            assert!(covered(&h.app, bar.center()));
+            if let Some(history) = h.app.shell.history {
+                assert!(history.bottom() <= bar.top() + 0.5, "{mode:?} at {width}: {history:?}, {bar:?}");
+            }
+            for handle in ["status:units", "status:navigation"] {
+                let button = crate::scenario::rect_of(handle).unwrap();
+                assert!(bar.contains_rect(button), "{handle}: {button:?}, {bar:?}");
+                assert!(button.width() >= 48.0 && button.height() >= 48.0, "{handle}: {button:?}");
+            }
+            h.call("ui.prefs", json!({"status_bar":false}));
+            assert!(h.app.shell.status_bar.is_none());
+        }
+    }
+}
+
 /// The sketch state shows in the sketch panel, never drawn over the view: the in-view status
 /// line was removed by the owner's decision, so the view paints no "Sketch1 — ..." text.
 #[test]

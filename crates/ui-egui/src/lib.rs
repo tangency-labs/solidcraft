@@ -297,6 +297,7 @@ mod file_load_ui_tests;
 mod fillet_spline_handle_tests;
 pub(crate) mod import_report;
 mod module_host;
+pub use module_host::UiHost;
 mod modules;
 pub mod mouse_gesture;
 use solidcraft_ui_kit::nav_bar;
@@ -897,7 +898,7 @@ pub struct GraphicsRecovery {
 
 pub struct SolveApp {
     ui_runtime: ui_intent::Runtime<SolveApp>,
-    module_presentation: module_host::DesktopState,
+    module_presentation: module_host::HostState,
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
     pub(crate) panel_runtime: Option<panel_runtime::AppPanelRuntime>,
     /// Current immutable geometry while production content borrows the app.

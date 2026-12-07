@@ -48,6 +48,7 @@ impl IpadApp {
             app.preferences.pencil_mode = true;
             app.preferences.touchscreen_navigation = true;
         }
+        app.set_ui_host(solidcraft_ui_egui::UiHost::Touch);
         solidcraft_ui_egui::prefs::apply_new_design(&mut app);
         // Explicit development launch option, matching the desktop's sample model.
         if std::env::args().any(|arg| arg == "--sample") {
