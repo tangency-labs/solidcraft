@@ -2496,6 +2496,9 @@ fn make_edge_in_face_with_vu(
             interval,
             orientation,
             curve_zone_tol_3d: crate::geom::tol::zone_tol3d(k, max_gap_3d),
+            // the face's edge insertion is a construction: the curve is certified to lie on
+            // the face within the two tolerances (validity §8)
+            growth_is_bounded: true,
         },
         env,
         curve_ref,

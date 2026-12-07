@@ -831,6 +831,7 @@ impl<O: Copy, B: IntersectorBrep<O>> crate::topology::brep::p5::FaceEdgeBackend
         let last = self.vertexuse(last)?;
         let curve = self.curve(curve)?;
         let uv = uv.map(|o| self.curve(o)).transpose()?;
+        let growth_is_bounded = self.backend.growth_is_bounded();
         let k = self.k;
         let mut ctx = self
             .backend
@@ -851,6 +852,7 @@ impl<O: Copy, B: IntersectorBrep<O>> crate::topology::brep::p5::FaceEdgeBackend
                 interval,
                 orientation,
                 curve_zone_tol_3d: zone_tol3d(k, gap),
+                growth_is_bounded,
             },
             &mut ctx.notifications,
             ctx.curve_identity,

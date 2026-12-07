@@ -1566,6 +1566,12 @@ pub struct EdgeInFaceInput {
     pub orientation: OrientType,
     /// Converted `SmZoneTol3d` used for the curve.
     pub curve_zone_tol_3d: f64,
+    /// Whether the drop's gap is a construction's (validity §8): the curve and the face
+    /// stand for the same exact boundary, so a gap past their summed tolerances is refused.
+    /// `false` where the curve is imported data or a curve imprint the caller heals by
+    /// growth, as [`crate::intersect::curve_class::p6::MergeIntervalBrep::growth_is_bounded`]
+    /// decides for a merge.
+    pub growth_is_bounded: bool,
 }
 
 /// The edge created by `MakeEdgeInFaceWithVU`, and the optional split loop/face.
@@ -1751,7 +1757,9 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     // boundary, so their distance is at most the sum of their tolerances. A measured gap
     // past it refutes one certificate; the edge is not given a tolerance to cover it. The
     // drop's approximation deviation is its own certificate, not a gap between the inputs.
-    if projected {
+    // A caller whose curve is imported data or a curve imprint it heals by growth passes
+    // `growth_is_bounded: false` and keeps the native growth.
+    if projected && input.growth_is_bounded {
         let face_tolerance = b.face(face)?.tolerance;
         let bound =
             crate::geom::tol::constructed_gap_bound(k, input.curve_zone_tol_3d, face_tolerance);
@@ -4028,6 +4036,7 @@ mod tests {
                 interval: Extent1d::from_min_max(0.0, 1.0),
                 orientation: OrientType::Same,
                 curve_zone_tol_3d: crate::geom::tol::zone_tol3d(k, 1e-7),
+                growth_is_bounded: true,
             },
             &mut env,
             &curve_ref,
@@ -4063,8 +4072,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_off_face_curve_is_refused_past_the_tolerances_it_certifies() {
+    /// An off-face line drop on a box face: the line lies twice the summed certificates
+    /// above the face (within the drop's own tolerance), so a bounded insertion refuses it
+    /// and an unbounded one grows the edge to cover it. Returns the output, the bound the
+    /// two inputs certify and the edge's tolerance after the drop.
+    fn off_face_drop(growth_is_bounded: bool) -> Result<(EdgeInFaceOutput, f64, f64)> {
         use crate::topology::edgeuse::p1 as eu1;
         let k = &mut Kernel::default();
         let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
@@ -4076,12 +4088,15 @@ mod tests {
             .find(|&e| eu1::face(&b, e).is_ok_and(|f| f.is_some()))
             .unwrap();
         let Some(face) = eu1::face(&b, eu).unwrap() else {
-            return;
+            return Err(SolidError::invalid_input(OP, "box edgeuse without a face"));
         };
         let Some(opposite) =
             eu1::cw_edgeuse(&b, eu1::cw_edgeuse(&b, eu).unwrap().unwrap()).unwrap()
         else {
-            return;
+            return Err(SolidError::invalid_input(
+                OP,
+                "box edgeuse without an opposite",
+            ));
         };
         let (near, far) = (
             eu1::vertexuse(&b, eu).unwrap().unwrap(),
@@ -4095,7 +4110,7 @@ mod tests {
         let crate::surface::surface::SurfaceKind::Plane(plane) =
             b.face(face).unwrap().surface.as_ref().unwrap().kind()
         else {
-            panic!("box face is not a plane");
+            return Err(SolidError::invalid_input(OP, "box face is not a plane"));
         };
         // The bound the drop certifies is the curve's and the face's tolerances summed;
         // lift the line twice that, still within the drop's largest tolerance (300 times
@@ -4137,15 +4152,35 @@ mod tests {
                 interval: Extent1d::from_min_max(0.0, 1.0),
                 orientation: OrientType::Same,
                 curve_zone_tol_3d,
+                growth_is_bounded,
             },
             &mut env,
             &curve_ref,
-        );
-        match made {
+        )?;
+        let tolerance = b.edge(made.edge)?.tolerance;
+        Ok((made, bound, tolerance))
+    }
+
+    #[test]
+    fn an_off_face_curve_is_refused_past_the_tolerances_it_certifies() {
+        match off_face_drop(true) {
             Ok(_) => panic!("a curve twice the certified bound off the face was inserted"),
             // a dependency the success path needs may still be unported
             Err(e) if e.is_unported_or_cancelled() && !e.is_edge_merge_overreach() => {}
             Err(e) => assert!(e.is_edge_merge_overreach(), "{e:?}"),
+        }
+    }
+
+    #[test]
+    fn an_off_face_curve_of_imported_data_keeps_the_native_growth() {
+        match off_face_drop(false) {
+            Ok((_, bound, tolerance)) => assert!(
+                tolerance >= 2.0 * bound * (1.0 - 1e-9),
+                "edge tolerance {tolerance} does not cover the {:.3e} gap",
+                2.0 * bound
+            ),
+            Err(e) if e.is_unported_or_cancelled() => {}
+            Err(e) => panic!("an unbounded drop was refused: {e:?}"),
         }
     }
 

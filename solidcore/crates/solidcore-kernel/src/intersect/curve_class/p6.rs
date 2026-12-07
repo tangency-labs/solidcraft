@@ -1512,7 +1512,8 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
     /// surfaces stand for the same exact entities within their stored tolerances; `false`
     /// for the seam merge, the curve imprint (which also serves read-time healing of
     /// imported data) and a read-only adapter, which keep upstream's growth
-    /// (`BrepSeamObjects`, `MergeCurvesWorld`).
+    /// (`BrepSeamObjects`, `MergeCurvesWorld`). A bounded merge refuses a gap past the
+    /// sum, also at the curve drop it inserts into the face ([`crate::topology::brep::p9::EdgeInFaceInput::growth_is_bounded`]).
     fn growth_is_bounded(&self) -> bool {
         true
     }
@@ -2038,6 +2039,7 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
         interval: Extent1d,
         curve_zone_tol_3d: f64,
     ) -> Result<(O, Option<O>)> {
+        let growth_is_bounded = self.g.growth_is_bounded();
         let (mut ctx, _) = context_with(&mut *self.g, face, &[])?;
         let EntityRef::Face(f) = ctx.target else {
             return Err(wrong_target("handle does not name a face"));
@@ -2055,6 +2057,7 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
                 interval,
                 orientation: OrientType::Same,
                 curve_zone_tol_3d,
+                growth_is_bounded,
             },
             &mut ctx.notifications,
             ctx.curve_identity,

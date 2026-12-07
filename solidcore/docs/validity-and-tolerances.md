@@ -417,10 +417,11 @@ no growth is valid whatever the gap.
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
 error. In a construction the topology intersector bounds each tolerance update by the other entity's
 tolerance and refuses a measured gap past it (`update_object_tolerance_within` in `geom/tol.rs`);
-`make_edge_in_face` refuses a dropped curve past the curve's and the face's tolerances; and the
-merge refuses a gap past the two inputs' tolerances (`merge_edge_interval` and
-`merge_face_interval` in `intersect/curve_class/p6.rs`), except on the seam merge and the curve
-imprint (which also serves read-time healing), which keep upstream's growth. The lens collapse
+`make_edge_in_face` refuses a dropped curve past the curve's and the face's tolerances in a
+construction, as the merge does a gap past the two inputs' tolerances (`merge_edge_interval` and
+`merge_face_interval` in `intersect/curve_class/p6.rs`); the seam merge and the curve imprint
+(which also serves read-time healing) mark their gaps as imported data's and keep upstream's
+growth. The lens collapse
 (`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
 within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
 refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so
