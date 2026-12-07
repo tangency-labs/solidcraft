@@ -2172,8 +2172,15 @@ impl EntryDialog {
                         tr!(app, "ui.plugin_start_failed").to_owned()
                     }
                     solidcraft_engine::schema::plugin::FormFieldError::InvalidValue { .. } => {
-                        let label = fields.iter().find(|(field, _)| field.key == key).map(|(field, _)| field.label.as_str()).unwrap_or(&key);
-                        tr!("ui.plugin_dialog_invalid", field = label)
+                        let field = fields.iter().find(|(field, _)| field.key == key);
+                        let label = field.map(|(field, _)| field.label.as_str()).unwrap_or(&key);
+                        // A required text left empty is refused by its `minLength`: it still
+                        // needs filling in, rather than being out of range.
+                        if field.is_some_and(|(field, input)| field.required && matches!(input, Input::Text(text) if text.trim().is_empty())) {
+                            tr!("ui.plugin_dialog_missing", field = label)
+                        } else {
+                            tr!("ui.plugin_dialog_invalid", field = label)
+                        }
                     }
                 };
                 (key, text)

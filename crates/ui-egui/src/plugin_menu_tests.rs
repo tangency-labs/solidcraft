@@ -406,6 +406,20 @@ fn empty_forms_draw_checking_and_worker_failure_status() {
 /// the plugin does rather than this form; an entry whose schema has a description shows that.
 /// What the host's own checks find wrong is said at the field it is about, not in one line at
 /// the foot of the form: the required field Run waits for, until it is filled.
+/// An edit form whose required text was stored empty asks for it to be filled in, as a run form
+/// does, rather than calling the empty text out of range because of its `minLength`.
+#[test]
+fn an_edit_form_asks_for_an_empty_required_text() {
+    let mut h = box_and_pick_plugin();
+    let mut command = entry("label", "edit", json!([]));
+    command.input_schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","title":"Name","minLength":1}}});
+    h.app.plugin_menu.listed = vec![listed("labels", vec![command])];
+    open_form(&mut h.app, "labels", "label", &json!({"name":""})).unwrap();
+    checked_prefill(&h.app);
+    let errors = h.app.plugin_menu.dialog().unwrap().field_errors(&h.app);
+    assert_eq!(errors.get("name").map(String::as_str), Some(tr!("ui.plugin_dialog_missing", field = "Name").as_str()));
+}
+
 #[test]
 fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
     let mut h = crate::scenario::Harness::new();
