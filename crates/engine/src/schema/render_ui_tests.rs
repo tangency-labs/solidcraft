@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{CloseResultParams, OutputSize, RESULT_VIEW_FORMS, ResultViewName, ResultViewParams, ResultViewResult};
 use crate::Session;

@@ -4,7 +4,7 @@
 //! semicolons between the values; an ASC file is the same text). A file with more points than asked for is thinned
 //! evenly (every n-th point). The points are kept relative to the first one, in single precision.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::point_cloud::{MAX_COORD, MAX_POINTS};
 
 use crate::{IoError, Result};

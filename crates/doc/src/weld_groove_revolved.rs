@@ -24,7 +24,7 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
     AxialPiece, Body, ChannelFill, CommonAxis, FaceSurface, FillOptions, KernelError, affine, common_axis, edge_circle, face_surface, fill_channel,
     revolve, revolved_face_section,

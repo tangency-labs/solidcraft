@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
@@ -62,7 +63,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
     assert_keys(input_schema_for::<MoveParams>(), &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "translate", "z"]);
     assert_keys(input_schema_for::<ScaleParams>(), &["base", "entities", "factor", "sketch"]);
-    assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "sketch", "translate"]);
+    assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "scale_x", "scale_y", "sketch", "translate"]);
     assert_keys(input_schema_for::<CircularPatternParams>(), &["alignment", "angle", "center", "count", "entities", "pattern", "reversed", "sketch"]);
     assert_keys(
         input_schema_for::<RectangularPatternParams>(),
@@ -377,7 +378,7 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 0})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})), ["`factor` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "angle": "90"})), ["`angle` must be a number (degrees)"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a point [x, y]"]);
+    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a move [x, y]"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": 7})), ["`center` must be [x, y] or a point id"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "sketch": false})), ["`sketch` must be an id or a name"]);
     // Mirror: a curve id, an axis, or an origin axis as an object.

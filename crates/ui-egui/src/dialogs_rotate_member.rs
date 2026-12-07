@@ -1,14 +1,15 @@
 //! Rotate Member (`frame.rotate_member`): one frame member turned about its own line. The Angle
 //! starts at the picked member's current turn; picking Parallel To works it out from the line with
 //! a dry run of the command, and it stays editable. The view's dial drags it (`canvas`).
+use crate::dialogs::tool_body::ToolBody;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::{AXES, CURVES, EDGES, PLANAR_FACES, SelInput, items},
-    ui_kit::expr_row,
+    tool_form::Field,
 };
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{
     Sel, Session,
     doc::{
@@ -52,9 +53,9 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut RotateMember, inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut RotateMember, inputs: &mut [SelInput]) -> bool {
     sync(app, c, inputs);
-    expr_row(ui, tr!(app, "ui.rotate_member.angle"), &mut c.angle)
+    host.show([Field::expr("angle", tr!(app, "ui.rotate_member.angle"), &mut c.angle, "")])
 }
 
 /// Brings the Angle up to date with the picks: a newly picked member's current turn, and a newly

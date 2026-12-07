@@ -149,8 +149,12 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.measure",
     "document.inspect",
     "inspect.clearance",
+    "inspect.free_occurrences",
+    "inspect.holes",
     "inspect.interference",
+    "inspect.socket_reach",
     "inspect.parameter_variants",
+    "inspect.sweep_clearance",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -298,8 +302,74 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Engine commands that only read the design or the open documents.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.inspect",
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "joint.inspect",
+    "configuration.list",
+    "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
+];
+
+/// Metadata/status/catalog commands whose replies do not depend on the active design's evaluated
+/// geometry, so they still answer immediately while an in-place reload (`UpdateLinks` /
+/// `ReloadCloud`) updates the active tab.
+const METADATA_ONLY_COMMANDS: &[&str] = &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+
+fn is_in_command_list(command: &str, list: &[&str]) -> bool {
+    let trimmed = command.trim();
+    list.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed)) || spec_id(trimmed).is_some_and(|id| list.contains(&id))
+}
+
+/// Pure read-only control/engine requests that do not mutate design state and must not stall
+/// behind a loading document (`doc.open new_tab`) or queued edit.
+pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
+        "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
+            // Read-only commands match by name first: some (`body.list`) are not engine specs.
+            // Anything else the engine does not know, such as a namespaced plugin command that
+            // later runs as `plugin.run`, may change the design, so it waits like any change.
+            is_in_command_list(command, READ_ONLY_COMMANDS)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a read-only request inspects the active design's contents or geometry (as opposed to
+/// tab/status/catalog metadata) and should wait for an in-place link or cloud reload on the active
+/// tab before reading.
+pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" => true,
+        "engine.execute" | "command" => executed(&req.params)
+            .is_some_and(|(command, _)| is_in_command_list(command, READ_ONLY_COMMANDS) && !is_in_command_list(command, METADATA_ONLY_COMMANDS)),
+        _ => false,
+    }
+}
+
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
 /// designs are open, so it answers while a file loads or a save is written.
+#[cfg(test)]
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
@@ -380,6 +450,13 @@ pub(crate) enum JobTarget {
 }
 
 impl ControlJob {
+    /// Stop a reviewed edit that the Assistant already handed to the background worker.
+    pub(crate) fn cancel_reviewed_edit(&self) {
+        if self.req.design_guard.is_some() {
+            self.req.ticket.cancel();
+        }
+    }
+
     fn poll(&self) -> Option<Option<Value>> {
         match self.done.try_recv() {
             Ok(r) => Some(r),
@@ -420,6 +497,10 @@ impl ControlJob {
     }
 
     /// Stop the worker and refuse the request when its owning tab closes or is replaced.
+    pub(crate) fn is_chat(&self) -> bool {
+        self.req.chat_turn.is_some()
+    }
+
     pub(crate) fn cancel_for_close(self) {
         self.req.ticket.stop();
         if let Some(steps) = &self.steps {
@@ -428,7 +509,12 @@ impl ControlJob {
         if let Work::Plugin { progress, .. } = &self.work {
             progress.cancel();
         }
-        let _ = self.req.reply.send(crate::control::cancelled_chat_response());
+        let reply = if self.req.chat_turn.is_some() {
+            crate::control::cancelled_chat_response()
+        } else {
+            json!({"ok": false, "error": "the design tab was closed"})
+        };
+        let _ = self.req.reply.send(reply);
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
@@ -561,21 +647,25 @@ impl Steps {
 /// run here.
 fn evaluate_ahead(
     app: &SolveApp,
+    method: &str,
     request: &Value,
+    in_chat_turn: bool,
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
 ) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    evaluate_ahead_for(&app.session, &app.preferences.language, request, ticket, commands)
+    evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands)
 }
 
 fn evaluate_ahead_for(
     session: &solidcraft_engine::Session,
     language: &str,
+    method: &str,
     request: &Value,
+    in_chat_turn: bool,
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
 ) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    let scope = crate::control::request_scope_for_session(session, request).ok()?;
+    let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
     let ahead = session.ahead();
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands);
@@ -604,7 +694,7 @@ fn begin_ahead_for(
     commands: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.params, &req.ticket, commands.clone())?;
+    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone())?;
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept }, rx, steps))
 }
 
@@ -667,7 +757,7 @@ impl SolveApp {
                 return;
             }
         };
-        let scope = match crate::control::request_scope(self, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&self.session, &req) {
             Ok(scope) => scope,
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));
@@ -827,17 +917,25 @@ impl Ahead {
     /// Start evaluating the design changes of the `request` (`method`: an `engine.execute` or an
     /// `engine.batch`) the pointer acts out; `None` when it just runs once the pointer is there
     /// (not computed off the window thread, or nothing to compute).
-    pub(crate) fn begin(app: &SolveApp, method: &str, request: &Value, ticket: &Ticket) -> Option<Ahead> {
+    pub(crate) fn begin(app: &SolveApp, req: &ControlRequest) -> Option<Ahead> {
         app.apply_off_thread?;
         if !app.preferences.agent_off_thread || app.file_load_holds() || app.file_picker.is_some() {
             return None;
         }
-        Self::start(app, request, ticket, ahead_commands(method, request), 0)
+        Self::start(app, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, ahead_commands(&req.method, &req.params), 0)
     }
 
-    fn start(app: &SolveApp, request: &Value, ticket: &Ticket, commands: Vec<(String, Value)>, tries: u8) -> Option<Ahead> {
+    fn start(
+        app: &SolveApp,
+        method: &str,
+        request: &Value,
+        in_chat_turn: bool,
+        ticket: &Ticket,
+        commands: Vec<(String, Value)>,
+        tries: u8,
+    ) -> Option<Ahead> {
         let label = label(app, &commands.first()?.0);
-        let (done, kept, steps) = evaluate_ahead(app, request, ticket, commands.clone())?;
+        let (done, kept, steps) = evaluate_ahead(app, method, request, in_chat_turn, ticket, commands.clone())?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
         Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries })
     }
@@ -848,8 +946,8 @@ impl Ahead {
     }
 
     /// Computed again for the design as it is now, off the window thread.
-    pub(crate) fn restart(&self, app: &SolveApp, request: &Value, ticket: &Ticket) -> Option<Ahead> {
-        let again = Self::start(app, request, ticket, self.commands.clone(), self.tries + 1)?;
+    pub(crate) fn restart(&self, app: &SolveApp, method: &str, request: &Value, in_chat_turn: bool, ticket: &Ticket) -> Option<Ahead> {
+        let again = Self::start(app, method, request, in_chat_turn, ticket, self.commands.clone(), self.tries + 1)?;
         ticket.computing(false);
         Some(Ahead { started: self.started, ..again })
     }
@@ -959,28 +1057,30 @@ impl SolveApp {
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
-        let held = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method));
-        held.map(|r| {
-            let first = match r.method.as_str() {
-                "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
-                _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
-            };
-            let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
-            let steps: Vec<String> = if is_batch {
-                let all = r.params.get("commands").and_then(Value::as_array);
-                all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
-            } else {
-                Vec::new()
-            };
-            if steps.len() > 1 {
-                let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
-                let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
-                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                return (r.serial, crate::agent_label::batch_in(language, &names));
-            }
-            (r.serial, label(self, first.unwrap_or(&r.method)))
-        })
-        .collect()
+        let mut held: Vec<&ControlRequest> = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method)).collect();
+        held.sort_by_key(|r| r.serial);
+        held.into_iter()
+            .map(|r| {
+                let first = match r.method.as_str() {
+                    "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
+                    _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
+                };
+                let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
+                let steps: Vec<String> = if is_batch {
+                    let all = r.params.get("commands").and_then(Value::as_array);
+                    all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
+                } else {
+                    Vec::new()
+                };
+                if steps.len() > 1 {
+                    let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
+                    let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    return (r.serial, crate::agent_label::batch_in(language, &names));
+                }
+                (r.serial, label(self, first.unwrap_or(&r.method)))
+            })
+            .collect()
     }
 
     /// Cancel the held request with this serial (its client is told it was cancelled; it never runs).
@@ -1029,6 +1129,7 @@ impl SolveApp {
 
     /// Take a control request off the window thread when it computes long (see the module
     /// notes). Returns it when it should simply run here now.
+    #[cfg(test)]
     pub(crate) fn offload_control(&mut self, ctx: &egui::Context, req: ControlRequest) -> Option<ControlRequest> {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
@@ -1053,7 +1154,7 @@ impl SolveApp {
                 }
                 return None;
             }
-            let scope = match crate::control::request_scope(self, &req.params) {
+            let scope = match crate::control::request_scope_for_control(&self.session, &req) {
                 Ok(scope) => scope,
                 Err(e) => {
                     let _ = req.reply.send(json!({"ok":false,"error":e}));
@@ -1154,6 +1255,10 @@ impl SolveApp {
         {
             return self.answer_on_a_copy_into(req, id, params, target);
         }
+        // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
+        if is_read_only_request(&req) {
+            return Some(req);
+        }
         let commands = ahead_commands(&req.method, &req.params);
         let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
         let Some((work, rx, steps)) = begin_ahead(self, &req, commands, 0) else { return Some(req) };
@@ -1176,7 +1281,7 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
-        let Ok(scope) = crate::control::request_scope(self, &req.params) else { return Some(req) };
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
@@ -1297,7 +1402,7 @@ impl SolveApp {
             JobTarget::Chat => self.chat_jobs.job.as_ref(),
         };
         let Some(job) = job_ref else { return };
-        if job.req.refuse_cancelled_chat() {
+        if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
             match target {
                 JobTarget::App => self.control_job = None,
                 JobTarget::Chat => self.chat_jobs.job = None,
@@ -1472,9 +1577,7 @@ impl SolveApp {
         self.poll_answering(ctx, JobTarget::Chat);
         self.poll_foreground_job(ctx, JobTarget::App);
         self.poll_foreground_job(ctx, JobTarget::Chat);
-        if !self.preferences.agent_shared_session {
-            self.poll_background_chat_jobs(ctx);
-        }
+        self.poll_background_chat_jobs(ctx);
     }
 
     /// Snapshot the open designs and window configuration needed to serve background-tab chat
@@ -1540,7 +1643,8 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1584,7 +1688,7 @@ impl SolveApp {
                     }
                 }
                 let Some(job) = &slot.jobs.chat_jobs.job else { continue };
-                if job.req.refuse_cancelled_chat() {
+                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     slot.jobs.chat_jobs.job = None;
                     continue;
                 }
@@ -1622,10 +1726,10 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let replies =
-                                    crate::agent_chat::with_tool_request_on(&mut slot.agent_chat, &mut slot.session, chat_turn, |session| {
-                                        session.accept_commands(prepared)
-                                    });
+                                let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
+                                let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
+                                    session.accept_commands(prepared)
+                                });
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
                                 }
@@ -1694,7 +1798,12 @@ impl SolveApp {
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let reply = crate::control::handle_background_slot(slot, &mut bg, &job.req);
+                let reply = crate::control::handle_background_slot(
+                    slot,
+                    &mut bg,
+                    shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some()),
+                    &job.req,
+                );
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
@@ -1716,6 +1825,29 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
+        // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
+        // before mutably borrowing `self.docs`.
+        let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut reserved_reasons: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for idx in 0..self.docs.count() {
+            if idx == self.docs.active {
+                continue;
+            }
+            let Some(slot) = self.docs.slot(idx) else {
+                continue;
+            };
+            if slot.jobs.chat_jobs.held.is_empty() {
+                continue;
+            }
+            if self.file_load.holds_tab(slot.tab, slot.session.path.as_deref()) {
+                held_tabs.insert(slot.tab);
+            } else if let Some(front) = slot.jobs.chat_jobs.held.front()
+                && !is_read_only_request(front)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, front.chat_turn.as_ref())
+            {
+                reserved_reasons.insert(slot.tab, reason);
+            }
+        }
         let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -1730,7 +1862,8 @@ impl SolveApp {
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1752,6 +1885,9 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
             };
             for slot in docs.background_mut() {
+                if held_tabs.contains(&slot.tab) {
+                    continue;
+                }
                 for _ in 0..PER_FRAME {
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
@@ -1761,8 +1897,17 @@ impl SolveApp {
                     if slot.jobs.chat_jobs.job.is_some() {
                         break;
                     }
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && !is_read_only_request(front)
+                        && let Some(reason) = reserved_reasons.get(&slot.tab)
+                    {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                        }
+                        continue;
+                    }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
-                    if req.refuse_cancelled_chat() {
+                    if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
                     }
                     if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
@@ -1775,9 +1920,11 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
+                        req_shared,
                         req,
                         apply_off_thread,
                         quality,
@@ -1786,7 +1933,8 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let reply = crate::control::handle_background_slot(slot, &mut bg, &req);
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
                 }
             }
@@ -1796,6 +1944,81 @@ impl SolveApp {
         if need_repaint {
             ctx.request_repaint();
         }
+    }
+
+    /// Execute a single non-mutating control request directly against background `tab_id` without
+    /// switching the active tab or waiting behind unrelated foreground work.
+    pub(crate) fn run_background_control_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest) {
+        if req.refuse_cancelled_chat() {
+            return;
+        }
+        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        let quality = crate::prefs::drawn_quality(self);
+        let apply_off_thread = self.apply_off_thread;
+        #[cfg(test)]
+        let apply_gate = self.apply_gate.clone();
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
+                let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                return;
+            };
+            if crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
+                return;
+            }
+            if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
+                let _ = req.reply.send(json!({"ok": false, "error": error}));
+                return;
+            }
+            if !req.ticket.take() {
+                let _ = req.reply.send(cancelled_reply(&req.method));
+                return;
+            }
+            req.started.store(true, Ordering::Relaxed);
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                active_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+            };
+            if let Some(req) = offload_background_chat_control(
+                slot,
+                &mut bg,
+                None,
+                req,
+                apply_off_thread,
+                quality,
+                #[cfg(test)]
+                &apply_gate,
+            ) {
+                let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
+                let _ = req.reply.send(reply);
+            }
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+        };
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        ctx.request_repaint();
     }
 
     /// Pass the replies of agents' commands that computed off the window thread on to the agent,
@@ -1953,7 +2176,7 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
-    let Ok(scope) = crate::control::request_scope_for_session(&slot.session, &req.params) else { return Some(req) };
+    let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
     if let Some(level) = level {
@@ -2005,10 +2228,11 @@ fn answer_on_a_copy_for(
 }
 
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
-/// per-tab Assistant onto worker threads; returns `Some(req)` when it should run inline now.
+/// agent chat onto worker threads; returns `Some(req)` when it should run inline now.
 fn offload_background_chat_control(
     slot: &mut crate::documents::DocSlot,
     bg: &mut crate::control::BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
     req: ControlRequest,
     apply_off_thread: Option<std::time::Duration>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -2024,7 +2248,7 @@ fn offload_background_chat_control(
             slot.jobs.chat_jobs.held.push_back(req);
             return None;
         }
-        let scope = match crate::control::request_scope_for_session(&slot.session, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&slot.session, &req) {
             Ok(scope) => scope,
             Err(e) => {
                 let _ = req.reply.send(json!({"ok": false, "error": e}));
@@ -2126,6 +2350,9 @@ fn offload_background_chat_control(
             apply_gate,
         );
     }
+    if is_read_only_request(&req) {
+        return Some(req);
+    }
     let commands = ahead_commands(&req.method, &req.params);
     let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
     let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, 0) else { return Some(req) };
@@ -2133,7 +2360,7 @@ fn offload_background_chat_control(
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
         let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
         slot.session.model.keep(Some(kept));
-        let reply = crate::control::handle_background_slot(slot, bg, &job.req);
+        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
         let _ = job.req.reply.send(reply);
         return None;

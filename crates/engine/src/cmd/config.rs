@@ -10,7 +10,7 @@ use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace}
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRuleParams, ConfigTable,
+    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRuleParams, ConfigTable,
     ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate, ConfigUpdateParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -48,9 +48,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
-        .output(output_schema_for::<ConfigTableReply>)
+        .output(output_schema_for::<crate::schema::config::ConfigRowOutput>)
         .params(
-        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool"
+        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool; reply?: full (default, the whole table) or short (the row only)"
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
@@ -238,6 +238,7 @@ fn add_column(s: &mut Session, c: Column, cmd: &str) -> Result<()> {
     let t = &mut s.doc_mut().configs;
     t.columns.push(c);
     for r in &mut t.rows {
+        let r = std::sync::Arc::make_mut(r);
         r.cells.push(cur.clone());
     }
     Ok(())
@@ -350,6 +351,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.columns.iter().position(|x| *x == c).ok_or_else(|| bad(cmd, "not a column of the table"))?;
         t.columns.remove(i);
         for r in &mut t.rows {
+            let r = std::sync::Arc::make_mut(r);
             if i < r.cells.len() {
                 r.cells.remove(i);
             }
@@ -384,11 +386,11 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
-        t.row_identities.remove(&removed.id);
+        std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
-        return show(s, p);
+        return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
         // Only moves the row: the others keep their order, and the active row stays active.
@@ -401,8 +403,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|v| *v < rows.len())
             .ok_or_else(|| bad(cmd, "valid index required"))?;
         let row = rows.remove(i);
+        let (id, name) = (row.id, row.name.clone());
         rows.insert(position, row);
-        return show(s, p);
+        return row_reply(s, p, id, name, Some(position), false);
+    }
+    if idx.is_none() && s.doc.configs.rows.len() >= solidcraft_doc::config::MAX_ROWS {
+        return Err(bad(cmd, format!("configuration table limit is {} rows", solidcraft_doc::config::MAX_ROWS)));
     }
     let from = match p.get("from") {
         None | Some(Value::Null) => None,
@@ -496,13 +502,26 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     match idx {
         Some(i) => {
             let t = &mut s.doc_mut().configs;
+            let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
+                let r = std::sync::Arc::make_mut(r);
                 r.cells = cells;
                 if let Some(n) = rename {
-                    if t.active.as_deref() == Some(r.name.as_str()) {
+                    let old_name = r.name.clone();
+                    if t.active.as_deref() == Some(old_name.as_str()) {
                         t.active = Some(n.clone());
                     }
-                    r.name = n;
+                    r.name = n.clone();
+                    renamed_config = Some((old_name, n));
+                }
+            }
+            if let Some((old_name, new_name)) = renamed_config {
+                for study in &mut s.doc_mut().assembly.studies {
+                    for cfg in &mut study.configs {
+                        if cfg.config == old_name {
+                            cfg.config = new_name.clone();
+                        }
+                    }
                 }
             }
         }
@@ -514,7 +533,28 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let mut trial = s.scratch();
         activate(&mut trial, &json!({"row":validated_name})).map_err(|e| bad(cmd, e.to_string()))?;
     }
-    show(s, p)
+    let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
+    let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
+    row_reply(s, p, id, validated_name, Some(index), false)
+}
+
+/// `config.row`'s reply: the whole table unless the call asks for `reply: short`.
+fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<usize>, deleted: bool) -> Result<Value> {
+    if p.get("reply").and_then(Value::as_str) != Some("short") {
+        return show(s, p);
+    }
+    to_reply(
+        "config.row",
+        ConfigRowReply {
+            id,
+            name,
+            index,
+            deleted,
+            row_count: s.doc.configs.rows.len(),
+            active: s.doc.configs.active.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
@@ -529,7 +569,41 @@ fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
 }
 
 /// Adds `value` as a rule, or replaces the rule with its id.
+/// A rule names a feature by its id; a name (`"Rail cap 1"`) is looked up here, at any depth of the
+/// rule's condition and effect, so a script need not know ids.
+fn resolve_feature_names(s: &Session, value: &mut Value, cmd: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                match (key.as_str(), &*v) {
+                    ("feature", Value::String(name)) => {
+                        let id = s
+                            .doc
+                            .features
+                            .iter()
+                            .find(|f| f.name == *name)
+                            .map(|f| f.id)
+                            .ok_or_else(|| bad(cmd, format!("there is no feature named `{name}`")))?;
+                        *v = Value::from(id);
+                    }
+                    _ => resolve_feature_names(s, v, cmd)?,
+                }
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                resolve_feature_names(s, v, cmd)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn put_rule(s: &mut Session, value: &Value, cmd: &str) -> Result<()> {
+    let mut value = value.clone();
+    resolve_feature_names(s, &mut value, cmd)?;
+    let value = &value;
     solidcraft_doc::config::validate_rules_json(&json!({"configs":{"rules":[value]}})).map_err(|e| bad(cmd, e.to_string()))?;
     let mut rule: solidcraft_doc::config::ConfigRule = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if rule.length_unit.is_none() {
@@ -741,6 +815,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     if !t.rules.is_empty() {
         let mut trial = (*s.doc).clone();
         if let Some(r) = trial.configs.rows.get_mut(index) {
+            let r = std::sync::Arc::make_mut(r);
             r.cells = cells.clone();
         }
         let trace = trial.apply_configuration_with_trace(row.id).map_err(|e| bad(cmd, e.to_string()))?;
@@ -766,6 +841,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let name = row.name.clone();
     let configs = &mut s.doc_mut().configs;
     if let Some(r) = configs.rows.get_mut(index) {
+        let r = std::sync::Arc::make_mut(r);
         r.cells = cells;
     }
     configs.active = Some(name.clone());
@@ -942,6 +1018,41 @@ mod tests {
     }
 
     #[test]
+    fn row_reply_size_is_bounded() {
+        let mut s = Session::default();
+        let names: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        for name in &names {
+            run(&mut s, "parameters.add", json!({"name":name,"expression":"10 mm"}));
+        }
+        run(&mut s, "config.configure", json!({"params":names}));
+        let mut tenth = 0;
+        for i in 1..=300 {
+            let reply = run(&mut s, "config.row", json!({"name":format!("row{i:03}"),"reply":"short"}));
+            let size = serde_json::to_vec(&reply).unwrap().len();
+            if i == 10 {
+                tenth = size;
+            }
+            if i == 300 {
+                assert!(size <= tenth + 4, "{size} versus {tenth}");
+            }
+        }
+        let moved = run(&mut s, "config.row", json!({"name":"row300","index":1,"reply":"short"}));
+        assert_eq!(moved["index"], 1);
+        assert_eq!(moved["row_count"], 301);
+        let renamed = run(&mut s, "config.row", json!({"name":"row300","rename":"Renamed","reply":"short"}));
+        assert_eq!(renamed["id"], moved["id"]);
+        assert_eq!(renamed["name"], "Renamed");
+        let deleted = run(&mut s, "config.row", json!({"name":"Renamed","delete":true,"reply":"short"}));
+        assert_eq!(deleted["id"], moved["id"]);
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["index"], Value::Null);
+        assert_eq!(deleted["row_count"], 300);
+        // Without `reply`, an edit still replies with the whole table.
+        let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
+        assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
+    }
+
+    #[test]
     fn configuration_alternative_body_names_two() {
         check_alternative_body_names(2);
     }
@@ -1088,6 +1199,177 @@ mod tests {
         assert!(s.model.state().body("Nut").is_some());
         assert!(s.model.state().body("Body1").is_none());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    /// Regression (#25969): two features created unsuppressed with the same `body_name` can be
+    /// switched by configuration rows even when the auto-created `Default` row keeps both active,
+    /// including after saving/reopening, previewing, switching back through `Default`, and driving
+    /// suppression by rules.
+    #[test]
+    fn configuration_rows_switch_between_coexisting_default_alternatives() {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "20 mm", "width": "10 mm", "height": "2 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "plate", "name": "plate"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [4, 4, 2], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [4, 4, 2], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": "5 mm", "body_name_template": "peg_{i}", "body_name_start": 2}),
+        );
+        run(&mut s, "appearance.assign", json!({"bodies": ["peg"], "color": "#ff8000"}));
+        let orange = s.doc.appearances.bodies.get("peg").cloned().expect("peg is orange");
+        // Both peg_A and peg_B are unsuppressed when configuring, so Default has both active.
+        run(&mut s, "config.configure", json!({"features": ["peg_A", "peg_B"]}));
+        run(&mut s, "config.row", json!({"name": "A", "values": {"suppress:peg_A": false, "suppress:peg_B": true}}));
+        run(&mut s, "config.row", json!({"name": "B", "values": {"suppress:peg_A": true, "suppress:peg_B": false}}));
+        run(&mut s, "config.activate", json!({"row": "A"}));
+
+        // Save and reopen before activating row B, matching #25969's workflow.
+        let saved = s.doc.to_json();
+        let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
+        let before_preview = s.doc.clone();
+        run(&mut s, "config.preview", json!({"row": "B"}));
+        assert_eq!(s.doc, before_preview, "previewing row B must not mutate the document");
+
+        // Row B activates peg_B under its requested name `peg`, so downstream pattern & look work.
+        run(&mut s, "config.activate", json!({"row": "B"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+        let st = s.model.state();
+        for name in ["plate", "peg", "peg_2", "peg_3"] {
+            assert!(st.body(name).is_some(), "missing body `{name}` in row B");
+        }
+        assert_eq!(s.doc.model_body_look(st.body("peg").unwrap()), Some(orange.clone()));
+        // plate (400) + 3 tall pegs (3 * 2 * 2 * 8 = 96) = 496 mm^3.
+        assert!((volume(&mut s) - 496.0).abs() < 1e-4, "row B volume={}", volume(&mut s));
+
+        // Switching through Default (both active) and back to B and A keeps working cleanly.
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let default_b_names = s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names.clone();
+        assert_eq!(default_b_names.len(), 1);
+        assert_ne!(default_b_names[0], "peg", "coexisting Default row must disambiguate peg_B");
+        assert!(s.model.state().body(&default_b_names[0]).is_some());
+        run(&mut s, "config.activate", json!({"row": "B"}));
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+        assert!((volume(&mut s) - 496.0).abs() < 1e-4, "row B after Default volume={}", volume(&mut s));
+        run(&mut s, "config.activate", json!({"row": "A"}));
+        // plate (400) + 3 short pegs (3 * 2 * 2 * 3 = 36) = 436 mm^3.
+        assert!((volume(&mut s) - 436.0).abs() < 1e-4, "row A volume={}", volume(&mut s));
+
+        // Unconfigured active feature holding `peg` prevents a configured alternative from taking it.
+        let mut guarded = Session::default();
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "2 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "Fixed"}),
+        );
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [10, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        run(&mut guarded, "config.configure", json!({"features": ["peg_A", "peg_B"]}));
+        run(&mut guarded, "config.row", json!({"name": "B", "values": {"suppress:peg_A": true, "suppress:peg_B": false}}));
+        run(&mut guarded, "config.activate", json!({"row": "B"}));
+        assert_eq!(guarded.doc.features.iter().find(|f| f.name == "Fixed").unwrap().body_names, vec!["peg"]);
+        assert_ne!(guarded.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+
+        // Rule-driven suppression via parameters.change also restores the active alternative's name.
+        let mut ruled = Session::default();
+        run(&mut ruled, "parameters.add", json!({"name": "tall", "expression": "0", "unit": ""}));
+        let peg_a = run(
+            &mut ruled,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let peg_b = run(
+            &mut ruled,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut ruled, "solid.pattern.rectangular", json!({"bodies": ["peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "5 mm"}));
+        run(&mut ruled, "config.configure", json!({"params": ["tall"]}));
+        run(
+            &mut ruled,
+            "config.rule",
+            json!({"rules": [
+                {"id": "off_a", "name": "Suppress A when tall", "enabled": true,
+                 "condition": {"type": "parameter", "parameter": "tall", "operator": "ge", "expression": "1"},
+                 "effect": {"type": "drive_suppression", "feature": peg_a, "value": true}},
+                {"id": "on_b", "name": "Keep B when tall", "enabled": true,
+                 "condition": {"type": "parameter", "parameter": "tall", "operator": "ge", "expression": "1"},
+                 "effect": {"type": "drive_suppression", "feature": peg_b, "value": false}}
+            ]}),
+        );
+        run(&mut ruled, "parameters.change", json!({"name": "tall", "expression": "1"}));
+        assert!(ruled.model.results.iter().all(|r| r.error.is_none()), "{:?}", ruled.model.results);
+        assert!(ruled.model.state().body("peg").is_some());
+        assert!((volume(&mut ruled) - 64.0).abs() < 1e-4, "rule-switched volume={}", volume(&mut ruled));
+
+        // An unrelated rule switch must not rename a coexisting feature whose peer was plainly suppressed.
+        let mut isolated = Session::default();
+        run(&mut isolated, "parameters.add", json!({"name": "hide_c", "expression": "0", "unit": ""}));
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        let extra = run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new", "body_name": "Extra", "name": "Extra"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(
+            &mut isolated,
+            "solid.cylinder",
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Body1"]}),
+        );
+        run(&mut isolated, "config.configure", json!({"params": ["hide_c"], "features": ["peg_A", "peg_B", "Extra"]}));
+        run(
+            &mut isolated,
+            "config.rule",
+            json!({"rule": {"id": "hide_extra", "name": "Hide Extra", "enabled": true,
+                "condition": {"type": "parameter", "parameter": "hide_c", "operator": "ge", "expression": "1"},
+                "effect": {"type": "drive_suppression", "feature": extra, "value": true}}}),
+        );
+        run(&mut isolated, "timeline.suppress", json!({"feature": "peg_A", "suppressed": true}));
+        assert_eq!(isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["Body1"]);
+        run(&mut isolated, "parameters.change", json!({"name": "hide_c", "expression": "1"}));
+        assert_eq!(
+            isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names,
+            vec!["Body1"],
+            "unrelated rule switch must preserve Body1 pin for downstream Bore"
+        );
+        assert!(isolated.model.results.iter().all(|r| r.error.is_none()), "{:?}", isolated.model.results);
     }
 
     #[test]
@@ -1662,7 +1944,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "config.configure", json!({"features":["TestSketch"]}));
         // A row saved by an older reader may already contain invalid suppression text.
-        s.doc_mut().configs.rows[0].cells[0] = "banana".into();
+        std::sync::Arc::make_mut(&mut s.doc_mut().configs.rows[0]).cells[0] = "banana".into();
         let before = s.doc.clone();
         let undo_len = s.undo.len();
         for params in [json!({"name":"Copy", "from":"Default"}), json!({"name":"Default", "rename":"Renamed"})] {
@@ -1883,7 +2165,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Other"}));
         assert!(s.execute("config.row", &json!({"name": "Other", "rename": "Default"})).is_err());
         // A malformed persisted row must fail atomically rather than silently apply its prefix.
-        s.doc_mut().configs.rows.first_mut().unwrap().cells.pop();
+        std::sync::Arc::make_mut(s.doc_mut().configs.rows.first_mut().unwrap()).cells.pop();
         let before = s.doc.clone();
         assert!(s.execute("config.activate", &json!({"row": "Default"})).is_err());
         assert_eq!(s.doc, before);

@@ -5,7 +5,8 @@
 //! callbacks are prepared, and a window larger than the device's largest texture gets a clamped
 //! surface ([`crate::clamp_surface_extent`]). Left out of the copy: `set_window_unsafe`, and the
 //! macOS live-resize transaction presentation behind egui-wgpu's off-by-default
-//! `macos-window-resize-jitter-fix` feature; and its `expect`s are warnings instead.
+//! `macos-window-resize-jitter-fix` feature; and its `expect`s are warnings instead. A frame that
+//! meets a driver reset is skipped instead of ending the app ([`survive_device_loss`], #14544).
 
 use core::num::NonZeroU32;
 use egui::epaint;
@@ -124,7 +125,8 @@ impl Painter {
         }
     }
 
-    fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) {
+    /// Configures the surface; `true` when a frame may be taken from it.
+    fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) -> bool {
         let SurfaceConfig { present_mode, desired_maximum_frame_latency } = *config;
 
         let width = surface_state.width;
@@ -132,8 +134,7 @@ impl Painter {
 
         let Some(default_config) = surface_state.surface.get_default_config(&render_state.adapter, width, height) else {
             log::warn!("The surface isn't supported by this adapter");
-            surface_state.config_failed = true;
-            return;
+            return record_configure(&mut surface_state.config_failed, false);
         };
         let supported = surface_state.surface.get_capabilities(&render_state.adapter).present_modes;
         let present_mode = crate::viewport_present_mode(surface_state.main, present_mode, &supported);
@@ -159,10 +160,7 @@ impl Painter {
             std::task::Poll::Ready(error) => error,
             std::task::Poll::Pending => None,
         };
-        if let Some(error) = &refused {
-            log::error!("graphics: the window's surface could not be configured: {error}");
-        }
-        surface_state.config_failed = refused.is_some();
+        record_configure(&mut surface_state.config_failed, surface_configuration_succeeded(refused))
     }
 
     /// The window of `viewport_id` has a surface whose last configure was not refused.
@@ -406,7 +404,39 @@ impl Painter {
     /// and the captures captured screenshot if it was requested.
     ///
     /// If `capture_data` isn't empty, a screenshot will be captured.
+    ///
+    /// A driver reset that lands during the frame is met first by a texture upload or the present,
+    /// where wgpu-core unwraps the driver's `Lost` instead of losing the device
+    /// (`PendingWrites::activate`, #10240, #14544). That panic skips the frame
+    /// ([`survive_device_loss`]) instead of ending the app, and a probe lets the device meet the
+    /// loss, so its lost callback tells the app, which asks for a new device (`reset_device`).
+    /// Any other panic carries on.
     pub fn paint_and_update_textures(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[epaint::ClippedPrimitive],
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        capture_data: Vec<egui::ScreenshotCallback>,
+        window: &Arc<winit::window::Window>,
+    ) -> f32 {
+        let device = self.render_state.as_ref().map(|rs| (rs.device.clone(), rs.queue.clone()));
+        let painted = survive_device_loss(|| {
+            self.paint_frame(viewport_id, pixels_per_point, clear_color, clipped_primitives, textures_delta, capture_data, window)
+        });
+        if let Some(vsync_sec) = painted {
+            return vsync_sec;
+        }
+        log::error!("graphics: the device was lost during a frame (a driver reset?); frame skipped");
+        if let Some((device, queue)) = device {
+            let _ = survive_device_loss(|| probe_lost(&device, &queue));
+        }
+        self.context.request_repaint_of(viewport_id);
+        0.0
+    }
+
+    fn paint_frame(
         &mut self,
         viewport_id: ViewportId,
         pixels_per_point: f32,
@@ -475,9 +505,9 @@ impl Painter {
         };
 
         if surface_state.needs_reconfigure || surface_state.config_failed {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
+            let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
             surface_state.needs_reconfigure = false;
-            if surface_state.config_failed {
+            if !frame_allowed {
                 return vsync_sec;
             }
         }
@@ -543,10 +573,17 @@ impl Painter {
                     renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
                 }
             }
-            for (id, image_deltas) in textures_delta.set.drain() {
+            // The copy is kept first: a device lost during the uploads (#14544) leaves the new
+            // device the frame's textures all the same.
+            let set: Vec<_> = textures_delta.set.drain().collect();
+            for (id, image_deltas) in &set {
+                for image_delta in image_deltas {
+                    self.shadow.set(*id, image_delta);
+                }
+            }
+            for (id, image_deltas) in set {
                 for image_delta in image_deltas {
                     renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
-                    self.shadow.set(id, &image_delta);
                 }
             }
             // The compositor sees the frame's real size before callbacks are prepared.
@@ -554,7 +591,17 @@ impl Painter {
                 effect.screen(&screen_descriptor, &mut renderer.callback_resources);
             }
 
-            renderer.update_buffers(&render_state.device, &render_state.queue, &mut encoder, clipped_primitives, &screen_descriptor)
+            upload_buffers(&mut renderer, &render_state.device, &render_state.queue, &mut encoder, clipped_primitives, &screen_descriptor)
+        };
+        // The device is lost (#25217): nothing of this frame can be drawn. The app is told by the
+        // device's own loss and asks for a new one (`reset_device`); until then frames are skipped.
+        let Some(user_cmd_bufs) = user_cmd_bufs else {
+            let mut renderer = render_state.renderer.write();
+            for id in textures_delta.free.drain() {
+                renderer.free_texture(&id);
+                self.shadow.free(&id);
+            }
+            return vsync_sec;
         };
 
         let mut capture_buffer = None;
@@ -754,4 +801,71 @@ impl Painter {
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
     }
+}
+
+/// Records the outcome of a configure in the surface's `config_failed` flag: a refused one
+/// keeps frames from being taken until a later configure succeeds. Returns whether a frame may
+/// be taken now.
+pub(crate) fn record_configure(config_failed: &mut bool, succeeded: bool) -> bool {
+    *config_failed = !succeeded;
+    succeeded
+}
+
+/// A refused configure must prevent acquisition from an unconfigured surface. Kept separate
+/// so the validation error from #25281 can be covered without a window or graphics adapter.
+pub(crate) fn surface_configuration_succeeded(error: Option<wgpu::Error>) -> bool {
+    if let Some(error) = error {
+        log::error!("graphics: the window's surface could not be configured: {error}");
+        false
+    } else {
+        true
+    }
+}
+
+/// Uploads a frame's vertices and indices; `None` when that fails. On a lost device (#25217)
+/// egui-wgpu gets no staging buffer and panics ("Failed to create staging buffer for index
+/// data"), which ended the app although the device is replaced right after. That panic is caught
+/// here and the frame is skipped instead; the renderer fills its buffers again on the next frame.
+pub(crate) fn upload_buffers(
+    renderer: &mut egui_wgpu::Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    clipped_primitives: &[epaint::ClippedPrimitive],
+    screen_descriptor: &egui_wgpu::ScreenDescriptor,
+) -> Option<Vec<wgpu::CommandBuffer>> {
+    let uploaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        renderer.update_buffers(device, queue, encoder, clipped_primitives, screen_descriptor)
+    }));
+    if uploaded.is_err() {
+        log::error!("graphics: the UI's buffers could not be uploaded (the device is lost?); frame skipped");
+    }
+    uploaded.ok()
+}
+
+/// Run `frame`, GPU work on the window's device, and survive the panic it meets when the driver
+/// resets the device during it: `None` then. wgpu-core unwraps the driver's `Lost` where a queue
+/// write or the present first meets the reset (`PendingWrites::activate`, #10240, #14544); that is
+/// the device loss, not a bug. Any other panic carries on unwinding.
+pub(crate) fn survive_device_loss<R>(frame: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(frame)) {
+        Ok(done) => Some(done),
+        Err(panic) if unwrapped_lost(panic.as_ref()) => None,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// The panic is an `unwrap` of the driver's `Lost` (what wgpu-core does on a reset device).
+fn unwrapped_lost(panic: &(dyn std::any::Any + Send)) -> bool {
+    let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    message.is_some_and(|m| m.ends_with("`Err` value: Lost"))
+}
+
+/// A submission that opens a command list, so the device meets a loss the driver reports and its
+/// lost callback runs (as `solidcraft_viewport_gpu`'s picture probe does): the unwrap that panicked
+/// didn't lose the device in wgpu.
+fn probe_lost(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("device lost probe") });
+    encoder.insert_debug_marker("device lost probe");
+    queue.submit([encoder.finish()]);
 }

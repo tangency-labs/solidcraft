@@ -1,8 +1,8 @@
 //! Compact only certified coplanar evaluator cells in the live CAD preview.
 use super::{Definition, FittedSource, stitched_roots};
 use crate::kernel::{self, Body, history::FaceOrigin};
-use solidcore_record::brep::Surface;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel::api::record::brep::Surface;
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNIT: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];

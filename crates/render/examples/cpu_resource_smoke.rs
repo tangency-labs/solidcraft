@@ -1,7 +1,7 @@
 //! Bounded native acceptance probe for explicit CPU profiles. This is not a speed
 //! benchmark or an application/UI test. Writes only to a new caller-selected folder.
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::MeshGeom;
 use solidcraft_render::job::{CpuBudget, CpuHost, DirectionalLightOptions, ImageRequest, Integrator, JobId, JobOptions, Phase, RaytraceOptions};

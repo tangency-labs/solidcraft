@@ -2,7 +2,8 @@
 //! component named after the file (#1426), with the `up` and `names` options (#1312). A FreeCAD
 //! file's feature history is rebuilt as features in that component unless `history: solids`.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
@@ -11,6 +12,8 @@ const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/b
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
 const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
+const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/sketch_only.FCStd");
+const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
 
 /// `bytes` saved as `name` in a fresh temp directory.
 fn file(tag: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
@@ -211,6 +214,49 @@ fn an_unrebuilt_freecad_history_brings_its_sketches_beside_the_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A FreeCAD file with a sketch and no solid (#26882) comes in as its sketch alone, through
+/// `file.insert_step` and `doc.open` and with either reader: a component named after the file
+/// holds the editable sketch (its 30 x 20 mm rectangle and 4 mm circle), with no bodies and a
+/// warning that the file has no solids. `history: solids` refuses it, saying it holds only
+/// sketches, and a file with no sketch either is refused, saying so; neither leaves anything behind.
+#[test]
+fn a_freecad_file_with_only_a_sketch_brings_the_sketch_alone() {
+    let (dir, path) = file("sketchonly", "sketch_only.FCStd", SKETCH_ONLY_FCSTD);
+    for reader in ["solidcraft", "cadmpeg"] {
+        for cmd in ["file.insert_step", "doc.open"] {
+            let mut s = Session::default();
+            let r = run(&mut s, cmd, json!({"path": path, "reader": reader}));
+            let at = format!("{cmd} reader={reader}: {r}");
+            assert_eq!((r["history"].as_str(), r["component_name"].as_str()), (Some("sketches"), Some("sketch_only")), "{at}");
+            assert!(r["bodies"].as_array().is_some_and(Vec::is_empty), "{at}");
+            assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("no solids")), "{at}");
+            let component = r["component"].as_u64().unwrap();
+            let [f] = s.doc.features.as_slice() else { panic!("one feature, no Import feature: {at}") };
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { panic!("{}: {at}", f.kind.type_name()) };
+            assert_eq!((f.name.as_str(), f.component), ("Outline", component), "{at}");
+            let circles = sketch.curves.iter().filter(|c| matches!(c.kind, solidcraft_doc::sketch::CurveKind::Circle { .. })).count();
+            assert_eq!((sketch.curves.len(), circles), (5, 1), "{at}");
+            assert!(sketch.constraints.iter().any(|c| c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-9)), "{at}");
+            assert!(s.model.state().bodies.is_empty(), "{at}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{at}");
+            assert_eq!(r["features_added"], json!([f.id]), "{at}");
+        }
+    }
+    let mut s = Session::default();
+    let e = s.execute("file.insert_step", &json!({"path": path, "history": "solids"})).expect_err("history: solids");
+    assert!(e.to_string().contains("FreeCAD file has no solids, only sketches"), "{e}");
+    assert!(s.doc.features.is_empty() && s.doc.components.len() == Session::default().doc.components.len(), "nothing is left behind");
+    let (empty_dir, empty) = file("emptybody", "empty_body.FCStd", EMPTY_BODY_FCSTD);
+    for cmd in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let e = s.execute(cmd, &json!({"path": empty})).expect_err(cmd);
+        assert!(e.to_string().contains("FreeCAD file has no solid and no sketch that can be read"), "{cmd}: {e}");
+        assert!(s.doc.features.is_empty(), "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
 /// A rebuilt history that cannot be inserted (here the design is at its feature limit) falls
 /// back to the file's solids with a warning, and leaves the design as it was: no features,
 /// parameters or component of the attempt stay behind.
@@ -226,6 +272,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         requested_body_names: Vec::new(),
         param_names: Vec::new(),
         component: 0,
+        started_component: 0,
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
         face_names: Vec::new(),
@@ -235,6 +282,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         kernel_piece_order: false,
         least_face_piece_order: false,
         section_face_order: false,
+        plate_face_history: false,
         pattern_names_in_order: false,
         inserted: false,
         link_faces: Vec::new(),
@@ -303,7 +351,7 @@ fn the_reader_option_chooses_the_step_route_or_the_records() {
 /// (186) in an IGES file, as SolidCraft's IGES export writes them: two solids, 12000 mm³
 /// together, spanning 0..110 × 0..20 × 0..30.
 fn two_boxes_iges() -> Vec<u8> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let a = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let b = crate::kernel::box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 20.0, 30.0)).unwrap();
     let bodies = [

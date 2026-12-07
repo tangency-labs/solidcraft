@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::{Seg2, Vec3};
+use cad_values::{Seg2, Vec3};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, FeatureKind as DocKind, ModelState, Operation as DocOperation, SolvedSketch, plain};
 use solidcraft_geom::prelude::*;
@@ -69,7 +69,7 @@ fn names(bodies: &[String]) -> Vec<BodyName> {
 
 fn curves(segs: &[Seg2]) -> Vec<SketchCurve> {
     // A loop of arcs about one centre and radius that turns a full circle is a circle.
-    let arcs: Vec<(solidcore_record::Vec2, f64, f64)> =
+    let arcs: Vec<(cad_values::Vec2, f64, f64)> =
         segs.iter().filter_map(|s| if let Seg2::Arc { center, radius, sweep, .. } = s { Some((*center, *radius, *sweep)) } else { None }).collect();
     if let Some(&(c0, r0, _)) = arcs.first()
         && arcs.len() == segs.len()
@@ -220,10 +220,10 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                     FeatureKind::Shell { bodies: body.iter().map(|b| BodyName(b.to_string())).collect(), thickness: length("Thickness") }
                 }
                 DocKind::Split { body, .. } => FeatureKind::Split { body: BodyName(body.to_string()) },
-                DocKind::Pattern { pattern, bodies: copied, .. } => FeatureKind::Pattern {
+                DocKind::Pattern { bodies: copied, .. } => FeatureKind::Pattern {
                     bodies: names(&plain(copied)),
                     // SolidCraft's matrices are column-major (`m[3]` the translation).
-                    transforms: solidcraft_doc::pattern_matrices(doc, state, pattern)
+                    transforms: solidcraft_doc::feature_pattern_matrices(doc, state, f)
                         .map(|ms| ms.into_iter().filter(|m| *m != solidcraft_doc::IDENTITY).map(|m| Transform(transpose(m))).collect())
                         .unwrap_or_default(),
                 },

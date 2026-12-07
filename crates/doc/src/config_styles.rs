@@ -1,12 +1,12 @@
 //! Stable configuration style targets. Display indices and placement names are never saved.
 use super::Column;
 use crate::{DocError, Document, FeatureKind, ModelState, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
-pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidcore_record::Plane>>) -> bool {
+pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<cad_values::Plane>>) -> bool {
     let mut planes = planes.into_iter();
     let Some(Some(first)) = planes.next() else { return false };
     first.origin.is_finite() && first.x.is_finite() && first.y.is_finite() && planes.all(|plane| plane == Some(first))
@@ -194,6 +194,7 @@ impl Document {
         let valid = match &feature.kind {
             FeatureKind::Box { .. } => ["+x", "-x", "+y", "-y", "+z", "-z"].contains(&role),
             FeatureKind::Cylinder { .. } => ["top", "bottom", "side"].contains(&role),
+            FeatureKind::Sphere { .. } => role == "side",
             // Curved side lineage currently uses centroid/nearest-curve heuristics;
             // certify caps only until the naming layer supplies proven curve provenance.
             FeatureKind::Extrude { extent, .. } => {
@@ -238,13 +239,44 @@ impl Document {
             return self.lineage_face_indices(body, &target.name);
         }
         if let Some(super::FaceCertificate::ShellPlanar { source_producer, source, inner }) = &target.certificate {
-            let indices: Vec<_> = body.body.face_sources().into_iter().flatten().enumerate().filter_map(|(index, current)| {
-                matches!(current, Some(solidcraft_kernel::FaceSource::ShellPlanar { producer: Some(producer), source: current_source, inner: current_inner, .. }) if *producer == target.origin_feature && inner == current_inner && super::flat_source_matches(source, current_source, *source_producer)).then_some(index)
-            }).collect();
+            // Suppression deliberately removes the support feature. It is not a
+            // timeline move to the original face before an enabled Shell.
+            let original_support = !*inner && self.feature(target.origin_feature).is_some_and(|feature| !feature.suppressed);
+            let indices: Vec<_> = body
+                .body
+                .face_sources()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, current)| {
+                    let matched = match current {
+                        Some(solidcraft_kernel::FaceSource::ShellPlanar {
+                            producer: Some(producer),
+                            source: current_source,
+                            inner: current_inner,
+                            ..
+                        }) => {
+                            *producer == target.origin_feature
+                                && inner == current_inner
+                                && super::flat_source_matches(source, current_source, *source_producer)
+                        }
+                        // The outer face is the original support, not an offset of it. A
+                        // timeline move can put its sketch before the shell: the exact source
+                        // certificate still identifies that support there. Inner faces exist
+                        // only after shelling and must retain their shell certificate.
+                        Some(current) if original_support => super::flat_source_matches(source, current, *source_producer),
+                        _ => false,
+                    };
+                    matched.then_some(index)
+                })
+                .collect();
             // A shell can split one original support into several pieces. All pieces
             // must retain the same canonical frame, not merely lie on a common plane.
             if !shell_plane_family(indices.iter().map(|index| body.body.face_plane(*index))) {
-                return Err(DocError::Unknown("shell planar face certificate is missing or ambiguous".into()));
+                return Err(DocError::Unknown(format!(
+                    "{}: shell planar face certificate is missing or ambiguous",
+                    self.describe_face_target(target),
+                )));
             }
             return Ok(indices);
         }
@@ -432,11 +464,15 @@ impl Document {
     /// Maintain columns and row cell alignment when component definitions are deleted.
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
-        let mut mask = keep.iter();
-        self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
-        for row in &mut self.configs.rows {
+        // Rows another snapshot shares are copied only when a column actually goes.
+        if keep.contains(&false) {
             let mut mask = keep.iter();
-            row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
+            for row in &mut self.configs.rows {
+                let row = std::sync::Arc::make_mut(row);
+                let mut mask = keep.iter();
+                row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            }
         }
         self.appearances.components.retain(|id, _| !ids.contains(id));
     }

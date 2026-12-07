@@ -19,7 +19,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::history_names::Names;
@@ -130,8 +130,8 @@ impl VertexNameIndex {
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
     pub origin: Option<Arc<NamingOrigin>>,
-    /// Direct construction verified from identical cached body/name cells during adoption.
-    /// Used only by manual Project compatibility, independently of general naming history.
+    /// Direct construction verified at stamp time or from identical cached body/name cells during
+    /// adoption. Used only by manual Project compatibility, independently of general naming history.
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
@@ -310,9 +310,10 @@ impl Drop for NameCell {
     }
 }
 
+pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one,
-    locate_vertex,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
+    locate_face_on_body, locate_one, locate_vertex, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -765,6 +766,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::Cone { operation: Operation::Join, .. }
         | FeatureKind::Sphere { operation: Operation::Join, .. }
         | FeatureKind::Torus { operation: Operation::Join, .. }
+        | FeatureKind::Wedge { operation: Operation::Join, .. }
         | FeatureKind::Extrude { operation: Operation::Join, .. }
         | FeatureKind::Revolve { operation: Operation::Join, .. }
         | FeatureKind::Sweep { operation: Operation::Join, .. }
@@ -957,6 +959,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
@@ -1231,7 +1234,7 @@ pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>
 fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
-        FeatureKind::Extrude { sketch, .. } => {
+        FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
             let Some(ss) = before.sketch(sketch.0) else { return format!("F{fid}:face:{fi}") };
             let n = ss.plane.normal();
             // A face across the extrusion is a cap; others sweep a sketch curve.
@@ -1559,6 +1562,36 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
                 }
             }
             best.map(|(_, name)| name).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// [`face_names_at`] for the pick of a face to thread. A pick on a rim of a cylinder lies on the
+/// cylinder and on the face beside it (a boss's top, its chamfer, the body under it), each at a
+/// distance of a rounding error; which one [`face_names_at`] names comes down to the record's
+/// order. The cylinder is the face meant: a thread named after the face beside it moves its pick
+/// into that face, where no cylinder is (#24989). So of the faces that hold the point, each
+/// measured exactly as it is trimmed to within its body's modelling tolerance, the nearest
+/// cylinder over every body is named. A point that no cylinder holds is named as
+/// [`face_names_at`] names it.
+pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
+    pts.iter()
+        .map(|p| {
+            let mut best: Option<(f64, &ModelBody, usize)> = None;
+            for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+                let Ok(faces) = b.body.faces_within(*p, b.body.tolerance()) else { continue };
+                for (f, d) in faces {
+                    if matches!(solidcraft_kernel::face_surface(&b.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. }))
+                        && best.is_none_or(|(bd, _, _)| d < bd)
+                    {
+                        best = Some((d, b, f));
+                    }
+                }
+            }
+            match best {
+                Some((_, b, f)) => face_names(b).get(f).cloned().unwrap_or_default(),
+                None => face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default(),
+            }
         })
         .collect()
 }
@@ -2066,7 +2099,7 @@ mod tests {
         let ss = crate::SolvedSketch {
             feature: 1,
             name: "S".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles,
@@ -2179,8 +2212,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);

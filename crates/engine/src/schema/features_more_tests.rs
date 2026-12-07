@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{BoundaryFillParams, CoilParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
 use crate::Session;
@@ -111,21 +112,37 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<BoundaryFillParams>(),
-        &["body_name", "body_names", "cells", "name", "operation", "participants", "planes", "remove_tools", "tools", "touching"],
+        &[
+            "body_name",
+            "body_names",
+            "cells",
+            "component_name",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "planes",
+            "remove_tools",
+            "tools",
+            "touching",
+        ],
     );
     assert_keys(
         input_schema_for::<CoilParams>(),
         &[
+            "all_bodies_touched",
             "axis",
             "base",
             "body_name",
             "body_names",
             "clockwise",
+            "component_name",
             "diameter",
             "end_cut",
             "height",
             "height_measure",
             "name",
+            "new_component",
             "operation",
             "participants",
             "pitch",

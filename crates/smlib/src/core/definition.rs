@@ -29,6 +29,13 @@ pub(crate) fn adopt(body: &Body, faces: &[(usize, &BlendDefinition)]) -> Result<
     with_body("blend_definition::adopt", body, |k, b| Ok(solidcore_ops::blend_definition::adopt(k, b, faces)))?.map_err(refused)
 }
 
+/// [`adopt`] for blend faces built with "Certify geometry" off: their definitions taken with their
+/// stated bounds and marked, never refused for want of a proof
+/// (`solidcore_ops::blend_definition::adopt_unchecked`).
+pub(crate) fn adopt_unchecked(body: &Body, faces: &[(usize, &BlendDefinition)]) -> Result<()> {
+    with_body("blend_definition::adopt_unchecked", body, |k, b| Ok(solidcore_ops::blend_definition::adopt_unchecked(k, b, faces)))?.map_err(refused)
+}
+
 /// Each face's screw-sweep definition, in the body's face order (the arrays'), where its surface is
 /// a screw-swept wall's net carrying one (`solidcore_ops::sweep_definition::definitions`).
 pub(crate) fn sweeps(body: &Body) -> Result<Vec<Option<SweepDefinition>>> {

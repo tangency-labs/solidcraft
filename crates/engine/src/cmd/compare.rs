@@ -8,10 +8,10 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::compare::{self, CompareOptions, Side};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -36,8 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
      volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
      deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2); regions, largest first: side (only_in_a | only_in_b), volume_mm3, center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
-     b − a there, measured as inspect.measure does; \"not measured\": the cut could not be made, was stopped after 30 s or at its work budget (bodies whose \
-     surfaces lie almost on each other), or was not asked for, so volume_mm3 and center are null and not_measured says why, never an estimate), area_mm2, max_deviation_mm, at, faces_a, faces_b (face indices, as model.faces lists them); identical; verdict; warnings \
+     b − a there, measured as inspect.measure does; \"sampled\": estimated from mesh line sampling when the cut failed, timed out, or hit its work budget; \"not measured\": the cut was cancelled, was not asked for, a body encloses no volume, or no volume could be measured, so volume_mm3 and center are null and not_measured says why), area_mm2, max_deviation_mm, at, faces_a, faces_b (face indices, as model.faces lists them); identical; verdict; warnings \
      (a body whose surface does not enclose what it measures, lines left out, a cut that could not be made or was stopped). The regions are found from the two \
      surfaces, so near-identical bodies compare too",
 )];
@@ -159,12 +158,33 @@ fn warnings(bodies: [(&str, &Value, &solidcraft_geom::Mesh); 2], chord: f64) -> 
     out
 }
 
-/// A region's volume, centre and box, measured exactly.
+/// A region's volume, centre and box, measured or sampled.
 #[derive(Clone, Copy, Debug)]
 struct Measured {
     volume: f64,
     center: Vec3,
     bbox: Aabb3,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MeasureKind {
+    Boolean,
+    Sampled,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RegionMeasure {
+    Measured { kind: MeasureKind, value: Measured },
+    Unmeasured,
+}
+
+impl RegionMeasure {
+    fn value(self) -> Option<Measured> {
+        match self {
+            RegionMeasure::Measured { value, .. } => Some(value),
+            RegionMeasure::Unmeasured => None,
+        }
+    }
 }
 
 /// How long each exact cut may run before it is stopped, at the kernel's next check for a stop:
@@ -208,6 +228,7 @@ thread_local! {
     /// [`CUT_TIME_LIMIT`] (`None`: those), for tests.
     static TEST_BUDGETS: std::cell::Cell<Option<[Option<u64>; 2]>> = const { std::cell::Cell::new(None) };
     static TEST_TIME_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static TEST_FAILURES: std::cell::Cell<Option<[Option<&'static str>; 2]>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `f` with the cuts a − b and b − a given these work budgets (`None`: [`cut_budget`]'s), for
@@ -235,6 +256,20 @@ fn with_cut_time_limit<R>(limit: Duration, f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(TEST_TIME_LIMIT.with(|t| t.replace(Some(limit))));
+    f()
+}
+
+/// Run `f` with the cuts a − b and b − a failing with these messages (`None`: run normally), for
+/// tests.
+#[cfg(test)]
+fn with_cut_failures<R>(failures: [Option<&'static str>; 2], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[Option<&'static str>; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_FAILURES.with(|x| x.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_FAILURES.with(|x| x.replace(Some(failures))));
     f()
 }
 
@@ -347,32 +382,33 @@ fn overlap(piece: &Aabb3, region: &Aabb3, pad: f64) -> f64 {
 
 /// Each region's exact measure: the pieces of the cut on its side (a − b for material only `a`
 /// has, b − a for material only `b` has), each given to the region of that side whose box holds
-/// most of it, summed. A piece by no region is thinner than the tolerance or in a region not
-/// listed. `None` for a region whose cut could not be made, ran past its work budget
-/// ([`cut_budget`]) or time ([`CUT_TIME_LIMIT`]), was cancelled, or that no piece fell to; the
-/// second value says why, once per side. Each side's cut runs on its own, so one stopped leaves the
-/// other's measures.
-fn exact_regions(
-    a: &solidcraft_kernel::Body,
-    b: &solidcraft_kernel::Body,
-    c: &compare::Comparison,
-    pad: f64,
-) -> (Vec<Option<Measured>>, Vec<String>) {
+/// most of it, summed. When a side's cut fails (`Failed`, `OverBudget`, or `OverTime`), its
+/// regions fall back to the line-sampled volume estimate computed by `solidcraft_geom::compare`
+/// (`MeasureKind::Sampled`) when finite and positive; cancelled cuts and regions without a cut
+/// piece stay `Unmeasured`. Each side's cut runs on its own, so one failing leaves the other's
+/// exact measures intact.
+fn exact_regions(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, c: &compare::Comparison, pad: f64) -> (Vec<RegionMeasure>, Vec<String>) {
     let sides = [Side::OnlyInA, Side::OnlyInB];
     let wanted: Vec<Side> = sides.into_iter().filter(|side| c.regions.iter().any(|r| r.side == *side)).collect();
     // Each cut's limits, taken here: the cuts run on other threads.
     #[cfg(test)]
-    let (given, time) = (
+    let (given, time, forced_failure) = (
         |side: Side| TEST_BUDGETS.with(std::cell::Cell::get).and_then(|[ab, ba]| if side == Side::OnlyInA { ab } else { ba }),
         TEST_TIME_LIMIT.with(std::cell::Cell::get).unwrap_or(CUT_TIME_LIMIT),
+        |side: Side| TEST_FAILURES.with(std::cell::Cell::get).and_then(|[ab, ba]| if side == Side::OnlyInA { ab } else { ba }),
     );
     #[cfg(not(test))]
-    let (given, time) = (|_: Side| -> Option<u64> { None }, CUT_TIME_LIMIT);
+    let (given, time, forced_failure) = (|_: Side| -> Option<u64> { None }, CUT_TIME_LIMIT, |_: Side| -> Option<&'static str> { None });
     let limits = |side: Side| CutLimits { checks: given(side).unwrap_or_else(|| cut_budget(a, b)), time };
-    let jobs: Vec<(Side, CutLimits)> = wanted.iter().map(|side| (*side, limits(*side))).collect();
-    let cuts = solidcraft_kernel::map_on_threads(&jobs, 2, |(side, limits)| match side {
-        Side::OnlyInA => cut_pieces(a, b, *limits),
-        Side::OnlyInB => cut_pieces(b, a, *limits),
+    let jobs: Vec<(Side, CutLimits, Option<&'static str>)> = wanted.iter().map(|side| (*side, limits(*side), forced_failure(*side))).collect();
+    let cuts = solidcraft_kernel::map_on_threads(&jobs, 2, |(side, limits, failure)| {
+        if let Some(msg) = failure {
+            return Err(CutFailure::Failed((*msg).to_string()));
+        }
+        match side {
+            Side::OnlyInA => cut_pieces(a, b, *limits),
+            Side::OnlyInB => cut_pieces(b, a, *limits),
+        }
     });
     // (volume, volume × centre, box) of the pieces each region holds.
     let mut sums: Vec<Option<(f64, Vec3, Aabb3)>> = vec![None; c.regions.len()];
@@ -407,32 +443,73 @@ fn exact_regions(
             }
         }
     }
-    let measured = sums.into_iter().map(|x| x.map(|(v, m, bbox)| Measured { volume: v, center: m / v, bbox })).collect::<Vec<_>>();
+    let mut measures: Vec<RegionMeasure> = sums
+        .into_iter()
+        .map(|x| match x {
+            Some((v, m, bbox)) => RegionMeasure::Measured { kind: MeasureKind::Boolean, value: Measured { volume: v, center: m / v, bbox } },
+            None => RegionMeasure::Unmeasured,
+        })
+        .collect();
+    // Fallback to sampled mesh-containment volume on Failed / OverBudget / OverTime (never Cancelled).
+    for (side, err) in &failed {
+        if matches!(err, CutFailure::Cancelled) {
+            continue;
+        }
+        for (r, slot) in c.regions.iter().zip(measures.iter_mut()) {
+            if r.side == *side
+                && matches!(slot, RegionMeasure::Unmeasured)
+                && r.volume.is_finite()
+                && r.volume > 0.0
+                && r.center.is_finite()
+                && r.bbox.min.is_finite()
+                && r.bbox.max.is_finite()
+            {
+                *slot = RegionMeasure::Measured { kind: MeasureKind::Sampled, value: Measured { volume: r.volume, center: r.center, bbox: r.bbox } };
+            }
+        }
+    }
     let mut notes: Vec<String> = failed
         .iter()
         .map(|(side, e)| {
             let (from, tool) = if *side == Side::OnlyInA { ("a", "b") } else { ("b", "a") };
+            let (sampled, missing) =
+                c.regions.iter().zip(&measures).filter(|(r, _)| r.side == *side).fold((0usize, 0usize), |(s, m), (_, res)| match res {
+                    RegionMeasure::Measured { kind: MeasureKind::Sampled, .. } => (s + 1, m),
+                    RegionMeasure::Unmeasured => (s, m + 1),
+                    _ => (s, m),
+                });
+            let outcome = if matches!(e, CutFailure::Cancelled) || sampled == 0 {
+                "its regions' volumes are not measured"
+            } else if missing == 0 {
+                "its regions' volumes are estimated by sampling"
+            } else {
+                "its regions' volumes are estimated by sampling where possible; the rest are not measured"
+            };
             match e {
-                CutFailure::Failed(e) => format!("the cut {from} − {tool} could not be made ({e}): its regions' volumes are not measured"),
+                CutFailure::Failed(e) => format!("the cut {from} − {tool} could not be made ({e}): {outcome}"),
                 CutFailure::OverBudget(budget) => format!(
                     "the cut {from} − {tool} was stopped at its work budget of {budget} kernel {} (surfaces lying almost on each other make it \
-                     very long): its regions' volumes are not measured",
+                     very long): {outcome}",
                     if *budget == 1 { "check" } else { "checks" }
                 ),
                 CutFailure::OverTime(limit) => format!(
-                    "the cut {from} − {tool} was stopped after {} s (surfaces lying almost on each other make it very long): its regions' \
-                     volumes are not measured",
+                    "the cut {from} − {tool} was stopped after {} s (surfaces lying almost on each other make it very long): {outcome}",
                     limit.as_secs_f64()
                 ),
-                CutFailure::Cancelled => format!("the cut {from} − {tool} was cancelled: its regions' volumes are not measured"),
+                CutFailure::Cancelled => format!("the cut {from} − {tool} was cancelled: {outcome}"),
             }
         })
         .collect();
-    let unmatched = c.regions.iter().zip(&measured).filter(|(r, m)| m.is_none() && !failed.iter().any(|(side, _)| *side == r.side)).count();
+    let unmatched = c
+        .regions
+        .iter()
+        .zip(&measures)
+        .filter(|(r, m)| matches!(m, RegionMeasure::Unmeasured) && !failed.iter().any(|(side, _)| *side == r.side))
+        .count();
     if unmatched > 0 {
         notes.push(format!("{unmatched} region(s) held no piece of the cut: their volumes are not measured"));
     }
-    (measured, notes)
+    (measures, notes)
 }
 
 fn deviation(d: &compare::Deviation) -> Deviation {
@@ -478,19 +555,22 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_kernel::for_each_on_threads(&jobs, 16, |i| job(*i));
     };
     let c = compare::compare(&mesh_a, &mesh_b, &options, &each);
-    // The regions' exact volumes, from the cuts of two bodies that enclose volumes.
-    let (exact, exact_notes) = if c.regions.is_empty() {
+    // The regions' exact volumes, from the cuts of two bodies that enclose volumes, with a
+    // sampled fallback when a cut fails, hits its work budget, or times out.
+    let (measures, exact_notes) = if c.regions.is_empty() {
         (Vec::new(), Vec::new())
     } else if !measure_regions {
-        (vec![None; c.regions.len()], vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()])
+        (
+            vec![RegionMeasure::Unmeasured; c.regions.len()],
+            vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()],
+        )
     } else if ba.is_closed() && bb.is_closed() {
         exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance))
     } else {
-        (vec![None; c.regions.len()], vec!["a body encloses no volume, so the regions' volumes are not measured".to_string()])
+        (vec![RegionMeasure::Unmeasured; c.regions.len()], vec!["a body encloses no volume, so the regions' volumes are not measured".to_string()])
     };
-    // A region's exact volume, centre and box, or none: never the lines' estimate in its place.
-    let measured = |i: usize| exact.get(i).copied().flatten();
-    // Largest first: by the exact volume, then (unmeasured) by area.
+    let measured = |i: usize| measures.get(i).copied().and_then(RegionMeasure::value);
+    // Largest first: by volume, then (unmeasured) by area.
     let mut order: Vec<usize> = (0..c.regions.len()).collect();
     let key = |i: usize| (measured(i).map(|m| m.volume), c.regions.get(i).map_or(0.0, |r| r.area_a + r.area_b));
     order.sort_by(|&x, &y| match (key(x).0, key(y).0) {
@@ -510,15 +590,19 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         .enumerate()
         .filter_map(|(i, &k)| c.regions.get(k).map(|r| (i, k, r)))
         .map(|(i, k, r)| {
-            let m = measured(k);
+            let (measured_by, m, not_measured) = match measures.get(k) {
+                Some(RegionMeasure::Measured { kind: MeasureKind::Boolean, value }) => (MeasuredBy::Boolean, Some(*value), None),
+                Some(RegionMeasure::Measured { kind: MeasureKind::Sampled, value }) => (MeasuredBy::Sampled, Some(*value), None),
+                _ => (MeasuredBy::NotMeasured, None, Some(reason(k))),
+            };
             let bbox = m.map_or(r.bbox, |m| m.bbox);
             Region {
                 index: i + 1,
                 side: side_of(r.side),
                 material_of: if r.side == Side::OnlyInA { na.clone() } else { nb.clone() },
                 volume_mm3: m.map(|m| m.volume),
-                measured_by: if m.is_some() { MeasuredBy::Boolean } else { MeasuredBy::NotMeasured },
-                not_measured: if m.is_some() { None } else { Some(reason(k)) },
+                measured_by,
+                not_measured,
                 area_mm2: r.area_a + r.area_b,
                 area_a_mm2: r.area_a,
                 area_b_mm2: r.area_b,
@@ -539,12 +623,30 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     // A side's total, or none when one of its regions is not measured.
     let total = |side: Side| {
-        let rs: Vec<Option<f64>> =
-            (0..c.regions.len()).filter(|&i| c.regions.get(i).is_some_and(|r| r.side == side)).map(|i| measured(i).map(|m| m.volume)).collect();
+        let mut count = 0usize;
+        let mut sum = Some(0.0f64);
+        let mut any_sampled = false;
+        for (i, r) in c.regions.iter().enumerate() {
+            if r.side != side {
+                continue;
+            }
+            count += 1;
+            match measures.get(i) {
+                Some(RegionMeasure::Measured { kind, value }) => {
+                    if matches!(kind, MeasureKind::Sampled) {
+                        any_sampled = true;
+                    }
+                    if let Some(acc) = sum.as_mut() {
+                        *acc += value.volume;
+                    }
+                }
+                _ => sum = None,
+            }
+        }
         // `+ 0.0`: an empty sum is -0.0.
-        (rs.len(), rs.iter().copied().sum::<Option<f64>>().map(|v| v + 0.0))
+        (count, sum.map(|v| v + 0.0), any_sampled)
     };
-    let ((ca, va), (cb, vb)) = (total(Side::OnlyInA), total(Side::OnlyInB));
+    let ((ca, va, sampled_a), (cb, vb, sampled_b)) = (total(Side::OnlyInA), total(Side::OnlyInB));
     let worst = c.a_to_b.max.max(c.b_to_a.max);
     let identical = c.regions.is_empty() && c.unlisted == 0;
     let mut warnings = warnings([(na.as_str(), &measure_a, &mesh_a), (nb.as_str(), &measure_b, &mesh_b)], chord);
@@ -552,6 +654,11 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if measure_regions {
         warnings.extend(exact_notes);
     }
+    let format_side_vol = |v: Option<f64>, sampled: bool| match (v, sampled) {
+        (Some(v), true) => format!("{v:.3} mm³ (sampled)"),
+        (Some(v), false) => format!("{v:.3} mm³"),
+        (None, _) => "volume not measured".to_string(),
+    };
     let mut verdict = if identical {
         format!("identical within {tolerance} mm (largest deviation {worst:.4} mm)")
     } else {
@@ -560,8 +667,8 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             "{} {} by more than {tolerance} mm: {ca} with material only in `{na}` ({}), {cb} only in `{nb}` ({}){more}",
             c.regions.len(),
             if c.regions.len() == 1 { "region differs" } else { "regions differ" },
-            va.map_or("volume not measured".to_string(), |v| format!("{v:.3} mm³")),
-            vb.map_or("volume not measured".to_string(), |v| format!("{v:.3} mm³")),
+            format_side_vol(va, sampled_a),
+            format_side_vol(vb, sampled_b),
         )
     };
     if !warnings.is_empty() {

@@ -6,8 +6,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::bom;
 use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
 use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
@@ -22,7 +22,7 @@ use crate::schema::component::{
     MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult, MoveSketchesToPartsParams, MoveSketchesToPartsResult,
     NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams,
     PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams,
-    ReparentItemsResult, RevertPositionParams, RevertPositionResult, UnlockParams, UnlockResult,
+    ReparentItemsResult, RevertPositionParams, RevertPositionResult, SetColorParams, SetColorResult, UnlockParams, UnlockResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -38,6 +38,7 @@ const RENAME_CONTRACT: TypedContract<RenameParams> = TypedContract::new();
 const UNLOCK_CONTRACT: TypedContract<UnlockParams> = TypedContract::new();
 const HISTORY_VISIBILITY_CONTRACT: TypedContract<HistoryVisibilityParams> = TypedContract::new();
 const CYCLE_COLOR_CONTRACT: TypedContract<CycleColorParams> = TypedContract::new();
+const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
 const EDIT_IN_PLACE_CONTRACT: TypedContract<EditInPlaceParams> = TypedContract::new();
 const FINISH_EDIT_CONTRACT: TypedContract<FinishEditParams> = TypedContract::new();
 const MOVE_FEATURES_CONTRACT: TypedContract<MoveFeaturesParams> = TypedContract::new();
@@ -90,6 +91,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.cycle_color", "Cycle Component Color", crate::checked!("component.cycle_color", cycle_color))
         .icon("colored_components").doc_only().contract(&CYCLE_COLOR_CONTRACT).output(output_schema_for::<CycleColorResult>)
         .params("component: id or name; saves the next identification colour and turns Component Colors on; shared by every instance, separate from appearances"),
+    CommandSpec::new("component.set_color", "Component Color", crate::checked!("component.set_color", set_color))
+        .icon("colored_components").doc_only().contract(&SET_COLOR_CONTRACT).output(output_schema_for::<SetColorResult>)
+        .params(
+            "component: id or name; color: \"#rrggbb\" or [r, g, b] for a colour of its own, left out for the automatic one; \
+             marks the component in the Browser and leaves the Component Colors switch alone",
+        ),
     CommandSpec::new("component.hide_history", "Hide Component History", crate::checked!("component.hide_history", hide_history))
         .icon("eye").doc_only().contract(&HISTORY_VISIBILITY_CONTRACT).output(output_schema_for::<HistoryVisibilityResult>)
         .params("component: id or name; keeps the component's features in the design but leaves them out of the History bar (#10393)"),
@@ -171,7 +178,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's mesh does not close, total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -182,6 +189,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyEdgeLinesResult>)
         .params("body: its name, or bodies: several names; show?: bool (default true): false draws the bodies without their edge lines in every visual style (an overlay such as a thin label), true draws them as the style says; saved in the design"),
+    CommandSpec::new("body.triangle_edges", "Triangle Edges", crate::checked!("body.triangle_edges", properties::body_triangle_edges))
+        .icon("eye")
+        .contract(&properties::BODY_TRIANGLE_EDGES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
+        .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
     CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
         .icon("measure")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
@@ -930,7 +942,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(f) = d.feature_mut(feature) else { continue };
         // The bodies left keep the names they have now, though a skipped one had a name first.
-        f.pin_body_names(&made, &[]);
+        f.pin_body_names(&made, &[], None);
         if let FeatureKind::Import { skip, .. } = &mut f.kind {
             skip.extend(skipped);
             skip.sort_unstable();
@@ -1200,6 +1212,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    // What the source placement hides, the copy hides (#25107).
+    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    let (before, hidden) = (s.placed_body_names(), s.visibility.hidden_bodies.clone());
+    s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 
@@ -2034,7 +2051,17 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 
@@ -2114,6 +2141,23 @@ fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     c.identification_color = Some(next);
     s.colored_components = Some(());
     reply(CycleColorResult { component: id, color: next, param_warnings: Vec::new() })
+}
+
+/// Give a component a colour of its own, or put it back to the automatic one (#16677). Unlike
+/// Cycle Component Color this leaves the Component Colors switch as the user set it: the Browser
+/// marks a component that has a colour of its own whether or not the 3D view tints its bodies.
+fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.set_color";
+    let id = component(s, p, "component", cmd)?;
+    let color = match p.get("color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            Some(crate::cmd::inspect::color_param(v).ok_or_else(|| bad(cmd, "color must be \"#rrggbb\" or [r, g, b] with values from 0 to 255"))?)
+        }
+    };
+    let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
+    c.identification_color = color;
+    reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
 
 /// Mark a component's features out of the History bar, or back in (#10393). The features still

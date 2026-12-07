@@ -24,8 +24,8 @@ use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FaceAttachmentStatus, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, naming};
 
@@ -348,28 +348,150 @@ fn saves_alike(s: &Session) -> Result<(), String> {
     ))
 }
 
-/// With `NAMING_CORPUS_DUMP=<file>`, every design's first build written to that file: each
-/// face's and edge's name with where it is, and what each stored name finds, one per line in the
-/// corpus's order. Two runs (say on solidcore and with `SOLIDCRAFT_KERNEL=loopback`) compare
-/// with `diff`.
+/// The dump lines of design `name`'s first build ([`dump`]): each face's and edge's name with
+/// where it is, then what each stored name finds; one line saying why when it does not load.
+fn dump_lines(name: &str, got: &Result<(Build, Build), String>) -> Vec<String> {
+    match got {
+        Ok((first, _)) => {
+            let names = first.names.iter().map(|(n, at)| format!("{name}\t{n}\t{at:?}"));
+            names.chain(first.refs.iter().map(|(r, ok)| format!("{name}\tref\t{r}\t{ok}"))).collect()
+        }
+        Err(e) => vec![format!("{name}\tdoes not load\t{e}")],
+    }
+}
+
+/// With `NAMING_CORPUS_DUMP=<file>`, every design's first build written to that file
+/// ([`dump_lines`]), one per line in the corpus's order. Two runs (say on solidcore and with
+/// `SOLIDCRAFT_KERNEL=loopback`) compare with `diff`, or in one run with `NAMING_CORPUS_KERNEL`.
 /// An error that says where the dump could not be written.
 fn dump(results: &[(String, Result<(Build, Build), String>)]) -> Result<(), String> {
     let Some(path) = std::env::var_os("NAMING_CORPUS_DUMP") else { return Ok(()) };
     let mut out = String::new();
     for (name, got) in results {
-        match got {
-            Ok((first, _)) => {
-                for (n, at) in &first.names {
-                    out.push_str(&format!("{name}\t{n}\t{at:?}\n"));
-                }
-                for (r, ok) in &first.refs {
-                    out.push_str(&format!("{name}\tref\t{r}\t{ok}\n"));
-                }
-            }
-            Err(e) => out.push_str(&format!("{name}\tdoes not load\t{e}\n")),
+        for line in dump_lines(name, got) {
+            out.push_str(&line);
+            out.push('\n');
         }
     }
     std::fs::write(&path, out).map_err(|e| format!("NAMING_CORPUS_DUMP: could not write {}: {e}", Path::new(&path).display()))
+}
+
+/// How one design builds on another kernel against solidcore (`NAMING_CORPUS_KERNEL`,
+/// `docs/design/kernel-layer.md` §8 "One comparison table").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Compared {
+    /// Every name, where its face or edge is, and what every stored name finds, the same.
+    Identical,
+    /// Only names worked out from geometry (`[geometric]`) find something else.
+    OnlyUnverifiedDiffer,
+    /// A name, a place, or a stored name found from exact history differs.
+    VerifiedDiffer,
+    /// It does not load on the other kernel (where it does on solidcore).
+    FailsToBuild,
+    /// It loads on neither kernel, for reasons put differently.
+    FailsOnBoth,
+}
+
+impl Compared {
+    fn words(self) -> &'static str {
+        match self {
+            Compared::Identical => "identical",
+            Compared::OnlyUnverifiedDiffer => "only unverified names differ",
+            Compared::VerifiedDiffer => "verified names differ",
+            Compared::FailsToBuild => "fails to build",
+            Compared::FailsOnBoth => "fails to build on both, differently",
+        }
+    }
+}
+
+/// Design `name` on another kernel (`other`, its dump lines) against solidcore (`ours`): how it
+/// compares, with the lines that differ (solidcore's `-`, the other kernel's `+`, at most 40).
+fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
+    let fails = |lines: &[String]| lines.iter().any(|l| l.split('\t').nth(1) == Some("does not load"));
+    let mut apart: Vec<String> = ours.iter().filter(|l| !other.contains(l)).map(|l| format!("- {l}")).collect();
+    apart.extend(other.iter().filter(|l| !ours.contains(l)).map(|l| format!("+ {l}")));
+    let how = if fails(other) && !fails(ours) {
+        Compared::FailsToBuild
+    } else if apart.is_empty() && ours.len() == other.len() {
+        Compared::Identical
+    } else if fails(other) && fails(ours) {
+        Compared::FailsOnBoth
+    } else if !apart.is_empty() && apart.iter().all(|l| l.contains("\tref\t") && l.contains("[geometric]")) {
+        Compared::OnlyUnverifiedDiffer
+    } else {
+        Compared::VerifiedDiffer
+    };
+    apart.truncate(40);
+    (how, apart)
+}
+
+/// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
+/// run of this test in a child process, so nothing a build caches crosses between the kernels),
+/// and each design's first build there compared with solidcore's here ([`compare`]). The report:
+/// a count of each outcome, then every design that is not identical with its differences.
+/// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else given back to print. `None`
+/// without `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design
+/// that is not identical (the report written or printed first).
+fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option<(Option<String>, Result<(), String>)> {
+    let kernel = std::env::var("NAMING_CORPUS_KERNEL").ok().filter(|k| !k.trim().is_empty())?;
+    let kernel = kernel.trim();
+    let mut printed = None;
+    let verdict = (|| {
+        let dir = std::env::temp_dir().join(format!("naming-corpus-{}-{kernel}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
+        let other_dump = dir.join("dump.txt");
+        let exe = std::env::current_exe().map_err(|e| format!("NAMING_CORPUS_KERNEL: this test's binary: {e}"))?;
+        let run = Command::new(exe)
+            .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
+            .env_remove("NAMING_CORPUS_KERNEL")
+            .env_remove("NAMING_CORPUS_KERNEL_REPORT")
+            .env_remove("NAMING_CORPUS_KERNEL_STRICT")
+            .env("SOLIDCRAFT_KERNEL", kernel)
+            .env("NAMING_CORPUS_DUMP", &other_dump)
+            .output()
+            .map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {kernel} did not start: {e}"))?;
+        let text = std::fs::read_to_string(&other_dump).map_err(|e| {
+            format!("NAMING_CORPUS_KERNEL: the run on {kernel} wrote no dump ({e}); it said:\n{}", String::from_utf8_lossy(&run.stderr))
+        })?;
+        let _ = std::fs::remove_file(&other_dump);
+        let _ = std::fs::remove_dir(&dir);
+        let mut theirs: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            theirs.entry(line.split('\t').next().unwrap_or_default()).or_default().push(line.to_string());
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        let mut details = String::new();
+        for (name, got) in results {
+            let (how, apart) = compare(&dump_lines(name, got), theirs.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
+            *counts.entry(how).or_insert(0usize) += 1;
+            if how != Compared::Identical {
+                details.push_str(&format!("{name}: {}\n  {}\n", how.words(), apart.join("\n  ")));
+            }
+        }
+        let summary: Vec<String> = counts.iter().map(|(how, n)| format!("{n} {}", how.words())).collect();
+        // What the run on the kernel fell back to solidcore for, by kind, as it counted them: the
+        // operations it has yet to take.
+        let said = String::from_utf8_lossy(&run.stderr);
+        let fell: Vec<&str> = said
+            .lines()
+            .skip_while(|l| !(l.starts_with("kernel ") && l.contains("fallback(s) to solidcore")))
+            .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
+            .collect();
+        let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
+        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
+        match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
+            Some(path) => std::fs::write(&path, &report)
+                .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
+            None => printed = Some(report),
+        }
+        let strict = std::env::var("NAMING_CORPUS_KERNEL_STRICT").is_ok_and(|v| v.trim() == "1");
+        let off = results.len() - counts.get(&Compared::Identical).copied().unwrap_or(0);
+        if strict && off > 0 {
+            return Err(format!("NAMING_CORPUS_KERNEL_STRICT: {off} design(s) not identical on {kernel}"));
+        }
+        Ok(())
+    })();
+    Some((printed, verdict))
 }
 
 /// When another kernel held bodies in this run (`SOLIDCRAFT_KERNEL=loopback`, say), where their
@@ -473,6 +595,16 @@ const HEAVIEST: [&str; 23] = [
 
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
+    // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
+    let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
+    assert!(
+        std::env::var_os("NAMING_CORPUS_KERNEL").is_none() || ["", "solidcore"].contains(&asked.trim()),
+        "NAMING_CORPUS_KERNEL compares with solidcore: unset SOLIDCRAFT_KERNEL (it is `{asked}`)"
+    );
+    // The kernel `SOLIDCRAFT_KERNEL` names, as the CLI registers it (none by default, and none for
+    // the loopback, which the router handles itself, unless `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`
+    // registers its operations).
+    let registered = solidcraft_cli::install_kernel();
     let designs = designs();
     // Every design is built twice, as two jobs: (design, which build). The heaviest go first.
     for heavy in HEAVIEST {
@@ -511,7 +643,24 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     if let Some(report) = record_reads_report() {
         eprintln!("{report}");
     }
+    // What fell back to solidcore with a kernel registered, by kind: the operations it has yet to
+    // take.
+    if let Some(kernel) = registered {
+        let fallbacks = solidcraft_kernel::held_kernel::fallbacks();
+        eprintln!("kernel {kernel}: {} fallback(s) to solidcore", fallbacks.iter().map(|(_, n)| n).sum::<u64>());
+        for (what, n) in &fallbacks {
+            eprintln!("  {n:>6}  {what}");
+        }
+    }
     let mut problems = Vec::new();
+    if let Some((report, verdict)) = kernel_report(&results) {
+        if let Some(report) = report {
+            eprintln!("{report}");
+        }
+        if let Err(e) = verdict {
+            problems.push(e);
+        }
+    }
     for (name, got) in &results {
         let (first, second) = match got {
             Ok(builds) => builds,

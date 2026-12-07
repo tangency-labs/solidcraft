@@ -700,7 +700,7 @@ fn extrude_from_an_open_used_sketch_picks_its_new_profile() {
         let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone()).unwrap_or_default();
         let new_profile = crate::open_meshing::session_world(&h.app.session)
             .sketch(sketch)
-            .and_then(|ss| ss.profiles.iter().position(|p| p.contains(solidcore_record::Vec2::new(70.0, 15.0))))
+            .and_then(|ss| ss.profiles.iter().position(|p| p.contains(cad_values::Vec2::new(70.0, 15.0))))
             .unwrap();
         assert_eq!(picked, vec![solidcraft_engine::Sel::Profile { sketch, index: new_profile }], "{close}: the click picks the new rectangle");
         h.step(&json!({"widget": close})).unwrap();

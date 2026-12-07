@@ -314,7 +314,7 @@ struct Inputs {
     /// `std::unordered_map` buckets are keyed by object address, so the order of the
     /// tolerance-merge averaging of degenerate side-wall vertices follows the heap
     /// layout of the process (finding
-    /// `plan/findings/offset.offset_executive_p2--exact-2tol-shell-heap-layout.md`).
+    /// finding `offset.offset_executive_p2--exact-2tol-shell-heap-layout`).
     #[serde(default)]
     heap_ordered_vertices: bool,
     /// Attributed case (#1462, fixtures only): every source face and edge gets its own

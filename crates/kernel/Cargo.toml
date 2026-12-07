@@ -1,7 +1,6 @@
 [package]
-include = ["**"]
 name = "solidcraft-kernel"
-description = "SolidCraft B-rep kernel boundary: solids, extrude/revolve/booleans/fillets, meshes, measures and STEP, behind our own API (implemented with solidcore)"
+description = "SolidCraft's kernel router: solids, extrude/revolve/booleans/fillets, meshes, measures and STEP behind our own API, answered by the kernels compiled in (today solidcore's adapter, crates/kernel-solidcore)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,53 +9,28 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcraft-kernel-services = { workspace = true }
-solidcore-record = { workspace = true }
-solidcore-ops = { workspace = true }
-solidcore-tess = { workspace = true }
-solidcraft-geom = { workspace = true }
+# The kernel interface every kernel's adapter implements (docs/design/kernel-layer.md §1).
 solidcraft-kernel-api = { workspace = true }
-solidcraft-smlib = { workspace = true }
-solidcraft-profile = { workspace = true }
-solidcore-step = { workspace = true }
-# CADIR read and write, for io (`services::cadir`).
-solidcore-cadir = { workspace = true }
-# CADIR's model types, which the exchange family's adapter reads and writes.
-cadmpeg-ir = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
+# solidcore's adapter, the kernel we ship (docs/design/kernel-layer.md §1, §12 step 10), with the
+# `solidcore` feature (on by default). This crate names no solidcore crate itself; `cargo xtask
+# layers` keeps it that way.
+solidcraft-kernel-solidcore = { workspace = true, optional = true }
+# The registration's log lines (a kernel chosen, or one this build does not have).
 log = { workspace = true }
-spade = { workspace = true }
-web-time = { workspace = true }
-
-# Open CASCADE behind its C ABI module, linked dynamically; only with `backend-occt`
-# (vendor/occt-capi/README.md has the licence terms).
-occt-capi = { path = "../../vendor/occt-capi", optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rayon = { workspace = true }
-sysinfo = { workspace = true }
-
-[dev-dependencies]
-solidcraft-profile = { workspace = true, features = ["enabled"] }
-proptest = { version = "1", default-features = false, features = ["std"] }
-
-[[example]]
-# The Open CASCADE experiment's row of the kernel support matrix (docs/kernel-support.md).
-name = "occt_matrix"
-required-features = ["backend-occt"]
 
 [features]
+default = ["solidcore"]
+# solidcore, the kernel we ship, through its adapter. Every crate that calls the kernel turns this
+# on in its own `solidcore` feature (on by default), and the workspace takes this crate without its
+# defaults, so the app roots' `--no-default-features --features kernel-stub` build has no
+# solidcore crate in it (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["dep:solidcraft-kernel-solidcore"]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.
-solidcore-profile = ["solidcraft-smlib/solidcore-profile"]
+solidcore-profile = ["solidcore", "solidcraft-kernel-solidcore/solidcore-profile"]
 # Open CASCADE (OCCT) as a second kernel beside solidcore, for measurement only
-# (docs/kernel-support.md): the operations it takes go to it, the rest stay on solidcore.
-# Off by default; no build we ship, no release and no CI job turns it on.
-backend-occt = ["dep:occt-capi"]
+# (docs/kernel-support.md). Off by default; no build we ship, no release and no CI job turns it on.
+backend-occt = ["solidcore", "solidcraft-kernel-solidcore/backend-occt"]
 # solidcore held as if it were another kernel, for measurement only (docs/design/kernel-layer.md
 # §12): with SOLIDCRAFT_KERNEL=loopback every solid body solidcore makes is held behind the
-# held-body handle, its record made only when read, and every read counted. Without the
-# variable it changes nothing. Off by default; no build we ship turns it on.
-backend-loopback = []
+# held-body handle. Off by default; no build we ship turns it on.
+backend-loopback = ["solidcore", "solidcraft-kernel-solidcore/backend-loopback"]

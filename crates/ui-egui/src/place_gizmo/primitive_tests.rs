@@ -1,8 +1,8 @@
 //! The primitives' handle: the marker places a new primitive on a face while its dialog is open,
 //! moves one from Edit Feature, and an edit opened again finds it where it was moved.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;

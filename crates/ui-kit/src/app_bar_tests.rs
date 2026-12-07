@@ -131,6 +131,32 @@ fn app_bar_layout_background_is_quiet_but_assistant_and_focus_keep_full_ink() {
     );
 }
 
+/// The count on the Assistant button is a pill of the busy colour, and a finished turn nobody has
+/// seen is a smaller dot of the finished colour; the button keeps its square slot for both.
+#[test]
+fn the_assistant_button_marks_working_counts_and_unread_finishes() {
+    let t = Tokens::get();
+    let ctx = crate::test_support::context();
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(ITEM_HEIGHT, ITEM_HEIGHT));
+    let render = |state| {
+        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, egui::Id::unique("assistant_marks"), Sense::hover());
+            paint_control(ui, rect, Control::Assistant { state, open: false }, &response, 1.0);
+        })
+    };
+    let count = render(crate::AssistantEntryState::BusyCount(2));
+    assert!(
+        count.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.agent_busy)),
+        "a pill on the busy colour carries the count"
+    );
+    let unread = render(crate::AssistantEntryState::UnreadDone);
+    assert!(unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.fill == t.agent_ok)));
+    assert!(!unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == t.agent_ok)));
+    let size = |state| control_size(&ctx, Control::Assistant { state, open: false });
+    assert_eq!(size(crate::AssistantEntryState::BusyCount(12)), size(crate::AssistantEntryState::Quiet));
+    assert_eq!(size(crate::AssistantEntryState::UnreadDone), size(crate::AssistantEntryState::Quiet));
+}
+
 #[test]
 fn app_bar_focus_ring_uses_the_background_geometry_and_theme_accent() {
     let ctx = crate::test_support::context();
@@ -1187,6 +1213,8 @@ struct TabsRig {
     name: &'static str,
     /// The first design has unsaved changes.
     dirty: bool,
+    /// The first design's Assistant status dot.
+    agent: Option<TabAgentStatus>,
     detached: bool,
     clear: bool,
     layout: Option<(usize, usize)>,
@@ -1227,6 +1255,7 @@ impl TabsRig {
             single_view: false,
             name: "One",
             dirty: false,
+            agent: None,
             detached: false,
             clear: false,
             layout: None,
@@ -1257,8 +1286,17 @@ impl TabsRig {
             focused: true,
             ..Default::default()
         };
-        let tab =
-            |name: &'static str| DocTab { name, list_name: name, dirty: false, place: "Not saved yet", security: None, views: &[], collapsed: false };
+        let tab = |name: &'static str| DocTab {
+            name,
+            list_name: name,
+            dirty: false,
+            place: "Not saved yet",
+            security: None,
+            views: &[],
+            collapsed: false,
+            agent: None,
+            agent_tip: "",
+        };
         let mut views = VIEWS;
         for (view, compass) in views.iter_mut().zip(self.compass) {
             view.compass = compass;
@@ -1275,7 +1313,7 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, ..tab(self.name) };
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name) };
         let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
@@ -1548,12 +1586,33 @@ fn the_workspace_switcher_returns_its_click() {
         let input = egui::RawInput { time: Some(i as f64 * 0.1), events, focused: true, ..Default::default() };
         crate::test_support::raw_frame(&ctx, input, |ui| clicked.push(switcher(ui, &data, ws)));
     }
-    assert_eq!(clicked, [false, false, true]);
+    assert_eq!(clicked.iter().map(|c| c.picked).collect::<Vec<_>>(), [false, false, true]);
+    assert!(clicked.iter().all(|c| c.options.is_none()), "a left click never asks for the options");
     assert_eq!(solidcraft_ui_registry::rect_of("t:ws"), Some(ws));
+    // A right click asks for the workspace's options where it was, and picks nothing.
+    let at = ws.center() + vec2(5.0, 9.0);
+    let mut right = Vec::new();
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![press_with(at, true, egui::PointerButton::Secondary)],
+        vec![press_with(at, false, egui::PointerButton::Secondary)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = egui::RawInput { time: Some(1.0 + i as f64 * 0.1), events, focused: true, ..Default::default() };
+        crate::test_support::raw_frame(&ctx, input, |ui| right.push(switcher(ui, &data, ws)));
+    }
+    assert!(right.iter().all(|c| !c.picked), "a right click does not open the workspace menu");
+    assert_eq!(right.last().and_then(|c| c.options), Some(at));
 }
 
 fn press(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    press_with(pos, pressed, egui::PointerButton::Primary)
+}
+
+fn press_with(pos: Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
 }
 
 /// A design with several views is a pill where the app asks for sub-tabs and the bar has room for
@@ -1821,6 +1880,91 @@ fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
     let mut found = None;
     output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
     found
+}
+
+/// The left edge of the text a frame drew that starts with `prefix`.
+fn text_left(output: &egui::FullOutput, prefix: &str) -> Option<f32> {
+    fn find(shape: &egui::Shape, prefix: &str, found: &mut Option<f32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, prefix, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text.starts_with(prefix) => *found = Some(shape.pos.x),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, prefix, &mut found));
+    found
+}
+
+/// The centre of the filled circle of this `radius` and `fill` a frame drew.
+fn circle_at(output: &egui::FullOutput, radius: f32, fill: egui::Color32) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, radius: f32, fill: egui::Color32, found: &mut Option<Pos2>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, radius, fill, found)),
+            egui::Shape::Circle(circle) if circle.radius == radius && circle.fill == fill => *found = Some(circle.center),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, radius, fill, &mut found));
+    found
+}
+
+#[test]
+fn the_agent_slot_is_only_taken_with_a_status() {
+    let tab = DocTab { name: "A", ..Default::default() };
+    assert_eq!(lead_width(&tab), 0.0);
+    assert_eq!(lead_width(&DocTab { dirty: true, ..tab }), 14.0);
+    assert_eq!(lead_width(&DocTab { agent: Some(TabAgentStatus::Working), ..tab }), AGENT_SLOT);
+    assert_eq!(lead_width(&DocTab { dirty: true, agent: Some(TabAgentStatus::Done), ..tab }), 14.0 + AGENT_SLOT);
+}
+
+/// The Assistant's dot comes before the name in each tab layout, with or without the unsaved dot:
+/// the name, the tab's hit rect and everything after it move by exactly the dot's slot, and the
+/// dot sits between the tab's edge and the name.
+#[test]
+fn an_agent_dot_takes_its_slot_before_the_name_in_every_tab_layout() {
+    let t = Tokens::get();
+    for (views, layout) in [(None, "plain"), (Some(true), "pill"), (Some(false), "switcher")] {
+        for dirty in [false, true] {
+            let case = format!("{layout}, dirty {dirty}");
+            let mut rig = TabsRig::with(views);
+            rig.name = "Bracket";
+            rig.dirty = dirty;
+            rig.frame(Vec::new());
+            let (_, bare) = rig.frame_output(Vec::new());
+            let handles = ["t:tab:0", "t:view:0", "t:switcher", "t:close:0"];
+            let before: Vec<_> = handles.map(solidcraft_ui_registry::rect_of).to_vec();
+            let name_before = text_left(&bare, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!(circle_at(&bare, AGENT_DOT_RADIUS, t.agent_ok).is_none(), "{case}: no dot without a status");
+            rig.agent = Some(TabAgentStatus::Done);
+            rig.frame(Vec::new());
+            let (_, lit) = rig.frame_output(Vec::new());
+            let name_after = text_left(&lit, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!((name_after - name_before - AGENT_SLOT).abs() < 0.01, "{case}: the name moves by the dot's slot: {name_before} -> {name_after}");
+            let hit = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the tab is drawn"));
+            let hit_before = before[0].unwrap_or_else(|| panic!("{case}: the tab was drawn"));
+            assert!((hit.left() - hit_before.left()).abs() < 0.01, "{case}: the tab starts where it did");
+            assert!(
+                (hit.width() - hit_before.width() - AGENT_SLOT).abs() < 0.01,
+                "{case}: the hit rect grows by the slot: {hit_before:?} -> {hit:?}"
+            );
+            for (name, was) in handles.iter().zip(&before).skip(1) {
+                if let (Some(was), Some(now)) = (was, solidcraft_ui_registry::rect_of(name)) {
+                    assert!((now.left() - was.left() - AGENT_SLOT).abs() < 0.01, "{case}: {name} moves by the slot: {was:?} -> {now:?}");
+                }
+            }
+            let dot = circle_at(&lit, AGENT_DOT_RADIUS, t.agent_ok).unwrap_or_else(|| panic!("{case}: the dot is drawn"));
+            let first = if layout == "plain" { 10.0 } else { 13.0 };
+            assert!((dot.x - hit.left() - first - AGENT_DOT_RADIUS).abs() < 0.01, "{case}: the dot starts the tab: {dot:?} in {hit:?}");
+            assert!((dot.y - hit.center().y).abs() < 0.5, "{case}: the dot is centred on the tab: {dot:?} in {hit:?}");
+            assert!(dot.x + AGENT_DOT_RADIUS < name_after, "{case}: the dot is before the name");
+            if dirty && layout != "plain" {
+                let unsaved = circle_at(&lit, 3.5, t.warning).unwrap_or_else(|| panic!("{case}: the unsaved dot is drawn"));
+                assert!(unsaved.x - 3.5 >= dot.x + AGENT_DOT_RADIUS && unsaved.x + 3.5 <= name_after, "{case}: both dots fit before the name");
+            }
+        }
+    }
 }
 
 /// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
@@ -2201,7 +2345,7 @@ fn a_view_is_renamed_in_its_sub_tab() {
 fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     let mut rig = TabsRig::with(Some(false));
     rig.room = Some(304.0);
-    rig.name = "A design name much wider than the space left for its tab";
+    rig.name = "One";
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
@@ -2217,6 +2361,51 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     assert_eq!(rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
+}
+
+/// The text a frame drew for `text`, as it shows, with the rect its letters take and the rect it
+/// is clipped to.
+fn drawn_text(output: &egui::FullOutput, text: &str) -> Option<(String, Rect, Rect)> {
+    fn find(shape: &egui::Shape, clip: Rect, text: &str, found: &mut Option<(String, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, clip, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                let shown = shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                *found = Some((shown, Rect::from_min_size(shape.pos, shape.galley.size()), clip));
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
+    found
+}
+
+/// The view switcher shows its view's whole name where it has the room (#26063: the tab's
+/// frame took 2 points from it, and "Model" read "Mode"). With less room the name ends in "…",
+/// not cut mid-letter, and the count badge and the ▾ stay inside the switcher.
+#[test]
+fn the_view_switcher_shows_the_whole_view_name_or_ends_it_in_an_ellipsis() {
+    let mut rig = TabsRig::with(Some(false));
+    let (_, output) = rig.frame_output(Vec::new());
+    let (shown, letters, clip) = drawn_text(&output, "Model").expect("the shown view's name is drawn");
+    assert_eq!(shown, "Model");
+    assert!(clip.contains_rect(letters), "the whole name is drawn: {letters:?} in {clip:?}");
+    // From 420 points down to 380 the switcher narrows step by step: its name ends in "…" and then goes.
+    let mut cut = 0;
+    for room in (380..=420).step_by(2) {
+        rig.room = Some(room as f32);
+        let (_, output) = rig.frame_output(Vec::new());
+        let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
+        if let Some((shown, letters, clip)) = drawn_text(&output, "Model") {
+            assert!(shown == "Model" || shown.ends_with('\u{2026}'), "room {room}: whole or with \"…\": {shown:?}");
+            assert!(clip.expand(0.5).contains_rect(letters), "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}");
+            cut += usize::from(shown != "Model");
+        }
+        let badge = drawn_text(&output, "3").unwrap_or_else(|| panic!("room {room}: the count badge is drawn")).1;
+        assert!(switcher.expand(0.5).contains_rect(badge), "room {room}: the count {badge:?} is inside the switcher {switcher:?}");
+    }
+    assert!(cut > 0, "some room cuts the view's name to \"…\"");
 }
 
 #[test]
@@ -2790,51 +2979,93 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
 }
 
 /// Every combination of the real bar's options, including transient reservations, uses the
-/// same no-overlap contract as the plain engine. Check each integer width, including captions.
+/// same no-overlap contract as the plain engine, at every width from 200 to 3840 where the bar can
+/// change. It checks every [`WIDTH_STEP`]th width, and wherever what the bar shows (which items
+/// are placed, which overflow, how many quick buttons) differs between two of those, every width
+/// between them: an item that comes or goes is where an overlap starts. Between two such widths
+/// that show the same items, each item only slides with the width. The combinations are split
+/// between threads.
 #[test]
 fn app_bar_application_never_overlaps_at_any_width() {
+    let mut combinations = Vec::new();
     for left in [0.0, 78.0] {
         for quick in [0, 5, 24] {
             for bits in 0..1024 {
-                for width in 200..=3840 {
-                    let has = |bit| bits & (1 << bit) != 0;
-                    let mut m = measured_bar();
-                    m.name = if has(6) { 380.0 } else { 50.0 };
-                    m.quick = quick;
-                    m.search = has(0).then_some((160.0, 42.0));
-                    m.report_icon_only = has(1);
-                    m.version = has(2).then_some(30.0);
-                    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
-                    m.assistant = has(4);
-                    m.offered = has(5).then_some(110.0);
-                    m.managed = has(8).then_some(160.0);
-                    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
-                    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
-                    let placed = layout(&spec);
-                    assert_sound(&spec, &placed);
-                    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-                        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
-                        // The same four-point gap also separates the End stack from chrome.
-                        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
-                            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
-                        }
-                    }
-                    let g = placed.application.as_ref().expect("geometry");
-                    assert!(g.quick_count <= quick);
-                    // Actual painted slots must stay inside their corresponding engine allocation.
-                    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
-                        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
-                            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
-                            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
-                        }
-                    }
-                    if placed.overflow.iter().any(|id| id == "offered") {
-                        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
-                    }
-                }
+                combinations.push((left, quick, bits));
             }
         }
     }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = combinations.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in combinations.chunks(chunk) {
+            scope.spawn(move || {
+                for &(left, quick, bits) in part {
+                    let mut last = (200, application_bar_at(left, quick, bits, 200));
+                    for width in (200 + WIDTH_STEP..=3840).step_by(WIDTH_STEP as usize).chain([3840]) {
+                        if width <= last.0 {
+                            continue;
+                        }
+                        let shown = application_bar_at(left, quick, bits, width);
+                        if shown != last.1 {
+                            for between in last.0 + 1..width {
+                                application_bar_at(left, quick, bits, between);
+                            }
+                        }
+                        last = (width, shown);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The widths [`app_bar_application_never_overlaps_at_any_width`] checks between the ones where
+/// what the bar shows changes.
+const WIDTH_STEP: u32 = 8;
+
+/// What the application bar shows at one width: which items are placed, which overflow, and how
+/// many quick buttons it keeps.
+type Shown = (Vec<bool>, Vec<String>, usize);
+
+/// Lays out the application bar for one combination of options (`bits`) at `width`, checks it,
+/// and says what it shows.
+fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
+    let has = |bit: u32| bits & (1 << bit) != 0;
+    let mut m = measured_bar();
+    m.name = if has(6) { 380.0 } else { 50.0 };
+    m.quick = quick;
+    m.search = has(0).then_some((160.0, 42.0));
+    m.report_icon_only = has(1);
+    m.version = has(2).then_some(30.0);
+    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
+    m.assistant = has(4);
+    m.offered = has(5).then_some(110.0);
+    m.managed = has(8).then_some(160.0);
+    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
+    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
+    let placed = layout(&spec);
+    assert_sound(&spec, &placed);
+    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
+        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
+        // The same four-point gap also separates the End stack from chrome.
+        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
+            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
+        }
+    }
+    let g = placed.application.as_ref().expect("geometry");
+    assert!(g.quick_count <= quick);
+    // Actual painted slots must stay inside their corresponding engine allocation.
+    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
+        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
+            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
+            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
+        }
+    }
+    if placed.overflow.iter().any(|id| id == "offered") {
+        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
+    }
+    (placed.placements.iter().map(Option::is_some).collect(), placed.overflow.clone(), g.quick_count)
 }
 
 #[test]

@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::{InsertStepParams, StepInserted};
@@ -14,21 +15,29 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "angle",
+            "axis",
             "body_index",
             "envelope",
             "flatten",
             "folder",
+            "format",
             "history",
             "link",
             "matrix",
             "name",
             "names",
+            "options",
+            "origin",
             "overwrite",
+            "parent",
             "path",
             "reader",
             "split_folder",
             "split_to_files",
+            "structure",
             "tolerance",
+            "translate",
             "up",
         ],
     );
@@ -99,6 +108,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert!(keys(json!({"path": "a.step"})).folder.is_none());
     assert_eq!(keys(json!({"path": "a.step", "flatten": true})).flatten, Some(true));
     assert!(keys(json!({"path": "a.step", "flatten": null})).flatten.is_none());
+    assert_eq!(keys(json!({"path": "a.step", "structure": true})).structure, Some(true));
+    assert!(keys(json!({"path": "a.step", "structure": null})).structure.is_none());
     let none = keys(json!({"path": "a.step", "name": null, "up": null, "names": null, "folder": null, "matrix": null, "tolerance": null}));
     assert!(none.name.is_none() && none.up.is_none() && none.names.is_none() && none.folder.is_none() && none.matrix.is_none());
     for matrix in [json!([0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 0]), json!({"m": 1}), json!("turn")] {
@@ -141,6 +152,7 @@ fn the_types_read_each_key_as_the_handler_does() {
             "`folder` must be true (an import that brings more than one item goes into a `Group #N` history folder) or false (no folder)",
         ),
         (json!({"path": "a.step", "flatten": "yes"}), super::FLATTEN_MESSAGE),
+        (json!({"path": "a.step", "structure": "yes"}), super::STRUCTURE_MESSAGE),
         (json!({}), "`path` is required"),
         (json!({"path": " "}), "`path` is required"),
         (json!({"up": "x", "path": 5}), "`path` is required"),

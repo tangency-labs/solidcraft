@@ -10,13 +10,35 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["mesh-convert", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore (through
+# solidcraft-feature-mesh-fit's `mesh-convert`). The workspace dependency leaves it off; the app
+# roots turn it on (through solidcraft-engine's `mesh-convert`), and the kernel stub build does
+# not, where Convert Mesh refuses those two and keeps its Reconstruct method.
+mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
+
 [dependencies]
+solidcraft-feature-cam = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }

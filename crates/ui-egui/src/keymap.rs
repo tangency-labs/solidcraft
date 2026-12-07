@@ -631,6 +631,10 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
 /// Sketch (on the selected plane or planar face, else on the plane picked next) and the tool
 /// starts in the new sketch.
 pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
+    // While Review is on, M marks (the review's own key); off, M is Move/Copy's as ever.
+    if !repeat && crate::review_pins::take_key(app, key) {
+        return;
+    }
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
@@ -660,6 +664,15 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
                     app.start(next);
                 }
             }
+            return;
+        }
+        if app.preferences.shortcut_cycles_modes
+            && !repeat
+            && id == "sketch.dimension"
+            && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+            && !crate::dim_view::editing()
+        {
+            crate::dim_view::cycle_dimension_orientation(app);
             return;
         }
         let resolved = variant_for_key(app, id);
@@ -1450,7 +1463,9 @@ mod tests {
                     );
                 });
                 output.textures_delta.clear();
-                let selected = if hovered { t.selected_bg.lerp_to_gamma(t.form_primary, 0.08) } else { t.selected_bg };
+                // The card token's selection: the selection colour with a touch of the primary, a little more under the pointer.
+                let chosen = t.selected_bg.blend(t.form_primary.gamma_multiply(0.15));
+                let selected = if hovered { chosen.lerp_to_gamma(t.form_primary, 0.08) } else { chosen };
                 assert_eq!(
                     output
                         .shapes
@@ -1465,7 +1480,7 @@ mod tests {
                         .shapes
                         .iter()
                         .filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if r.rect == rect && r.fill == t.text.gamma_multiply(0.06)))
+                    if r.rect == rect && r.fill == t.hover))
                         .count(),
                     usize::from(hovered && !recording)
                 );
@@ -3139,6 +3154,10 @@ mod tests {
 #[cfg(test)]
 #[path = "sketch_shortcut_tests.rs"]
 mod sketch_shortcut_tests;
+
+#[cfg(test)]
+#[path = "keyboard_profile_blender_tests.rs"]
+mod keyboard_profile_blender_tests;
 
 #[cfg(test)]
 mod card_tests {

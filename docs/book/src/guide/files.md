@@ -12,6 +12,8 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Format | Read | Write |
 |---|---|---|
 | `.sc` (versioned container or JSON design; `.solidcraft` files from earlier releases still open) | yes | yes |
+| `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
+| `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
@@ -262,12 +264,33 @@ Closed meshes can be rebuilt as solids with the `mesh.convert` command (command 
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
 
+Its **Method** list chooses how the faces are found. **Standard**, the default, is the rule above.
+**Reconstruct** (`method: "reconstruct"`) paints the mesh into faces and fits each one a plane,
+cylinder, cone, sphere or torus, then rebuilds the solid on those surfaces, meeting along their
+intersections. A fitted face holds its vertices within the tolerance (kept between 1e-5 and 1e-2
+of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
+1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
+mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
+near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
+body; a mesh of several separate bodies is refused. The painting and fitting come from
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
+
+**Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
+runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
+the repair cannot close is refused, naming the edges left.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
 Coordinates are millimetres by default; `units` can specify `mm`, `cm`, `m`, `in` or `ft`, and
 `tolerance` defaults to `0.05 mm`. The input must be a closed mesh that can be converted; an
 import or conversion failure leaves the open design and output file unchanged.
+
+To see how a mesh body is triangulated, right-click it and choose **Show Triangle Edges**. Each
+side of its triangles is drawn as a faint, thin line under its outlines, in every visual style and
+even with its edge lines hidden, and the setting is saved with the design. **Hide Triangle Edges** turns it off.
+Other bodies keep their look. Meshes of more than 400,000 triangles draw only their outlines.
+Scripts call `body.triangle_edges` with `body` (or `bodies`) and `show`.
 
 Use **Surface → Mesh → Reduce Mesh** to create a separate, simpler mesh without changing the
 original. Select the mesh body and choose either a retained percentage (greater than 0 and less
@@ -402,6 +425,29 @@ points up (+Z), a positive angle lowers the leading edge: the usual washout at t
 ]}
 ```
 
+## Unified design and Linked design
+
+There are two ways of working, and they mix freely:
+
+- **Unified design:** one `.sc` file holds everything, its parts, assemblies and drawings. This is
+  the default, and how SolidCraft has always saved.
+- **Linked design:** parts, assemblies and drawings are files of their own that link each other. A
+  part is saved as `.scprt`, an assembly as `.scasm`, and a drawing as `.scdwg`.
+
+The extension is only a label and a starting point. A `.scprt` and a `.scasm` are the same design
+file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
+`.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
+offers all three; it starts on the type of the file open.
+
+A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
+relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
+bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
+is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
+`.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
+file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
+its design.
+
 ## Opening a file while SolidCraft runs
 
 Opening a design from your file manager, or with `solidcraft part.sc`, while SolidCraft is already
@@ -436,6 +482,9 @@ desktop app you can raise both:
   with MB or GB (`2GB`, `1.5GB`, `1500MB`; 1 GB is 1024 MB), at most 16GB. A size below a default
   leaves that limit at its default. A size the app can't read stops it from starting, with the
   reason. `solidcraft-cli` takes the same flag with any command.
+
+Neither setting changes the **64 MB** limit for DXF and SVG drawings inserted into a sketch. A
+larger drawing is refused with its size and that limit.
 
 Before you raise them:
 
@@ -475,7 +524,8 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 `Bracket-Base.stl`. Characters that file names cannot hold (`/ \ : * ? " < > |`) become `_`. A
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
-offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
+offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
+is exported is exactly the bodies of one browser group, they offer the group's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
@@ -545,6 +595,11 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
+- **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
+  compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
+  given a `cache_level` of its own. Without it a save from the window does as Preferences says,
+  and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
+  **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool
   writes only under its own key and leaves the others alone.
@@ -580,9 +635,9 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`
@@ -603,15 +658,18 @@ design with imports, keep the `.sc` container and set up textconv as below. The 
 `.json` design written by an earlier version puts its short lists of numbers on one line, so commit
 that save on its own.
 
-A `.sc` design or a `.scdwg` drawing is a container (a ZIP file), which Git shows only as changed
-binary data. To see its changes as text in `git diff`, `git log -p` and `git show`, have Git run
-`solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
+A `.sc` design, a `.scdwg` drawing or a `.scdwgt` drawing template is a container (a ZIP file),
+which Git shows only as changed binary data. To see its changes as text in `git diff`,
+`git log -p` and `git show`, have Git run `solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
 them.
 
 ```text
 *.sc diff=solidcraft
+*.scprt diff=solidcraft
+*.scasm diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
+*.scdwgt diff=solidcraft
 ```
 
 Then run this once on each computer.
@@ -673,3 +731,68 @@ there are several). **Restore** opens the design with its changes, still unsaved
 version** opens its file as last saved, and **Discard** drops the copy. A copy older than the
 design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
+
+## Canvas to Sketch: selected regions and shared tolerance
+
+Open **Trace Region** from a canvas context menu. Click a shape to select its region.
+A plain click replaces the selection. Ctrl-click (Cmd-click on macOS) adds an
+unselected region or removes a selected one without making a duplicate row.
+Shift-click follows the shared selection setting: when Shift is set to add only,
+it adds an unselected region and leaves a selected region in the list.
+
+The tolerance slider adjusts all selected regions together. Newly added
+regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
+region without changing the tolerance or the slider's shared scope.
+To adjust the shared tolerance from the image, tick **Adjust tolerance with
+Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
+slowly for 0.01 percentage-point steps, or faster for larger changes. The
+setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
+Ordinary wheel input still zooms when the option is on.
+
+**Remove** removes that region from the pending trace. **Trace** creates one sketch
+from the union of the selected regions. Cancel closes the card without tracing.
+
+The image shows a translucent colour overlay for each selected region. The coloured
+dot in a region row matches its overlay. The active region appears more strongly
+and takes priority where overlays overlap. Colours repeat after five regions;
+the numbered rows and markers identify selections independently of colour.
+
+Changing the shared tolerance updates every selected region preview. **Updating region preview…**
+means the selected pixels are being recalculated. The card keeps the status space
+reserved, so the slider stays in place. The region list grows vertically within
+the workspace and then scrolls. **Remove** buttons stay aligned on the right.
+
+The preview shows connected selected pixels at the chosen working resolution.
+The final outline also applies the existing smoothing and small-outline filtering,
+so tiny coloured details may not produce separate curves. If the preview cannot
+be prepared, the card reports the problem; **Trace** still checks the image.
+Regions and preview colours are transient tool options. Created sketch geometry
+is saved normally.
+
+Programmatic callers can supply separate tolerances through the additive `regions`
+input to `canvas.to_sketch`. Independent adjustment in the interactive card is
+reserved for a future optional extension; it is not available in this version.
+
+### Resolution and preview load
+
+**Resolution** controls both preview sampling and the final trace. Choose **512 px**,
+**1024 px**, **2048 px**, **4096 px** or **Source image**. Source image uses the stored
+image's original pixel dimensions. Smaller images are never enlarged. The proposed
+interactive default remains 512 px. Programmatic calls also default to 512 when
+resolution is omitted.
+
+Higher resolutions use more time and memory. The preview indicator reports the
+latest mask preparation and overlay composition measurements. Below 100 ms it shows
+**Fast**; from 100 through 500 ms it shows **Moderate load**; above 500 ms it shows
+**Heavy calculation**. These are provisional thresholds, not a measurement of the
+whole application's responsiveness. You remain free to choose the resolution.
+
+On desktop, larger final traces run beside the window. **Tracing image…** shows
+that work is pending. Region controls are disabled during final tracing. Cancel
+closes the card and drops the pending result. A running calculation may finish in
+the background. A result computed before another design edit cannot replace that edit.
+
+The existing limits of 40 megapixels per decoded image and 64 selected regions
+remain. These are not guarantees that every combination fits available memory.
+The browser path remains synchronous and has additional memory constraints;
+see [the developer assessment](../../../canvas-trace-resolution.md).

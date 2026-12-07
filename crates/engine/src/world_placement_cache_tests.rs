@@ -1,7 +1,8 @@
 //! Placement-cache changes must retain physical picking, pending positions and named joints.
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -144,6 +145,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -161,6 +163,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "6".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -598,4 +601,60 @@ fn in_place_features_referencing_moving_part_faces_recompute_zero_features_on_jo
             assert_fresh_world(target);
         }
     }
+}
+
+#[test]
+fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodies() {
+    let mut session = Session::default();
+    let comp_a = run(&mut session, "component.create", json!({"name":"CompA","grounded":false}));
+    let occ_a = comp_a["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"BoxA","operation":"new"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_a,"translate":[20,0,0],"capture":true}));
+
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    let comp_b = run(&mut session, "component.create", json!({"name":"CompB","grounded":false}));
+    let occ_b = comp_b["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"BoxB","operation":"new"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_b,"translate":[60,0,0],"capture":true}));
+
+    let world1 = session.world_state().unwrap();
+    let placed_a1 = world1.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxA")).unwrap().clone();
+    let placed_b1 = world1.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
+
+    // Materialize both SMLib and solidcore-ops kernel forms on the active placed copies.
+    assert!(placed_a1.body.smlib_refusal().is_none());
+    assert!(placed_a1.body.nearest_face(Vec3::new(25.0, 5.0, 15.0)).is_some());
+    assert!(placed_b1.body.smlib_refusal().is_none());
+    assert!(placed_b1.body.nearest_face(Vec3::new(65.0, 5.0, 15.0)).is_some());
+    assert!(placed_a1.body.holds_kernel_form());
+    assert!(placed_b1.body.holds_kernel_form());
+
+    // Calling `release_left` while `world1` is active must keep active placed kernel forms intact.
+    session.release_left();
+    assert!(placed_a1.body.holds_kernel_form(), "active placed BoxA must keep kernel forms");
+    assert!(placed_b1.body.holds_kernel_form(), "active placed BoxB must keep kernel forms");
+
+    // Moving CompA supersedes placed_a1 while reusing placed_b1 in the new world state.
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_a,"translate":[40,0,0],"capture":true}));
+    let world2 = session.world_state().unwrap();
+    session.release_left();
+    assert!(!placed_a1.body.holds_kernel_form(), "superseded placed BoxA must release kernel forms");
+    assert!(placed_b1.body.holds_kernel_form(), "active reused placed BoxB must keep kernel forms");
+    let placed_b2 = world2.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap();
+    assert!(placed_b2.body.holds_kernel_form());
+
+    // Invalidating the model supersedes the cached world before the next `world_state()` call.
+    run(&mut session, "solid.box", json!({"corner":[0,0,10],"length":4,"width":4,"height":4,"operation":"join"}));
+    session.release_left();
+    assert!(!placed_b1.body.holds_kernel_form(), "stale WorldCache placed BoxB must release kernel forms on release_left");
+
+    // Background tab release drops active model and WorldCache kernel forms while keeping the cached world intact.
+    let world3 = session.world_state().unwrap();
+    let active_b = world3.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
+    assert!(active_b.body.smlib_refusal().is_none());
+    assert!(active_b.body.holds_kernel_form());
+    session.release_background_forms();
+    assert!(!active_b.body.holds_kernel_form(), "background release must drop active WorldCache kernel forms");
+    assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
+    assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");
 }

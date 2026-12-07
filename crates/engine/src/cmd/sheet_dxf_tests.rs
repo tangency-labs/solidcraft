@@ -5,8 +5,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DxfEntityWeight, DxfShape, DxfTextRecordKind};
 
 use crate::Session;
@@ -166,7 +167,7 @@ fn encoded_text(e: &Entity) -> String {
 }
 
 /// All loops of the flat pattern (outlines, cut-outs, islands).
-fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
+fn loops(s: &Session) -> Vec<cad_values::Loop2> {
     let regions = s.model.state().surface_sheets[0].shown().regions;
     regions.iter().flat_map(|r| std::iter::once(r.outer.clone()).chain(r.holes.clone())).collect()
 }
@@ -174,9 +175,9 @@ fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
 /// The cuts a sheet's flat makes along split edges' junctions (`SurfaceSheet::slits`), as the flat
 /// shows them: each as a loop out along the cut and back, as the flat model spliced them into its
 /// outline.
-fn junction_cuts(s: &Session) -> Vec<solidcore_record::Region2> {
+fn junction_cuts(s: &Session) -> Vec<cad_values::Region2> {
     let slits = s.model.state().surface_sheets.first().map(|sk| sk.shown().slits).unwrap_or_default();
-    slits.iter().map(|&[a, b]| solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
+    slits.iter().map(|&[a, b]| cad_values::Region2 { outer: cad_values::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
 }
 
 /// The profiles of the DXF read into a new sketch: their areas, largest first.
@@ -403,7 +404,7 @@ fn the_flat_pattern_is_on_layers_by_role_and_inner_contours_come_first() {
     // OUTLINE: the tray's outer contour alone, one entity for each of its segments (lines and arcs).
     let regions = s.model.state().surface_sheets[0].shown().regions;
     let plate =
-        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(solidcore_record::Loop2 { segs: Vec::new() });
+        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(cad_values::Loop2 { segs: Vec::new() });
     assert_eq!(
         on("OUTLINE").len(),
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(&plate), solidcraft_io::DxfPathStyle::Exact).unwrap().len(),
@@ -1077,7 +1078,7 @@ fn segments_on_opposite_sides_cut_the_blank_at_the_junction() {
     let mut s = plate_in(sheet_of_2mm(), &[]);
     run(&mut s, "sheet.flange", flange([false, true], ["20 mm", "20 mm"]));
     let (from, to) = (Vec2::new(50.0, 3.0), Vec2::new(50.0, 3.0 - (PI + 17.0)));
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let outline_of = |s: &mut Session| -> Vec<(Vec2, Vec2)> {
@@ -1154,7 +1155,7 @@ fn a_notch_through_a_junctions_far_edge_still_parts_the_blank() {
     // The bend line, and where the material left ends outward of it: the notch's edge.
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1207,7 +1208,7 @@ fn a_round_notch_over_a_junctions_far_edge_ends_the_cut_on_the_arc() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let on_arc = Vec2::new(50.0, far + 5.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1281,7 +1282,7 @@ fn every_surviving_bridge_of_a_junction_is_cut() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bridges = [(Vec2::new(50.0, 3.0), Vec2::new(50.0, -8.0)), (Vec2::new(50.0, -10.0), Vec2::new(50.0, -15.0))];
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1342,7 +1343,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1352,7 +1353,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
         regions.iter().map(|r| r.outer.segs.len()).collect::<Vec<_>>()
     );
     // Nothing slits the foot: no cut crosses y −30…−40 at x = 50.
-    let foot_cut = |lp: &solidcore_record::Loop2| {
+    let foot_cut = |lp: &cad_values::Loop2| {
         lp.segs.iter().any(|s| match *s {
             Seg2::Line { a, b } => (a.x - 50.0).abs() < 1e-6 && (b.x - 50.0).abs() < 1e-6 && a.y > -30.5 && a.y < -29.5 && b.y > -40.5 && b.y < -39.5,
             _ => false,
@@ -1418,7 +1419,7 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1470,7 +1471,7 @@ mod byte_regressions {
 
     type ExpectedOutput = (&'static str, usize, &'static str);
 
-    const EXPECTED_OUTPUTS: [ExpectedOutput; 53] = [
+    const EXPECTED_OUTPUTS: [ExpectedOutput; 54] = [
         ("circle-cutout-shapes.json", 48, "c634654c54b427c376b74eb30facd6c6d4cfa41ad4ae5dd51d3b31afc76ed458"),
         ("circle-two-halves-exact.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("circle-two-halves-arcs.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
@@ -1480,6 +1481,7 @@ mod byte_regressions {
         ("ellipse-arcs.dxf", 16674, "840afe486860bf12e3fe922e77e61886433b18064ccb53fffbab9bba48e9d7f7"),
         ("cubic-spline-exact.dxf", 6929, "23cb6844af9f0e3f3291ed81b73ef723f81655bfdbaf414ea1046156f583bd9e"),
         ("cubic-spline-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
+        ("cubic-spline-certified-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
         ("degree-nine-exact.dxf", 6803, "70a55a086e2a7d4feb198174155cbd889cb6aad693a1a0b4af7cd2fba28c5f7a"),
         ("degree-nine-arcs.dxf", 14320, "f2c93d198e789b6c21120dc02ff332510ff1e03884cedd44352a7489b4871296"),
         ("text-outlines-exact.dxf", 13638, "41723dc58a73570726bdbcb260f45f9937d47cc6b1ab6023421755b8d298952a"),
@@ -1530,8 +1532,9 @@ mod byte_regressions {
     // library of CI's Native Linux tests: captured there in the ci profile (tangency-labs/solidcraft Actions run
     // 44139450763, after #5321's nine-decimal numbers). The other 40 are the same
     // on both. Keep exact (length, SHA-256) pairs: no numeric normalization or loose tolerance.
-    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 13] = [
+    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 14] = [
         ("cubic-spline-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
+        ("cubic-spline-certified-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
         ("degree-nine-arcs.dxf", 14320, "d084dab80a8da5d22f3b61dbe6e5fab94677e14da5eec4bde927a1fd27d31625"),
         ("ellipse-arcs.dxf", 16674, "2042450483bee76a36d2e5b37e3a54511b97efab479a1fce8a0e8b9c220d0331"),
         ("pocket-and-engraved-text-arcs.dxf", 39080, "0732cbc0dc9533c5eb27833ed78ed5db18cf0299d599a8c7cba062017913e41d"),
@@ -1547,14 +1550,14 @@ mod byte_regressions {
     ];
 
     struct BytePins {
-        expected: &'static [ExpectedOutput; 53],
+        expected: &'static [ExpectedOutput; 54],
         next: usize,
         // Every changed case, so one run on a new platform reports its whole set.
         changed: Vec<String>,
     }
 
     impl BytePins {
-        fn new(expected: &'static [ExpectedOutput; 53]) -> Self {
+        fn new(expected: &'static [ExpectedOutput; 54]) -> Self {
             Self { expected, next: 0, changed: Vec::new() }
         }
 
@@ -1628,6 +1631,50 @@ mod byte_regressions {
     }
 
     #[test]
+    #[ignore = "bench for #25225: arc-fitted DXF export and the flat pattern, sampled against proved fits"]
+    fn bench_arc_fit_sampled_against_proved() {
+        let median = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        let mut spline = plate_with(&[
+            ("sketch.spline.fit_point", json!({"points": [[20, 15], [40, 45], [65, 40], [85, 20]]})),
+            ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
+        ]);
+        let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
+        let mut nine = g4_plate();
+        for (what, s) in [("cubic spline", &mut spline), ("degree nine", &mut nine), ("text AB", &mut text)] {
+            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern summary", true)] {
+                let mut line = format!("BENCH {what}, {op}:");
+                // The design's own "Certify geometry", as the application follows it; the two
+                // alternate in every round so the machine's load falls on both alike.
+                let mut once = |on: bool| {
+                    run(s, "document.certify_geometry", json!({"on": on}));
+                    let t = std::time::Instant::now();
+                    solidcraft_kernel::rigor::following_designs(|| {
+                        if flat {
+                            run(s, "sheet.flat_pattern", json!({"summary": true}));
+                        } else {
+                            export(s, json!({"curves": "arcs"}));
+                        }
+                    });
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                once(false);
+                once(true);
+                let (mut off, mut on) = (Vec::new(), Vec::new());
+                for _ in 0..31 {
+                    off.push(once(false));
+                    on.push(once(true));
+                }
+                let (off, on) = (median(off), median(on));
+                line.push_str(&format!(" sampled {off:.3} ms proved {on:.3} ms ({:+.1} %)", (on / off - 1.0) * 100.0));
+                println!("{line}");
+            }
+        }
+    }
+
+    #[test]
     fn flat_export_preserves_original_bytes() {
         let mut capture = BytePins::new(&EXPECTED_OUTPUTS);
 
@@ -1655,7 +1702,11 @@ mod byte_regressions {
             ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
         ]);
         assert!(count(&entities(&export(&mut spline, json!({}))), "SPLINE") > 0);
-        modes(&mut capture, "cubic-spline", &mut spline);
+        // As the application exports it with "Certify geometry" off (a new design): the sampled
+        // fit, main's bytes. Certified (the test thread's rigor), the proved fit: the same pieces,
+        // so the same bytes.
+        solidcraft_kernel::rigor::following_designs(|| modes(&mut capture, "cubic-spline", &mut spline));
+        capture.dxf("cubic-spline-certified-arcs", &export(&mut spline, json!({"curves": "arcs"})));
         modes(&mut capture, "degree-nine", &mut g4_plate());
 
         let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
@@ -1791,7 +1842,7 @@ mod byte_regressions {
 /// The generic recognizer and its tests are not relaxed by these flat-pattern rules.
 mod caller_circle_compatibility {
     use super::*;
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPathStyle, DxfShape};
 
     fn halves(center: Vec2, radius: f64, second_center: Vec2, second_radius: f64) -> Loop2 {
@@ -1939,7 +1990,7 @@ mod caller_circle_compatibility {
 // support-identity and per-piece representation checks.
 #[test]
 fn legacy_caller_circle_keeps_an_admitted_sub_writer_precision_arc() {
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPath, DxfPathStyle, DxfShape, path_shapes};
 
     let center = Vec2::ZERO;
