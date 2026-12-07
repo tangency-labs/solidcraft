@@ -263,8 +263,8 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for &(key, label, id) in QUICK_ENVIRONMENTS {
                     let target = format!("render:quick:environment:{key}");
-                    let response = ui
-                        .add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), false));
+                    let response =
+                        ui.add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), false));
                     if let Some(reason) = &scene_disabled {
                         response.clone().backing_on_disabled_hover_text(reason);
                     }
