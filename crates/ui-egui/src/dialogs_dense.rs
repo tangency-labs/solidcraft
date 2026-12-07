@@ -1474,14 +1474,12 @@ fn extra_segments(host: &mut impl ToolBody, label: &str, extra: &mut serde_json:
 fn mirror_components_rows(host: &mut impl ToolBody, d: &mut Dialog) {
     const HOW: [(&str, &str); 2] = [("Same part", "instance"), ("Opposite-hand part", "opposite_hand")];
     let current = d.extra.get("as").and_then(Value::as_str).and_then(|v| HOW.iter().position(|(_, key)| *key == v));
-    // An index past the options highlights none of them.
+    // An index past the options shows an empty list until one is picked. A list keeps the labels
+    // whole: two segments are too narrow for them in the window.
     let mut selected = current.unwrap_or(HOW.len());
     let mut picked = false;
     let labels = HOW.map(|(label, _)| label);
-    render(
-        host,
-        [Field::segments_picked("mirror_as", "Mirror as", &mut selected, &labels, &mut picked).with_help(tr!("ui.mirror_components_as_tip"))],
-    );
+    render(host, [Field::pick_choice("mirror_as", "Mirror as", &mut selected, &labels, &mut picked).with_help(tr!("ui.mirror_components_as_tip"))]);
     if picked && let Some((_, key)) = HOW.get(selected) {
         d.extra.insert("as".into(), json!(key));
     }

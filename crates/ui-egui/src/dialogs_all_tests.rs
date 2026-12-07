@@ -1106,6 +1106,7 @@ fn mirror_components_asks_how_then_places_mirror_images() {
         h.frames(2);
         let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
         assert_eq!(err, tr!("ui.mirror_components_choose_how"), "{how}: OK asks how first");
+        h.step(&json!({"click":{"handle":"dialog:Mirror as"}})).unwrap();
         h.step(&json!({"click":{"handle":format!("dialog:Mirror as:{how}")}})).unwrap();
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         let [(command, params)] = commands.as_slice() else { panic!("{commands:?}") };

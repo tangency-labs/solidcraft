@@ -94,21 +94,25 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             solidcraft_kernel::affine::distance_along([0.0; 3], normal.into(), axis.into()).abs()
         };
         order.sort_by(|a, b| along(*b).total_cmp(&along(*a)));
-        let axis = match (symmetry, kind) {
-            (Some(axis), _) => axis,
-            (None, MirrorAs::OppositeHand) => order.first().copied().unwrap_or(0),
-            (None, MirrorAs::Instance) => order
-                .into_iter()
-                .find(|k| occurrence_mirror::mid_plane(&shape, *k).is_some_and(|pl| occurrence_mirror::symmetric_about(&shape, &pl)))
-                .ok_or_else(|| {
-                    bad(
-                        cmd,
-                        format!(
-                            "{part} is not symmetric about its own X, Y or Z mid-plane, so another placement of it cannot show its mirror image: \
-                             use as: opposite_hand for a new opposite-hand part, or give symmetry: X, Y or Z to place it anyway"
-                        ),
-                    )
-                })?,
+        // Another placement of the same part shows its mirror image only when the part is
+        // symmetric about one of its own mid-planes; a part that is not becomes a new
+        // opposite-hand part instead, and the reply says so.
+        let symmetric_axis =
+            || order.into_iter().find(|k| occurrence_mirror::mid_plane(&shape, *k).is_some_and(|pl| occurrence_mirror::symmetric_about(&shape, &pl)));
+        let (kind, axis, note) = match (symmetry, kind) {
+            (Some(axis), kind) => (kind, axis, None),
+            (None, MirrorAs::OppositeHand) => (kind, order.first().copied().unwrap_or(0), None),
+            (None, MirrorAs::Instance) => match symmetric_axis() {
+                Some(axis) => (kind, axis, None),
+                None => (
+                    MirrorAs::OppositeHand,
+                    order.first().copied().unwrap_or(0),
+                    Some(format!(
+                        "{part} is not symmetric about its own X, Y or Z mid-plane, so it is mirrored as a new opposite-hand part \
+                         (give symmetry: X, Y or Z to place the same part anyway)"
+                    )),
+                ),
+            },
         };
         let mid = occurrence_mirror::mid_plane(&shape, axis).ok_or_else(|| bad(cmd, format!("{} has nothing to mirror", src.name)))?;
         let local = occurrence_mirror::reflection(&mid);
@@ -143,6 +147,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             symmetry: AXES.get(axis).copied().unwrap_or("X").into(),
             follows: follow,
             feature,
+            note,
         });
     }
     s.refresh();

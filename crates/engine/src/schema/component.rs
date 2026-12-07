@@ -2373,8 +2373,8 @@ pub struct MoveSketchesResult {
 }
 
 /// Mirror components across a plane. Each occurrence is placed again as its mirror image, as
-/// the same part (`as: instance`, for a part symmetric about one of its own mid-planes) or as a
-/// new opposite-hand part (`as: opposite_hand`). A placement is a rigid move: the mirror image
+/// the same part (`as: instance`, for a part symmetric about one of its own mid-planes; one that
+/// is not becomes a new opposite-hand part) or as a new opposite-hand part (`as: opposite_hand`). A placement is a rigid move: the mirror image
 /// is placed as the reflection across the plane followed by the part's own reflection in its
 /// mid-plane, which shows the mirror image exactly. The mirrored occurrence follows its source
 /// and the plane until either is deleted (unless `follow` is false). Joints of the source are
@@ -2390,9 +2390,9 @@ pub struct MirrorComponentsParams {
     /// `{origin, x_dir, y_dir}` (origin coordinates may be length expressions, followed when
     /// their parameters change).
     pub plane: MirrorPlane,
-    /// What the mirror makes. `instance`: a new occurrence of the same component, refused for a
-    /// part that is not symmetric about one of its own X, Y or Z mid-planes unless `symmetry`
-    /// names one. `opposite_hand`: a new component named `<name> (mirror)`, its bodies the
+    /// What the mirror makes. `instance`: a new occurrence of the same component; a part that is
+    /// not symmetric about one of its own X, Y or Z mid-planes becomes a new opposite-hand part
+    /// instead, with a `note` in its reply, unless `symmetry` names a mid-plane. `opposite_hand`: a new component named `<name> (mirror)`, its bodies the
     /// source's own bodies mirrored in the part's own frame (a Mirror feature in it, rebuilt
     /// when the source's features change), placed so it is the exact mirror image; a component
     /// that holds other components is refused. Default: instance.
@@ -2498,6 +2498,10 @@ pub struct MirroredOccurrence {
     /// The Mirror feature that makes an opposite-hand part's bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// Why it was made differently from what was asked: a part asked for as an instance that is
+    /// not symmetric about its own mid-planes is mirrored as a new opposite-hand part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What `component.mirror` returns.

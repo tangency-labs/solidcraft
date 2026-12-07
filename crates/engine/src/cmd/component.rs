@@ -297,7 +297,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MirrorComponentsResult>)
         .params(
             "components: [component or occurrence names]; plane: XY|XZ|YZ|construction plane|{origin, normal}; as?: instance (default: the \
-             same part, for a part symmetric about one of its own mid-planes) | opposite_hand (a new `<name> (mirror)` part, the exact \
+             same part, for a part symmetric about one of its own mid-planes; one that is not becomes a new opposite-hand part, with a note) | opposite_hand (a new `<name> (mirror)` part, the exact \
              mirror image); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
              plane). Joints are not copied",
         ),

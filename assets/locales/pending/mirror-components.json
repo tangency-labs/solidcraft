@@ -2,7 +2,7 @@
   "en": {
     "cmd.component_mirror": "Mirror Components",
     "ui.mirror_components_as": "Mirror as",
-    "ui.mirror_components_as_tip": "Same part places the component again as its mirror image. It works when the part is symmetric about one of its own mid-planes. Opposite-hand part makes a new part that is the exact mirror image, for a left and a right version.",
+    "ui.mirror_components_as_tip": "Same part places the component again as its mirror image, when the part is symmetric about one of its own mid-planes. A part that is not becomes a new opposite-hand part. Opposite-hand part always makes a new part that is the exact mirror image, for a left and a right version.",
     "ui.mirror_components_choose_how": "Choose how to mirror the components: as the same part or as a new opposite-hand part.",
     "ui.mirror_components_mid_plane": "Mid-plane",
     "ui.mirror_components_opposite_hand": "Opposite-hand part",
@@ -11,7 +11,7 @@
   "ar": {
     "cmd.component_mirror": "مرآة المكوّنات",
     "ui.mirror_components_as": "المرآة كـ",
-    "ui.mirror_components_as_tip": "الجزء نفسه يضع المكوّن مرة أخرى كصورته المرآتية. يعمل ذلك عندما يكون الجزء متماثلًا حول أحد مستوياته الوسطى. الجزء المعاكس ينشئ جزءًا جديدًا هو الصورة المرآتية الدقيقة، لنسخة يسرى ونسخة يمنى.",
+    "ui.mirror_components_as_tip": "الجزء نفسه يضع المكوّن مرة أخرى كصورته المرآتية عندما يكون الجزء متماثلًا حول أحد مستوياته الوسطى. الجزء غير المتماثل يصبح جزءًا معاكسًا جديدًا. الجزء المعاكس ينشئ دائمًا جزءًا جديدًا هو الصورة المرآتية الدقيقة، لنسخة يسرى ونسخة يمنى.",
     "ui.mirror_components_choose_how": "اختر طريقة عكس المكوّنات: كالجزء نفسه أو كجزء معاكس جديد.",
     "ui.mirror_components_mid_plane": "المستوى الأوسط",
     "ui.mirror_components_opposite_hand": "جزء معاكس",
@@ -20,7 +20,7 @@
   "de": {
     "cmd.component_mirror": "Komponenten spiegeln",
     "ui.mirror_components_as": "Spiegeln als",
-    "ui.mirror_components_as_tip": "Gleiches Teil platziert die Komponente erneut als ihr Spiegelbild. Das funktioniert, wenn das Teil zu einer seiner eigenen Mittelebenen symmetrisch ist. Gegenstück erzeugt ein neues Teil, das das exakte Spiegelbild ist, für eine linke und eine rechte Ausführung.",
+    "ui.mirror_components_as_tip": "Gleiches Teil platziert die Komponente erneut als ihr Spiegelbild, wenn das Teil zu einer seiner eigenen Mittelebenen symmetrisch ist. Ein Teil, das es nicht ist, wird zu einem neuen Gegenstück. Gegenstück erzeugt immer ein neues Teil, das das exakte Spiegelbild ist, für eine linke und eine rechte Ausführung.",
     "ui.mirror_components_choose_how": "Wählen Sie, wie die Komponenten gespiegelt werden: als gleiches Teil oder als neues Gegenstück.",
     "ui.mirror_components_mid_plane": "Mittelebene",
     "ui.mirror_components_opposite_hand": "Gegenstück",
@@ -29,7 +29,7 @@
   "he": {
     "cmd.component_mirror": "שיקוף רכיבים",
     "ui.mirror_components_as": "שיקוף כ־",
-    "ui.mirror_components_as_tip": "אותו חלק ממקם את הרכיב שוב כתמונת המראה שלו. זה עובד כשהחלק סימטרי סביב אחד ממישורי האמצע שלו. חלק נגדי יוצר חלק חדש שהוא תמונת המראה המדויקת, לגרסה שמאלית ולגרסה ימנית.",
+    "ui.mirror_components_as_tip": "אותו חלק ממקם את הרכיב שוב כתמונת המראה שלו, כשהחלק סימטרי סביב אחד ממישורי האמצע שלו. חלק שאינו סימטרי הופך לחלק נגדי חדש. חלק נגדי תמיד יוצר חלק חדש שהוא תמונת המראה המדויקת, לגרסה שמאלית ולגרסה ימנית.",
     "ui.mirror_components_choose_how": "בחר כיצד לשקף את הרכיבים: כאותו חלק או כחלק נגדי חדש.",
     "ui.mirror_components_mid_plane": "מישור אמצע",
     "ui.mirror_components_opposite_hand": "חלק נגדי",
@@ -38,7 +38,7 @@
   "ja": {
     "cmd.component_mirror": "コンポーネントをミラー",
     "ui.mirror_components_as": "ミラーの方法",
-    "ui.mirror_components_as_tip": "同じ部品は、コンポーネントをその鏡像として再配置します。部品が自身の中央面のいずれかに対して対称な場合に使えます。反対勝手の部品は、正確な鏡像となる新しい部品を作成し、左右の両バージョンに使えます。",
+    "ui.mirror_components_as_tip": "同じ部品は、部品が自身の中央面のいずれかに対して対称な場合に、コンポーネントをその鏡像として再配置します。対称でない部品は新しい反対勝手の部品になります。反対勝手の部品は常に正確な鏡像となる新しい部品を作成し、左右の両バージョンに使えます。",
     "ui.mirror_components_choose_how": "コンポーネントのミラー方法を選択してください: 同じ部品、または新しい反対勝手の部品。",
     "ui.mirror_components_mid_plane": "中央面",
     "ui.mirror_components_opposite_hand": "反対勝手の部品",
@@ -47,7 +47,7 @@
   "ko": {
     "cmd.component_mirror": "구성 요소 대칭 복사",
     "ui.mirror_components_as": "대칭 방식",
-    "ui.mirror_components_as_tip": "같은 부품은 구성 요소를 대칭 이미지로 다시 배치합니다. 부품이 자체 중간 평면 중 하나에 대해 대칭일 때 작동합니다. 반대쪽 부품은 정확한 대칭 이미지인 새 부품을 만들어 왼쪽과 오른쪽 버전에 사용합니다.",
+    "ui.mirror_components_as_tip": "같은 부품은 부품이 자체 중간 평면 중 하나에 대해 대칭일 때 구성 요소를 대칭 이미지로 다시 배치합니다. 대칭이 아닌 부품은 새 반대쪽 부품이 됩니다. 반대쪽 부품은 항상 정확한 대칭 이미지인 새 부품을 만들어 왼쪽과 오른쪽 버전에 사용합니다.",
     "ui.mirror_components_choose_how": "구성 요소를 대칭 복사할 방법을 선택하세요: 같은 부품 또는 새 반대쪽 부품.",
     "ui.mirror_components_mid_plane": "중간 평면",
     "ui.mirror_components_opposite_hand": "반대쪽 부품",
@@ -56,7 +56,7 @@
   "vi": {
     "cmd.component_mirror": "Lấy đối xứng thành phần",
     "ui.mirror_components_as": "Đối xứng dưới dạng",
-    "ui.mirror_components_as_tip": "Cùng chi tiết đặt lại thành phần như ảnh đối xứng của nó. Cách này dùng được khi chi tiết đối xứng qua một trong các mặt phẳng giữa của chính nó. Chi tiết ngược chiều tạo một chi tiết mới là ảnh đối xứng chính xác, cho một phiên bản trái và một phiên bản phải.",
+    "ui.mirror_components_as_tip": "Cùng chi tiết đặt lại thành phần như ảnh đối xứng của nó, khi chi tiết đối xứng qua một trong các mặt phẳng giữa của chính nó. Chi tiết không đối xứng sẽ trở thành một chi tiết ngược chiều mới. Chi tiết ngược chiều luôn tạo một chi tiết mới là ảnh đối xứng chính xác, cho một phiên bản trái và một phiên bản phải.",
     "ui.mirror_components_choose_how": "Chọn cách lấy đối xứng các thành phần: như cùng chi tiết hoặc như một chi tiết ngược chiều mới.",
     "ui.mirror_components_mid_plane": "Mặt phẳng giữa",
     "ui.mirror_components_opposite_hand": "Chi tiết ngược chiều",
@@ -65,7 +65,7 @@
   "zh": {
     "cmd.component_mirror": "镜像组件",
     "ui.mirror_components_as": "镜像为",
-    "ui.mirror_components_as_tip": "相同零件会将组件再次放置为其镜像。当零件关于其自身某个中间平面对称时可用。相反方位零件会新建一个与原件完全镜像的零件，用于左右两个版本。",
+    "ui.mirror_components_as_tip": "当零件关于其自身某个中间平面对称时，相同零件会将组件再次放置为其镜像。不对称的零件会成为新的相反方位零件。相反方位零件总是新建一个与原件完全镜像的零件，用于左右两个版本。",
     "ui.mirror_components_choose_how": "请选择组件的镜像方式：相同零件，或新的相反方位零件。",
     "ui.mirror_components_mid_plane": "中间平面",
     "ui.mirror_components_opposite_hand": "相反方位零件",

@@ -2181,12 +2181,8 @@ fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
 }
 
 #[test]
-fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opposite_hand() {
+fn a_part_that_is_not_symmetric_is_mirrored_as_an_opposite_hand_even_when_asked_for_the_same_part() {
     let (mut s, _, bracket) = mirror_parts();
-    let doc = s.doc.clone();
-    let refused = s.execute("component.mirror", &json!({"components": ["Bracket:1"], "plane": "YZ"})).unwrap_err().to_string();
-    assert!(refused.contains("not symmetric") && refused.contains("opposite_hand"), "{refused}");
-    assert_eq!(s.doc, doc);
     let (source_box, source_com) = placed(&mut s, bracket);
     // The new part, through solid.mirror as through component.mirror.
     let r =
@@ -2218,6 +2214,19 @@ fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opp
     assert_eq!(once["mirrored"][0]["follows"], false);
     assert_eq!(once["mirrored"][0]["name"], "Bracket (mirror 2):1");
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
+    // Asked for as the same part, it cannot show its mirror image, so it becomes a new
+    // opposite-hand part too, and the reply says why.
+    let asked = run(&mut s, "component.mirror", json!({"components": ["Bracket:1"], "plane": "YZ"}));
+    let m = &asked["mirrored"][0];
+    assert_eq!((m["as"].as_str(), m["name"].as_str()), (Some("opposite_hand"), Some("Bracket (mirror 3):1")), "{asked}");
+    assert!(m["note"].as_str().is_some_and(|n| n.contains("not symmetric")), "{asked}");
+    let (bbox, _) = placed(&mut s, m["occurrence"].as_u64().unwrap());
+    let (source_box, _) = placed(&mut s, bracket);
+    near(&bbox["min"][0], -source_box["max"][0].as_f64().unwrap());
+    // A symmetric part asked for as the same part has no note.
+    let plate = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    assert_eq!(plate["mirrored"][0]["as"], "instance");
+    assert!(plate["mirrored"][0].get("note").is_none(), "{plate}");
 }
 
 #[test]
