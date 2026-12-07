@@ -201,6 +201,16 @@ pub struct Caches {
     /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_spline_by_analytic: Cell<bool>,
+    /// Not upstream (T349): whether the proof of a new UV trim's distance from its edge
+    /// (`topology::edgeuse::p3::trim_raise_distance`) closes every bisection piece whose bound
+    /// is at most the largest gap it has evaluated, instead of cutting each piece along the
+    /// whole trim until its second-order term is a thousandth of the fit tolerance. Both are
+    /// proved bounds; they differ in their last digits, so the raised tolerance can too. Set
+    /// only while a fillet bead's own faces are stitched into its body
+    /// ([`Kernel::with_trim_proofs_closed_at_largest_gap`]), where each proof took about a
+    /// second; every other trim keeps the bound it had. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) close_trim_proofs_at_largest_gap: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -216,6 +226,7 @@ impl Default for Caches {
             refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
+            close_trim_proofs_at_largest_gap: Cell::new(false),
         }
     }
 }
@@ -231,6 +242,9 @@ impl Caches {
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
+            close_trim_proofs_at_largest_gap: Cell::new(
+                self.close_trim_proofs_at_largest_gap.get(),
+            ),
             ..Self::default()
         };
     }
@@ -1939,6 +1953,9 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                close_trim_proofs_at_largest_gap: Cell::new(
+                    k.caches.close_trim_proofs_at_largest_gap.get(),
+                ),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2085,6 +2102,19 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
+    /// it has evaluated ([`Caches::close_trim_proofs_at_largest_gap`]), then restores the
+    /// previous mode, whether `f` returns a value or an error (T349).
+    pub(crate) fn with_trim_proofs_closed_at_largest_gap<T>(
+        &mut self,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> T {
+        let held = self.caches.close_trim_proofs_at_largest_gap.replace(true);
+        let out = f(self);
+        self.caches.close_trim_proofs_at_largest_gap.set(held);
         out
     }
 

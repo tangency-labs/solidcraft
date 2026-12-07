@@ -15,6 +15,7 @@ cad-geom = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 cad-values = { workspace = true }
 cad-mesh = { workspace = true }
+cad-geom = { workspace = true }
 cad-nurbs = { workspace = true }
 serde = { workspace = true }
 solidcore-record = { workspace = true }

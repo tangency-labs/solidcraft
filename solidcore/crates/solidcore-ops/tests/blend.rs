@@ -18100,3 +18100,128 @@ fn same_convexity_valence3_unequal_radii_exact_corners() {
         assert_eq!(b.counts().unwrap()[0], want_faces);
     }
 }
+
+/// The volume a chamfer of distance `d` takes off the edge where a sphere of radius `r`
+/// about the origin meets the plane through the x axis at 30 degrees, on the body that
+/// profile turns 30 degrees towards the plane at 0 degrees (#7859). Every section square
+/// to the edge holds the sphere's centre and the plane's normal `n`, so it is one section
+/// turned about `n`: the corner between the plane (along `r_s` from the edge, `z_s = 0`) and the
+/// sphere, cut by the chord from the plane's foot `(r - d, 0)` to the sphere's at the
+/// straight distance `d` from the edge. A point `(r_s, z_s)` of it turned by `phi` lies
+/// within the 30 degrees where `sin phi >= sqrt(3) z_s / r_s`, and at a polar angle from
+/// the x axis no more than `end` where `cos phi >= cos(end) |(r_s, z_s)| / r_s`: an
+/// interval of `phi` in closed form. The volume is the integral of `r_s` times its length
+/// over the section, by Simpson's rule in polar coordinates (its 200 and 800 panel sums
+/// agree to 1e-7).
+fn chamfer_at_pole_volume(r: f64, d: f64, end: f64) -> f64 {
+    let sqrt3 = 3.0_f64.sqrt();
+    let turn = |rs: f64, zs: f64| -> f64 {
+        if rs <= 0.0 {
+            return 0.0;
+        }
+        let low = (sqrt3 * zs / rs).min(1.0).asin();
+        let c = end.cos() * rs.hypot(zs) / rs;
+        let high = (PI - low).min(c.clamp(-1.0, 1.0).acos());
+        (high - low).max(0.0)
+    };
+    let simpson = |n: usize, f: &dyn Fn(f64) -> f64, a: f64, b: f64| -> f64 {
+        let h = (b - a) / n as f64;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * f(a + i as f64 * h)
+            })
+            .sum();
+        sum * h / 3.0
+    };
+    let a = 2.0 * (d / (2.0 * r)).asin();
+    let (ax, ay) = (r - d, 0.0);
+    let (bx, by) = (r * a.cos(), r * a.sin());
+    let (nx, ny) = (ay - by, bx - ax);
+    let c0 = ax * nx + ay * ny;
+    let n = 200;
+    simpson(
+        n,
+        &|psi: f64| {
+            let chord = c0 / (psi.cos() * nx + psi.sin() * ny);
+            simpson(
+                n,
+                &|rho: f64| {
+                    let (rs, zs) = (rho * psi.cos(), rho * psi.sin());
+                    rs * turn(rs, zs) * rho
+                },
+                chord,
+                r,
+            )
+        },
+        0.0,
+        a,
+    )
+}
+
+/// #7859: a chamfer on an arc that ends at a pole of a sphere, its face a 30-degree slice.
+/// At the pole the section square to the edge holds the meridian a quarter turn round
+/// from the edge's, 60 degrees outside the face, beyond its extended parameters; the
+/// end section was not found and the chamfer failed (`Fillet Surface Computation
+/// Failure`). The track's inner wall: the disc of radius 5 over the x axis from the pole
+/// to 136.398 degrees, a lip out to radius 7 from there to the axis, turned 30 degrees.
+#[test]
+fn chamfer_ends_at_a_pole_of_a_narrow_sphere_slice() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let end = 136.398_f64.to_radians();
+    let turn = 30_f64.to_radians();
+    let (c, s) = (end.cos(), end.sin());
+    let arc = |radius: f64, start: f64, end: f64| Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let profile = [
+        arc(5.0, 0.0, end),
+        Curve::Line {
+            start: [5.0 * c, 5.0 * s, 0.0],
+            end: [7.0 * c, 7.0 * s, 0.0],
+        },
+        arc(7.0, end, PI),
+        Curve::Line {
+            start: [-7.0, 0.0, 0.0],
+            end: [5.0, 0.0, 0.0],
+        },
+    ];
+    // Pappus: the turn times the first moment of the profile about the x axis
+    let whole = turn * (125.0 * (1.0 - c) + 343.0 * (1.0 + c)) / 3.0;
+    let mid = end / 2.0;
+    let on_arc = [
+        5.0 * mid.cos(),
+        5.0 * mid.sin() * turn.cos(),
+        5.0 * mid.sin() * turn.sin(),
+    ];
+    for d in [0.5, 1.0] {
+        let body =
+            solidcore_ops::sweep::revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], turn, true).unwrap();
+        let v0 = body.volume(1e-9).unwrap();
+        assert!(
+            (v0 - whole).abs() < 1e-9 * whole,
+            "d {d}: {v0} against {whole}"
+        );
+        let e = edge_at(&body, on_arc);
+        blend(&body, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("d {d}: {err:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "d {d}");
+        let taken = v0 - body.volume(1e-9).unwrap();
+        let expected = chamfer_at_pole_volume(5.0, d, end);
+        assert!(
+            (taken - expected).abs() < 1e-5,
+            "d {d}: took {taken}, expected {expected}"
+        );
+    }
+}
