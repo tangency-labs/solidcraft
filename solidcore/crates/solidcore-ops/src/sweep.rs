@@ -2833,7 +2833,27 @@ pub enum LoftEnd {
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
     },
+    /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
+    /// leaving along the plane through it that leans `angle` (radians) from square, outward
+    /// from the section's inside (positive) or in over it (negative) on the way into the loft,
+    /// each circle arc along the cone about its centre that leans so; with one length for the
+    /// whole section, `weight` times the mean speed of its points' straight ways to the next
+    /// section. It meets that drafted extrusion (a body's drafted walls, where the section is
+    /// its face) with G1, G2 or G3 exactly. Only for sections of one closed loop of lines and
+    /// circle arcs whose corners join two lines or are smooth, within
+    /// [`LOFT_END_MOST_DRAFT`]; at angle 0 it is [`LoftEnd::Square`].
+    Drafted {
+        /// The draft, radians.
+        angle: f64,
+        /// The weight, above 0.
+        weight: f64,
+        /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
+        order: usize,
+    },
 }
+
+/// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
+pub const LOFT_END_MOST_DRAFT: f64 = solidcore::sweep::skin_ends::DRAFT_MOST_ANGLE;
 
 /// The most derivatives across its section a [`LoftEnd::Square`] fixes: G3.
 pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_ORDER;
@@ -2877,7 +2897,8 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
 ///
 /// # Errors
 /// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
-/// that is not a number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`].
+/// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
+/// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
     k: &mut Kernel,
     counts: &[usize],
@@ -2890,13 +2911,31 @@ pub fn skin_with_ends(
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
-        if let LoftEnd::Square { weight, order } = end {
-            if !(weight > 0.0 && weight.is_finite()) || !(1..=LOFT_END_MOST_ORDER).contains(&order)
-            {
-                return Ok(Err(Error::Argument));
-            }
-            *to = SkinEnd::Square { weight, order };
+        let (weight, order, angle) = match end {
+            LoftEnd::Free => continue,
+            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+        };
+        if !(weight > 0.0 && weight.is_finite())
+            || !(1..=LOFT_END_MOST_ORDER).contains(&order)
+            || angle.is_nan()
+            || angle.abs() > LOFT_END_MOST_DRAFT
+        {
+            return Ok(Err(Error::Argument));
         }
+        *to = if angle == 0.0 {
+            SkinEnd::Square { weight, order }
+        } else {
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            }
+        };
     }
     create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)
         .map(|r| Ok(r.brep))
