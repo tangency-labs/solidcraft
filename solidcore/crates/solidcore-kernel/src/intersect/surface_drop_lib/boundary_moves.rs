@@ -535,7 +535,7 @@ impl MoveBound {
         // the homogeneous legs (x w, y w, z w) and the weights' steps either side, the row's
         // least weight and its points' largest length (|S| on the line is at most that: S is a
         // convex combination of the row's points)
-        let mut legs: Vec<([f64; 3], f64, [f64; 3], f64)> = Vec::with_capacity(ocount);
+        let mut legs: Vec<([f64; 3], f64, [f64; 3], f64)> = Vec::new();
         let (mut scale, mut w_min, mut s_max) = (0.0_f64, f64::INFINITY, 0.0_f64);
         for j in 0..ocount {
             let (Some(pm), Some(p0), Some(q0), Some(pp)) =
