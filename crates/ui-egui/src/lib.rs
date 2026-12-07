@@ -6339,11 +6339,11 @@ impl SolveApp {
         }
     }
 
-    fn dispatch_held_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, max_held: usize) {
+    fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
                 documents::strip_document_param(&req.method, &mut req.params);
-                self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+                self.dispatch_control_request(ctx, req, target);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
                 self.route_background_tab_request(ctx, tab_id, req, max_held);
@@ -6434,7 +6434,10 @@ impl SolveApp {
                 .chat_jobs
                 .held
                 .front()
-                .filter(|req| !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits))
+                .filter(|req| {
+                    !matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+                        || !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits)
+                })
                 .map(|r| r.serial);
             let next = match (control_ready, chat_ready) {
                 (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
@@ -6445,12 +6448,12 @@ impl SolveApp {
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
-                        self.dispatch_held_control_request(ctx, req, MAX_HELD);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::App, MAX_HELD);
                     }
                 }
                 Some(control_job::JobTarget::Chat) => {
                     if let Some(req) = self.chat_jobs.held.pop_front() {
-                        self.dispatch_control_request(ctx, req, control_job::JobTarget::Chat);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::Chat, MAX_HELD);
                     }
                 }
                 None => break,
