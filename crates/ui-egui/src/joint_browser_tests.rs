@@ -1122,6 +1122,34 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     assert_eq!(h.app.session.doc.notes.len(), 2);
 }
 
+/// RFC 0025 §6.2: dragging a frame's or datum's box moves it on its plane, with the shared drag
+/// (`dim_view`'s, as a plane dimension's text moves): one undo step for the whole drag, and a click
+/// still opens it in its tool.
+#[test]
+fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [40, -10]})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    let rect = crate::model_annotations::drawn_rect(datum).expect("the datum's box is drawn");
+    let (from, to) = (rect.center(), rect.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let at = h.app.session.doc.annotations.planes[0].datums[0].at;
+    assert!(at[0] > 45.0 && (at[1] + 10.0).abs() < 1e-6, "moved along the plane's x only: {at:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert!(h.app.dialog.is_none(), "a drag opens no tool");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

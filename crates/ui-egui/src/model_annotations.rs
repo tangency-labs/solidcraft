@@ -201,6 +201,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let Some(rect) = screen_rect(p, proj) else { continue };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(3.0).intersect(tile))));
+        crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
         paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
@@ -240,6 +241,16 @@ pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<cad_values::Plane> {
     worked(app).planes.iter().find(|p| p.id == id).and_then(|p| p.plane)
 }
 
+/// Placed frame or datum `id`'s plane as it lies now, and its place on it (mm on the plane): where
+/// a drag moves it from.
+pub(crate) fn place_of(app: &SolveApp, id: u64) -> Option<(cad_values::Plane, [f64; 2])> {
+    let (plane, at) = app.session.doc.annotations.planes.iter().find_map(|p| {
+        let frame = p.frames.iter().find(|f| f.id == id).map(|f| f.at);
+        frame.or_else(|| p.datums.iter().find(|d| d.id == id).map(|d| d.at)).map(|at| (p.id, at))
+    })?;
+    Some((plane_of(app, plane)?, at))
+}
+
 /// Where placed frame or datum `id`'s leader ends on the model now, when it has one.
 pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
     worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end)
@@ -249,6 +260,12 @@ pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
 /// overlap: what a right-click there is about.
 pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
     DRAWN.with(|d| d.borrow().iter().rev().find(|(tile, _, rect)| tile.contains(at) && rect.contains(at)).map(|(_, id, _)| *id))
+}
+
+/// Where frame or datum `id`'s box was drawn last (screen), in any tile.
+#[cfg(test)]
+pub(crate) fn drawn_rect(id: u64) -> Option<Rect> {
+    DRAWN.with(|d| d.borrow().iter().find(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect))
 }
 
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
