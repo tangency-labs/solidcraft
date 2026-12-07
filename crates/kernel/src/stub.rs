@@ -6,6 +6,8 @@
 
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's exact record queries, each refused or answered with nothing.
+pub mod query;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -31,6 +31,9 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::query;
 
 #[cfg(feature = "solidcore")]
 pub mod affine;
