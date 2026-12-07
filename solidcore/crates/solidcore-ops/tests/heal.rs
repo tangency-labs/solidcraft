@@ -4910,3 +4910,140 @@ fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
     assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
     no_tolerance_grew(&rec, &healed.record, 1e-12);
 }
+
+/// Builds a closed solid cylinder (`radius = 3`, `height = 4`) whose curved face carries a
+/// degree-4 rational 2D UV trim with a collapsed clamped-last C0 span (`< 1e-7` mm on the
+/// surface), triggering `SmBSplineCurve::Test #15`.
+fn cylinder_with_collapsed_clamped_end_trim(
+    edge_tol: f64,
+    du: f64,
+    cyl_radius_delta: f64,
+) -> Record {
+    let base = solidcore_ops::body::make_cylinder([0.0, 0.0, 0.0], 3.0, 4.0).unwrap();
+    let (mut rec, _) = base.to_record().unwrap();
+    let cyl_fi = rec
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap();
+    if cyl_radius_delta != 0.0 {
+        let shifted =
+            solidcore_ops::body::make_cylinder([0.0, 0.0, 0.0], 3.0 + cyl_radius_delta, 4.0)
+                .unwrap();
+        let (shifted_rec, _) = shifted.to_record().unwrap();
+        let shifted_cyl = shifted_rec
+            .faces
+            .iter()
+            .find(|f| matches!(f.surface, Surface::Cylinder { .. }))
+            .unwrap();
+        rec.faces[cyl_fi].surface.clone_from(&shifted_cyl.surface);
+        rec.faces[cyl_fi].nurbs.clone_from(&shifted_cyl.nurbs);
+    }
+    let Loop::Edges { edges } = &mut rec.faces[cyl_fi].loops[0] else {
+        panic!("expected edge loop");
+    };
+    let mut target_ei = None;
+    let mut u_span = [0.0_f64; 2];
+    let mut v_const = 0.0_f64;
+    for oe in edges.iter() {
+        let p0 = match &oe.pcurve {
+            Curve2::Spline { points, .. } => Some((points[0], points[points.len() - 1])),
+            Curve2::RationalSpline { homogeneous, .. } => {
+                let first = homogeneous[0];
+                let last = homogeneous[homogeneous.len() - 1];
+                Some((
+                    [first[0] / first[2], first[1] / first[2]],
+                    [last[0] / last[2], last[1] / last[2]],
+                ))
+            }
+        };
+        if let Some((a, b)) = p0 {
+            if (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 0.1 {
+                target_ei = Some(oe.edge);
+                u_span = [a[0], b[0]];
+                v_const = a[1];
+                break;
+            }
+        }
+    }
+    let ei = target_ei.unwrap();
+    let edge = &mut rec.edges[ei as usize];
+    edge.tolerance = edge_tol;
+    let [t0, t1] = edge.interval;
+    let dt = 1e-7 * (t1 - t0).abs().max(1.0);
+    let t_join = t1 - dt;
+    let u0 = u_span[0];
+    let u1 = u_span[1];
+    let u_join = if u1 > u0 { u1 - du } else { u1 + du };
+
+    let mut hom = Vec::with_capacity(9);
+    let weights_main = [1.0, 1.05, 1.1, 1.05, 1.0];
+    for (k, &w) in weights_main.iter().enumerate() {
+        let f = k as f64 / 4.0;
+        let u = u0 + f * (u_join - u0);
+        hom.push([u * w, v_const * w, w]);
+    }
+    let weights_tail = [1.02, 1.04, 1.02, 1.0];
+    for (k, &w) in weights_tail.iter().enumerate() {
+        let f = (k + 1) as f64 / 4.0;
+        let u = u_join + f * (u1 - u_join);
+        hom.push([u * w, v_const * w, w]);
+    }
+    let mut knots = Vec::with_capacity(14);
+    knots.extend(std::iter::repeat_n(t0, 5));
+    knots.extend(std::iter::repeat_n(t_join, 4));
+    knots.extend(std::iter::repeat_n(t1, 5));
+
+    let Loop::Edges { edges } = &mut rec.faces[cyl_fi].loops[0] else {
+        unreachable!();
+    };
+    let oe = edges.iter_mut().find(|oe| oe.edge == ei).unwrap();
+    oe.pcurve = Curve2::RationalSpline {
+        knots,
+        homogeneous: hom,
+    };
+    rec
+}
+
+#[test]
+fn clamped_end_rational_uv_trim_with_internal_pole_heals_without_tolerance_growth() {
+    let rec = cylinder_with_collapsed_clamped_end_trim(1e-3, 1e-8, 0.0);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let fails_before = failed(&body);
+    assert!(
+        fails_before.contains(&15),
+        "expected Test #15 before heal, got {fails_before:?}"
+    );
+    let want_vol = std::f64::consts::PI * 9.0 * 4.0;
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap();
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.cut_pieces, 1, "{report:?}");
+    assert_eq!(failed(&healed.body), [0_u32; 0]);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    for (eb, ea) in rec.edges.iter().zip(after_rec.edges.iter()) {
+        assert!(ea.tolerance <= eb.tolerance, "{eb:?} vs {ea:?}");
+    }
+    for (vb, va) in rec.vertices.iter().zip(after_rec.vertices.iter()) {
+        assert!(va.tolerance <= vb.tolerance, "{vb:?} vs {va:?}");
+    }
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!(
+        (vol - want_vol).abs() <= 1e-6 * want_vol,
+        "{vol} vs {want_vol}"
+    );
+}
+
+#[test]
+fn collapsed_uv_trim_beyond_half_edge_tolerance_is_refused_without_growth() {
+    // Edge tolerance 5e-8 is smaller than twice the radial surface gap (2 * 4e-8 = 8e-8) and
+    // smaller than twice the direct UV cut shift, so neither direct cut nor re-drop may
+    // raise any tolerance.
+    let rec = cylinder_with_collapsed_clamped_end_trim(5e-8, 1.5e-8, 4e-8);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let fails = failed(&body);
+    assert!(fails.contains(&15), "expected Test #15, got {fails:?}");
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    assert_eq!(report.cut_pieces, 0, "{report:?}");
+}

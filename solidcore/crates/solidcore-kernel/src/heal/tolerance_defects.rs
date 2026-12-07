@@ -16,7 +16,7 @@
 //! | [`collapse_coincident_two_edge_faces`], [`cut_degenerate_pieces`], [`heal_short_edges_and_slivers`] | none |
 //!
 //! **Certificates.** Every acceptance is an outward-rounded bound over the whole curve, never a
-//! sample (`docs/definitions-and-certificates.md` §7.5, §7.6):
+//! sample (`docs/definitions-and-certificates.md` Ã‚Â§7.5, Ã‚Â§7.6):
 //! - vertices joined by edges shorter than their tolerance form clusters, and each cluster's
 //!   point `P` is the centre of the box of its vertices ([`squeeze_targets`]; for one short
 //!   edge, the midpoint of its two vertices). An edge is squeezed into `P` only when its whole
@@ -43,7 +43,7 @@
 //!   ([`crate::heal::stitch::bounds::curves`], under their endpoint correspondence), the kept
 //!   edge's curve is within half its tolerance of the face across the removed edge (the face
 //!   that will use it), and the kept edge's tolerance is the larger;
-//! - a piece of no length is cut out of a B-spline (a Bézier piece between two C0 joints whose
+//! - a piece of no length is cut out of a B-spline (a BÃƒÂ©zier piece between two C0 joints whose
 //!   control points the check calls one point) only when the cut moves the curve no farther
 //!   than the edge's tolerance and the new curve is within half of it from its faces. Several
 //!   cuts on one edge are bounded by the sum of their bounds, from the curve as read.
@@ -606,7 +606,7 @@ fn binom(n: usize, k: usize) -> f64 {
     row.get(k).copied().unwrap_or(0) as f64
 }
 
-/// Extracts the outward-rounded homogeneous Bézier control-point intervals `[x, y, z, w]` of `orig`
+/// Extracts the outward-rounded homogeneous BÃƒÂ©zier control-point intervals `[x, y, z, w]` of `orig`
 /// over `[t_lo, t_hi]` inside knot `span` (`u[span] <= t_lo < t_hi <= u[span + 1]`). Returns
 /// `None` if prerequisites fail, a knot denominator is unproved, or any interval overflows.
 fn extract_span_bezier_ivl(
@@ -720,7 +720,7 @@ fn extract_span_bezier_ivl(
         }
     }
 
-    // 2. Insert `t_hi` `p` times to isolate Bézier CPs of [t_lo, t_hi].
+    // 2. Insert `t_hi` `p` times to isolate BÃƒÂ©zier CPs of [t_lo, t_hi].
     let mut bezier: Vec<[Ivl; 4]> = Vec::new();
     bezier.push(*q.first()?);
     for r in 1..=p {
@@ -2186,7 +2186,7 @@ pub fn collapse_coincident_two_edge_faces(
 
 /// How close the control points of a piece are for the check to call them one point
 /// (`SmBSplineCurve` test 15's pole tolerance).
-const PIECE_POLE_TOL: f64 = ZONE_TOL_3D / 10.0;
+pub(super) const PIECE_POLE_TOL: f64 = ZONE_TOL_3D / 10.0;
 
 /// The multiplicity of the knot at `index` in `u`, and the index of its last copy: the
 /// number of knots equal to it, and the index of the first of them plus that number less one.
@@ -2204,7 +2204,7 @@ fn multiplicity(u: &[f64], index: usize) -> (usize, usize) {
 /// knots grouped by value (`==`: `-0.0` and `0.0` one value, a NaN equal to none, so its count
 /// is 0 and its last copy its own index), each one's count and the first index of its group
 /// plus that count less one. Read with [`multiplicity_in`].
-fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
+pub(super) fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
     let mut sorted: Vec<(f64, usize)> = u.iter().copied().zip(0..).collect();
     // `total_cmp` puts the values `==` takes as one next to each other (-0.0 just before 0.0)
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -2227,7 +2227,7 @@ fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
 }
 
 /// [`multiplicity`] of the knot at `index`, read from `table` ([`multiplicities`]).
-fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
+pub(super) fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
     table.get(index).copied().unwrap_or((0, index))
 }
 
@@ -2282,7 +2282,7 @@ fn piece_is_tiny(piece: &[CPoint], metric: Option<[f64; 3]>) -> Result<bool> {
 }
 
 /// The curve `nurb` (a clamped B-spline of degree `p >= 1` with positive finite weights) with one
-/// degenerate Bézier piece of no length cut out, and the certified bound of how far the cut moves
+/// degenerate BÃƒÂ©zier piece of no length cut out, and the certified bound of how far the cut moves
 /// it (in the curve's own coordinate space: 3D mm for `dim == 3`, 2D UV for `dim == 2`).
 ///
 /// Handles interior C0 spans (`mult_a == p && mult_b == p`, including rational curves by rescaling
@@ -2414,7 +2414,6 @@ fn cut_one_piece_in(
     }
     Ok(None)
 }
-
 /// [`cut_one_piece_in`] for 3D B-spline curves.
 fn cut_one_piece(nurb: &Nurbs, rational: bool) -> Result<Option<(Curve, f64)>> {
     cut_one_piece_in(nurb, rational, 3, None)
@@ -2684,7 +2683,7 @@ fn clean_non_c0_internal_pole(
                         Ok(d) if d.is_finite() => d.min(rm_tol),
                         _ => rm_tol,
                     };
-                    if within(bound, budget) {
+                    if within(bound, budget) && !curve_has_pole(k, &copy, dim, trim_surface)? {
                         return Ok(Some((Curve::from(copy), bound)));
                     }
                 }
@@ -3459,7 +3458,7 @@ fn clean_ellipse_edge(
     }
 }
 
-/// Certified 3D Lipschitz bounds `(max |∂S/∂u|, max |∂S/∂v|, net_eps)` of `surface` over the UV
+/// Certified 3D Lipschitz bounds `(max |Ã¢Ë†â€šS/Ã¢Ë†â€šu|, max |Ã¢Ë†â€šS/Ã¢Ë†â€šv|, net_eps)` of `surface` over the UV
 /// bounding box of `curves`, where `net_eps` encloses `|S(uv) - N(uv)|` (positive for certified
 /// `ProceduralBlend`, `0.0` for exact surfaces), returning `None` for uncertified surfaces.
 fn surface_uv_lipschitz(
@@ -3752,7 +3751,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                 clean_non_c0_internal_pole(
                                     k,
                                     &work_bs,
-                                    uv_budget,
+                                    (uv_budget - uv_moved).max(0.0),
                                     2,
                                     metric,
                                     Some(&surface),
@@ -4588,5 +4587,213 @@ mod tests {
                 EndTrimOutcome::None => "None".to_string(),
             }
         );
+    }
+
+    fn c2(x: f64, y: f64, w: f64) -> crate::nurbs::math::CPoint {
+        crate::nurbs::math::CPoint {
+            x: x * w,
+            y: y * w,
+            z: crate::nurbs::math::NOZ,
+            w,
+        }
+    }
+
+    fn c3(x: f64, y: f64, z: f64, w: f64) -> crate::nurbs::math::CPoint {
+        crate::nurbs::math::CPoint {
+            x: x * w,
+            y: y * w,
+            z: z * w,
+            w,
+        }
+    }
+
+    #[test]
+    fn clamped_end_rational_c0_piece_cuts_first_and_last_spans() {
+        use super::cut_one_piece_in;
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::crv_basic::Curve as Nurbs;
+
+        // Degree-2 two-span rational UV trim with a collapsed clamped last span.
+        let last_nurb = Nurbs::new(
+            vec![
+                c2(0.0, 0.0, 1.0),
+                c2(0.5, 0.25, 1.2),
+                c2(1.0, 0.0, 1.0),
+                c2(1.0 + 1e-8, 0.0, 1.1),
+                c2(1.0 + 2e-8, 0.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + 2e-8, 1.0 + 2e-8, 1.0 + 2e-8],
+        )
+        .unwrap();
+        let (cut_last, bound_last) = cut_one_piece_in(&last_nurb, true, 2, None)
+            .unwrap()
+            .expect("clamped last C0 span should cut");
+        assert!(bound_last < 1e-7);
+        let CurveKind::BSpline(bs_last) = cut_last.kind() else {
+            panic!("expected BSpline");
+        };
+        assert_eq!(bs_last.nurb_ref().unwrap().cpts().len(), 3);
+        assert_eq!(
+            bs_last.nurb_ref().unwrap().knots(),
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        );
+
+        // Symmetric clamped first span with collapsed control points.
+        let first_nurb = Nurbs::new(
+            vec![
+                c2(0.0, 0.0, 1.0),
+                c2(1e-8, 0.0, 1.1),
+                c2(2e-8, 0.0, 1.0),
+                c2(0.5, 0.25, 1.2),
+                c2(1.0, 0.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 2e-8, 2e-8, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let (cut_first, bound_first) = cut_one_piece_in(&first_nurb, true, 2, None)
+            .unwrap()
+            .expect("clamped first C0 span should cut");
+        assert!(bound_first < 1e-7);
+        let CurveKind::BSpline(bs_first) = cut_first.kind() else {
+            panic!("expected BSpline");
+        };
+        assert_eq!(bs_first.nurb_ref().unwrap().cpts().len(), 3);
+        assert_eq!(
+            bs_first.nurb_ref().unwrap().knots(),
+            &[2e-8, 2e-8, 2e-8, 1.0, 1.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn interior_rational_c0_piece_rescales_weights() {
+        use super::cut_one_piece_in;
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurbs;
+
+        // Degree-2 rational curve with a middle collapsed C0 span whose joint weights differ
+        // (w_keep = 1.5, w_drop = 0.75 -> tail weights rescale by 2.0).
+        let nurb = Nurbs::new(
+            vec![
+                c3(0.0, 0.0, 0.0, 1.0),
+                c3(0.5, 0.5, 0.0, 1.2),
+                c3(1.0, 0.0, 0.0, 1.5),
+                c3(1.0 + 1e-8, 0.0, 0.0, 1.1),
+                c3(1.0 + 2e-8, 0.0, 0.0, 0.75),
+                c3(1.5, -0.5, 0.0, 0.9),
+                c3(2.0, 0.0, 0.0, 1.0),
+            ],
+            2,
+            vec![
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0 + 2e-8,
+                1.0 + 2e-8,
+                2.0,
+                2.0,
+                2.0,
+            ],
+        )
+        .unwrap();
+        let (cut, bound) = cut_one_piece_in(&nurb, true, 3, None)
+            .unwrap()
+            .expect("interior rational C0 span should cut");
+        assert!(bound < 1e-7);
+        let CurveKind::BSpline(bs) = cut.kind() else {
+            panic!("expected BSpline");
+        };
+        assert_eq!(bs.nurb_ref().unwrap().cpts().len(), 5);
+        assert!((bs.nurb_ref().unwrap().cpts()[2].w - 1.5).abs() < 1e-12);
+        assert!((bs.nurb_ref().unwrap().cpts()[3].w - 1.8).abs() < 1e-12);
+        assert!((bs.nurb_ref().unwrap().cpts()[4].w - 2.0).abs() < 1e-12);
+        let p_mid = bs.evaluate_point(1.5).unwrap();
+        let orig_mid = BSplineCurve::from_nurb(nurb, 3, false)
+            .evaluate_point(1.5 + 2e-8)
+            .unwrap();
+        assert!(p_mid.distance(orig_mid) <= bound + 1e-12);
+    }
+
+    #[test]
+    fn non_c0_internal_pole_heals_within_budget_and_refuses_kink() {
+        use super::clean_non_c0_internal_pole;
+        use crate::curve::curve::CurveKind;
+        use crate::geom::tol::ZONE_TOL_3D;
+        use crate::kernel::Kernel;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurbs;
+
+        let mut k = Kernel::default();
+        // Smooth degree-2 spline with simple interior knots (mult = 1 < p) whose Greville
+        // abscissae place three adjacent CPs within `PIECE_POLE_TOL`.
+        let knots = vec![
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0 + 1e-8,
+            1.0 + 2e-8,
+            1.0 + 3e-8,
+            2.0,
+            2.0,
+            2.0,
+        ];
+        let nurb = Nurbs::new(
+            vec![
+                c3(0.0, 0.0, 0.0, 1.0),
+                c3(0.5, 0.0, 0.0, 1.0),
+                c3(1.0 + 0.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 1.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 2.5e-8, 0.0, 0.0, 1.0),
+                c3(1.5 + 1.5e-8, 0.0, 0.0, 1.0),
+                c3(2.0, 0.0, 0.0, 1.0),
+            ],
+            2,
+            knots.clone(),
+        )
+        .unwrap();
+        let bs = BSplineCurve::from_nurb(nurb, 3, false);
+        assert!(bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
+
+        // Refused when budget is zero.
+        assert!(clean_non_c0_internal_pole(&k, &bs, 0.0, 3, None, None)
+            .unwrap()
+            .is_none());
+
+        // Succeeds within reasonable budget and removes the pole cleanly.
+        let (healed, bound) = clean_non_c0_internal_pole(&k, &bs, 1e-4, 3, None, None)
+            .unwrap()
+            .expect("smooth non-C0 internal pole should heal within budget");
+        assert!(bound <= 1e-4);
+        let CurveKind::BSpline(healed_bs) = healed.kind() else {
+            panic!("expected BSpline");
+        };
+        assert!(!healed_bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
+
+        // Sharp kink across a collapsed span is refused even with large budget when Strategy 2
+        // detects a C0 tangent flip across the join.
+        let kinked = Nurbs::new(
+            vec![
+                c3(0.0, 0.0, 0.0, 1.0),
+                c3(0.5, 0.0, 0.0, 1.0),
+                c3(1.0 + 0.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 1.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 2.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0, 0.5, 0.0, 1.0),
+                c3(1.0, 1.0, 0.0, 1.0),
+            ],
+            2,
+            knots,
+        )
+        .unwrap();
+        let kink_bs = BSplineCurve::from_nurb(kinked, 3, false);
+        assert!(kink_bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
+        let res_kink = clean_non_c0_internal_pole(&k, &kink_bs, 1e-12, 3, None, None).unwrap();
+        assert!(res_kink.is_none());
+        let _ = &mut k;
     }
 }
