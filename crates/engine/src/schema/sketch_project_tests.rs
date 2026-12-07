@@ -289,10 +289,15 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4}]}), false),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "curve"}), true),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "Sketch"}), true),
-            (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "up"}), false),
+            (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "cUrVe"}), true),
+            (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": 1}), false),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": [0, 1, 0]}), false),
         ],
     );
+    // `conforms` skips patterns: pin the one that takes `sketch` and `curve` in any case, as the
+    // handler does (`up` is refused by the type, in `strict_keeps_todays_errors_in_a_sketch`).
+    let surface = input_schema_for::<ProjectToSurfaceParams>().as_value().to_string();
+    assert!(surface.contains(r#""pattern":"^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$""#), "{surface}");
     check(
         input_schema_for::<IntersectionCurveParams>(),
         &[
