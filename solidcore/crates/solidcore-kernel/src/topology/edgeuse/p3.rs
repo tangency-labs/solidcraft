@@ -1904,7 +1904,9 @@ const SAMPLES: u32 = 100;
 /// a parameter gap there, after which the interpolating cubic overshoots, out of the face
 /// and to a near stop. So each skipped sample gets the point on the straight UV line from
 /// the last point to `end`, at its own parameter, when those points stay `uv_tol` apart;
-/// `max_dist` takes their distances from the edge.
+/// `max_dist` takes their distances from the edge. `on_surface` moves a lifted point by
+/// whole periods into the surface's natural domain, where it is evaluated: a NURBS
+/// evaluates past its domain on its end span, not at the periodic place.
 #[allow(clippy::too_many_arguments)]
 fn end_on_last_sample(
     k: &Kernel,
@@ -1913,6 +1915,7 @@ fn end_on_last_sample(
     edge_domain: &Extent1d,
     uv_tol: f64,
     end: Point3,
+    on_surface: impl Fn(Point3) -> Point2,
     points: &mut Vec<Point3>,
     params: &mut Vec<f64>,
     samples: &mut Vec<u32>,
@@ -1939,7 +1942,7 @@ fn end_on_last_sample(
             .evaluate(k, param, 1, true, true)?
             .first()
             .ok_or_else(|| null("brute force: no point"))?;
-        let on_face = surface.evaluate_point(k, Point2::new(pnt.x, pnt.y))?;
+        let on_face = surface.evaluate_point(k, on_surface(pnt))?;
         *max_dist = max_dist.max(on_face.distance(on_edge));
         points.push(pnt);
         params.push(param);
@@ -2008,6 +2011,13 @@ fn brute_force(
     }
     let solve_domain =
         crate::geom::extent2d::Extent2d::from_bounds(solve_u.0, solve_v.0, solve_u.1, solve_v.1);
+    // a lifted point moved by whole periods into the natural domain, to evaluate it
+    let on_surface = |p: Point3| {
+        Point2::new(
+            crate::eval::uv::unwrap(p.x, 0.5 * (natural.u_min() + natural.u_max()), u_period),
+            crate::eval::uv::unwrap(p.y, 0.5 * (natural.v_min() + natural.v_max()), v_period),
+        )
+    };
 
     // which of the samples each kept point is
     let mut samples: Vec<u32> = Vec::new();
@@ -2060,6 +2070,7 @@ fn brute_force(
                     edge_domain,
                     uv_tol,
                     pnt,
+                    on_surface,
                     &mut points,
                     &mut params,
                     &mut samples,
