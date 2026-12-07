@@ -2,7 +2,8 @@
 //! point, from either end; the kernel's refusals as [`Error`]s; a radius law wider than its
 //! band's room built over the face's far edge, and one whose balls fold refused, alike by each
 //! variable-round call; rounds on a slot's walls in a revolved body refused where they would run
-//! off the wall (#18506).
+//! off the wall (#18506); a chain round that would roll onto a round its end face misses refused,
+//! naming the size that builds (T-4583).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -10,6 +11,7 @@ mod common;
 mod solidcraft_fixes;
 
 use solidcore::curve::curve::Curve;
+use solidcore::math::det;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::Vec3;
@@ -251,65 +253,60 @@ fn round_slot_front_edge(b: &Body, r: f64) -> Result<Blended> {
 /// tangency-labs/solidcraft#3462: the round's top End sits on the strip of flat top, whose
 /// edge on the front face is 0.4505 long and ends where the strip runs on smoothly into the
 /// concave round rising over it. Past a radius of 0.4505 the front rail passes that end and
-/// stops on the edge's line continued, inside the front face, short of the round's arc, and
-/// the global merge left the front face uncut (status 1001, `trim_leaks`). An end across the
-/// strip and the round is not built yet, so with the app's fixes the round is refused as too
-/// large, naming the side edge's length less the fit margin (a thousand edge tolerances, 0.01),
-/// which builds; the body is left as it was. Without fixes the End takes no global merge and
-/// 0.5 and 1 build as before. 0.45 builds either way, and with the riser's foot left square (no
-/// rising face) 0.5 and 1 build, each to the convex round's volume.
+/// stops on the edge's line continued, inside the front face, short of the round's arc; the
+/// global merge used to leave the front face uncut (status 1001, `trim_leaks`), so the round
+/// was refused by size. The End now ends that rail on the edge between the front face and the
+/// rising round (#23834), so 0.5 and 1 build with or without the app's fixes, to the same body.
+///
+/// Removed volume, closed form: the round's section (1 - pi/4) r^2 along the edge's height 8,
+/// plus the sliver of the foot's round of 2 (centre x = -10, z = 10) above the top z = 8 that
+/// the round's cylinder (axis x = -10.4505 + r, y = 48 - r) cuts off where it overlaps it,
+/// for x from -10 to -10.4505 + r: the round's depth into the front face at x,
+/// d(x) = r - sqrt(r^2 - (r - (x + 10.4505))^2), times the foot round's height there,
+/// h(x) = 2 - sqrt(4 - (x + 10)^2). Both factors are smooth on that span (d and h vanish to
+/// second order at its ends), so a midpoint sum is exact to far below the 1e-9 asked.
+/// 0.45 stays short of the rising round (no sliver), and with the riser's foot left square
+/// (no rising face) 0.5 and 1 build to the convex round's volume alone.
 #[test]
-fn a_round_whose_end_rail_stops_short_of_its_face_is_refused_by_size() {
+fn a_round_whose_end_rail_stops_short_of_its_face_cuts_the_rising_round() {
     let removed = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 8.0;
+    let sliver = |r: f64| {
+        let (x0, lo) = (-10.4505_f64, -10.0_f64);
+        let hi = x0 + r;
+        if hi <= lo {
+            return 0.0;
+        }
+        let n = 200_000;
+        let step = (hi - lo) / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let x = lo + (f64::from(i) + 0.5) * step;
+                let t = r - (x - x0);
+                let d = r - det::sqrt((r * r - t * t).max(0.0));
+                let u = x + 10.0;
+                let h = 2.0 - det::sqrt((4.0 - u * u).max(0.0));
+                d * h * step
+            })
+            .sum::<f64>()
+    };
     for rig in [false, true] {
         if rig {
             session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
         } else {
             session::set_thread_fixes([]).unwrap();
         }
-        let b = slot_beside_a_rounded_riser(false);
-        let before = b.volume(1e-12).unwrap();
-        round_slot_front_edge(&b, 0.45).unwrap();
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rig {rig}");
-        let v = b.volume(1e-12).unwrap();
-        assert!(rel(v, before - removed(0.45)) < 1e-9, "rig {rig}: {v}");
-        for r in [0.5, 1.0] {
-            let b = slot_beside_a_rounded_riser(true);
-            let before = b.volume(1e-12).unwrap();
-            round_slot_front_edge(&b, r).unwrap();
-            assert!(
-                b.check(CheckLevel::All).unwrap().is_valid(),
-                "rig {rig} r {r}"
-            );
-            let v = b.volume(1e-12).unwrap();
-            assert!(rel(v, before - removed(r)) < 1e-9, "rig {rig} r {r}: {v}");
-            let b = slot_beside_a_rounded_riser(false);
-            let before = b.volume(1e-12).unwrap();
-            if !rig {
+        for (square_foot, rs) in [(false, &[0.45, 0.5, 1.0][..]), (true, &[0.5, 1.0][..])] {
+            for &r in rs {
+                let b = slot_beside_a_rounded_riser(square_foot);
+                let before = b.volume(1e-12).unwrap();
                 round_slot_front_edge(&b, r).unwrap();
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-                assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
-                assert!(b.volume(1e-12).unwrap() < before, "r {r}");
-                continue;
+                let at = format!("rig {rig} square foot {square_foot} r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+                let cut = removed(r) + if square_foot { 0.0 } else { sliver(r) };
+                let v = b.volume(1e-12).unwrap();
+                assert!(rel(v, before - cut) < 1e-9, "{at}: {v}");
             }
-            let size = match round_slot_front_edge(&b, r) {
-                Err(Error::TooLarge {
-                    size,
-                    kind: FitKind::Radius,
-                    why: Some(RoomReason::RailLeavesFace),
-                    ..
-                }) => size,
-                other => panic!("r {r}: not the sized refusal: {other:?}"),
-            };
-            assert!(size > 0.4395 && size < 0.4505, "r {r}: {size}");
-            assert_eq!(
-                b.volume(1e-12).unwrap().to_bits(),
-                before.to_bits(),
-                "r {r}"
-            );
-            round_slot_front_edge(&b, size).unwrap();
-            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-            assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
         }
     }
 }
@@ -397,4 +394,87 @@ fn rounds_on_a_slots_walls_in_a_revolved_body_stop_at_its_ceiling() {
         named.push(size);
     }
     builds(&picks, named[0]);
+}
+
+/// The part of T-4583 (tickets.solidcraft.io/t/4583): the prism of (0, 0), (200, 0), (100, 100),
+/// (0, 100), 100 tall, its top front edge (y = 0, z = 100) rounded 90. That round leaves a strip
+/// of top 10 wide (90 <= y <= 100), and the slanted face x + y = 200 meets, in one smooth chain,
+/// the front face below the round (a vertical edge, z 0 to 10), the round (an arc of plane and
+/// cylinder) and the strip (the top edge from (110, 90, 100) to (100, 100, 100)).
+fn slanted_block_after_a_big_round() -> Body {
+    let b = prism(
+        &[(0.0, 0.0), (200.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+        100.0,
+    );
+    let e = edge_at(&b, [100.0, 0.0, 100.0]);
+    blend(&b, Blend::Round, &[e], &[90.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// T-4583: the chain of the slanted face's three edges rounded `r`.
+fn round_the_slanted_chain(b: &Body, r: f64) -> Result<Blended> {
+    let h = 45.0 * std::f64::consts::SQRT_2;
+    let picked = [
+        [110.0 + h, 90.0 - h, 10.0 + h],
+        [200.0, 0.0, 5.0],
+        [105.0, 95.0, 100.0],
+    ];
+    let edges = pick::edges(b, &picked, 1e-3).unwrap().unwrap();
+    assert_eq!(edges.len(), 3, "r {r}");
+    blend(b, Blend::Round, &edges, &[r; 3], &[], Corners::Filled)
+}
+
+/// T-4583: the ball of radius r on the top edge, at its point with y = `y_e`, touches the strip's
+/// plane at `y_e` - r / sqrt 2 (its section square to the edge, which runs along (-1, 1, 0), is
+/// the right-angle corner of the slanted face and the strip). It touches the strip itself
+/// (y >= 90) somewhere along the edge only while 100 - r / sqrt 2 >= 90: r <= 10 sqrt 2. Past
+/// that the round's rail lies past the strip's smooth edge with the 90 round all along, over the
+/// 90 round; but the round's end at (100, 100, 100) is cut off by the back face y = 100, which
+/// does not meet the 90 round (the strip lies between them), so the round has no face to end on
+/// there. It is refused as too large, naming that limit less the kernel's fit margin (a thousand
+/// of the edge's tolerance, 1e-5: 0.01), with the body untouched, and a round of that size
+/// builds. The limit is found by bisection on the ball's radius, a contact counting as off the
+/// strip once it lies past the strip's edge by more than the body's tolerance (at most 1e-4), so
+/// it is 10 sqrt 2 or up to sqrt 2 times that tolerance more. Before, 14.2 to 30 failed in the
+/// corner at that end with status 1001 ("Corner Edge Computation Failure"), and 35 and up were
+/// refused as cutting the part in pieces, naming 34.4 to 35.4, which failed too.
+#[test]
+fn a_chain_round_that_rolls_onto_a_round_its_end_face_misses_names_the_size_that_builds() {
+    all_fixes();
+    let limit = 10.0 * std::f64::consts::SQRT_2;
+    let builds = |r: f64| {
+        let b = slanted_block_after_a_big_round();
+        let before = b.volume(1e-12).unwrap();
+        round_the_slanted_chain(&b, r).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        assert!(b.volume(1e-12).unwrap() < before, "r {r}");
+    };
+    builds(14.0);
+    let mut named = Vec::new();
+    for r in [15.0, 30.0, 60.0] {
+        let b = slanted_block_after_a_big_round();
+        let before = b.volume(1e-12).unwrap();
+        let size = match round_the_slanted_chain(&b, r) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            }) => size,
+            other => panic!("r {r}: not the sized refusal: {other:?}"),
+        };
+        let least = limit - 0.01;
+        assert!(
+            least - 1e-9 <= size && size <= least + std::f64::consts::SQRT_2 * 1e-4,
+            "r {r}: {size}"
+        );
+        assert_eq!(
+            b.volume(1e-12).unwrap().to_bits(),
+            before.to_bits(),
+            "r {r}"
+        );
+        named.push(size);
+    }
+    builds(named[0]);
 }

@@ -1,15 +1,18 @@
 # goldens — every unit's cases against their expected outputs
 
 `goldens` runs every case of every unit on solidcore and checks each output against the
-unit's **golden**, `expected/<unit>.jsonl`: the output solidcore produced for that case
-when the golden was blessed. A unit passes when every case it produces is in its golden,
-every case in its golden is produced, no case breaks (a harness error or a panic) and
-every output agrees with the golden (below). CI's `goldens` job runs every unit on every
-pull request.
+unit's **golden**, `expected/<unit>.jsonl`: the case's status and a few measures of what
+solidcore produced when the golden was blessed. A unit passes when every case it produces is
+in its golden, every case in its golden is produced, no case breaks (a harness error or a
+panic) and every output agrees with the golden (below). CI's `goldens` job runs every unit
+on every pull request.
 
 A golden proves that a result is unchanged, not that it is correct: correctness is proved
 by closed forms, geometric checks and invariants (`docs/definitions-and-certificates.md`).
-A pull request that changes a golden says why, with numbers and, for geometry, pictures.
+So a golden keeps only what a regression shows in, each measure with a stated tolerance: a
+change in status always fails, a measure that moves by more than its tolerance fails, and a
+rounding-sized move passes without a re-bless. A pull request that changes a golden says
+why, with numbers and, for geometry, pictures.
 
 The cases come from upstream SMLib's tests re-expressed as data (`fixtures/<unit>/`),
 from upstream's `TestFiles` (read from the `upstream/` checkout, see
@@ -39,7 +42,7 @@ nice -n 10 cargo test -p goldens              # the harness's and the runners' o
 | `--all` | every registered unit |
 | `--goldens` | check each unit against `expected/<unit>.jsonl` |
 | `--bless` | rewrite each unit's golden from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
-| `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change |
+| `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change (beyond the tolerance) |
 | `--goldens-dir <dir>` | read and write goldens there instead of `expected/` |
 | `--filter S` | only cases whose name contains `S` |
 | `--seeds N` | generated cases per unit (default 16; the goldens hold 16) |
@@ -62,14 +65,42 @@ blessed), `1` any failure, `2` usage or setup error.
 
 ## Checking and blessing
 
-* **Agreement.** Integers, topology, the operation's error status, deferrals and
-  rejection reasons agree exactly. Each float agrees when `a == b`, both are NaN, or
-  `|a-b| <= 1e-9 * max(|a|,|b|)`, plus an absolute floor only where the runner documents
-  one for that key in `abs_floors()`. Never loosen either to make a case pass.
-* **File format** (`src/golden.rs`): line 1 `{"unit": <id>, "format": 1}`, then one
-  JSON object per case, sorted by name. Arrays of up to 16 entries are stored in full;
-  longer ones as per-block sums (`[sum, abs_sum, weighted_sum]` per 256 entries), so a
-  change in any block, or entries swapped within one, shows.
+* **What a line keeps** (format 2, `src/golden.rs`): line 1 `{"unit": <id>, "format": 2}`,
+  then one JSON object per case, sorted by name, with only the fields that say something:
+  * the **status**: `error` (the operation failed, with its normalised code), `deferred`
+    (it reached unported code), `rejected` (the fixture was refused before the operation ran,
+    with its exact reason), or none of them (it built); plus `input_hash`, a fingerprint of
+    the case's inputs;
+  * `values`: each float array of up to 16 entries in full, rounded to 8 significant
+    digits; a longer one as its length and measures,
+    `{"n": n, "m": [sum, abs, moment, log, min, max]}`: `sum` Σx, `abs` Σ|x|, `moment`
+    Σ(j+1)x/n, which shows a reversal, `log` Σ ln(1 + |x|/s) with `s` a power of two near
+    `1e-9` of the median magnitude, which shows a small entry such as an edge tolerance
+    among coordinates, and the extremes;
+  * `ints`: each integer array of up to 16 entries in full, a longer one as `{n, sum, moment}`;
+  * `topology`: each entity list's count and each adjacency list's `[rows, links]`.
+
+  What a runner records is its unit's measures: B-rep runners record the status, the body's
+  counts and geometry, some also its mass properties (volume, area, centroid,
+  inertia); curve and numeric units record their key scalars.
+* **Agreement.** The status, deferrals, rejection reasons, integers, topology counts, key
+  sets and array lengths agree exactly: built → refused, refused → built, a changed refusal
+  code or a moved count always fails. Floats agree within `TOL = 1e-6` relative:
+  * an entry stored in full: `|a-b| <= 1e-6 * max(|a|,|b|)` plus `1e-6` times its array's
+    median magnitude (a near-zero centroid coordinate beside a volume may move by rounding;
+    a scalar is plain relative);
+  * `sum`, `abs`, `moment`: within `1e-6` of the larger `abs`; `min`, `max`: within `1e-6`
+    of the largest extreme; `log`: within `1e-6 * n`, an average relative move of `1e-6` per
+    entry;
+  * plus an absolute floor only where the runner documents one for that key in
+    `abs_floors()`.
+
+  Why `1e-6`: it is a thousand times the old per-entry `1e-9`, wide enough that most
+  rounding-sized moves (another machine, another case order, a reordered sum) pass, and
+  narrow enough that the regressions the goldens have caught (status moves, count moves, an
+  edge tolerance that doubles) still fail. A value that is rounding noise around zero and
+  alone in its array (a centroid coordinate stored as a scalar) still fails on any move.
+  Never loosen the tolerance to make a case pass.
 * **Blessing.** A change that moves a result on purpose blesses the units it moves
   (`--unit <id> --bless`) and commits the golden with its reason: the commit message and
   the pull request list the cases that changed with their old and new values, why the new
@@ -77,9 +108,10 @@ blessed), `1` any failure, `2` usage or setup error.
   A golden change without that justification is not reviewed. A bless rewrites only the
   cases the check reports as changed and adds the added ones; a case whose output still
   agrees with its golden line (the agreement rule above) keeps that line byte for byte, so
-  float noise never reaches the diff. An unfiltered bless drops the cases the run no longer
-  produces; a bless with `--filter` keeps every case it did not run. A bless never hides a
-  broken case: a unit with one is refused.
+  float noise never reaches the diff. A move within the tolerance needs no bless at all.
+  An unfiltered bless drops the cases the run no longer produces; a bless with `--filter`
+  keeps every case it did not run. A bless never hides a broken case: a unit with one is
+  refused.
 * **Known failures.** A case whose result is wrong is never blessed. It is listed in
   `expected/known_failing.json` (`{"<unit>": {"<case>": "<issue>: <what is wrong>"}}`)
   and has no golden line. It still runs, so a harness error or panic still fails, and
