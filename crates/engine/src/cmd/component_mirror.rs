@@ -89,8 +89,10 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         let placed = solidcraft_doc::joints::occurrence_world(&s.doc, source);
         let normal = world.normal();
         let mut order = [0usize, 1, 2];
-        let along =
-            |k: usize| solidcraft_doc::apply_vector(&placed, [Vec3::X, Vec3::Y, Vec3::Z].get(k).copied().unwrap_or(Vec3::Z)).dot(normal).abs();
+        let along = |k: usize| {
+            let axis = solidcraft_doc::apply_vector(&placed, [Vec3::X, Vec3::Y, Vec3::Z].get(k).copied().unwrap_or(Vec3::Z));
+            solidcraft_kernel::affine::distance_along([0.0; 3], normal.into(), axis.into()).abs()
+        };
         order.sort_by(|a, b| along(*b).total_cmp(&along(*a)));
         let axis = match (symmetry, kind) {
             (Some(axis), _) => axis,
