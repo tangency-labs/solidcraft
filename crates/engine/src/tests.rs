@@ -55,6 +55,57 @@ mod weld_tests {
             assert_eq!(s.doc, before);
         }
     }
+    /// The joints found among every part of the design `JOINTS_DESIGN` names, written for a
+    /// picture to `JOINTS_OUT` (JSON: each part's edges as polylines, each found run with its
+    /// parts and kind). For looking at joint finding on a real design (T352: Test_Frame.sc).
+    #[test]
+    #[ignore = "writes a picture's data for a design named in JOINTS_DESIGN"]
+    fn found_joints_of_a_design_for_a_picture() {
+        let (Ok(path), Ok(out)) = (std::env::var("JOINTS_DESIGN"), std::env::var("JOINTS_OUT")) else {
+            panic!("set JOINTS_DESIGN and JOINTS_OUT");
+        };
+        let (doc, saved) = crate::io::read_design_file(&path, None::<fn(crate::io::DesignPreview)>).unwrap();
+        let s = Session::opened(doc, saved.as_ref());
+        let state = s.model.state();
+        let parts: Vec<&solidcraft_kernel::Body> = state.bodies.iter().map(|b| &b.body).collect();
+        use solidcraft_doc::weld_joints::{DEFAULT_REACH_MM, FoundJoint, PickedJoint, find_joints, find_joints_among};
+        // Where finding among all parts fails, each pair on its own (no third part cutting a
+        // run), the pairs that fail named, so the picture shows what is found.
+        let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap_or_else(|e| {
+            println!("among all parts: {e}; pair by pair");
+            let mut out = Vec::new();
+            for i in 0..parts.len() {
+                for j in i + 1..parts.len() {
+                    match find_joints([parts[i], parts[j]], DEFAULT_REACH_MM) {
+                        Ok(found) => {
+                            out.extend(found.into_iter().map(|joint: FoundJoint| PickedJoint { parts: [i, j], joint, stretch: None, contact: None }))
+                        }
+                        Err(e) => println!("pair {} / {}: {e}", state.bodies[i].name, state.bodies[j].name),
+                    }
+                }
+            }
+            out
+        });
+        let bodies: Vec<Value> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let edges: Vec<Vec<[f64; 3]>> =
+                    b.body.edge_polylines(0.05).unwrap().iter().map(|e| e.iter().map(|p| [p.x, p.y, p.z]).collect()).collect();
+                serde_json::json!({"name": b.name, "edges": edges})
+            })
+            .collect();
+        // A run round a bend carries its arc (T347), so the picture draws it round.
+        let runs: Vec<Value> = joints
+            .iter()
+            .map(|j| {
+                let arc = j.joint.arc.as_ref().map(|a| serde_json::json!({"centre": a.centre, "axis": a.axis, "radius": a.radius, "sweep": a.sweep}));
+                serde_json::json!({"parts": j.parts, "kind": format!("{:?}", j.joint.kind), "path": j.joint.path, "arc": arc})
+            })
+            .collect();
+        println!("{} parts, {} joints", bodies.len(), runs.len());
+        std::fs::write(&out, serde_json::json!({"design": path, "parts": bodies, "joints": runs}).to_string()).unwrap();
+    }
     #[test]
     fn weld_create_is_a_graphic_and_undoable() {
         let mut s = Session::default();

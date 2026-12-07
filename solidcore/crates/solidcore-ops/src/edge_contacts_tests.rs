@@ -18,7 +18,7 @@
 )]
 
 use super::*;
-use crate::body::{make_box, make_sphere};
+use crate::body::{make_box, make_cylinder, make_sphere};
 use crate::boolean::{boolean, BooleanOp};
 use solidcore::query::edge_contacts::FacePlane;
 use solidcore::Point3;
@@ -603,4 +603,70 @@ fn open_stretches_among_no_bodies_refuses_what_is_not_finite() {
             Err(Error::Argument)
         ));
     }
+}
+
+/// A quarter of a ring about the z axis, radii `inner` to `outer`, z 0 to 20, in x, y >= 0: a
+/// flange's bend seen from above.
+fn quarter_ring(inner: f64, outer: f64) -> Body {
+    let ring = boolean(
+        make_cylinder([0.0, 0.0, 0.0], outer, 20.0).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], inner, 22.0).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let quarter = make_box([0.0, 0.0, -1.0], [30.0, 30.0, 22.0]).unwrap();
+    boolean(ring, quarter, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn bends_side_by_side_meet_flush_round_their_arcs_top_and_bottom() {
+    // Radii 10 to 13 inside 14 to 17: a 1 mm gap between the bends, flush at z 20 and z 0.
+    let inside = quarter_ring(10.0, 13.0);
+    let outside = quarter_ring(14.0, 17.0);
+    for (a, b, radius) in [(&inside, &outside, 13.0), (&outside, &inside, 14.0)] {
+        let arcs: Vec<Contact> = contacts_of(a, b)
+            .into_iter()
+            .filter(|c| c.arc.is_some())
+            .collect();
+        assert_eq!(arcs.len(), 2, "{arcs:?}");
+        let mut heights = Vec::new();
+        for c in &arcs {
+            assert_eq!(c.kind, ContactKind::Flush);
+            let arc = c.arc.unwrap();
+            close(arc.radius, radius);
+            close(arc.sweep, std::f64::consts::FRAC_PI_2);
+            for (got, want) in arc.centre.iter().zip([0.0, 0.0]) {
+                close(*got, want);
+            }
+            close(c.gap[0], 1.0);
+            close(c.gap[1], 1.0);
+            // Both ends on the circle, at the flush faces' height, the air straight out of them.
+            for p in c.run {
+                // Squared (ops takes no roots): within 1e-6 of the radius is within 2r·1e-6 here.
+                let off = p[0] * p[0] + p[1] * p[1] - radius * radius;
+                assert!(
+                    off.abs() < 2.0 * radius * 1e-6,
+                    "{p:?} off the circle of radius {radius}"
+                );
+                close(p[2], arc.centre[2]);
+            }
+            close(c.air[2].abs(), 1.0);
+            close(arc.axis[2].abs(), 1.0);
+            heights.push(arc.centre[2]);
+        }
+        heights.sort_by(f64::total_cmp);
+        close(heights[0], 0.0);
+        close(heights[1], 20.0);
+    }
+}
+
+#[test]
+fn bends_farther_apart_than_the_reach_are_not_flush() {
+    // 13 to 20: 7 mm across, past the 5 mm reach; 10 inside 23 faces no inside of the other.
+    let a = quarter_ring(10.0, 13.0);
+    let far = quarter_ring(20.0, 23.0);
+    assert!(contacts_of(&a, &far).iter().all(|c| c.arc.is_none()));
 }
