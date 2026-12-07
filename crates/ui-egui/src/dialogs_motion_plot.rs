@@ -7,6 +7,7 @@ use crate::dialogs_assembly::stop_text;
 #[cfg(test)]
 use crate::tool_form::motion_controls::value_at;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -49,6 +50,8 @@ pub struct Analysis {
     collisions: Option<(u64, Result<Value, String>)>,
     /// The collision check under way, off the window thread.
     check: Option<Check>,
+    /// The picked parts' occurrences ([`picked_occurrences`]).
+    picked: Vec<Picked>,
 }
 
 /// A collision check under way, off the window thread: where it leaves its reply, what it was
@@ -56,7 +59,7 @@ pub struct Analysis {
 /// design changed since is dropped), and when it started.
 #[derive(Clone, Debug)]
 pub struct Check {
-    reply: std::sync::Arc<std::sync::Mutex<Option<Result<Value, String>>>>,
+    reply: Arc<std::sync::Mutex<Option<Result<Value, String>>>>,
     key: u64,
     design: std::sync::Weak<solidcraft_engine::doc::Document>,
     started: f64,
@@ -133,20 +136,34 @@ fn key_of(x: impl std::fmt::Debug) -> u64 {
     h.finish()
 }
 
-/// The occurrences of the bodies picked in input `i` (the instance each pick is on).
-fn picked_occurrences(s: &Session, inputs: &[SelInput], i: usize) -> Vec<u64> {
+/// The occurrences found for picked bodies: in this design and world, for these names.
+/// Occurrences found for picks, with the design and world they were found in: held weakly, so
+/// that the dialog does not keep a closed design or an old world.
+type Picked = (Weak<solidcraft_engine::doc::Document>, Weak<solidcraft_engine::doc::ModelState>, Vec<String>, Vec<u64>);
+
+/// The occurrences of the bodies picked in input `i` (the instance each pick is on), kept in
+/// `kept` for the design, world and picks they were found for: finding them walks every body of
+/// the world, a twentieth of each frame on a large assembly while its study played.
+fn picked_occurrences(s: &Session, inputs: &[SelInput], i: usize, kept: &mut Vec<Picked>) -> Vec<u64> {
     let names: Vec<&str> = inputs.get(i).map(|inp| inp.items.iter().filter_map(crate::dialogs_assembly::body_of).collect()).unwrap_or_default();
+    let world = s.model.state();
+    // A held design keeps its allocation, so its address names it while it is held.
+    kept.retain(|(doc, w, _, _)| std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&s.doc)) && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&world)));
     if names.is_empty() {
         return Vec::new();
     }
+    if let Some((_, _, _, out)) = kept.iter().find(|(_, _, n, _)| n.iter().map(String::as_str).eq(names.iter().copied())) {
+        return out.clone();
+    }
     let mut out = Vec::new();
-    for (name, _, path, _) in s.doc.body_frames(&s.model.state()) {
+    for (name, _, path, _) in s.doc.body_frames(&world) {
         if let Some(o) = path.last().filter(|_| names.contains(&name.as_str()))
             && !out.contains(o)
         {
             out.push(*o);
         }
     }
+    kept.push((Arc::downgrade(&s.doc), Arc::downgrade(&world), names.iter().map(|n| n.to_string()).collect(), out.clone()));
     out
 }
 
@@ -191,7 +208,7 @@ fn collision_rows(
     let assembly = &app.session.doc.assembly;
     let sets = assembly.contact_all || assembly.contact_sets.iter().any(|c| !c.suppressed);
     a.among = if sets { a.among.min(1) } else { 0 };
-    let (parts, against) = (picked_occurrences(&app.session, inputs, 1), picked_occurrences(&app.session, inputs, 2));
+    let (parts, against) = (picked_occurrences(&app.session, inputs, 1, &mut a.picked), picked_occurrences(&app.session, inputs, 2, &mut a.picked));
     let among = if !parts.is_empty() {
         let mut p = json!({"occurrences": parts});
         if !against.is_empty() {
@@ -214,7 +231,7 @@ fn collision_rows(
             Ok(Some(r)) => {
                 // A reply of a design changed since (a script, the control channel, undo) is
                 // dropped: it says nothing about the design as it is now.
-                if c.key == key && c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                if c.key == key && c.design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &app.session.doc)) {
                     a.collisions = Some((key, r));
                 }
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -292,7 +309,7 @@ fn collision_rows(
 /// a kernel thread, so a slow pair does not freeze the window until the app is closed (#15333).
 /// The reply comes in a later frame. With no threads (the browser) the check runs here.
 fn start_check(app: &SolveApp, st: &Value, p: Value, key: u64) -> Check {
-    let check = Check { reply: Default::default(), key, design: std::sync::Arc::downgrade(&app.session.doc), started: crate::now_ms() };
+    let check = Check { reply: Default::default(), key, design: Arc::downgrade(&app.session.doc), started: crate::now_ms() };
     let out = check.reply.clone();
     #[cfg(not(target_arch = "wasm32"))]
     if app.apply_off_thread.is_some() {
