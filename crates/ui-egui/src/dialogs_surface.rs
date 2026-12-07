@@ -16,7 +16,7 @@ use solidcraft_engine::kernel::{Construction, Continuity};
 use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
+use crate::dialogs::{Kind, OPS, op_index};
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -619,7 +619,10 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
+            enter |= render(
+                host,
+                [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
+            );
         }
         Surf::Extend { distance, to_object, mode } => {
             let mut extent = usize::from(*to_object);
@@ -1496,7 +1499,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
-        for (k, v) in extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction")) {
+        // The Component name goes with New Component only (`dialogs_new_component::apply`).
+        for (k, v) in
+            extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME)
+        {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
