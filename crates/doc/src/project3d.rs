@@ -156,7 +156,18 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     // The pieces end at the imprint's shared vertices, which the kernel places within its
     // intersection tolerance; ten times that, as when it sews sheets, joins them and nothing else.
     let tol = 10.0 * ba.tolerance().max(bb.tolerance()).max(1e-9);
-    Ok(join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol))
+    let size = ba.size().max(bb.size()).max(1.0);
+    let mut wires = join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol);
+    // Each piece without the joints it runs through smoothly: the same curve on fewer control
+    // points, the moves within rounding of the bodies' size.
+    for (_, curves) in &mut wires {
+        for piece in curves.iter_mut() {
+            if let Ok(compact) = crate::kernel::curves::without_smooth_joints(&piece.curve, 1e-9 * size) {
+                piece.curve = compact;
+            }
+        }
+    }
+    Ok(wires)
 }
 
 /// The kernel body a side is intersected as: its model body (and face patch), or the curve's `sheet`.
