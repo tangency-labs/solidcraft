@@ -65,7 +65,7 @@ use solidcore::sweep::segments::{
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
-use solidcore::sweep::skin_round_walls::walls_as_cylinders;
+use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;
@@ -87,8 +87,12 @@ pub use solidcore::geom::certified::Verdict;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
-/// The cylinder a profile curve's sections all lie on ([`skin_with_round_walls`]).
-pub use solidcore::sweep::skin_round_walls::RoundWall;
+/// A station map of [`skin_with_round_walls`]: a point `p` goes to `columns[0] p.x +
+/// columns[1] p.y + columns[2] p.z + translation`.
+pub use solidcore::sweep::skin_round_walls::StationMap;
+
+/// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
+pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
 use crate::error::status;
@@ -3300,30 +3304,38 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
 }
 
 /// The skin through `curves` (`counts[i]` curves a section, interpolated across the sections at
-/// `degree`, the ends capped when `cap`: `SmApiCreateSkinPrimitive`), each side wall swept from
-/// profile curves of one cylinder only made that cylinder where it lies on it. `round` names, per
-/// profile curve (a section's curves in order), the cylinder every section of that curve lies on,
-/// `None` for any other: the caller's rule, such as a twisted straight sweep's rim arcs. A wall
-/// that strays from its cylinder, or whose replacement fails, stays the skin's B-spline
-/// (`solidcore::sweep::skin_round_walls`). With no round curve, the plain skin.
+/// `degree`, the ends capped when `cap`: `SmApiCreateSkinPrimitive`), the sections the profile
+/// placed by each of `stations`, each side wall swept from profile arcs that every station
+/// carries onto one cylinder made that cylinder where it is proved to lie on it. `arcs` names,
+/// per profile curve (a section's curves in order), the arc it is (`(centre, axis, radius)`),
+/// `None` for any other curve; which arcs the stations carry onto a cylinder is the kernel's
+/// test (`arc_round_wall`), and a wall that is not proved on its cylinder, or whose replacement
+/// fails, stays the skin's B-spline (`solidcore::sweep::skin_round_walls`). With no such arc,
+/// the plain skin.
 ///
 /// # Errors
 /// The skin's; a wall's rollback snapshot.
+#[allow(clippy::too_many_arguments)] // the skin's arguments, the arcs and the stations
 pub fn skin_with_round_walls(
     k: &mut Kernel,
     counts: &[usize],
     curves: &[Option<&KCurve>],
     degree: usize,
     cap: bool,
-    round: &[Option<RoundWall>],
+    arcs: &[Option<ProfileArc>],
+    stations: &[StationMap],
 ) -> std::result::Result<Brep, SolidError> {
+    let round: Vec<Option<RoundWall>> = arcs
+        .iter()
+        .map(|arc| arc.and_then(|(c, a, r)| arc_round_wall(c, a, r, stations)))
+        .collect();
     if !round.iter().any(Option::is_some) {
         return create_skin_primitive(k, counts, curves, degree, cap).map(|r| r.brep);
     }
     let (skin, sources) = create_skin_primitive_with_sources(k, counts, curves, degree, cap)?;
     let mut brep = skin.brep;
     if let SkinSources::Traced(faces) = sources {
-        let walls = round_walls(&faces, round);
+        let walls = round_walls(&faces, &round);
         if !walls.is_empty() {
             walls_as_cylinders(k, &mut brep, &walls)?;
         }

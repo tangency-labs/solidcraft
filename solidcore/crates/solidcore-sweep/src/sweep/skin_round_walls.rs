@@ -4,20 +4,28 @@
 //! wall's sections all lie on one circular cylinder (a profile arc centred on a sweep's axis,
 //! carried by turns about that axis and moves along it: a twisted straight sweep's rim) hands the
 //! wall and its cylinder here. The skin interpolates exact sections, so between them it strays
-//! from the cylinder by its interpolation error only; where the wall and its edges stay within
-//! [`ROUND_SHARE`] of the B-rep's tolerance of the cylinder ([`stray`], sampled across every span
-//! of the net and along every edge), the wall takes the cylinder and its UV trims are made again
-//! from its edges' 3D curves (`ReplaceSurface` with `bCreateUVTrimCurves`), as
-//! [`crate::sweep::skin_flat_walls`] does for flat walls. Everything a cylinder answers in closed
-//! form (point projection, intersections, offsets, mass properties) then is.
+//! from the cylinder by its interpolation error only. Where the wall and its edges are proved
+//! within [`ROUND_SHARE`] of the B-rep's tolerance of the cylinder, and clear of the half-plane
+//! its seam is placed in, by closed-form enclosures over their Bézier pieces ([`bound`]: the
+//! distance from the axis as a polynomial in Bernstein form, rounding counted; nothing
+//! sampled), the wall takes the cylinder and its UV trims are made again from its edges' 3D
+//! curves (`ReplaceSurface` with `bCreateUVTrimCurves`), as [`crate::sweep::skin_flat_walls`]
+//! does for flat walls. Everything a cylinder answers in closed form (point projection,
+//! intersections, offsets, mass properties) then is. Points on the wall choose only where the
+//! seam goes and which way the cylinder faces; the enclosures decide.
 //!
-//! A wall that turns a whole turn or more about the axis, has no clear side, strays further, or
-//! whose replacement fails is left as it was (the replacement is rolled back): a skin that builds
-//! never fails here.
+//! A wall that turns a whole turn or more about the axis, has no clear side, is not proved
+//! within the bound or clear of its seam, or whose replacement fails is left as it was (the
+//! replacement is rolled back): a skin that builds never fails here.
 
 use std::cmp::Ordering;
 use std::f64::consts::{PI, TAU};
 
+mod bound;
+
+use crate::blend::fillet_section::certificate::NurbsCurve;
+use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{EntityRef, Result};
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3};
@@ -34,9 +42,8 @@ use crate::topology::{Brep, FaceId};
 /// their tolerance of the cylinder.
 pub const ROUND_SHARE: f64 = 0.1;
 
-/// Samples across each span of the wall's net, each way; and along each edge.
+/// Samples across each span of the wall's net, each way, to choose the seam and the side.
 const PER_SPAN: usize = 4;
-const PER_EDGE: usize = 32;
 
 /// The most a wall may turn about its axis and still take one cylinder whose seam lies outside it.
 const MOST_TURN: f64 = TAU - 0.2;
@@ -66,6 +73,55 @@ impl RoundWall {
             (r.length() - self.radius).abs(),
         )
     }
+}
+
+/// A station map of a sweep: a point `p` goes to `columns[0] p.x + columns[1] p.y +
+/// columns[2] p.z + translation`.
+pub type StationMap = ([[f64; 3]; 3], [f64; 3]);
+
+/// The cylinder every one of `stations` carries a profile arc onto (the arc about `centre` along
+/// `axis`, of `radius`): each map rigid (its columns orthonormal to 1e-12), turning the arc's
+/// axis onto itself and keeping its centre on the line through it along the axis (to 1e-10 of
+/// the arc's size), as a twisted straight sweep's maps carry a rim arc centred on its axis. A
+/// candidate only: the wall swept from the arc takes the cylinder once [`walls_as_cylinders`]
+/// proves it lies on it. `None` for any other arc, or numbers that are not finite.
+#[must_use]
+pub fn arc_round_wall(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    stations: &[StationMap],
+) -> Option<RoundWall> {
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    if !(centre.iter().chain(&axis).all(|x| x.is_finite()) && radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let (o, a) = (v(centre), v(axis));
+    let length = a.length();
+    if !(length > 1e-12 && length.is_finite()) {
+        return None;
+    }
+    let n = a * (1.0 / length);
+    let scale = 1.0 + o.length() + radius;
+    let carried = |(columns, t): &StationMap| {
+        let c = columns.map(v);
+        let apply = |p: Vec3| c[0] * p.x + c[1] * p.y + c[2] * p.z;
+        let rigid = c.iter().enumerate().all(|(i, ci)| {
+            c.iter()
+                .enumerate()
+                .all(|(j, cj)| (ci.dot(*cj) - if i == j { 1.0 } else { 0.0 }).abs() <= 1e-12)
+        });
+        let m = apply(n);
+        let moved = apply(o) + v(*t) - o;
+        rigid
+            && m.cross(n).length() <= 1e-12
+            && (moved - n * moved.dot(n)).length() <= 1e-10 * scale
+    };
+    stations.iter().all(carried).then_some(RoundWall {
+        origin: o,
+        axis: n,
+        radius,
+    })
 }
 
 /// Each of `walls` of `b` that lies on its cylinder made that cylinder (see the module). Returns
@@ -110,10 +166,10 @@ pub fn walls_as_cylinders(
     Ok(made)
 }
 
-/// The points sampled on face `f`: across its B-spline wall, `PER_SPAN` each way per span of its
-/// net, in rows; then along each of its edges. `None` for a face that is not a B-spline wall or
-/// whose evaluation fails.
-fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec<Point3>, Vec3)> {
+/// The points sampled on face `f` across its B-spline wall, `PER_SPAN` each way per span of its
+/// net, in rows, and its normal at the middle of its domain: for the choices of the seam and the
+/// side. `None` for a face that is not a B-spline wall or whose evaluation fails.
+fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec3)> {
     let surface = b.face(f).ok()?.surface.as_ref()?;
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return None;
@@ -122,9 +178,9 @@ fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec<Poi
     let (nu, nv, _) = spline.control_points().ok()?;
     let domain = surface.natural_uv_domain_with_nurb(k).ok()?;
     let (cu, cv) = (nu.max(1) * PER_SPAN, nv.max(1) * PER_SPAN);
-    let mut rows = Vec::with_capacity(cu + 1);
+    let mut rows = Vec::new();
     for i in 0..=cu {
-        let mut row = Vec::with_capacity(cv + 1);
+        let mut row = Vec::new();
         for j in 0..=cv {
             let uv = domain.evaluate(i as f64 / cu as f64, j as f64 / cv as f64);
             row.push(surface.evaluate_point(k, uv).ok()?);
@@ -135,29 +191,60 @@ fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec<Poi
     let normal = surface
         .evaluate_normal(k, middle, Side::Left, Side::Left)
         .ok()?;
-    let mut along = Vec::new();
-    for e in face_edges(b, f).ok()? {
-        let edge = b.edge(e).ok()?;
-        let curve = edge.curve.as_ref()?;
-        for i in 0..=PER_EDGE {
-            along.push(
-                curve
-                    .evaluate_point(k, edge.interval.evaluate(i as f64 / PER_EDGE as f64))
-                    .ok()?,
-            );
-        }
-    }
-    Some((rows, along, normal))
+    Some((rows, normal))
 }
 
-/// The bounded cylinder face `f` lies on, within `most` of `wall`: its seam half a turn from the
-/// middle of the wall's turn, its height the wall's with a margin, its natural normal the way the
+/// The heights along `wall`'s axis that face `f` and its edges span, once they are proved
+/// within `most` of `wall` and clear of the half-plane from its axis towards `x` (`y` the axis
+/// across it), enclosed ([`bound`]). `None` when they are not, or the face is not a B-spline
+/// wall or an edge has no B-spline form.
+fn certified(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    wall: &RoundWall,
+    most: f64,
+    (x, y): (Vec3, Vec3),
+) -> Option<(f64, f64)> {
+    let surface = b.face(f).ok()?.surface.as_ref()?;
+    let SurfaceKind::BSpline(spline) = surface.kind() else {
+        return None;
+    };
+    let mut pieces = bound::surface_patches(&Nurbs::of(spline).ok()?)?;
+    for e in face_edges(b, f).ok()? {
+        let curve = b.edge(e).ok()?.curve.as_ref()?;
+        let spline = curve.bspline_part(k).ok()??;
+        pieces.extend(bound::curve_pieces(&NurbsCurve::of(&spline).ok()?)?);
+    }
+    let cylinder = bound::Cylinder {
+        origin: wall.origin,
+        axis: wall.axis,
+        radius: wall.radius,
+    };
+    let mut budget = bound::PIECE_BUDGET;
+    for piece in &pieces {
+        if !bound::within(piece, &cylinder, most, &mut budget)
+            || !bound::clear_of(piece, wall.origin, x, y, &mut budget)
+        {
+            return None;
+        }
+    }
+    let h = pieces
+        .iter()
+        .map(|p| bound::heights(p, &cylinder))
+        .reduce(Ivl::hull)?;
+    h.is_finite().then_some((h.lo, h.hi))
+}
+
+/// The bounded cylinder face `f` lies on, proved within `most` of `wall` ([`certified`]): its
+/// seam half a turn from the middle of the wall's turn (as its samples show it, and proved clear
+/// of the wall), its height the wall's enclosed with a margin, its natural normal the way the
 /// B-spline's points at the middle of its domain. `None` otherwise.
 fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> Option<Surface> {
     if !(wall.radius.is_finite() && wall.radius > 0.0 && most.is_finite() && most > 0.0) {
         return None;
     }
-    let (rows, along, normal) = samples(k, b, f)?;
+    let (rows, normal) = samples(k, b, f)?;
     let first = *rows.first()?.first()?;
     let w = first - wall.origin;
     let r0 = w - wall.axis * w.dot(wall.axis);
@@ -166,17 +253,14 @@ fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> 
     }
     let x0 = r0 * (1.0 / r0.length());
     // The wall's turn about the axis from its first sample, unwrapped from sample to sample along
-    // the rows and down their first column.
+    // the rows and down their first column: where the seam goes.
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut zlo, mut zhi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut stray: f64 = 0.0;
     let mut row_start = 0.0;
     let mut last_first: Option<f64> = None;
     for row in &rows {
         let mut prev: Option<f64> = None;
         for (j, &p) in row.iter().enumerate() {
-            let (h, a, off) = wall.place(p, x0);
-            stray = stray.max(off);
+            let (_, a, _) = wall.place(p, x0);
             let unwrapped = match (j, prev, last_first) {
                 (0, _, None) => a,
                 (0, _, Some(l)) => l + wrap(a - l),
@@ -188,17 +272,11 @@ fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> 
             }
             prev = Some(unwrapped);
             (lo, hi) = (lo.min(unwrapped), hi.max(unwrapped));
-            (zlo, zhi) = (zlo.min(h), zhi.max(h));
         }
         last_first = Some(row_start);
     }
-    for &p in &along {
-        stray = stray.max(wall.place(p, x0).2);
-    }
     let below = |a: f64, b: f64| a.partial_cmp(&b) == Some(Ordering::Less);
-    let at_most =
-        |a: f64, b: f64| matches!(a.partial_cmp(&b), Some(Ordering::Less | Ordering::Equal));
-    if !at_most(stray, most) || !below(hi - lo, MOST_TURN) || !below(zlo, zhi) {
+    if !below(hi - lo, MOST_TURN) {
         return None;
     }
     // Which side: the B-spline's normal along the radius out (the cylinder's natural normal) or in.
@@ -215,6 +293,10 @@ fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> 
     let (sin, cos) = det::sin_cos(seam);
     let x = x0 * cos + y0 * sin;
     let y = wall.axis.cross(x);
+    let (zlo, zhi) = certified(k, b, f, wall, most, (x, y))?;
+    if !below(zlo, zhi) {
+        return None;
+    }
     let margin = 0.25 * (zhi - zlo) + 1e-3;
     let base = wall.origin + wall.axis * (zlo - margin);
     Some(Surface::from(Cone::new_cylinder_bounded(

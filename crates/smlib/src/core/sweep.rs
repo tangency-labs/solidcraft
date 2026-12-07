@@ -48,7 +48,7 @@ use solidcore::topology::brep::p8::{FaceBuildEnv, create_planar_face_with_3d_cur
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{Brep, FaceId};
 use solidcore::{EntityRef, SolidError};
-use solidcore_ops::sweep::{RoundWall, skin_with_round_walls};
+use solidcore_ops::sweep::skin_with_round_walls;
 
 use super::blend::status;
 use super::{Body, run};
@@ -944,35 +944,6 @@ fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
     called(BSplineCurve::create_canonical(&data)).map(Curve::from)
 }
 
-/// Per profile curve, the cylinder each of its sections lies on when it is an arc that every
-/// station carries onto one cylinder: the station's map rigid (its columns orthonormal), the arc's
-/// axis kept along itself and its centre kept on the line through the centre along that axis.
-/// `None` for any other curve.
-fn round_arcs(profile: &[Profile], stations: &[Affine]) -> Vec<Option<RoundWall>> {
-    profile
-        .iter()
-        .map(|c| {
-            let Profile::Arc { center, axis, radius, .. } = c else { return None };
-            let (center, axis, radius) = (*center, *axis, *radius);
-            let n = unit(axis)?;
-            let o = Vec3::new(center[0], center[1], center[2]);
-            if !(radius.is_finite() && radius > 0.0) {
-                return None;
-            }
-            let scale = 1.0 + o.length() + radius;
-            let col = |s: &Affine, i: usize| Vec3::new(s.m[i][0], s.m[i][1], s.m[i][2]);
-            let apply = |s: &Affine, v: Vec3| col(s, 0) * v.x + col(s, 1) * v.y + col(s, 2) * v.z;
-            let rigid = |s: &Affine| (0..3).all(|i| (0..3).all(|j| (col(s, i).dot(col(s, j)) - if i == j { 1.0 } else { 0.0 }).abs() <= 1e-12));
-            let on_axis = |s: &Affine| {
-                let m = apply(s, n);
-                let c = apply(s, o) + Vec3::new(s.t[0], s.t[1], s.t[2]) - o;
-                m.cross(n).length() <= 1e-12 && (c - n * c.dot(n)).length() <= 1e-10 * scale
-            };
-            stations.iter().all(|s| rigid(s) && on_axis(s)).then_some(RoundWall { origin: o, axis: n, radius })
-        })
-        .collect()
-}
-
 /// `smlib_sweep_stations`: the profile placed by each station, its sections skinned through
 /// (`SmApiCreateSkinPrimitive`, cubic across them or as high as their number allows), the ends
 /// capped, or joined by `SmApiStitchIntoSolid`.
@@ -1008,10 +979,17 @@ pub(crate) fn sweep_stations(profile: &[Profile], stations: &[Affine], end: Ends
         let degree = (stations.len() - 1).min(3);
         let refs: Vec<Option<&Curve>> = sections.iter().map(Some).collect();
         // A profile arc every station carries onto one cylinder (a twisted straight sweep's rim):
-        // its wall is made that exact cylinder, once the skin is built
+        // its wall is made that exact cylinder once the skin is built and the wall proved on it
         // ([`solidcore_ops::sweep::skin_with_round_walls`]).
-        let round = round_arcs(profile, stations);
-        let mut r = match skin_with_round_walls(k, &counts, &refs, degree, end == Ends::Capped, &round) {
+        let arcs: Vec<_> = profile
+            .iter()
+            .map(|c| match c {
+                Profile::Arc { center, axis, radius, .. } => Some((*center, *axis, *radius)),
+                _ => None,
+            })
+            .collect();
+        let maps: Vec<_> = stations.iter().map(|s| (s.m, s.t)).collect();
+        let mut r = match skin_with_round_walls(k, &counts, &refs, degree, end == Ends::Capped, &arcs, &maps) {
             Ok(r) => r,
             Err(e) => return Ok(Err(status(e))),
         };

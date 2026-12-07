@@ -129,6 +129,7 @@ use crate::intersect::point_class::{
 };
 use crate::kernel::Kernel;
 use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
+use crate::mass::loop_moments::{projected_area_sign, CoordinatePlane, LoopPiece};
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -1070,15 +1071,19 @@ pub fn compute_loop_orientation_3d(
     loop_orientation_3d(k, b, f, &edgeuses, uv_bounds)
 }
 
-/// Not upstream: the orientation of a loop on a planar face from its signed area, Green's
-/// theorem over the edge uses' 3D curves along the plane's natural normal (the plane's UV map is
-/// linear, so this has the UV area's sign): each knot span integrated by the eight-point
-/// Gauss-Legendre rule on the whole span and on its halves, the difference of the two the error.
-/// The side is taken only when the area clears eight times that error and the walk's floor (1e-8
-/// of the loop's box, as [`loop_orientation_3d`] takes it in UV); otherwise, and for a face that is
-/// not a plane or an edge it cannot evaluate, `None`: the walk decides. A loop of a skin's section
-/// face (a few dozen lines and arcs) took the walk a millisecond and more; this takes some hundred
-/// evaluations.
+/// Not upstream: the orientation of a loop on a planar face from the sign of its certified signed
+/// area ([`projected_area_sign`]): its edge uses' 3D curves (each on its edge's range, in the
+/// edge use's sense) seen along the axis the plane's natural normal is nearest, so that no
+/// coordinate is rotated or rounded. A planar loop seen along an axis has its area times the
+/// normal's component along it, so the sign there, times that component's, is the sign about
+/// the normal, which the plane's linear UV map keeps. The side is taken only when the area
+/// clears `2 tol L` (`tol` the B-rep's tolerance, `L` the length of the curves' control
+/// polygons, which bounds theirs): edges within their tolerance of where they are, and out of
+/// the plane by as much, can move the area by about that, so a thinner loop (a sliver whose
+/// side is not defined at the tolerance) is the walk's to decide, as before. `None` (the walk
+/// decides) for that, a face that is not a plane, an edge with no B-spline form, or an
+/// enclosure that does not decide within its budget. A loop of a skin's section face (a few
+/// dozen lines and arcs) took the walk a millisecond and more.
 fn planar_loop_orientation(
     k: &Kernel,
     b: &Brep,
@@ -1098,79 +1103,66 @@ fn planar_loop_orientation(
     else {
         return Ok(None);
     };
-    let gauss = |curve: &Curve, lo: f64, hi: f64, reference: Point3| -> Result<Option<f64>> {
-        let (mid, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
-        let mut sum = 0.0;
-        for &(x, w) in &crate::sweep::skin_ends::GAUSS_8 {
-            let d = curve.evaluate(k, mid + h * x, 1, false, false)?;
-            let (Some(&at), Some(&tangent)) = (d.first(), d.get(1)) else {
-                return Ok(None);
-            };
-            sum += (at - reference).cross(tangent).dot(normal) * w * h;
-        }
-        Ok(Some(sum))
+    let n = [normal.x, normal.y, normal.z];
+    let Some(plane) = CoordinatePlane::facing(n) else {
+        return Ok(None);
     };
-    let mut reference: Option<Point3> = None;
-    let (mut coarse, mut fine) = (0.0, 0.0);
-    let mut lo3 = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi3 = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (_, along) = plane.split(n);
+    let mut curves = Vec::new();
     for &eu in edgeuses {
         let Some(edge) = eu1::edge(b, eu)? else {
             return Ok(None);
         };
-        let curve = edge_curve(b, edge)?;
-        let interval = edge::interval(b, edge)?;
-        if interval.length() <= 0.0 {
-            return Ok(None);
-        }
-        let sign = if eu1::orientation(b, eu)? == OrientType::Same {
-            1.0
-        } else {
-            -1.0
+        let spline = match edge_curve(b, edge)?.bspline_part(k) {
+            Ok(Some(spline)) => spline,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
         };
-        let (knots, _) = curve.knots_with_status(k, Some(&interval))?.into_result()?;
-        let mut breaks = vec![interval.min()];
-        for &knot in &knots {
-            if breaks.last().is_some_and(|&last| knot > last) && knot < interval.max() {
-                breaks.push(knot);
+        let Ok(curve) = NurbsCurve::of(&spline) else {
+            return Ok(None);
+        };
+        let interval = edge::interval(b, edge)?;
+        let forwards = eu1::orientation(b, eu)? == OrientType::Same;
+        curves.push((curve, forwards, [interval.min(), interval.max()]));
+    }
+    // the control polygons' length: the homogeneous points over their weights, in turn
+    let mut reach = 0.0;
+    for (curve, _, _) in &curves {
+        let points: Vec<[f64; 3]> = curve
+            .pw
+            .chunks_exact(4)
+            .map(|h| match h {
+                [x, y, z, w] => [x / w, y / w, z / w],
+                _ => [f64::NAN; 3],
+            })
+            .collect();
+        for pair in points.windows(2) {
+            if let [p, q] = pair {
+                reach += Vec3::new(q[0] - p[0], q[1] - p[1], q[2] - p[2]).length();
             }
-        }
-        breaks.push(interval.max());
-        for span in breaks.windows(2) {
-            let &[a, z] = span else { continue };
-            let start = curve.evaluate_point(k, a)?;
-            let reference = *reference.get_or_insert(start);
-            for q in [start, curve.evaluate_point(k, z)?] {
-                lo3 = Point3::new(lo3.x.min(q.x), lo3.y.min(q.y), lo3.z.min(q.z));
-                hi3 = Point3::new(hi3.x.max(q.x), hi3.y.max(q.y), hi3.z.max(q.z));
-            }
-            let m = 0.5 * (a + z);
-            let (Some(whole), Some(left), Some(right)) = (
-                gauss(curve, a, z, reference)?,
-                gauss(curve, a, m, reference)?,
-                gauss(curve, m, z, reference)?,
-            ) else {
-                return Ok(None);
-            };
-            coarse += sign * whole;
-            fine += sign * (left + right);
         }
     }
-    let error = (fine - coarse).abs();
-    let size = hi3 - lo3;
-    let floor = 1e-8 * size.length() * size.length();
-    if !(fine.is_finite() && error.is_finite() && floor.is_finite()) {
+    let floor = 2.0 * b.tolerance() * reach;
+    if !floor.is_finite() {
         return Ok(None);
     }
-    Ok(if fine.abs() > 8.0 * error + floor {
-        Some(if fine > 0.0 {
-            OrientType::Same
-        } else {
-            OrientType::Opposite
+    let pieces: Vec<LoopPiece<'_>> = curves
+        .iter()
+        .map(|(curve, forwards, range)| LoopPiece {
+            curve,
+            forwards: *forwards,
+            range: *range,
         })
-    } else {
-        None
-    })
+        .collect();
+    Ok(
+        projected_area_sign(k, &[pieces], plane, floor)?.map(|positive| {
+            if positive == (along > 0.0) {
+                OrientType::Same
+            } else {
+                OrientType::Opposite
+            }
+        }),
+    )
 }
 
 /// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
