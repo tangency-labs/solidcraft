@@ -15,8 +15,10 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub mod plan;
+pub mod tolerance;
 
 pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule};
+pub use tolerance::{DISPLAY_ANGLE, MeshTolerance};
 
 /// Counts accepted by a consumer of display buffers and their face labels.
 #[derive(Clone, Copy, Debug)]

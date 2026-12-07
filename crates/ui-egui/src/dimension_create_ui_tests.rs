@@ -171,6 +171,126 @@ fn clicking_a_named_driven_dimension_inserts_its_name() {
     crate::dim_view::cancel();
 }
 
+/// While a value is typed, a click on an unnamed driven dimension of the sketch asks for its name,
+/// suggesting one from the sketch and what it measures; Enter gives it that name and the name goes
+/// in. Before, the click did nothing and only the `sketch.toggle_driven` command could name it.
+#[test]
+fn clicking_an_unnamed_driven_dimension_asks_for_its_name_and_inserts_it() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    assert_eq!(name_of(&h), None, "made without a name");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(&mut h, "( ) / 4");
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    assert!(crate::dim_view::editing(), "a reference click keeps the editor open");
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    assert_eq!(name_of(&h), None, "nothing is named before the name is given");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some(suggested.as_str()), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the value stays open for more typing");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, format!("( {suggested}) / 4"));
+    assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// A new dimension's value keeps what was typed when a driven dimension is named from it: the
+/// naming changes the design the draft was made on, and the draft was dropped with its value.
+/// Esc in the prompt goes back to the value and names nothing.
+#[test]
+fn naming_a_driven_dimension_keeps_the_new_dimension_being_typed() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.settle();
+    place(&mut h, &[[6., -10.]], [6., -16.]);
+    let target = h.app.session.doc.next_d_name();
+    type_value(&mut h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "Esc in the prompt keeps the value: {:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_none(), "Esc closes the prompt");
+    assert_eq!(name_of(&h), None, "Esc names nothing");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open: {:?}", h.app.status);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, "2 * span");
+    assert!((h.app.session.doc.eval(&target, solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// Straight after the pick, while the new dimension's text still follows the pointer, a click on
+/// an unnamed driven dimension opens the prompt beside it. The text stays put while it is open,
+/// so the pointer can reach OK, and the click on OK names the dimension instead of placing the
+/// text.
+#[test]
+fn the_name_prompt_stays_put_while_the_new_dimension_follows_the_pointer() {
+    let mut h = sketch_with(
+        &[
+            ("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})),
+            ("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})),
+            ("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})),
+            ("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})),
+        ],
+        [6., 2.],
+    );
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let driven = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.driven).map(|c| c.id.clone()).unwrap();
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let target = h.app.session.doc.next_d_name();
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_live(&h);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    let prompt = h.widget("Name the driven dimension").unwrap();
+    h.step(&json!({"move":{"world":[30,-30,0]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.widget("Name the driven dimension"), Some(prompt), "the prompt stays where it opened");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    let named = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    assert_eq!(named.as_deref(), Some(suggested.as_str()), "OK names it: {:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, suggested);
+    crate::dim_view::cancel();
+}
+
 #[test]
 fn clicking_another_dimension_appends_its_name_to_the_typed_text() {
     for (typed, expected) in [("2 * ", "2 * d1"), ("10 + ", "10 + d1")] {
@@ -3490,10 +3610,20 @@ fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_edit
     crate::dim_view::cancel();
 }
 
-/// #26398: the orientation chip appears below the sketch ribbon when Sketch Dimension is active
-/// on a compatible linear target, and hides for non-linear targets (circles, angles).
+/// Chooses a Dimension orientation in the Sketch Palette's Dimension row: opens its dropdown and
+/// picks the choice (`auto`, `aligned`, `horizontal` or `vertical`).
+fn choose_orientation(h: &mut Harness, choice: &str) {
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": format!("sketch_palette:dim_orientation:{choice}")}})).unwrap();
+    h.frames(2);
+}
+
+/// #26398: the Dimension tool's orientation is one Sketch Palette row, a kit dropdown labelled
+/// Dimension after the Line Type and display rows (never first), shown while it places a linear
+/// dimension and hidden for angles and circles; no chip for it is drawn in the viewport.
 #[test]
-fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_and_angles() {
+fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chip() {
     crate::dim_view::cancel();
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -3505,41 +3635,57 @@ fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_
     h.app.cam.distance = 120.0;
     h.app.cam.target = cad_values::Vec3::new(30.0, 10.0, 0.0);
     h.settle();
+    let no_viewport_chip = |h: &Harness| {
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_orientation_chip"))).is_none()
+            && crate::scenario::rect_of("dim_orientation:chip").is_none()
+            && crate::scenario::handle_at("dim_orientation:auto").is_none()
+    };
 
-    // Outside the Dimension tool: no chip.
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none());
+    // Outside the Dimension tool: no orientation row.
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none());
 
-    // Starting Sketch Dimension shows the chip below the sketch ribbon and in Sketch Palette.
+    // Starting Sketch Dimension shows the Dimension row in the Sketch Palette, and nothing in the
+    // viewport.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(2);
-    let chip = crate::scenario::rect_of("dim_orientation:chip").expect("orientation chip is drawn below the sketch ribbon");
-    if let Some(ribbon) = crate::scenario::rect_of("ribbon:card") {
-        assert!(chip.top() >= ribbon.bottom() && chip.top() <= ribbon.bottom() + 24.0, "chip {chip:?} must sit right below ribbon {ribbon:?}");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "orientation row is in the Sketch Palette");
+    assert!(crate::scenario::rect_of("dialog:widget:Dimension").is_some(), "the row is labelled Dimension");
+    // It comes after the palette's Line Type and display rows, not first.
+    let row = crate::scenario::rect_of("sketch_palette:dim_orientation").expect("orientation row");
+    let line_type = crate::scenario::rect_of("dialog:caption:Line Type").expect("palette's Line Type caption");
+    let snap = crate::scenario::rect_of("sketch_palette:toggle:snap").expect("palette's Snap row");
+    assert!(row.top() > line_type.bottom() && row.top() >= snap.bottom(), "row {row:?} must come after Line Type {line_type:?} and Snap {snap:?}");
+    assert!(no_viewport_chip(&h), "no orientation chip in the viewport");
+    // Its dropdown lists every choice by its whole name.
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    for choice in ["auto", "aligned", "horizontal", "vertical"] {
+        assert!(crate::scenario::handle_at(&format!("sketch_palette:dim_orientation:{choice}")).is_some(), "{choice} in the list");
     }
-    assert!(crate::scenario::handle_at("dim_orientation:auto").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:aligned").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:horizontal").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:vertical").is_some());
-    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation:horizontal").is_some());
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation:vertical").is_none(), "a second click closes the list");
 
     // Picking one line (off its midpoint so a second line forms an angle, not a midpoint pair)
-    // keeps the chip visible.
+    // keeps the row.
     h.step(&json!({"click": {"sketch": [9.0, 6.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_some(), "chip stays visible on a line");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "row stays on a line");
+    assert!(no_viewport_chip(&h), "no orientation chip in the viewport on a line");
 
-    // Picking a second line (angle) hides the chip.
+    // Picking a second line (angle) hides the row.
     h.step(&json!({"click": {"sketch": [14.0, 0.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on an angular dimension");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on an angular dimension");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
 
-    // Picking a circle hides the chip.
+    // Picking a circle hides the row.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [68.0, 0.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on a circle");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on a circle");
+    assert!(no_viewport_chip(&h));
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();
@@ -3574,14 +3720,14 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
         sketch_dimensions(&h)
     );
 
-    // Choose Horizontal explicitly on the chip, place a dimension on a second line, and verify the
+    // Choose Horizontal explicitly in the Sketch Palette, place a dimension on a second line, and verify the
     // tool keeps Horizontal for the next dimension in the same run (even when moving the pointer
     // to the side where Auto would infer Vertical).
     h.app.run("sketch.line", json!({"points": [[25, 0], [55, 40]], "infer": false, "connect": false})).unwrap();
     h.app.run("sketch.line", json!({"points": [[55, 0], [85, 40]], "infer": false, "connect": false})).unwrap();
     h.settle();
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
+    choose_orientation(&mut h, "horizontal");
     assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
     h.step(&json!({"click": {"sketch": [40.0, 20.0]}})).unwrap();
     h.step(&json!({"move": {"sketch": [40.0, 65.0]}})).unwrap();
@@ -3615,7 +3761,7 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
     crate::dim_view::cancel();
 }
 
-/// #26398: choosing Aligned, Horizontal, or Vertical via the chip or Sketch Palette overrides
+/// #26398: choosing Aligned, Horizontal, or Vertical in the Sketch Palette overrides
 /// cursor placement for both lines and two points, including while the live editor is open.
 #[test]
 fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_inference() {
@@ -3640,15 +3786,14 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
         (a, b)
     };
 
-    // 1. Pick l1, then switch to Horizontal on the chip while live editor is open: box stays open
+    // 1. Pick l1, then switch to Horizontal in the Sketch Palette while live editor is open: box stays open
     //    and focused, measured value switches to 30, and Enter commits DistanceX regardless of cursor.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [15.0, 20.0]}})).unwrap();
     assert!(crate::dim_view::editing());
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
-    h.frames(2);
-    assert!(crate::dim_view::editing(), "clicking chip must keep the live editor open");
+    choose_orientation(&mut h, "horizontal");
+    assert!(crate::dim_view::editing(), "choosing in the palette must keep the live editor open");
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")), "editor retains focus");
     h.step(&json!({"text": "36"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
@@ -3665,7 +3810,7 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
     let above = [mid[0], a.y.max(b.y) + 30.0];
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:aligned"}})).unwrap();
+    choose_orientation(&mut h, "aligned");
     h.step(&json!({"click": {"sketch": mid}})).unwrap();
     h.step(&json!({"move": {"sketch": above}})).unwrap();
     h.settle();
@@ -3683,9 +3828,8 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     h.step(&json!({"click": {"sketch": [p1.x, p1.y]}})).unwrap();
     assert!(crate::dim_view::editing());
     h.frames(2);
-    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation:vertical"}})).unwrap();
-    h.frames(2);
-    assert!(crate::dim_view::editing(), "clicking Sketch Palette orientation keeps the live editor open");
+    choose_orientation(&mut h, "vertical");
+    assert!(crate::dim_view::editing(), "choosing in the Sketch Palette keeps the live editor open");
     h.step(&json!({"text": "5"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();

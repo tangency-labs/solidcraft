@@ -641,7 +641,6 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     Some(out)
 }
 pub mod api;
-pub mod backend;
 pub mod data;
 pub mod ops;
 pub mod route;

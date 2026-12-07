@@ -273,6 +273,137 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
     Ok(Some((out, heal)))
 }
 
+/// What [`heal_curve_cusps`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CurveCuspHeal {
+    /// 3D edge curves trimmed to their edge intervals.
+    pub trimmed_edges: usize,
+    /// Edges split at interior cusps or sharp ends.
+    pub split_edges: usize,
+    /// Edges whose 3D curves were smoothly refitted within tolerance.
+    pub refit_edges: usize,
+    /// 2D UV trim curves rebuilt smoothly within tolerance.
+    pub healed_trims: usize,
+    /// Largest certified gap between a rebuilt UV trim and its 3D edge curve, mm.
+    pub largest_gap: f64,
+    /// Failed tests before (the deciding check) and after (SMLib's check of the healed body).
+    pub failed: [usize; 2],
+    /// For each face of the healed part, the face of the part it was.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`None` when it passes).
+    pub check: Option<CheckFailure>,
+}
+
+impl CurveCuspHeal {
+    /// The curve-cusp heal in a line, for an import note or a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.trimmed_edges > 0 {
+            done.push(format!("{} edge curves trimmed", self.trimmed_edges));
+        }
+        if self.split_edges > 0 {
+            done.push(format!("{} cusp edges split", self.split_edges));
+        }
+        if self.refit_edges > 0 {
+            done.push(format!("{} cusp edges refitted within tolerance", self.refit_edges));
+        }
+        if self.healed_trims > 0 {
+            done.push(format!("{} UV trims rebuilt", self.healed_trims));
+        }
+        format!(
+            "{} (max trim gap {:.2e} mm; no tolerance raised); SMLib's check fails {} tests, was {}",
+            done.join(", "),
+            self.largest_gap,
+            self.failed[1],
+            self.failed[0]
+        )
+    }
+}
+
+/// Heals B-spline curve cusps (`SmBSplineCurve::Test #13` and `#14`) on `body` without raising any
+/// edge, vertex, or face tolerance, returning `None` when nothing can be healed or SMLib's check
+/// is not strictly improved.
+///
+/// # Errors
+/// [`KernelError::Heal`], [`KernelError::Internal`], and body conversion errors.
+pub fn heal_curve_cusps(body: &Body) -> Result<Option<(Body, CurveCuspHeal)>> {
+    heal_curve_cusps_given_check(body, None)
+}
+
+/// [`heal_curve_cusps`], reusing `own` (`crate::validation::failing_check(body)`) when the
+/// caller already ran SMLib's check.
+///
+/// # Errors
+/// As [`heal_curve_cusps`].
+pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
+    let Some(form) = body.ops_body() else {
+        return Ok(None);
+    };
+    let (ops, order) = &*form;
+    let heal = || solidcore_ops::heal::heal_curve_cusps(ops, order);
+    let healed = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, heal),
+        None => heal(),
+    };
+    let (healed, report) = healed.map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("curve cusp heal: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })?;
+    let Some(healed) = healed else {
+        log::debug!(target: "repair", "curve cusp heal not kept: {:?}", report.why_not);
+        return Ok(None);
+    };
+    let Some(before) = report.before.as_ref() else {
+        log::debug!(target: "repair", "curve cusp heal not kept: no check decided it");
+        return Ok(None);
+    };
+    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    if let Some(refused) = out.smlib_refusal() {
+        log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
+        return Ok(None);
+    }
+    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+        e @ KernelError::Internal(_) => e,
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the cusp-healed body: {e}"))),
+    })?;
+    if let Some(why) = worse(before, check.as_ref()) {
+        log::debug!(target: "repair", "curve cusp heal not kept: {why}");
+        return Ok(None);
+    }
+    if check.is_some() {
+        let checked;
+        let own = match own {
+            Some(own) => Some(own),
+            None => {
+                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                    e @ KernelError::Internal(_) => e,
+                    _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                    e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+                })?;
+                checked.as_ref()
+            }
+        };
+        if let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref())) {
+            log::debug!(target: "repair", "curve cusp heal not kept: {why}");
+            return Ok(None);
+        }
+    }
+    let cusp_heal = CurveCuspHeal {
+        trimmed_edges: report.trimmed_edges,
+        split_edges: report.split_edges,
+        refit_edges: report.refit_edges,
+        healed_trims: report.healed_trims,
+        largest_gap: report.largest_gap,
+        failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
+        face_source: healed.face_source,
+        check,
+    };
+    Ok(Some((out, cusp_heal)))
+}
+
 /// What [`repair_bad_gaps`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GapRepair {
@@ -552,5 +683,26 @@ mod tests {
         assert!(worse_than(&own, Some(&failed(&[("SmLoop::Test #2 Bad Loop Orient", 1)]))).is_some_and(|w| w.contains("SmLoop::Test #2")));
         assert!(worse_than(&own, Some(&failed(&[("SmFace::Test #34 Face has", 2)]))).is_some_and(|w| w.contains("SmFace::Test #34")));
         assert!(worse_than(&own, Some(&failed(&[("SmEdge::Test #7 Bad Edge Length", 3)]))).is_some_and(|w| w.contains("SmEdge::Test #7")));
+    }
+
+    #[test]
+    fn curve_cusp_heal_summary_mentions_actions_and_check_counts() {
+        let heal = CurveCuspHeal {
+            trimmed_edges: 1,
+            split_edges: 2,
+            refit_edges: 1,
+            healed_trims: 3,
+            largest_gap: 0.0025,
+            failed: [4, 0],
+            face_source: vec![0, 1],
+            check: None,
+        };
+        let s = heal.summary();
+        assert!(s.contains("1 edge curves trimmed"), "{s}");
+        assert!(s.contains("2 cusp edges split"), "{s}");
+        assert!(s.contains("1 cusp edges refitted within tolerance"), "{s}");
+        assert!(s.contains("3 UV trims rebuilt"), "{s}");
+        assert!(s.contains("no tolerance raised"), "{s}");
+        assert!(s.contains("fails 0 tests, was 4"), "{s}");
     }
 }
