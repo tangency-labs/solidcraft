@@ -134,7 +134,7 @@ pub struct JointWelds {
 
 /// The pick group a weld of `weld_type` names its joint's two faces in, and the kinds of joint it
 /// goes in; None for a type not made along a joint.
-fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> {
+pub(crate) fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> {
     match weld_type {
         "fillet" => Some(("line", &[JointKind::InsideCorner])),
         "butt" => Some(("groove", &[JointKind::Flush])),
