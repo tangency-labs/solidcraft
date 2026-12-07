@@ -2191,19 +2191,21 @@ fn record_bound(
                 None => (proof.whole, proof.quarters),
                 Some(forms) => (forms.bound(d), None),
             };
-            if !(whole <= worst) {
-                let quarters = match (quarters, &again) {
-                    (Some(q), _) => q,
-                    (None, Some(forms)) => forms.quarter_bound(d).0,
-                    (None, None) => {
-                        error_forms_for_patch(spatch, sub, gpatch, d, b)
-                            .ok()?
-                            .quarter_bound(d)
-                            .0
-                    }
-                };
-                worst = include_patch_bound(worst, whole, || quarters);
+            // (quarters only where `include_patch_bound` reads them: NaN reads them too)
+            if whole <= worst {
+                continue;
             }
+            let quarters = match (quarters, &again) {
+                (Some(q), _) => q,
+                (None, Some(forms)) => forms.quarter_bound(d).0,
+                (None, None) => {
+                    error_forms_for_patch(spatch, sub, gpatch, d, b)
+                        .ok()?
+                        .quarter_bound(d)
+                        .0
+                }
+            };
+            worst = include_patch_bound(worst, whole, || quarters);
         }
     }
     proofs.next().is_none().then_some(worst)
