@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
-pub use solidcraft_kernel_api::asked::{Counts, bypassed, counts, fallbacks, register, route, with};
+pub use solidcraft_kernel_api::asked::{Counts, Fallback, bypassed, counts, fallback, fallbacks, register, route, with, with_fallback};
 use solidcraft_kernel_api::route::Route;
 
 /// The environment variable that names the kernel a run asks first, as for the loopback and
@@ -36,6 +36,20 @@ pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Ar
 /// [`KERNEL_ENV`]: `SOLIDCRAFT_KERNEL_ROUTE=fillet=probe,boolean=solidcore` (`*` for every other
 /// operation; see [`solidcraft_kernel_api::route::Route`]).
 pub const ROUTE_ENV: &str = "SOLIDCRAFT_KERNEL_ROUTE";
+
+/// The environment variable that says what happens to an operation the route sends to a kernel
+/// that does not make it: `solidcore` (the default: solidcore answers, counted) or `refuse` (a
+/// measurement of what the kernel itself makes: the operation is refused, naming the kernel).
+pub const FALLBACK_ENV: &str = "SOLIDCRAFT_KERNEL_FALLBACK";
+
+/// The fallback `text` names ([`FALLBACK_ENV`]); `Err` with a line to log for anything else.
+pub fn fallback_of(text: &str) -> Result<Fallback, String> {
+    match text.trim() {
+        "" | "solidcore" => Ok(Fallback::Solidcore),
+        "refuse" => Ok(Fallback::Refuse),
+        other => Err(format!("{FALLBACK_ENV}: `{other}` is not `solidcore` or `refuse`; solidcore answers what a kernel does not make")),
+    }
+}
 
 /// The route `kernel` (what [`KERNEL_ENV`] names) and `route` (what [`ROUTE_ENV`] says) ask for,
 /// over the shipped route (all solidcore), with the kernels of `compiled` it names, and a line
@@ -72,13 +86,27 @@ pub fn route_of(kernel: Option<&str>, route: Option<&str>, compiled: &[Arc<dyn H
 /// and asks each operation of its kernel, and says which kernel is asked first (else the first
 /// it routes any operation to). What it cannot use is logged and solidcore runs it.
 pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
-    install_with(compiled, None, None)
+    install_with(compiled, None, None, None)
 }
 
-/// [`install`], with a kernel and a route given on the command line (`solidcraft-cli --kernel
-/// NAME --kernel-route SPEC ...`): the kernel named there wins over [`KERNEL_ENV`], and the route
-/// given there goes over [`ROUTE_ENV`]'s, operation by operation.
-pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, route: Option<&str>) -> Option<&'static str> {
+/// [`install`], with a kernel, a route and a fallback given on the command line (`solidcraft-cli
+/// --kernel NAME --kernel-route SPEC --kernel-fallback refuse ...`): the kernel named there wins
+/// over [`KERNEL_ENV`], the route given there goes over [`ROUTE_ENV`]'s, operation by operation,
+/// and the fallback named there wins over [`FALLBACK_ENV`].
+pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, route: Option<&str>, fallback: Option<&str>) -> Option<&'static str> {
+    if let Some(text) = fallback.map(str::to_owned).or_else(|| std::env::var(FALLBACK_ENV).ok()) {
+        match fallback_of(&text) {
+            Ok(f) => {
+                if f == Fallback::Refuse {
+                    log::info!(
+                        "{FALLBACK_ENV}=refuse: an operation the route sends to a kernel that does not make it is refused, never answered by solidcore"
+                    );
+                }
+                solidcraft_kernel_api::asked::set_fallback(f);
+            }
+            Err(note) => log::warn!("{note}"),
+        }
+    }
     // The loopback's operations, asked first as a registered kernel's are, when a measurement
     // asks for them (`loopback::operations_on`).
     #[cfg(feature = "backend-loopback")]
@@ -164,5 +192,14 @@ mod tests {
         let (route, kernels, notes) = route_of(Some("loopback"), Some("fillet=loopback"), &compiled);
         assert!(kernels.is_empty() && notes.is_empty(), "the router registers the loopback itself: {notes:?}");
         assert_eq!((route.kernel_for("fillet"), route.kernel_for("shell")), (Some("loopback"), None));
+    }
+
+    /// The fallback reads `solidcore` (or nothing) and `refuse`, and says what else it left out.
+    #[test]
+    fn the_fallback_reads_solidcore_or_refuse() {
+        assert_eq!(fallback_of(""), Ok(Fallback::Solidcore));
+        assert_eq!(fallback_of(" solidcore "), Ok(Fallback::Solidcore));
+        assert_eq!(fallback_of("refuse"), Ok(Fallback::Refuse));
+        assert!(fallback_of("refused").is_err_and(|e| e.contains("`refused`")));
     }
 }
