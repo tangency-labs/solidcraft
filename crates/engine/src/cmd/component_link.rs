@@ -11045,11 +11045,7 @@ mod tests {
     #[test]
     fn saved_errored_feature_declines_fast_path_for_mesh_convert() {
         let validation = solidcraft_kernel::Validation::default();
-        let validation_str = match validation {
-            solidcraft_kernel::Validation::Off => "off",
-            solidcraft_kernel::Validation::Normal => "normal",
-            solidcraft_kernel::Validation::Strict => "strict",
-        };
+        let validation_str = validation.id();
         let mut doc = Document::new("MeshConvertPart");
         let mc_id = doc
             .add_feature(
