@@ -2001,7 +2001,7 @@
   "cmd.sketch_spline_control_polygon": "მართვის მრავალკუთხედის დამატება",
   "cmd.sketch_spline_fit_point": "სპლაინი მისადაგების წერტილებით",
   "cmd.sketch_spline_handles": "მხების სახელურების დამატება",
-  "cmd.sketch_spline_insert_point": "სპლაინის წერტილის დამატება",
+  "cmd.sketch_spline_insert_point": "ფიტ-წერტილის ჩასმა",
   "cmd.sketch_spline_remove_point": "სპლაინის წერტილის წაშლა",
   "cmd.sketch_spline_reset_handles": "მხების სახელურების ჩამოყრა",
   "cmd.sketch_spline_reverse": "სპლაინის მიმართულების შებრუნება",

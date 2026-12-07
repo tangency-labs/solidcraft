@@ -75,6 +75,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.slot.arc_three_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.slot.arc_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.fit_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.spline.fit_point_5", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.control_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.control_point_5", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.text", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -1531,7 +1532,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.arc.tangent" => Mode::Points(2),
         "sketch.ellipse" | "sketch.conic" | "sketch.slot.center_point" => Mode::Points(3),
         "sketch.slot.arc_three_point" | "sketch.slot.arc_center" => Mode::Points(4),
-        "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5" => Mode::Points(0),
+        "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5" => Mode::Points(0),
         "sketch.text" => Mode::Points(1),
         "sketch.edit_text" => Mode::Entities(1),
         "sketch.blend_curve" => Mode::Points(2),
@@ -1557,6 +1558,8 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         cmd: spec.id,
         kind: Kind::Ext,
         pts: Vec::new(),
+        spline_tips: Vec::new(),
+        spline_drag: false,
         hover: None,
         picks: Vec::new(),
         picks_dropped: false,
@@ -1620,6 +1623,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.spline.fit_point" => {
                 "Spline: click fit points; click the start to close smoothly, or right-click to finish; then select the spline to drag its tangent handles"
             }
+            "sketch.spline.fit_point_5" => tr!("sketch.hint.spline.fit_point_5"),
             "sketch.spline.control_point" | "sketch.spline.control_point_5" => "Control point spline: click control points; right-click to finish",
             "sketch.text" => "Text: click where the text starts",
             "sketch.edit_text" => "Edit Text: click a letter interior or outline",
@@ -2329,7 +2333,38 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
         }
-        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.fit_point_5", pts) if pts.len() >= 2 => {
+            let mut params = json!({"points": pts.iter().map(arg).collect::<Vec<_>>()});
+            if t.spline_tips.iter().any(Option::is_some) {
+                // Use the same dense derivative rows as the creation command. The preview has
+                // already applied the user-entered tangents while retaining the natural
+                // acceleration handles, including the endpoint handle direction convention.
+                let mut preview_tool = t.clone();
+                preview_tool.spline_drag = true;
+                let Some(preview) = crate::tools::preview_curve(&preview_tool, pts.last().map_or(Vec2::ZERO, |p| p.0), None, None, None) else {
+                    return false;
+                };
+                let Some(curve) = preview
+                    .curves
+                    .iter()
+                    .find(|curve| matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { control: false, degree: 5, .. }))
+                else {
+                    return false;
+                };
+                let solidcraft_engine::sketch::CurveKind::Spline { handles, .. } = &curve.kind else { return false };
+                let Some(rows) = handles
+                    .iter()
+                    .map(|row| {
+                        row.iter().map(|handle| preview.points.get(*handle).map(|point| [point.pos.x, point.pos.y])).collect::<Option<Vec<_>>>()
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                params["derivative_handles"] = json!(rows);
+            }
+            params
+        }
         ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
         }
@@ -2483,6 +2518,8 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
         Mode::Points(0) if tool.pts.len() >= 2 => {
             run_points(app, tool);
             tool.pts.clear();
+            tool.spline_tips.clear();
+            tool.spline_drag = false;
             true
         }
         Mode::Entities(0) if !tool.picks.is_empty() => {

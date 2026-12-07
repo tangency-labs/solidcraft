@@ -2031,7 +2031,7 @@
   "cmd.sketch_spline_control_polygon": "Přidat řídicí polygon",
   "cmd.sketch_spline_fit_point": "Spline mezi body",
   "cmd.sketch_spline_handles": "Přidat tečné úchyty",
-  "cmd.sketch_spline_insert_point": "Přidat bod splajnu",
+  "cmd.sketch_spline_insert_point": "Vložit interpolační bod",
   "cmd.sketch_spline_remove_point": "Odebrat bod splajnu",
   "cmd.sketch_spline_reset_handles": "Obnovit tečné úchyty",
   "cmd.sketch_spline_reverse": "Obrátit směr splajnu",

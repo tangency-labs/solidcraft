@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Añadir polígono de control",
   "cmd.sketch_spline_fit_point": "Spline por puntos de ajuste",
   "cmd.sketch_spline_handles": "Añadir tiradores de tangente",
-  "cmd.sketch_spline_insert_point": "Añadir punto de spline",
+  "cmd.sketch_spline_insert_point": "Insertar punto de ajuste",
   "cmd.sketch_spline_remove_point": "Eliminar punto de spline",
   "cmd.sketch_spline_reset_handles": "Restablecer los tiradores de tangente",
   "cmd.sketch_spline_reverse": "Invertir dirección del spline",

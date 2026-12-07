@@ -583,6 +583,66 @@ pub fn fit_beziers_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool) ->
     Ok(pieces)
 }
 
+/// Default dense derivative tips, preserving the cubic fit's chord-based tangent convention.
+pub fn default_fit_point_spline_handle_tips(p: &[Vec2], degree: u8, periodic: bool) -> crate::model::Result<Vec<Vec<Vec2>>> {
+    if degree == 3 {
+        return fit_tangent_handles(p, periodic).map(|tangents| tangents.into_iter().map(|tip| vec![tip]).collect());
+    }
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require degree three".into()));
+    }
+    solidcraft_kernel::curves::default_fit_point_spline_handle_tips(p, usize::from(degree))
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
+/// Natural handle tips for the explicit polynomial representation, including cubic splines.
+pub(crate) fn default_polynomial_fit_point_spline_handle_tips(p: &[Vec2], degree: u8, periodic: bool) -> crate::model::Result<Vec<Vec<Vec2>>> {
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require the chord-scaled cubic representation".into()));
+    }
+    solidcraft_kernel::curves::default_fit_point_spline_handle_tips(p, usize::from(degree))
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
+/// Exact Bernstein spans from dense derivative tips. Cubic C1 keeps its established handle
+/// encoding; higher-degree spans and cubic C2 use the unit-interval Hermite solver.
+pub fn fit_point_spline_beziers(
+    p: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: u8,
+    periodic: bool,
+    continuity: u8,
+) -> crate::model::Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    fit_point_spline_beziers_with_parameters(p, handle_tips, degree, periodic, continuity, &[])
+}
+
+/// Exact Bernstein spans using the stored fit-point parameter values; an empty slice means unit
+/// intervals.
+pub fn fit_point_spline_beziers_with_parameters(
+    p: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: u8,
+    periodic: bool,
+    continuity: u8,
+    fit_parameters: &[f64],
+) -> crate::model::Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    let tips = if handle_tips.is_empty() { default_fit_point_spline_handle_tips(p, degree, periodic)? } else { handle_tips.to_vec() };
+    if degree == 3 && continuity == 1 && fit_parameters.is_empty() {
+        let tangents: Vec<Vec2> = tips
+            .iter()
+            .map(|row| row.first().copied().ok_or_else(|| crate::model::SketchError::Invalid("cubic tangent handle is missing".into())))
+            .collect::<crate::model::Result<_>>()?;
+        let spans = fit_beziers_with_handles(p, &tangents, periodic)?;
+        let resolved = tangents.into_iter().map(|tip| vec![tip]).collect();
+        return Ok((spans.into_iter().map(|span| span.to_vec()).collect(), resolved));
+    }
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require degree-three C1 continuity".into()));
+    }
+    solidcraft_kernel::curves::fit_point_spline_beziers_with_parameters(p, &tips, usize::from(degree), usize::from(continuity), fit_parameters)
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
 fn bezier_at(piece: [Vec2; 4], t: f64) -> Vec2 {
     let u = 1.0 - t;
     piece[0] * (u * u * u) + piece[1] * (3.0 * u * u * t) + piece[2] * (3.0 * u * t * t) + piece[3] * (t * t * t)

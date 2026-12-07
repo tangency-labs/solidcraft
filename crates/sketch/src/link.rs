@@ -1376,6 +1376,17 @@ impl Sketch {
                     (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
                 }
             };
+            let differentiability = match &kind {
+                CurveKind::Spline { control: true, degree, nurbs, .. } => {
+                    Some(super::model::control_spline_differentiability(*degree, nurbs.as_ref()))
+                }
+                CurveKind::Spline { control: false, degree, .. } if *degree > 3 => Some(degree.saturating_sub(1) / 2),
+                _ => None,
+            };
+            let fit_parameters = match &kind {
+                CurveKind::Spline { pts, control: false, degree, .. } if *degree > 3 => Some((0..pts.len()).map(|index| index as f64).collect()),
+                _ => None,
+            };
             let cid = self.fresh(prefix)?;
             self.curves.push(Curve {
                 id: cid,
@@ -1388,7 +1399,20 @@ impl Sketch {
                 infinite: false,
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
+                differentiability,
+                fit_parameters,
             });
+            let index = self.curves.len() - 1;
+            if matches!(self.curves.get(index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, .. })) {
+                self.add_spline_derivative_rows_in_place(index, None)?;
+                if let Some(CurveKind::Spline { handles, .. }) = self.curves.get(index).map(|curve| &curve.kind) {
+                    for handle in handles.iter().flatten() {
+                        if let Some(point) = self.points.get_mut(*handle) {
+                            point.fixed = true;
+                        }
+                    }
+                }
+            }
         }
         for li in &lay.lone {
             point(self, *li)?;
@@ -1757,7 +1781,7 @@ impl Sketch {
                 Some(CurveKind::Arc { c, a, b }) => Some(LCurve::Arc(local(*c)?, local(*a)?, local(*b)?)),
                 Some(CurveKind::Conic { a, b, apex, rho }) => Some(LCurve::Conic(local(*a)?, local(*b)?, local(*apex)?, *rho)),
                 Some(CurveKind::Ellipse { c, m, r }) => Some(LCurve::Ellipse(local(*c)?, local(*m)?, *r)),
-                Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) if handles.is_empty() => {
+                Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
                     let (a, b) = (local(*pts.first()?)?, local(*pts.last()?)?);
                     let inner: Vec<usize> =
                         pts.get(1..pts.len().saturating_sub(1)).unwrap_or_default().iter().map(|q| local(*q)).collect::<Option<_>>()?;

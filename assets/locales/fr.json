@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Ajouter un polygone de contrôle",
   "cmd.sketch_spline_fit_point": "Spline par points",
   "cmd.sketch_spline_handles": "Ajouter des poignées de tangente",
-  "cmd.sketch_spline_insert_point": "Ajouter un point de spline",
+  "cmd.sketch_spline_insert_point": "Insérer un point d’ajustement",
   "cmd.sketch_spline_remove_point": "Supprimer un point de spline",
   "cmd.sketch_spline_reset_handles": "Réinitialiser les poignées de tangente",
   "cmd.sketch_spline_reverse": "Inverser le sens de la spline",

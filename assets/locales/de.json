@@ -2057,7 +2057,7 @@
   "cmd.sketch_spline_control_polygon": "Kontrollpolygon hinzufügen",
   "cmd.sketch_spline_fit_point": "Spline mit Fitpunkten",
   "cmd.sketch_spline_handles": "Tangentengriffe hinzufügen",
-  "cmd.sketch_spline_insert_point": "Splinepunkt hinzufügen",
+  "cmd.sketch_spline_insert_point": "Fitpunkt einfügen",
   "cmd.sketch_spline_remove_point": "Splinepunkt entfernen",
   "cmd.sketch_spline_reset_handles": "Tangentengriffe zurücksetzen",
   "cmd.sketch_spline_reverse": "Splinerichtung umkehren",

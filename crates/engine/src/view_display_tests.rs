@@ -1,7 +1,7 @@
 use super::*;
 use cad_values::Vec2;
 use solidcraft_derive::json;
-use solidcraft_sketch::{CurveKind, LinkGeom, LinkKind, LinkSource};
+use solidcraft_sketch::{ConstraintKind, CurveKind, LinkGeom, LinkKind, LinkSource};
 
 fn line(sk: &mut Sketch, y: f64) -> usize {
     sk.add_line(Vec2::new(0., y), Vec2::new(2., y), None, None, None).unwrap()
@@ -158,8 +158,8 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
 
     let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("expected a fit spline") };
     let natural = solidcraft_sketch::fit_beziers(&positions);
-    for (index, handle) in handles.iter().enumerate() {
-        let position = sk.point(*handle).unwrap();
+    for (index, row) in handles.iter().enumerate() {
+        let position = sk.point(*row.first().expect("a tangent handle row")).unwrap();
         let fit_point = sk.point(pts[index]).unwrap();
         let control_offset = if index == 0 { natural[0][1] - positions[index] } else { natural[index - 1][2] - positions[index] };
         let chord = if index == 0 { positions[1].dist(positions[0]) } else { positions[index - 1].dist(positions[index]) };
@@ -176,7 +176,10 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
 
     let helper = sk.curves.iter().position(|curve| curve.spline_handle_of.as_deref() == Some("s1")).unwrap();
     assert!(!sketch_curve_visible(&sk, helper));
-    assert_eq!(spline_handle_display_line(&sk, helper), Some((positions[0] * 2.0 - sk.point(handles[0]).unwrap(), sk.point(handles[0]).unwrap())));
+    assert_eq!(
+        spline_handle_display_line(&sk, helper),
+        Some((positions[0] * 2.0 - sk.point(handles[0][0]).unwrap(), sk.point(handles[0][0]).unwrap()))
+    );
 
     let mut sampled = Vec::new();
     sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, index, _| {
@@ -184,6 +187,41 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
         vec![vec![Vec3::ZERO, Vec3::X]]
     });
     assert!(!sampled.contains(&helper), "tangent guides are drawn only by the selected-spline viewport path");
+}
+
+#[test]
+fn tangent_guides_stop_at_an_endpoint_shared_by_two_splines() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0., 0.), None).unwrap();
+    let joint = sk.add_point(Vec2::new(8., 5.), None).unwrap();
+    let b = sk.add_point(Vec2::new(16., 1.), None).unwrap();
+    let first = sk
+        .add_curve(
+            CurveKind::Spline { pts: vec![a, joint], control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() },
+            Some("s1"),
+        )
+        .unwrap();
+    let second = sk
+        .add_curve(
+            CurveKind::Spline { pts: vec![joint, b], control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() },
+            Some("s2"),
+        )
+        .unwrap();
+    for curve in [first, second] {
+        let guides = spline_tangent_guides(&sk, curve);
+        let shared = if curve == first { guides.last().unwrap() } else { &guides[0] };
+        assert_eq!(shared.mirror, shared.fit);
+    }
+    let coincident_end = sk.add_point(Vec2::new(8., 5.), None).unwrap();
+    if let CurveKind::Spline { pts, .. } = &mut sk.curves[second].kind {
+        pts[0] = coincident_end;
+    }
+    sk.add_constraint(ConstraintKind::Coincident { p: joint, q: coincident_end }, None).unwrap();
+    for curve in [first, second] {
+        let guides = spline_tangent_guides(&sk, curve);
+        let shared = if curve == first { guides.last().unwrap() } else { &guides[0] };
+        assert_eq!(shared.mirror, shared.fit, "coincident endpoints show half handles");
+    }
 }
 
 #[test]

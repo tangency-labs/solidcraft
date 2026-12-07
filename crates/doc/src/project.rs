@@ -4033,12 +4033,31 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
             (Some(c), Some(m)) => vec![LinkGeom::Ellipse { c: map(c), major: map(m), minor: *r }],
             _ => Vec::new(),
         },
-        Some(CurveKind::Spline { pts, control: false, periodic, nurbs: None, handles, .. }) if !handles.is_empty() => {
+        Some(CurveKind::Spline { control: false, degree, .. }) if *degree > 3 => {
+            let mut projected = Vec::new();
+            for piece in sk.exact_segs(ci).ok_or_else(|| DocError::Invalid("invalid fit-point spline".into()))? {
+                let Seg2::Bezier { n, p } = piece else { return Err(DocError::Invalid("invalid polynomial fit span".into())) };
+                projected.extend(
+                    solidcraft_kernel::projection::project_control(
+                        from,
+                        to,
+                        &p[..=usize::from(n)],
+                        usize::from(n),
+                        None,
+                        edge_on,
+                        solidcraft_sketch::MAX_COORD,
+                    )
+                    .map_err(|e| DocError::Invalid(e.to_string()))?,
+                );
+            }
+            projection_links(projected)?
+        }
+        Some(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles, .. }) if !handles.is_empty() => {
             let source: Vec<Vec2> =
                 pts.iter().map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline point".into()))).collect::<Result<_>>()?;
             let tangents: Vec<Vec2> = handles
                 .iter()
-                .map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline handle".into())))
+                .map(|row| row.first().and_then(|p| sk.point(*p)).ok_or_else(|| DocError::Invalid("missing source spline handle".into())))
                 .collect::<Result<_>>()?;
             let pieces = solidcraft_sketch::fit_beziers_with_handles(&source, &tangents, *periodic).map_err(|e| DocError::Invalid(e.to_string()))?;
             projection_links(

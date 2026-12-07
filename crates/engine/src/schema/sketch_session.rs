@@ -183,6 +183,37 @@ impl JsonSchema for DragWith {
     }
 }
 
+/// Point ids a drag keeps fixed in addition to the points it holds for its dragged entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedPoints(pub Vec<String>);
+
+fn fixed_point_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FixedPoints>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(ids) => ids
+            .into_iter()
+            .map(|v| if let Value::String(id) = v { Some(id) } else { None })
+            .collect::<Option<Vec<_>>>()
+            .map(|ids| Some(FixedPoints(ids)))
+            .ok_or_else(|| refuse("`fixed` must be a list of sketch point ids")),
+        _ => Err(refuse("`fixed` must be a list of sketch point ids")),
+    }
+}
+
+impl JsonSchema for FixedPoints {
+    fn schema_name() -> Cow<'static, str> {
+        "DragFixedPoints".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Sketch point ids held in place during the drag.",
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 10000
+        })
+    }
+}
+
 /// An optional flag the handler reads with `bool_`, which takes a wrong type as absent: `null` is
 /// absent, and any other value that is not true or false is refused here.
 fn flag<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<bool>, D::Error> {
@@ -929,6 +960,10 @@ pub struct DragParams {
     #[serde(default, deserialize_with = "with_ids", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<DragWith>")]
     pub with: Option<DragWith>,
+    /// Additional sketch points held in place during this drag frame.
+    #[serde(default, deserialize_with = "fixed_point_ids", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<FixedPoints>")]
+    pub fixed: Option<FixedPoints>,
     /// One frame of an interactive drag: the sketch is solved and shown, and the features after
     /// it stay as they were until `sketch.drag_end`. Default: false.
     #[serde(default, deserialize_with = "live", skip_serializing_if = "Option::is_none")]

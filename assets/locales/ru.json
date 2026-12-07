@@ -2029,7 +2029,7 @@
   "cmd.sketch_spline_control_polygon": "Добавить управляющий многоугольник",
   "cmd.sketch_spline_fit_point": "Сплайн по точкам сглаживания",
   "cmd.sketch_spline_handles": "Добавить касательные маркеры",
-  "cmd.sketch_spline_insert_point": "Добавить точку сплайна",
+  "cmd.sketch_spline_insert_point": "Вставить точку интерполяции",
   "cmd.sketch_spline_remove_point": "Удалить точку сплайна",
   "cmd.sketch_spline_reset_handles": "Сбросить касательные маркеры",
   "cmd.sketch_spline_reverse": "Обратить направление сплайна",

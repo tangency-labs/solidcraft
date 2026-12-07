@@ -626,6 +626,8 @@ impl Sketch {
                     infinite: false,
                     spline_handle_of: None,
                     spline_control_polygon_of: None,
+                    differentiability: None,
+                    fit_parameters: None,
                 });
                 outputs.push(output);
             }
@@ -759,6 +761,8 @@ impl Sketch {
                 if let Some(ci) = self.curve_index(&role.output) {
                     if let Some(curve) = self.curves.get_mut(ci) {
                         curve.kind = kind;
+                        curve.differentiability = None;
+                        curve.fit_parameters = None;
                     }
                 } else {
                     if !role.retired {
@@ -782,6 +786,8 @@ impl Sketch {
                         infinite: role.flags.infinite,
                         spline_handle_of: None,
                         spline_control_polygon_of: None,
+                        differentiability: None,
+                        fit_parameters: None,
                     });
                 }
                 outputs.push(role.output.clone());
