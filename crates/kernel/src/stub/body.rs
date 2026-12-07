@@ -5,11 +5,12 @@
 //! adapter's `Body` and these operations instead, under the same names, so a caller compiles in
 //! both builds.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
-use solidcraft_kernel_api::{FaceHit, HeldBody, MembersClosest, PlaneDirection, SquareFaceLevel};
+use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
+use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, Members, PointClass};
@@ -23,15 +24,96 @@ fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
-/// A body another kernel holds. The stub makes none itself.
+/// A body another kernel holds. The stub makes none itself. Its faces, edges and vertices are
+/// numbered once, in the record's canonical order, from the topology its kernel gives
+/// ([`canonical`], the solidcore build's walk), so an index means the same item in both builds.
 #[derive(Clone, Debug)]
-pub struct Body(Arc<dyn HeldBody>);
+pub struct Body(Arc<dyn HeldBody>, Arc<OnceLock<Option<(Topology, Numbering)>>>);
+
+/// The topology of a body whose kernel gives none: no faces, edges or vertices.
+static NO_TOPOLOGY: Topology =
+    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+
+/// An edge's curve, as the kernel holding its body gives it.
+#[derive(Debug)]
+pub struct EdgeCurve(Box<dyn HeldCurve>);
+
+impl EdgeCurve {
+    /// The edge's parameter interval on its curve.
+    #[must_use]
+    pub fn interval(&self) -> [f64; 2] {
+        self.0.interval()
+    }
+
+    /// The point at parameter `t`.
+    #[must_use]
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        self.0.point(t).map(Vec3::from)
+    }
+
+    /// The unit tangent at parameter `t`.
+    #[must_use]
+    pub fn tangent(&self, t: f64) -> Option<Vec3> {
+        self.0.tangent(t).map(Vec3::from)
+    }
+}
 
 impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body(held)
+        Body(held, Arc::new(OnceLock::new()))
+    }
+
+    /// The body's topology in canonical order and its kernel's ids for each item, numbered the
+    /// first time it is asked for; `None` where its kernel gives no topology, or one that does
+    /// not number (logged).
+    fn numbered(&self) -> Option<&(Topology, Numbering)> {
+        self.1
+            .get_or_init(|| match self.0.topology()? {
+                Ok(t) => canonical(&t).map_err(|e| log::warn!("the body {} holds gives a topology the stub cannot number ({e})", self.0.backend())).ok(),
+                Err(e) => {
+                    log::warn!("the body {} holds gives no topology ({e})", self.0.backend());
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// The body's topology in canonical order; none (counted) where its kernel gives none.
+    #[must_use]
+    pub fn topology(&self) -> BodyTopology<'_> {
+        BodyTopology::Held(self.numbered().map_or_else(|| unanswered("Body::topology", &NO_TOPOLOGY), |(t, _)| t))
+    }
+
+    /// Edge `edge`'s curve (canonical index), as its kernel gives it; `None` past the edges or
+    /// where its kernel gives none.
+    #[must_use]
+    pub fn edge_curve(&self, edge: usize) -> Option<EdgeCurve> {
+        let id = self.numbered()?.1.edge_id(edge)?;
+        match self.0.edge_curve(id)? {
+            Ok(curve) => Some(EdgeCurve(curve)),
+            Err(e) => {
+                log::warn!("the body {} holds gives no curve for edge {edge} ({e})", self.0.backend());
+                None
+            }
+        }
+    }
+
+    /// Vertex `vertex`'s point (canonical index), as its kernel gives it; `None` past the
+    /// vertices or where its kernel gives none.
+    #[must_use]
+    pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
+        let id = self.numbered()?.1.vertex_id(vertex)?;
+        self.0.vertex_point(id)?.ok().map(Vec3::from)
+    }
+
+    /// The body's record.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
     }
 
     /// The kernel's own body.
@@ -98,12 +180,6 @@ impl Body {
             Some(Err(e)) => Err(e.into()),
             None => refused("classify point"),
         }
-    }
-
-    /// The point of vertex `vertex`: none, since the stub numbers no vertices.
-    #[must_use]
-    pub fn vertex_point(&self, _vertex: usize) -> Option<Vec3> {
-        None
     }
 
     /// Its pieces.
@@ -295,6 +371,21 @@ pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
     unanswered("face_label", FaceLabel::Other)
 }
 
+/// The surface of face `face` (in the record's canonical face order), if it is one of the
+/// analytic kinds, as the kernel that holds the body gives it; `None` past the faces, or where
+/// its kernel gives no topology to number the faces by or no surface.
+#[must_use]
+pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
+    let id = b.numbered()?.1.face_id(face)?;
+    match b.0.face_surface(id)? {
+        Ok(s) => FaceSurface::from_held(s),
+        Err(e) => {
+            log::warn!("the body {} holds gives no surface for face {face} ({e})", b.0.backend());
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,27 +437,5 @@ mod tests {
         );
         assert!(boolean(&body, &body, BoolOp::Union).is_err());
         assert_eq!(body.vertex_point(0), None);
-    }
-}
-
-/// The surface of face `face` (in the record's canonical face order), if it is one of the
-/// analytic kinds, as the kernel that holds the body gives it; `None` past the faces, or where
-/// its kernel gives no topology to number the faces by or no surface.
-#[must_use]
-pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
-    let topology = match b.0.topology()? {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!("the body {} holds gives no topology ({e})", b.0.backend());
-            return None;
-        }
-    };
-    let id = solidcraft_kernel_api::topology::canonical(&topology).ok()?.1.face_id(face)?;
-    match b.0.face_surface(id)? {
-        Ok(s) => FaceSurface::from_held(s),
-        Err(e) => {
-            log::warn!("the body {} holds gives no surface for face {face} ({e})", b.0.backend());
-            None
-        }
     }
 }
