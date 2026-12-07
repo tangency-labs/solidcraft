@@ -1116,7 +1116,8 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
             CurveKind::Line { a, b } => SvgShape::Line(pt(*a), pt(*b)),
             CurveKind::Circle { c, r } => SvgShape::Circle(pt(*c), *r),
             CurveKind::Arc { c, a, b } => SvgShape::Arc { c: pt(*c), a: pt(*a), b: pt(*b) },
-            _ => SvgShape::Polyline(sk.polyline(i)),
+            // Ellipses, conics and splines go as their exact pieces (cubics, conic arcs), not sampled.
+            _ => SvgShape::Curve(sk.exact_pieces(i)),
         });
     }
     let elements = shapes.len();
@@ -2650,6 +2651,32 @@ EOF
         assert!(s.execute("sketch.export_svg", &json!({"units": "furlong"})).is_err());
         assert!(s.execute("sketch.export_svg", &json!({"units": 5})).is_err());
         assert!(s.execute("sketch.export_svg", &json!({"path": 5})).is_err());
+    }
+
+    /// A spline goes as SVG cubics and an ellipse (a profile) as elliptical arcs: the exact
+    /// curves, not hundreds of sampled lines.
+    #[test]
+    fn export_svg_writes_splines_and_ellipses_exactly() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [20, 8], [40, 0], [60, 10]]})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center": [30, -30], "major": [42, -30], "minor_radius": 6})).unwrap();
+        let out = s.execute("sketch.export_svg", &json!({})).unwrap();
+        let svg = out["svg"].as_str().unwrap();
+        assert_eq!(out["elements"], 2, "{out}");
+        for path in svg.lines().filter(|l| l.starts_with("<path")) {
+            assert!(!path.contains('L'), "a free-form curve was sampled into lines: {path}");
+        }
+        assert_eq!(svg.matches('C').count(), 3, "one cubic per fit span: {svg}");
+        assert_eq!(svg.matches('A').count(), 4, "one elliptical arc per quarter: {svg}");
+        // It reads back as the same ellipse profile. The reader draws each elliptical arc as a
+        // quarter cubic, off the curve by at most 2.7e-4 of the 12 mm radius; over the ~58 mm
+        // perimeter that bounds the area's change by 58 * 0.0033 = 0.19 mm².
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg, "at": [100, 0]})).unwrap();
+        let ss = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
+        let areas: Vec<f64> = ss.profiles.iter().map(|p| p.area).collect();
+        assert!(areas.iter().any(|a| (a - std::f64::consts::PI * 12.0 * 6.0).abs() < 0.2), "{areas:?}");
     }
 
     #[test]
