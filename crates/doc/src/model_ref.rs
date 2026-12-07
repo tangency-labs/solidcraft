@@ -4,8 +4,8 @@
 //! annotations keep the same records; `drawing::dimension` re-exports them, and their saved shape is
 //! the one drawings have always written.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 /// An edge of a body, by its persistent name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

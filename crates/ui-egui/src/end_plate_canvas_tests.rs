@@ -1238,3 +1238,28 @@ fn end_plate_picks_the_ends_of_a_member_added_since() {
     let (hit, _) = hover_at(&mut h, BEAM_END);
     assert!(on_face(&hit, "Beam", Some(design)), "the new beam's end: {hit:?}");
 }
+
+/// Hovering a Member Ends row lights its end's plate in the view: the plate covers the end face
+/// the row lights. No hover, no plate.
+#[test]
+fn end_plate_hovered_member_end_lights_its_plate() {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    let top = solidcraft_kernel::api::Vec3::new(118.5, 0.0, 300.0);
+    let index = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post2").unwrap(), top, 1e-6)[0];
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Post2".into(), index, point: top });
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    let opaque = |h: &crate::scenario::Harness| -> usize {
+        let scene = crate::viewport::build_highlight(&h.app);
+        scene.blocks.iter().flat_map(|b| b.bytes.opaque.iter()).map(|r| r.len()).sum()
+    };
+    assert_eq!(crate::dialogs_end_plate::hovered_plate(&h.app), None);
+    let unlit = opaque(&h);
+    h.app.dialog.as_mut().unwrap().list_hover = Some((0, items[1].clone()));
+    assert_eq!(crate::dialogs_end_plate::hovered_plate(&h.app), Some("EP-1.2"));
+    let lit = opaque(&h);
+    assert!(lit > unlit, "the hovered end's plate lights: {lit} > {unlit}");
+    h.app.preview.plates.retain(|(name, _)| name != "EP-1.2");
+    assert!(opaque(&h) < lit, "what lit is the plate's mesh");
+}

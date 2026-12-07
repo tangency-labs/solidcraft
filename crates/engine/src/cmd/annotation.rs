@@ -65,40 +65,40 @@ const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_ADD, "Add Annotation Plane", crate::checked!("annotation.plane.add", plane_add))
-        .icon("new").doc_only().contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
+        .icon("plane").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
-        .icon("delete").doc_only().contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id → removed, with its dimensions, frames and datums, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+        .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
-        .icon("list").noundo().read_only().doc_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
+        .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
-        .icon("new").doc_only().contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
-        .icon("edit").doc_only().contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
     CommandSpec::new(FRAME_DELETE, "Delete Model Feature Control Frame", crate::checked!("annotation.frame.delete", frame_delete))
         .icon("delete").doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id → removed. One undo step."),
     CommandSpec::new(FRAME_INSPECT, "Inspect Model Feature Control Frame", crate::checked!("annotation.frame.inspect", frame_inspect))
-        .icon("inspect").noundo().read_only().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ItemResult>)
+        .icon("inspect").noundo().read_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
-        .icon("new").doc_only().contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
-        .icon("edit").doc_only().contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum has now. Frames are never changed by it. One undo step if changed."),
     CommandSpec::new(DATUM_DELETE, "Delete Model Datum Feature", crate::checked!("annotation.datum.delete", datum_delete))
-        .icon("delete").doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ChangeResult>)
+        .icon("delete").contract(&DATUM_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id → removed, and needs_attention: the frames that name its letters, which stay and need attention. One undo step."),
     CommandSpec::new(DATUM_INSPECT, "Inspect Model Datum Feature", crate::checked!("annotation.datum.inspect", datum_inspect))
-        .icon("inspect").noundo().read_only().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ItemResult>)
+        .icon("inspect").noundo().read_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("datum: id → the saved record, its references, its status, the frames that name its letters. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
@@ -107,7 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect").noundo().read_only().doc_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Read-only."),
     CommandSpec::new(LIST, "List Annotations", crate::checked!("annotation.list", list))
-        .icon("list").noundo().read_only().doc_only().contract(&LIST_CONTRACT).output(output_schema_for::<ListResult>)
+        .icon("list").noundo().read_only().contract(&LIST_CONTRACT).output(output_schema_for::<ListResult>)
         .params("component?: id; plane?: id; kind?: frame|datum|dimension → items: [{kind, id, plane, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum and plane dimension, with the faces and edges it references by persistent name. Read-only."),
 ];
 
@@ -131,6 +131,12 @@ fn view_axes(view: &str) -> Option<(Vec3, Vec3, &'static str)> {
         "left" => (v(0.0, -1.0, 0.0), v(0.0, 0.0, 1.0), "Left"),
         _ => return None,
     })
+}
+
+/// The plane `annotation.plane.add {on: {view}}` makes for standard view `view`: square to it,
+/// through the origin, Z up.
+pub fn view_plane(view: &str) -> Option<Plane> {
+    view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
 fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -240,7 +246,10 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let mut after = s.doc.annotations.clone();
     after.planes.retain(|other| other.id != id);
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
-    s.doc_mut().annotations = after;
+    let doc = s.doc_mut();
+    doc.annotations = after;
+    // The notes on it go with it, as its frames and datums do.
+    doc.notes.retain(|note| note.plane != Some(id));
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
 
@@ -459,7 +468,13 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = s.doc.resolve_model_controls(&s.model, plane, controls).0;
+    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        // A frame on a size dimension is lost with what the dimension measures.
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    };
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -659,20 +674,36 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         if request.component.is_some_and(|c| c != plane.component) || request.plane.is_some_and(|id| id != plane.id) {
             continue;
         }
-        if wants(KindParam::Dimension) {
+        if wants(KindParam::Dimension) && plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) {
+            // Evaluated now, lazily (RFC 0025): the plane's links found again by name on the model
+            // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
-            for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+            let now = plane_now(s, plane);
+            let sketch = &now.sketch;
+            for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+                let links = dimension_links(sketch, c);
+                let gone = now.is_lost(&c.id);
+                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
+                let mut attention = Vec::new();
+                if gone {
+                    attention.push("what it measures is gone from the model".to_owned());
+                }
                 items.push(ItemResult {
                     kind: "dimension".into(),
                     id: c.id.clone().into(),
                     plane: plane.id,
                     component: plane.component,
                     record: json(c)?,
-                    text: c.tolerance.as_ref().and_then(|t| serde_json::to_string(t).ok()),
-                    references: Vec::new(),
-                    status: plane_status.into(),
-                    attention: Vec::new(),
-                    frames: Vec::new(),
+                    text: measured.map(|v| dimension_text(c, v)),
+                    references: links.iter().filter_map(|l| link_reference(l)).collect(),
+                    status: if gone { "lost".into() } else { plane_status.into() },
+                    attention,
+                    frames: plane
+                        .frames
+                        .iter()
+                        .filter(|f| matches!(&f.controls, ModelControls::Dimension { constraint } if *constraint == c.id))
+                        .map(|f| f.id)
+                        .collect(),
                     dry_run: false,
                 });
             }
@@ -689,4 +720,93 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     json(ListResult { items })
+}
+
+/// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found
+/// again on the model by name, and which of its dimensions measure geometry the model no longer
+/// has. A lost link keeps its last geometry, so a lost dimension stays where it was.
+#[derive(Clone, Debug)]
+pub struct PlaneNow {
+    pub sketch: solidcraft_sketch::Sketch,
+    /// The ids of the dimensions whose links' names find nothing now.
+    pub lost: Vec<String>,
+}
+
+impl PlaneNow {
+    /// Dimension `constraint` measures geometry the model no longer has.
+    pub fn is_lost(&self, constraint: &str) -> bool {
+        self.lost.iter().any(|c| c == constraint)
+    }
+}
+
+/// [`PlaneNow`] for `plane`.
+pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    let mut sketch = plane.sketch.clone();
+    let mut lost = Vec::new();
+    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
+    // now, whether or not the refresh solved the sketch.
+    let measured: Vec<(usize, f64)> = sketch
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.driven && c.kind.is_dimension())
+        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
+        .collect();
+    for (i, v) in measured {
+        if let Some(c) = sketch.constraints.get_mut(i) {
+            c.kind.set_value(v);
+        }
+    }
+    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    let lost = sketch
+        .constraints
+        .iter()
+        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
+        .map(|c| c.id.clone())
+        .collect();
+    PlaneNow { sketch, lost }
+}
+
+/// The links (projected model geometry) dimension `c` of `sketch` measures.
+fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+    let (points, curves) = c.kind.indices();
+    let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
+    ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
+    ids.sort_unstable();
+    ids.dedup();
+    sketch.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
+}
+
+/// The face or edge `link` projects, by persistent name, when it names one.
+fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
+    use solidcraft_sketch::LinkSource;
+    let (kind, body) = match &link.source {
+        LinkSource::Edge { body, .. } => ("edge", body),
+        LinkSource::Face { body, .. } => ("face", body),
+        _ => return None,
+    };
+    let name = match kind {
+        "edge" => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
+        _ => link.face_name.clone(),
+    }?;
+    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
+}
+
+/// A plane dimension's text: its measured number (mm, or degrees for an angle; Ø for a diameter,
+/// R for a radius), then its tolerance as the view shows it.
+fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
+    use solidcraft_sketch::ConstraintKind;
+    let angle = c.kind.is_angle();
+    let deg = move |v: f64| if angle { v.to_degrees() } else { v };
+    let number = format!("{}", (deg(value) * 1e4).round() / 1e4);
+    let prefix = match c.kind {
+        ConstraintKind::Diameter { .. } => "Ø",
+        ConstraintKind::Radius { .. } => "R",
+        _ => "",
+    };
+    let unit = if angle { "°" } else { "" };
+    let count = c.count.map(|n| format!("{n}× ")).unwrap_or_default();
+    let tolerance = c.tolerance.as_ref().map(|t| t.suffix(deg)).unwrap_or_default();
+    format!("{count}{prefix}{number}{unit}{tolerance}")
 }

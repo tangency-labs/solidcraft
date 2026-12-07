@@ -2,8 +2,8 @@
 //! with `face`, Press Pull). The face boundary is copied into a new sketch on the face: straight
 //! edges become lines, circular edges circles or arcs, anything else a chain of lines.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{EmbossFace, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
@@ -376,7 +376,7 @@ pub(super) fn face_groups(s: &Session, points: &[Vec3], cmd: &str, face_body: Op
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut groups: Vec<(String, solidcore_record::Plane, Vec<Vec3>)> = Vec::new();
+    let mut groups: Vec<(String, cad_values::Plane, Vec<Vec3>)> = Vec::new();
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));
@@ -410,7 +410,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     }
     let state = s.model.state();
     let mut picked = Vec::new();
-    let mut common: Option<(String, solidcore_record::Plane)> = None;
+    let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));
