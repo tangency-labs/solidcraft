@@ -363,8 +363,8 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let first = run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 20], [10, 0, 20]], "radius": 2}))["feature"].as_u64().unwrap();
     // A point halfway along each r2 round, at 45° between its faces.
     let k = 2.0 - 2.0_f64.sqrt();
-    let rounds = [solidcore_record::Vec3::new(20.0 - k, 10.0, 20.0 - k), solidcore_record::Vec3::new(10.0, k, 20.0 - k)];
-    let named = |s: &mut Session, at: solidcore_record::Vec3| {
+    let rounds = [cad_values::Vec3::new(20.0 - k, 10.0, 20.0 - k), cad_values::Vec3::new(10.0, k, 20.0 - k)];
+    let named = |s: &mut Session, at: cad_values::Vec3| {
         let st = s.model.state();
         let (d, index) = solidcraft_doc::appearance::nearest_face(st.body("Box").unwrap(), at).unwrap();
         // Found on the display mesh, whose facets lie within its chord of the faces.
@@ -384,7 +384,7 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     assert_eq!(after, before);
     // The r3 round (halfway up, at 45°) and the corner's patches: the faces the second fillet made.
     let k3 = 3.0 - 4.5_f64.sqrt();
-    assert!(named(&mut s, solidcore_record::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend(")));
+    assert!(named(&mut s, cad_values::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend(")));
     let made = faces.iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&format!("F{second}:")))).count();
     // the r3 round and the corner's six patches
     assert_eq!(made, 7, "{faces:?}");
@@ -434,14 +434,14 @@ fn join_extrude_from_a_chamfered_top_face() {
             assert!((solved.plane.origin.z - height).abs() < 1e-8);
             assert!(solved.sketch.links.iter().all(|link| link.auto_face && !link.lost));
             let body = &state.bodies[0];
-            assert_eq!(body.body.classify_point(solidcore_record::Vec3::new(0., 0., height + 4.)).unwrap(), solidcraft_kernel::PointClass::Inside);
-            assert_eq!(body.body.classify_point(solidcore_record::Vec3::new(0., 0., height + 6.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+            assert_eq!(body.body.classify_point(cad_values::Vec3::new(0., 0., height + 4.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(body.body.classify_point(cad_values::Vec3::new(0., 0., height + 6.)).unwrap(), solidcraft_kernel::PointClass::Outside);
             assert_eq!(
-                body.body.classify_point(solidcore_record::Vec3::new(10. - bevel - 0.5, 0., height + 4.)).unwrap(),
+                body.body.classify_point(cad_values::Vec3::new(10. - bevel - 0.5, 0., height + 4.)).unwrap(),
                 solidcraft_kernel::PointClass::Inside
             );
             assert_eq!(
-                body.body.classify_point(solidcore_record::Vec3::new(10. - bevel + 0.5, 0., height + 4.)).unwrap(),
+                body.body.classify_point(cad_values::Vec3::new(10. - bevel + 0.5, 0., height + 4.)).unwrap(),
                 solidcraft_kernel::PointClass::Outside
             );
         }
@@ -863,8 +863,8 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
     // through (32, 8, 15) is a cylinder of radius 8.
     let state = s.model.state();
     let rec = state.bodies[0].body.record();
-    let p0 = solidcore_record::Vec3::new(32.0, 8.0, 15.0);
-    let on: Vec<&solidcore_record::brep::Surface> = rec
+    let p0 = cad_values::Vec3::new(32.0, 8.0, 15.0);
+    let on: Vec<&solidcraft_kernel::api::record::brep::Surface> = rec
         .faces
         .iter()
         .map(|f| &f.surface)
@@ -875,7 +875,8 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
         .collect();
     let kinds: Vec<String> = on.iter().map(|s| format!("{s:?}").chars().take(48).collect()).collect();
     assert!(
-        !on.is_empty() && on.iter().all(|s| matches!(s, solidcore_record::brep::Surface::Cylinder { radius, .. } if (radius - 8.0).abs() < 1e-9)),
+        !on.is_empty()
+            && on.iter().all(|s| matches!(s, solidcraft_kernel::api::record::brep::Surface::Cylinder { radius, .. } if (radius - 8.0).abs() < 1e-9)),
         "{kinds:?}"
     );
 }
@@ -2010,7 +2011,7 @@ fn sample_edges_chain_and_faces() {
     let chain = m.tangent_chain(e, 2f64.to_radians());
     // The plate's top outline: 4 lines and 4 corner arcs (a boolean may leave an edge twice,
     // once per face; count distinct ones).
-    let mut mids: Vec<solidcore_record::Vec3> = Vec::new();
+    let mut mids: Vec<cad_values::Vec3> = Vec::new();
     for i in &chain {
         let p = &m.edges[*i];
         let mid = p[p.len() / 2];
@@ -2804,7 +2805,7 @@ fn auto_extrude_joins_side_contact_elbow_and_keeps_new_body_explicit() {
             assert!(body.validity().is_empty());
             assert_eq!(body.lumps().unwrap().len(), 1);
             assert_eq!(body.face_count(), 8, "the two flat elbow sides must be single faces");
-            assert_eq!(body.classify_point(solidcore_record::Vec3::new(5.0, 10.0, 25.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(body.classify_point(cad_values::Vec3::new(5.0, 10.0, 25.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
         }
     }
 }
@@ -2827,7 +2828,7 @@ fn auto_extrude_joins_corner_screw_boss() {
     assert_eq!(body.lumps().unwrap().len(), 1);
     assert!(body.validity().is_empty());
     assert_eq!(
-        body.classify_point(solidcore_record::Vec3::new(10.0, 10.0, 32.0)).unwrap(),
+        body.classify_point(cad_values::Vec3::new(10.0, 10.0, 32.0)).unwrap(),
         solidcraft_kernel::PointClass::Outside,
         "the screw hole stays open"
     );
@@ -3464,18 +3465,18 @@ fn saved_sections_far_from_the_origin_are_told_apart() {
 #[test]
 fn saved_section_with_a_bad_plane_is_not_shown() {
     let mut doc = solidcraft_doc::Document::new("Damaged");
-    let plane = |id: u64, normal: solidcore_record::Vec3| solidcraft_doc::SavedSectionPlane {
+    let plane = |id: u64, normal: cad_values::Vec3| solidcraft_doc::SavedSectionPlane {
         id,
-        origin: solidcore_record::Vec3::ZERO,
+        origin: cad_values::Vec3::ZERO,
         normal,
         hidden: false,
         slice: None,
     };
     for (name, planes) in [
-        ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
-        ("id zero", vec![plane(0, solidcore_record::Vec3::X)]),
-        ("same id twice", vec![plane(1, solidcore_record::Vec3::X), plane(1, solidcore_record::Vec3::Y)]),
-        ("too many", (1..=9).map(|i| plane(i, solidcore_record::Vec3::X)).collect()),
+        ("zero normal", vec![plane(1, cad_values::Vec3::ZERO)]),
+        ("id zero", vec![plane(0, cad_values::Vec3::X)]),
+        ("same id twice", vec![plane(1, cad_values::Vec3::X), plane(1, cad_values::Vec3::Y)]),
+        ("too many", (1..=9).map(|i| plane(i, cad_values::Vec3::X)).collect()),
     ] {
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: name.into(), planes, hatch: true });
     }
@@ -4128,7 +4129,7 @@ fn booleans_across_the_walls_of_a_non_uniformly_scaled_body() {
     let planes = |s: &Session, name: &str| {
         let st = s.model.state();
         let body = st.bodies.iter().find(|b| b.name == name).unwrap();
-        body.body.record().faces.iter().all(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+        body.body.record().faces.iter().all(|f| matches!(f.surface, solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
     };
     let measured = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
     // A 20 x 20 x 10 box scaled by [a, b, c], and a cylinder r5 from z = -5 to 35, its axis at
@@ -6263,7 +6264,7 @@ fn a_hole_leaves_hidden_bodies_alone() {
         }
         // The name of the plate's face that is picked, before the hole takes the point away.
         let picked =
-            solidcraft_doc::naming::face_name_at_body(s.world_state().unwrap().body("Plate").unwrap(), solidcore_record::Vec3::new(20.0, 20.0, 0.0));
+            solidcraft_doc::naming::face_name_at_body(s.world_state().unwrap().body("Plate").unwrap(), cad_values::Vec3::new(20.0, 20.0, 0.0));
         let r = s.execute("solid.hole", &json!({"position": [20, 20, 0], "diameter": 5, "depth": 10, "name": "Hole1"})).unwrap();
         (s, r, picked)
     };
@@ -7099,15 +7100,15 @@ fn the_arrow_and_the_build_agree_where_an_extrude_from_a_slanted_face_starts() {
                     let warn = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
                     let level_build = warn.contains("From Object starts on a plane parallel");
                     let st = s.world_state().unwrap();
-                    let centre = solidcore_record::Vec3::new(3.0, -2.0, 5.0);
-                    let plane = solidcore_record::Plane::from_normal(centre, solidcore_record::Vec3::new(1.0, 0.0, 0.0)).unwrap();
+                    let centre = cad_values::Vec3::new(3.0, -2.0, 5.0);
+                    let plane = cad_values::Plane::from_normal(centre, cad_values::Vec3::new(1.0, 0.0, 0.0)).unwrap();
                     let ends = solidcraft_doc::ExtrudeEnds { to: None, through_all, tapered: taper, two_sided };
                     let arrow = solidcraft_doc::from_slope_height(
                         &st,
                         &plane,
                         centre,
-                        solidcore_record::Vec3::new(wall[0], wall[1], wall[2]),
-                        to.map(|t| solidcore_record::Vec3::new(t[0], t[1], t[2])),
+                        cad_values::Vec3::new(wall[0], wall[1], wall[2]),
+                        to.map(|t| cad_values::Vec3::new(t[0], t[1], t[2])),
                         ends,
                     );
                     let line = format!(
@@ -7408,18 +7409,12 @@ fn a_deleted_sketch_point_drops_only_its_own_hole() {
     assert_eq!(h.error, None);
     assert_eq!(h.warning.as_deref(), Some("sketch point(s) `b` no longer in the sketch: not drilled there (edit the Hole to drop them)"));
     assert!(
-        s.model.state().bodies.iter().all(|b| b
-            .body
-            .classify_point(solidcore_record::Vec3::new(15.0, 10.0, 5.0))
-            .expect("classify the point at `a`")
+        s.model.state().bodies.iter().all(|b| b.body.classify_point(cad_values::Vec3::new(15.0, 10.0, 5.0)).expect("classify the point at `a`")
             == solidcraft_kernel::PointClass::Outside),
         "the hole at `a` is drilled"
     );
     assert!(
-        s.model.state().bodies.iter().any(|b| b
-            .body
-            .classify_point(solidcore_record::Vec3::new(45.0, 10.0, 5.0))
-            .expect("classify the point at `b`")
+        s.model.state().bodies.iter().any(|b| b.body.classify_point(cad_values::Vec3::new(45.0, 10.0, 5.0)).expect("classify the point at `b`")
             == solidcraft_kernel::PointClass::Inside),
         "`b`'s spot is solid"
     );
@@ -7626,7 +7621,7 @@ fn pin_into_pilot() -> Value {
 /// itself stays where it stands, and the cut follows the pilot hole when `hx` moves it.
 #[test]
 fn combine_placement_puts_the_tool_against_the_target() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass;
     let mut s = plate_and_far_pin();
     let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
@@ -8938,7 +8933,7 @@ fn side_face_pick(s: &Session, body: &str) -> Value {
         .faces(0.01)
         .unwrap()
         .into_iter()
-        .filter(|f| f.plane_normal.is_some_and(|n| n.dot(solidcore_record::Vec3::X) > 0.999))
+        .filter(|f| f.plane_normal.is_some_and(|n| n.dot(cad_values::Vec3::X) > 0.999))
         .max_by(|a, b| a.centroid.x.total_cmp(&b.centroid.x))
         .unwrap();
     json!({"body": b.name, "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
@@ -9010,7 +9005,7 @@ fn an_exact_pick_of_a_region_cut_by_the_face_outline_takes_only_that_region() {
     let state = s.model.state();
     let ss = state.sketch(id).unwrap();
     assert_eq!(ss.profiles.len(), 3, "the lens, the crescent past the face and the rest of the face");
-    let at = |x: f64| ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(x, 0.0))).unwrap();
+    let at = |x: f64| ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(x, 0.0))).unwrap();
     let (on_face, past_face) = (at(7.0), at(14.0));
     // The volume of the new body, and how many profiles its extrude is built from.
     let extrude = |extra: Value| -> (f64, usize) {
@@ -10372,7 +10367,7 @@ fn a_side_drawn_in_two_collinear_pieces_extrudes_into_one_face() {
     let st = s.model.state();
     let body = st.body("Body1").unwrap();
     let edge = format!("F2:side:{}|F2:top", pieces[1]);
-    let at = solidcraft_doc::naming::find_edge(body, &edge, solidcore_record::Vec3::new(15.0, 0.0, 5.0)).unwrap();
+    let at = solidcraft_doc::naming::find_edge(body, &edge, cad_values::Vec3::new(15.0, 0.0, 5.0)).unwrap();
     assert!(at.y.abs() < 1e-9 && (at.z - 5.0).abs() < 1e-9, "{edge} at {at:?}");
     // A sketch attaches to the joined side as to any side.
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, 2.5]}}))["attachment"], "exact_face");
@@ -11080,7 +11075,7 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
     // The notch's innermost point on the flat face, 0.95 in from the rim along its centre's ray.
     let a = cy.atan2(cx);
     let notch_in = cx.hypot(cy) - 0.95;
-    let at = |s: f64, a: f64, z: f64| solidcore_record::Vec3::new(s * a.cos(), s * a.sin(), z);
+    let at = |s: f64, a: f64, z: f64| cad_values::Vec3::new(s * a.cos(), s * a.sin(), z);
     let rims = [[-20.6732376573, -7.52444315316, 0.0], [-35.7083195899, -12.9967654464, 0.0]];
     let notch_arc = [notch_in * a.cos(), notch_in * a.sin(), 0.0];
     for (with_notch, want) in [(false, 18885.45), (true, 18885.04)] {

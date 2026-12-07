@@ -2,8 +2,8 @@
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
 use crate::test_support::app_with_script as app_with;
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
@@ -315,7 +315,7 @@ fn offset_plane_world_bases_reopen_after_the_component_moves_again() {
         app.session.execute(&command, &params).unwrap();
         let world_plane =
             |app: &crate::SolveApp| solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == "Plane1").unwrap().2;
-        let picked = solidcore_record::Plane::named(name).unwrap();
+        let picked = cad_values::Plane::named(name).unwrap();
         let made = world_plane(&app);
         assert!(made.origin.dist(picked.normal() * -12.) < 1e-8, "{name}: {made:?}");
         assert!(made.normal().dist(picked.normal()) < 1e-8, "{name}: {made:?}");
@@ -2792,7 +2792,7 @@ fn align_takes_sketch_frames_and_joint_origins() {
     assert!(p.get("from_face").is_none() && p["angle"] == json!("45"), "{p}");
     // A sketch point is a frame too, and the command runs.
     d.inputs[2].items.clear();
-    let at = solidcore_record::Vec2::new(70.0, 5.0);
+    let at = cad_values::Vec2::new(70.0, 5.0);
     let point = d.candidate(&app.session, &crate::viewport::Hit::SketchPoint { sketch, id: "p".into(), at }).unwrap();
     d.pick(&app.session, point);
     assert_eq!(apply_commands(&app, &d).unwrap().remove(0).1["to_frame"], json!({"sketch": sketch, "point": "p"}));

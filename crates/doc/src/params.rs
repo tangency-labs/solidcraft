@@ -2282,8 +2282,8 @@ pub(crate) mod param_rows_tests {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
     use super::{ParamRow, thread_size_references};
