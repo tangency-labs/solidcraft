@@ -81,10 +81,10 @@
 //!   intersector read the owner's B-reps shared ([`IntersectorBrep::topology_objects`]).
 //!   When a solve asks for the cache of a face-owned surface (`smsurf_GetSurfaceCache`,
 //!   which builds the face's trimmed cache and may create its UV trim curves), it stops
-//!   with a preparation request; the cache is built on the owner's B-rep
+//!   with a preparation request; the tree is prepared on the owner's B-rep
 //!   ([`IntersectorBrep::face_cache_target`]) and the solve runs again from its start,
-//!   once per face. A solve has no other effect, so the last attempt is the solve
-//!   upstream runs with the caches made where it asks for them.
+//!   once per face. On a standing face the solve reads a mapped copy of the
+//!   surface's kept tree, building it on demand.
 //! - **Pointer maps.** `m_pBToO` / `m_pOToB` (`SmMapPtrToPtr`, an
 //!   `std::unordered_map` keyed by address) are `BTreeMap`s over the handles.
 //!   `GetMappedBrepObjects` lists the map's values in upstream's *hash order*
@@ -205,6 +205,7 @@ use crate::math::{max2, min2, Point2, Point3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::face::p2::solve_surface_cache_of_face;
 use crate::surface::surface::certified_line::LinePasses;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
@@ -4260,7 +4261,10 @@ pub struct FaceCacheTarget<'a, O> {
 }
 
 impl<O: Copy + PartialEq> FaceCacheTarget<'_, O> {
-    fn prepare_tree(self, k: &Kernel) -> Result<SurfaceCache<O>> {
+    fn prepare_tree(mut self, k: &Kernel) -> Result<SurfaceCache<O>> {
+        if let Some(cache) = self.kept_tree(k)? {
+            return Ok(cache);
+        }
         prepare_face_surface_cache(
             k,
             self.brep,
@@ -4268,6 +4272,39 @@ impl<O: Copy + PartialEq> FaceCacheTarget<'_, O> {
             self.surface,
             &*self.handles,
             &*self.entities,
+        )
+    }
+
+    fn kept_tree(&mut self, k: &Kernel) -> Result<Option<SurfaceCache<O>>> {
+        // An edit can expose intermediate topology, or temporarily clear the
+        // surface's owner. Those solves prepare their own cache as before.
+        if self.brep.editing_enabled() || self.brep.is_surface_owner_cleared(self.face) {
+            return Ok(None);
+        }
+        let Some(surface) = self.brep.face(self.face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let Some(owner) = surface.face()? else {
+            return Ok(None);
+        };
+        let surface = surface.clone_for_evaluation()?;
+        solve_surface_cache_of_face(
+            k,
+            self.brep,
+            self.face,
+            owner,
+            &surface,
+            Some(self.surface),
+            |entity| {
+                let handle = (self.handles)(entity)?;
+                if (self.entities)(handle)? != entity {
+                    return Err(SolidError::invalid_input(
+                        OP_FACE_CACHES,
+                        "handle and entity mappings are not inverse",
+                    ));
+                }
+                Ok(handle)
+            },
         )
     }
 }
@@ -4679,55 +4716,7 @@ where
     O: ClassObject + SolutionObject + Ord,
     G: IntersectorBrep<O> + ?Sized,
 {
-    with_face_caches(k, geometry, None, |objects| solve(objects))
-}
-
-/// [`solve_with_face_caches`] that afterwards also builds, for every face whose cache
-/// the solve built with `GetTree`, the trimmed cache the face's surface keeps
-/// ([`keep_face_cache_tree`]). Upstream's `GetTree` builds that kept cache
-/// (`SM_OC_TRIMSRF`), so a later `SmFace::PointClassify` of the surface takes its
-/// trimmed-cache fast path; the solve itself reads its own copies, as before.
-///
-/// # Errors
-///
-/// As [`solve_with_face_caches`]; [`SolidError::Unported`] and
-/// [`SolidError::InvalidInput`] of the kept builds (other failures of a kept build
-/// leave that cache as it was).
-pub(crate) fn solve_with_face_caches_keeping_trees<O, G, R>(
-    k: &Kernel,
-    geometry: &mut G,
-    mut solve: impl FnMut(&dyn TopologyObjects<O>) -> Result<R>,
-) -> Result<R>
-where
-    O: ClassObject + SolutionObject + Ord,
-    G: IntersectorBrep<O> + ?Sized,
-{
-    let mut built = Vec::new();
-    let result = with_face_caches(k, geometry, Some(&mut built), |objects| solve(objects));
-    for face in built {
-        ignore_soft(keep_face_cache_tree(k, geometry, face))?;
-    }
-    result
-}
-
-/// `GetTree` of the trimmed cache the surface of `face` keeps
-/// (`smsurf_GetSurfaceCache(pFace->GetSurface())->GetTree()`): the cache is made
-/// when the surface has none, and its tree is built with the face when it has none or
-/// lacks the face's boundary.
-fn keep_face_cache_tree<O, G>(k: &Kernel, geometry: &mut G, face: O) -> Result<()>
-where
-    O: ClassObject + SolutionObject + Ord,
-    G: IntersectorBrep<O> + ?Sized,
-{
-    let target = geometry.face_cache_target(face)?;
-    let mut lease = crate::query::face::p2::face_surface_cache(k, target.brep, target.face)?;
-    let built = if lease.trimmed {
-        crate::query::face::p2::face_cache_tree(k, target.brep, target.face, &mut lease.cache)
-    } else {
-        Ok(())
-    };
-    lease.release();
-    built
+    with_face_caches(k, geometry, |objects| solve(objects))
 }
 
 /// [`solve_with_face_caches`] for a surface solve outside the topology solver: `solve`
@@ -4746,9 +4735,7 @@ where
     O: ClassObject + SolutionObject + Ord,
     G: IntersectorBrep<O> + ?Sized,
 {
-    with_face_caches(k, geometry, None, |objects| {
-        solve(&mut FaceCacheContext(objects))
-    })
+    with_face_caches(k, geometry, |objects| solve(&mut FaceCacheContext(objects)))
 }
 
 /// The face owning the edge use of a UV trim request: among the faces the attempt's
@@ -4817,7 +4804,6 @@ fn trim_owner_face<O: Copy>(
 fn with_face_caches<O, G, R>(
     k: &Kernel,
     geometry: &mut G,
-    mut built_with_tree: Option<&mut Vec<O>>,
     mut solve: impl FnMut(&FaceCacheObjects<'_, O, G>) -> Result<R>,
 ) -> Result<R>
 where
@@ -4865,11 +4851,6 @@ where
                 OP_FACE_CACHES,
                 "face cache preparation made no progress",
             ));
-        }
-        if get_tree {
-            if let Some(list) = built_with_tree.as_deref_mut() {
-                list.push(face);
-            }
         }
         let cache = match geometry.face_cache_target(face) {
             Ok(t) if get_tree => t.prepare_tree(k),
@@ -5031,7 +5012,7 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         let old_edit = geometry.set_editing_enabled(brep2, false)?;
         // (upstream's GetTree inside this BrepCurveSolve builds each face surface's kept
         // trimmed cache, with brep2's editing still off)
-        let solved = solve_with_face_caches_keeping_trees(k, geometry, |objects| {
+        let solved = solve_with_face_caches(k, geometry, |objects| {
             let curve_ref = CurveRef {
                 curve: objects.curve(curve)?,
                 handle: curve,
@@ -6038,6 +6019,7 @@ mod tests {
         let mut brep =
             crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 3.0, 10.0)
                 .unwrap();
+        k.context.set_doing_boolean(true);
         let face = brep
             .faces()
             .ids()
@@ -6070,6 +6052,17 @@ mod tests {
         assert_eq!(reused.surface_handle(), Some(solve_surface));
         assert_eq!(reused.face().unwrap(), Some((0, EntityRef::Face(face))));
         assert_eq!(reused.process_boundary_curves, !initial);
+        let tree = reused.tree().unwrap();
+        let mut node_surfaces = tree.nodes().iter().filter_map(|node| match node.data {
+            crate::geom::tree::NodeData::Surface(aux) => aux.surface,
+            _ => None,
+        });
+        assert_eq!(node_surfaces.next(), Some(solve_surface));
+        assert!(node_surfaces.all(|surface| surface == solve_surface));
+
+        brep.set_editing_enabled(true);
+        assert!(!prepare(&mut brep).have_t_surface_cache);
+        brep.set_editing_enabled(false);
 
         brep.face(face)
             .unwrap()

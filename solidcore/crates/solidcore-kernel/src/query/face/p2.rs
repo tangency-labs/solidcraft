@@ -492,9 +492,18 @@ pub fn solve_surface_cache_of_face<O: Copy + PartialEq>(
     map: impl Fn(EntityRef) -> Result<O>,
 ) -> Result<Option<SurfaceCache<O>>> {
     read_surface_cache_of_face(k, b, f, owner, surface, true, |cache| {
-        let mut copy = cache.map_handles(&map)?;
-        copy.base_mut().set_surface_handle(handle);
-        Ok(copy.into_base())
+        let base = cache.base();
+        let mut copy = base.map_handles_with_surface(&map, |entity| {
+            // The kept tree uses the face's entity for its own surface. The
+            // solver names the surface and its owning face separately.
+            if Some(entity) == base.surface_handle() {
+                Ok(handle)
+            } else {
+                map(entity).map(Some)
+            }
+        })?;
+        copy.set_surface_handle(handle);
+        Ok(copy)
     })
 }
 
