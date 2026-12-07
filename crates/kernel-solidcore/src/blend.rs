@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -3236,6 +3236,7 @@ mod tests {
             E::NoMatch { point: 0 },
             E::Ambiguous { point: 1 },
             E::NoRoom,
+            E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },

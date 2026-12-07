@@ -3208,6 +3208,39 @@ fn a_variable_round_runs_from_the_end_nearest_a_point() {
     );
 }
 
+/// A cubic radius law that falls steeply along a straight edge (T-5031's shape: a 20 mm box's
+/// top edge, the law's control radii 15.5, 4.2, 2.5, 2.5, 4.4 with a knot at the middle)
+/// builds one valid body. The round's skin is held to the tolerance against its balls over
+/// every span (#15256), in rounds that add stations; the round took 14 to 22 s. Its volume
+/// lies between the constant rounds' of the law's least and largest control radii (the law
+/// stays inside its control radii, and a round of a larger radius cuts more away).
+#[test]
+fn a_steep_spline_law_round_on_a_box_edge_builds() {
+    all_fixes();
+    let cube = || make_box([0.0; 3], [20.0; 3]).unwrap();
+    let (at, start) = ([20.0, 10.0, 20.0], [20.0, 0.0, 20.0]);
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let radii = [15.5, 4.2, 2.5, 2.5, 4.4];
+    let b = cube();
+    let e = edge_at(&b, at);
+    let t = std::time::Instant::now();
+    fillet_variable_from(&b, e, start, 3, &knots, &radii).unwrap();
+    eprintln!(
+        "T-5031 shape: round {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the cut of a constant round of r on the 20 long edge: 20 r^2 (1 - pi / 4)
+    let cut = |r: f64| 20.0 * r * r * (1.0 - PI / 4.0);
+    let v = volume(&b);
+    assert!(
+        8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
+        "{v} not between {} and {}",
+        8000.0 - cut(15.5),
+        8000.0 - cut(2.5)
+    );
+}
+
 /// A variable round of a closed edge, a cylinder's top or bottom rim: a smooth law from 2 at
 /// its seam, rising halfway round and back to 2, and 2 all round, builds a valid body whose
 /// volume lies between the constant rounds' of 2 and 4 (the same as 2's for 2 all round). The
@@ -3493,7 +3526,7 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let mut copy = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
         memoize_curve_caches: true,
-        recertify_memo: std::sync::Arc::clone(&parent.recertify_memo),
+        certificates: std::sync::Arc::clone(&parent.certificates),
         ..Kernel::default()
     };
     let (second, twice) = certified(&mut copy);
@@ -3640,8 +3673,7 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
             "memo {memo}: the first read certifies each blend"
         );
         // what the read kept is let go: only the write below can keep a certificate
-        *k.recertify_memo.lock().unwrap() =
-            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        *k.certificates.lock().unwrap() = solidcore::geom::certificates::Certificates::default();
         let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
         let (certified, mut again) = read(&mut k, &written);
         assert_eq!(

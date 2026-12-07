@@ -31,6 +31,7 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod asked;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
@@ -50,6 +51,7 @@ pub mod profiles;
 pub mod projection;
 pub mod query;
 pub mod regions;
+pub mod route;
 pub mod runtime;
 pub mod sections;
 pub mod sweep;
@@ -67,7 +69,7 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
-    HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
 pub use modelling::{
@@ -82,7 +84,7 @@ pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
-pub use runtime::{ErrorClass, FailureCode, Runtime};
+pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};

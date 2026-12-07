@@ -123,6 +123,33 @@ impl DimensionTolerance {
     }
 }
 
+impl DimensionTolerance {
+    /// What follows a dimension's value on screen: ` ±0.05`, ` +0.1/-0.05`, ` +0.1/+0.05`, ` H7`, or limits as
+    /// ` (20.1/19.9)`. `shown` turns an internal value into the shown unit (mm to the design's unit,
+    /// radians to degrees). Numbers keep at most four decimals.
+    pub fn suffix(&self, shown: impl Fn(f64) -> f64) -> String {
+        let n = |v: f64| {
+            let r = (shown(v) * 1e4).round() / 1e4;
+            if r == 0.0 { "0".to_owned() } else { format!("{r}") }
+        };
+        match self {
+            DimensionTolerance::PlusMinus { plus, minus } if plus == minus => format!(" ±{}", n(*plus)),
+            // The upper deviation is `plus` and the lower `-minus`, each with its own sign: an
+            // upper and lower deviation both above the nominal read ` +0.1/+0.05`.
+            DimensionTolerance::PlusMinus { plus, minus } => {
+                let signed = |v: f64| match n(v.abs()) {
+                    zero if zero == "0" => zero,
+                    m if v < 0.0 => format!("-{m}"),
+                    m => format!("+{m}"),
+                };
+                format!(" {}/{}", signed(*plus), signed(-*minus))
+            }
+            DimensionTolerance::Limits { upper, lower } => format!(" ({}/{})", n(*upper), n(*lower)),
+            DimensionTolerance::Fit { fit } => format!(" {fit}"),
+        }
+    }
+}
+
 /// What a dimension is beside its value (ISO 129-1, ASME Y14.5): a normal one, an auxiliary
 /// (reference) one shown in parentheses, or an exact (basic, theoretically exact) one shown in a box,
 /// as a frame's true-position dimensions are. Auxiliary and exact dimensions take no tolerance.
