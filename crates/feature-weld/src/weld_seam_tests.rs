@@ -3,7 +3,9 @@
 //! closed-form volumes; the kernel's check on every body, on a tilted seam too; the refusals, an
 //! arc bulging past the size limit among them; and the site of a seam drawn on stacks of boxes,
 //! with a notch the path passes, an arc tighter than the seam and a joint off the face. The nugget
-//! (T353) along a line, an arc, a corner and as spots, against its closed form.
+//! (T353) along a line, an arc, a corner and as spots, against its closed form. On curved sheets
+//! (T343): a seam along a tube's axis against its closed form, near the tube's end, and round
+//! most of it.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -386,4 +388,116 @@ fn a_joint_off_the_face_is_refused_at_that_joint() {
     let upper = sheet(1.5, 1.0);
     let got = site(&[&lower, &upper], 0, [0.0; 3], &[SeamPiece::Line { to: [30.0, 0.0, 0.0] }]);
     assert_eq!(got, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace }));
+}
+
+// ---- on curved sheets (T343) ----
+
+/// A cylinder-shell sector about Z between radii `ri` and `ro`, `z` from -15 to 15, from angle 0
+/// to `angle`.
+fn shell(ri: f64, ro: f64, angle: f64) -> Body {
+    let l = |a: [f64; 3], b: [f64; 3]| profiles::ProfileCurve::Line { start: a, end: b };
+    let p = [
+        l([ri, 0.0, -15.0], [ro, 0.0, -15.0]),
+        l([ro, 0.0, -15.0], [ro, 0.0, 15.0]),
+        l([ro, 0.0, 15.0], [ri, 0.0, 15.0]),
+        l([ri, 0.0, 15.0], [ri, 0.0, -15.0]),
+    ];
+    profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], angle, true, None).unwrap()
+}
+
+/// The point at radius `r`, azimuth `phi`, height `z`.
+fn at(r: f64, phi: f64, z: f64) -> [f64; 3] {
+    [r * phi.cos(), r * phi.sin(), z]
+}
+
+/// The two shells lapped (lower 50 to 51.5, upper 51.5 to 52.5, a radian round), and the site of a
+/// seam of width `w` picked on the upper one's outside at azimuth `phi` from `z0` along `path`.
+fn on_shells(angle: f64, phi: f64, z0: f64, path: &[SeamPiece], w: f64) -> (Body, Body, Result<SeamSite>) {
+    let (lower, upper) = (shell(50.0, 51.5, angle), shell(51.5, 52.5, angle));
+    let start = at(52.5, phi, z0);
+    let out = at(1.0, phi, 0.0);
+    let hits = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap();
+    let site = seam_site_curved(&[&lower, &upper], 1, hits[0].face, start, path, w);
+    (lower, upper, site)
+}
+
+/// `∫ f` over `[-π/2, π/2]` by Simpson's rule.
+fn simpson(f: impl Fn(f64) -> f64) -> f64 {
+    let n = 4000;
+    let step = PI / n as f64;
+    (0..=n)
+        .map(|i| {
+            let k = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            k * f(-FRAC_PI_2 + i as f64 * step)
+        })
+        .sum::<f64>()
+        * step
+        / 3.0
+}
+
+/// The part between the cylinders of radii `a < b` within `r` of a line `length` long along Z on
+/// their near side, seen square to it (a strip with a half disc at each end): at `y` across, the
+/// cylinders lie `√(b² - y²) - √(a² - y²)` apart along the line of sight.
+fn shell_strip(a: f64, b: f64, r: f64, length: f64) -> f64 {
+    let g = |y: f64| (b * b - y * y).sqrt() - (a * a - y * y).sqrt();
+    simpson(|t| g(r * t.sin()) * (length * r * t.cos() + 2.0 * r * r * t.cos() * t.cos()))
+}
+
+/// T343: a seam 20 mm along the axis of two lapped cylinder shells: the line is the picked face's
+/// inward normal, the path is on the faying face, and each mark zone on both outer faces is the
+/// shell of the marks' thickness within its radius of the path, seen along the line.
+#[test]
+fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
+    let phi = 0.5;
+    let (lower, upper, site) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
+    let site = site.unwrap();
+    assert!(site.normal.iter().zip(at(1.0, phi, 0.0)).all(|(a, b)| (a + b).abs() < 1e-9), "{site:?}");
+    assert!(site.start.iter().zip(at(51.5, phi, -10.0)).all(|(a, b)| (a - b).abs() < 1e-9), "{site:?}");
+    assert_eq!(site.room, f64::INFINITY);
+    let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
+    assert_eq!(got.pieces.len(), 6);
+    for piece in &got.pieces {
+        // the picked sheet's outer face (`Lower`) is the upper shell's outside
+        let (a, b) = match piece.side {
+            SpotSide::Lower => (52.5, 52.5 + H),
+            SpotSide::Upper => (50.0 - H, 50.0),
+            SpotSide::Through => panic!("no nugget in this look"),
+        };
+        let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+        let radii = [0.0, R[0], R[1], R[2]];
+        let want = shell_strip(a, b, radii[z + 1], 20.0) - if z == 0 { 0.0 } else { shell_strip(a, b, radii[z], 20.0) };
+        close(volume(&piece.body), want, &format!("{:?} {:?}", piece.side, piece.zone));
+        check(&piece.body, "tube seam zone");
+    }
+    // the nugget is not built on curved sheets yet
+    let nugget = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 });
+    assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
+}
+
+/// T343: a seam ending near the shells' end (z = 15): its band past the edge is refused; with the
+/// band on the face but the edge zone past it, the edge zone is not drawn.
+#[test]
+fn a_seam_near_a_tube_s_end_is_refused_or_drawn_without_its_edge_zone() {
+    let phi = 0.5;
+    let (_, _, past) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 12.6) }], W);
+    assert!(matches!(past, Err(SeamRefusal::EdgeInsideSeam { .. })), "{past:?}");
+    let (lower, upper, site) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 12.45) }], W);
+    let site = site.unwrap();
+    assert_eq!(site.room, R[1]);
+    let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
+    assert_eq!(got.pieces.len(), 4, "{:?}", got.pieces.iter().map(|p| (p.side, p.zone)).collect::<Vec<_>>());
+}
+
+/// T343: a seam round two radians of the tube turns past a quarter turn from its start's line:
+/// refused, to be split where the sheet curves away.
+#[test]
+fn a_seam_round_most_of_a_tube_is_refused() {
+    let (_, _, got) = on_shells(2.5, 0.2, 0.0, &[SeamPiece::Line { to: at(52.5, 2.2, 0.0) }], W);
+    assert!(matches!(got, Err(SeamRefusal::FaceNotSingleValued { .. })), "{got:?}");
 }
