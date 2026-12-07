@@ -165,7 +165,7 @@ const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 
 /// The continuity levels of a constant round: Tangent (G1), the circular round (the default, not
 /// sent), and Curvature (G2), `type: curvature`.
-const FILLET_LEVELS: solidcraft_panel_layout::continuity::Levels = solidcraft_panel_layout::continuity::Levels::new(1, 2);
+const FILLET_LEVELS: solidcraft_ui_intent::continuity::Levels = solidcraft_ui_intent::continuity::Levels::new(1, 2);
 
 /// The type `rtype` as the Type row lists it: the curvature continuous round as Constant radius.
 fn shown_type_index(rtype: usize) -> usize {
@@ -261,7 +261,7 @@ fn fillet_corner_rows(
     let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
     let levels = crate::dialogs_surface::levels(&FILLET_CORNERS.map(|(g, _)| g));
     // Its hover text says what each level builds at a corner, naming the codes as the labels do.
-    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(), |field| {
+    solidcraft_ui_intent::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(), |field| {
         render(host, [field.enabled(available)])
     });
     let smooth = level == Continuity::G2.order();
@@ -454,7 +454,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
-            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
+            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_ui_intent::form::Quantity::Length)]);
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
@@ -677,7 +677,7 @@ fn variable_fillet_rows(
                     .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
                 Field::positive(radius_id, "Mid Radius", value, ""),
             ],
-            solidcraft_panel_layout::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+            solidcraft_ui_intent::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
         ));
     }
     let mut add = false;
@@ -1188,7 +1188,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let help = crate::dialogs_surface::continuity_help(FILLET_LEVELS, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, FILLET_LEVELS, &help, |field| {
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, FILLET_LEVELS, &help, |field| {
                         render(host, [field])
                     });
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
@@ -2414,7 +2414,7 @@ fn measure_rows(
     }
     let readouts = rows
         .iter()
-        .map(|(key, name, value, choice, copy)| solidcraft_panel_layout::form::Readout {
+        .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
             value: value.clone(),

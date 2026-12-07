@@ -1448,7 +1448,7 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
 #[test]
 fn flange_body_exposes_reference_edits_to_a_headless_host() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Control, Element, Field};
+    use solidcraft_ui_intent::form::{Control, Element, Field};
 
     #[derive(Default)]
     struct Host {
@@ -1522,7 +1522,7 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         }
 
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            solidcraft_panel_layout::form::validate(&fields).unwrap();
+            solidcraft_ui_intent::form::validate(&fields).unwrap();
             self.walk("", fields);
         }
     }

@@ -16,7 +16,7 @@ use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
-use solidcraft_panel_layout::form::{CardDelete, Quantity};
+use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
@@ -868,7 +868,7 @@ fn corner_fields<'a>(
             selected: kind,
             labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap"],
             icons,
-            leading: can_swap.then_some(solidcraft_panel_layout::form::IconAction {
+            leading: can_swap.then_some(solidcraft_ui_intent::form::IconAction {
                 icon: "swap",
                 label: "ui.surface_corner_swap",
                 target: "dialog:corner_swap",

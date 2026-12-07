@@ -21,10 +21,10 @@ mod report;
 pub(crate) use report::filter_claimed_escape;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
-pub(crate) use solidcraft_panel_layout::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
+pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
 
 use crate::ui_kit as kit;
-use solidcraft_panel_layout::form::ReferenceAttention;
+use solidcraft_ui_intent::form::ReferenceAttention;
 
 /// The host can scroll the entire validation message and its recovery actions into view.
 pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> egui::Rect {
@@ -50,7 +50,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     #[cfg(test)]
     let fields = {
         let fields: Vec<_> = fields.into_iter().collect();
-        if let Err(reason) = solidcraft_panel_layout::form::validate(&fields) {
+        if let Err(reason) = solidcraft_ui_intent::form::validate(&fields) {
             panic!("invalid tool form: {reason}");
         }
         fields
@@ -230,7 +230,7 @@ fn show(
             false
         }
         Element::Status(text, severity) => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let tone = match severity {
                 ResultSeverity::Normal => kit::StatusTone::Dim,
                 ResultSeverity::Warning => kit::StatusTone::Warning,

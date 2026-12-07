@@ -53,7 +53,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             });
         }
         Control::Playback { playing, action } => {
-            use solidcraft_panel_layout::form::Transport::*;
+            use solidcraft_ui_intent::form::Transport::*;
             let toggle = if playing { (Stop, "Stop") } else { (Play, "Play") };
             ui.horizontal_wrapped(|ui| {
                 for (what, label) in [(Start, "To the start"), (Back, "Step back"), toggle, (Forward, "Step on"), (End, "To the end")] {
@@ -105,7 +105,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             });
         }
         Control::Results { id, columns: [first, second], groups } => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
             ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {

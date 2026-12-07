@@ -7038,7 +7038,6 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
- "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",

@@ -62,7 +62,7 @@ impl WeldType {
     }
 }
 
-pub use solidcraft_panel_layout::form::weld::Face;
+pub use solidcraft_ui_intent::form::weld::Face;
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {

@@ -476,12 +476,12 @@ milestone builds, screenshots, user visual approval and the final checks.
 ## Tool form declarations
 
 A tool owns one command draft. Its header declares its translated name and command icon through
-`solidcraft_panel_layout::tool::ToolHeader`. Its footer declares accept, cancel, and optional
+`solidcraft_ui_intent::tool::ToolHeader`. Its footer declares accept, cancel, and optional
 apply-and-continue actions through `ToolActions`. Validation and a pending operation determine
 whether the user can accept. The desktop host uses the same actions for the footer and viewport
 confirmation. Preferences, Parameters and the workspace windows use their own content providers.
 
-Tool controls are described by `solidcraft_panel_layout::form::Field`. The form
+Tool controls are described by `solidcraft_ui_intent::form::Field`. The form
 crate has no windowing dependency. A frontend can inspect each element's role,
 identity, available choices, range, units, help, availability and children.
 Fields borrow a controller's draft for one presentation. Actions return intent

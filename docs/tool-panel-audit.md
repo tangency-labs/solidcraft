@@ -53,7 +53,7 @@ An illustrated choice selects one value. A secondary operation on that choice oc
 
 ## Shared representation
 
-`solidcraft_panel_layout::form` defines the control tree in a crate with no window-system dependency. A host can inspect `Field::id`, match `Field::element`, walk `Field::children()`, read its options and units, and apply an edit to the bound draft value. Buttons write intents for the controller. `validate` checks IDs through the entire tree, including collapsed sections. IDs are local to the parent section. The motion study, weld symbol, shaft profile, and hole diagram carry geometry or sample data. The desktop renderer owns painting, hit-testing and keyboard interaction for these views.
+`solidcraft_ui_intent::form` defines the control tree in a crate with no window-system dependency. A host can inspect `Field::id`, match `Field::element`, walk `Field::children()`, read its options and units, and apply an edit to the bound draft value. Buttons write intents for the controller. `validate` checks IDs through the entire tree, including collapsed sections. IDs are local to the parent section. The motion study, weld symbol, shaft profile, and hole diagram carry geometry or sample data. The desktop renderer owns painting, hit-testing and keyboard interaction for these views.
 
 Use the same text field with an optional placeholder or edit notification. Use the shared numeric, checkbox and status controls for ordinary inputs and feedback. A reference card requests hover feedback only when it can highlight viewport geometry. The Hole, Shaft and Weld diagrams and the Motion Study timeline carry data the ordinary controls cannot express.
 

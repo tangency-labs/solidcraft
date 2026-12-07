@@ -1872,7 +1872,7 @@ fn desktop_tool_panels_route_to_the_complete_description() {
 #[test]
 fn package_tool_description_drives_export_options_without_desktop_widgets() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct ExportBody;
     impl ToolBody for ExportBody {
@@ -2185,7 +2185,11 @@ fn new_tool_panel_bodies_use_the_shared_renderer() {
             violations.push(format!("{name}: {count} direct layout calls (limit {allowed})"));
         }
     }
-    assert!(violations.is_empty(), "define tool fields in panel_layout::form and present them with tool_form::render:\n{}", violations.join("\n"));
+    assert!(
+        violations.is_empty(),
+        "define tool fields in solidcraft_ui_intent::form and present them with tool_form::render:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]
