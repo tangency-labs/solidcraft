@@ -28,8 +28,9 @@ use crate::viewport::Proj;
 /// The type filter's kind for weld symbols, beside dimensions, frames, datums and notes.
 pub(crate) const WELDS: &str = "welds";
 
-/// The symbol's lettering height on paper, mm: its scale on screen makes it the body font's size.
-const HEIGHT_MM: f64 = 3.5;
+/// The symbol is laid out in screen points, as the weld panel's is: its lettering is the body font,
+/// one paper unit a point, so the text is shaped at the size it is shown.
+const PIXELS_PER_UNIT: f32 = 1.0;
 
 /// Where the elbow sits from the arrow by default, screen points: right, then up.
 const ELBOW_OUT: f32 = 36.0;
@@ -118,8 +119,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let t = Tokens::get();
-    let pixels_per_mm = t.font_body / HEIGHT_MM as f32;
-    let style = weld::Style { height_mm: HEIGHT_MM, width_mm: f64::from(1.2 / pixels_per_mm).clamp(0.01, HEIGHT_MM / 4.0) };
+    let pixels_per_mm = PIXELS_PER_UNIT;
+    let height = f64::from(t.font_body).clamp(1.0, 20.0);
+    let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
     for w in worked(app).iter() {
         let Some(place) = w.place else { continue };
