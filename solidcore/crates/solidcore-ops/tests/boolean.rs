@@ -6767,54 +6767,67 @@ fn fitted_loft_insert(ym: f64) -> Body {
     boolean(prism, cut, BooleanOp::Subtract).unwrap().unwrap()
 }
 
-/// #21801: with `simple_coincidence_crossing_is_point` off, the union of #18064's bin with
-/// the fitted-loft insert failed with `NotSolid`: imprinting the vertex where the loft's
-/// section curve leaves the bin's floor arc at (4, 248) split the arc, and the vertex
-/// definition that split added to the same proto vertex was never imprinted, so the insert's
-/// bottom face was not split along the arc. With that imprinted, it failed with
-/// `RelateConflict`: the insert's bottom-face arc edge and its top-face section edge along the
-/// same arc had no certified coincidence bound (an ellipse against a B-spline).
+/// #21801: the union of #18064's bin with the fitted-loft insert failed with `NotSolid`:
+/// imprinting the vertex where the loft's section curve leaves the bin's floor arc at
+/// (4, 248) split the arc, and the vertex definition that split added to the same proto vertex
+/// was never imprinted, so the insert's bottom face was not split along the arc. With that
+/// imprinted, it failed with `RelateConflict`: the insert's bottom-face arc edge and its
+/// top-face section edge along the same arc had no certified coincidence bound (an ellipse
+/// against a B-spline).
 ///
 /// #21822: classifying the bin's wall against only the insert's bottom edge marks the wall
-/// as inside the insert. The union must keep the wall and produce one closed solid.
-/// Its volume lies in a geometric enclosure: the bin and the insert
+/// as inside the insert. The union must keep the wall and produce one closed solid, with
+/// either body first. Its volume lies in a geometric enclosure: the bin and the insert
 /// share no volume except in the two pocket corners the insert covers, outside the rounds
 /// about (4, 4) and (4, 248), each of area 1.15^2 (1 - pi / 4), between z = 7 and the
 /// insert's top, at most z = 28; their sum is at most `share`.
 #[test]
 fn a_fitted_loft_insert_with_a_knife_on_the_floor_joins_the_bin() {
     all_fixes();
-    let bin = pocketed_bin();
-    let insert = fitted_loft_insert(200.0);
-    let (vb, vi) = (volume(&bin), volume(&insert));
+    let (vb, vi) = (volume(&pocketed_bin()), volume(&fitted_loft_insert(200.0)));
     let share = 2.0 * 1.15 * 1.15 * (1.0 - PI / 4.0) * 21.0;
-    let joined = boolean(bin, insert, BooleanOp::Union)
-        .unwrap_or_else(|error| panic!("{error:?}: {:?}", session::take_failure_detail()))
-        .expect("the bin and insert meet along the pocket floor");
-    let report = joined.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    assert!(joined.is_manifold_solid().unwrap());
-    assert_eq!(joined.solid_count().unwrap(), 1);
+    for bin_first in [true, false] {
+        let (bin, insert) = (pocketed_bin(), fitted_loft_insert(200.0));
+        let (a, b) = if bin_first {
+            (bin, insert)
+        } else {
+            (insert, bin)
+        };
+        let joined = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "bin first {bin_first}: {error:?}: {:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("the bin and insert meet along the pocket floor");
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "bin first {bin_first}: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap(), "bin first {bin_first}");
+        assert_eq!(joined.solid_count().unwrap(), 1, "bin first {bin_first}");
 
-    // Both points are above the loft and within the unrounded pocket rectangle.
-    // Their squared distances from (4, 248) are 2 and 1.2325, on opposite sides of 1.15².
-    assert_eq!(
-        joined.classify_point([3.0, 249.0, 8.0]).unwrap(),
-        PointClass::Inside
-    );
-    assert_eq!(
-        joined.classify_point([3.85, 249.1, 8.0]).unwrap(),
-        PointClass::Outside
-    );
-    let got = volume(&joined);
-    // `volume` requests 1e-8 relative accuracy on each operand and the result.
-    let slack = 1e-8 * (vb + vi + got);
-    assert!(
-        got >= vb + vi - share - slack && got <= vb + vi + slack,
-        "volume {got} outside [{}, {}]",
-        vb + vi - share,
-        vb + vi
-    );
+        // Both points are above the loft and within the unrounded pocket rectangle.
+        // Their squared distances from (4, 248) are 2 and 1.2325, on opposite sides of 1.15².
+        assert_eq!(
+            joined.classify_point([3.0, 249.0, 8.0]).unwrap(),
+            PointClass::Inside,
+            "bin first {bin_first}"
+        );
+        assert_eq!(
+            joined.classify_point([3.85, 249.1, 8.0]).unwrap(),
+            PointClass::Outside,
+            "bin first {bin_first}"
+        );
+        let got = volume(&joined);
+        // `volume` requests 1e-8 relative accuracy on each operand and the result.
+        let slack = 1e-8 * (vb + vi + got);
+        assert!(
+            got >= vb + vi - share - slack && got <= vb + vi + slack,
+            "bin first {bin_first}: volume {got} outside [{}, {}]",
+            vb + vi - share,
+            vb + vi
+        );
+    }
 }
 
 /// Cutting a pocket whose top face is coplanar with the target and whose boundary has two

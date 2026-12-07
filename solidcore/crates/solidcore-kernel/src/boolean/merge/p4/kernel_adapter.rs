@@ -1018,15 +1018,16 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         primary: &mut Brep,
         other: &mut Brep,
         attributes: &mut AttributeStore,
-        edge: EdgeId,
-        from: EdgeId,
-        to: EdgeId,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
     ) -> Result<()> {
-        let (edge, from, to) = (
-            arena_pair::encode(EntityRef::Edge(edge), false),
-            arena_pair::encode(EntityRef::Edge(from), true),
-            arena_pair::encode(EntityRef::Edge(to), true),
-        );
+        let pair_of = |(e, oe): (EdgeId, EdgeId)| {
+            (
+                arena_pair::encode(EntityRef::Edge(e), false),
+                arena_pair::encode(EntityRef::Edge(oe), true),
+            )
+        };
+        let (from, to) = (pair_of(from), pair_of(to));
         Context::with_notification_context(kernels.primary, |k, context| {
             let mut pair = ArenaPair::new(
                 primary,
@@ -1045,8 +1046,8 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 arena_pair::encode,
                 arena_pair::decode,
                 |ti| {
-                    ti.remove_relationship(Some(edge), Some(from))?;
-                    ti.relate(k, &mut pair, Some(edge), Some(to))
+                    ti.remove_relationship(Some(from.0), Some(from.1))?;
+                    ti.relate(k, &mut pair, Some(to.0), Some(to.1))
                 },
             )
         })?

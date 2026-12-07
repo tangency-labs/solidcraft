@@ -371,18 +371,18 @@ pub trait ManifoldIntersector {
     ) -> Result<()>;
     /// `RemoveRelationship(pFace,pOtherFace)`.
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()>;
-    /// Not upstream (#21822): mates `edge` with the other edge `to` in place of `from`
-    /// (`RemoveRelationship`, then `Relate`, as the stitch re-mates a glued edge), so a face
-    /// copied over `to` is joined to `edge` (`remate_edges_beside`).
+    /// Not upstream (#21822): relates the pair `to` (an edge of the B-rep, an edge of the
+    /// other) in place of the pair `from` (`RemoveRelationship`, then `Relate`, as the stitch
+    /// re-mates a glued edge), so a copied face is joined to the edge a kept face has
+    /// (`remate_edges_beside`).
     fn remate_edge(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
         primary: &mut Brep,
         other: &mut Brep,
         attributes: &mut AttributeStore,
-        edge: EdgeId,
-        from: EdgeId,
-        to: EdgeId,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
     ) -> Result<()>;
     /// Reset `m_bTopologyDeleted` before attempting to close a single vertex.
     fn clear_topology_deleted(&mut self);
@@ -1265,6 +1265,39 @@ fn mark_common(
     Ok(())
 }
 
+/// Not upstream (#21822): whether `a`'s point at the middle of `ia` lies outside the box of
+/// `b`'s hull points over `ib` ([`Curve::piece_hull_points`](crate::curve::curve::p2::Curve::piece_hull_points),
+/// each grown by its error bound), which holds `b`'s curve there, grown by twice `tol` and a
+/// margin for the point's rounding; then no bound of the two within `tol` exists. `false`
+/// where the point or the hull is not certain or not finite, so that the bound decides.
+fn far_from_hull(
+    k: &Kernel,
+    a: &crate::curve::curve::p2::Curve,
+    ia: &crate::geom::extent1d::Extent1d,
+    b: &crate::curve::curve::p2::Curve,
+    ib: &crate::geom::extent1d::Extent1d,
+    tol: f64,
+) -> bool {
+    let (Ok(p), Some(hull)) = (a.evaluate_point(k, ia.mid()), b.piece_hull_points(ib)) else {
+        return false;
+    };
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for (q, err) in &hull {
+        for (i, c) in [q.x, q.y, q.z].into_iter().enumerate() {
+            if !(c.is_finite() && err.is_finite()) {
+                return false;
+            }
+            lo[i] = lo[i].min(c - err);
+            hi[i] = hi[i].max(c + err);
+        }
+    }
+    // written so that a NaN point or tolerance keeps the pair for the bound
+    [p.x, p.y, p.z].into_iter().enumerate().any(|(i, c)| {
+        let margin = 2.0 * tol + 1e-9 * (1.0 + c.abs());
+        c < lo[i] - margin || c > hi[i] + margin
+    })
+}
+
 /// Not upstream (#21822): the edges of `b` other than `e` that run between `e`'s two vertices
 /// and lie along it within the sum of the two edges' tolerances, proved over both edges' whole
 /// lengths ([`coincidence_bound`](crate::boolean::api_brep::coincidence_bound); a pair with no
@@ -1274,10 +1307,15 @@ fn mark_common(
 /// where an operand thins to a knife within the tolerance, its bottom and top faces meet the
 /// other operand along two such edges.
 ///
+/// Only edges with a face count: a wire edge bounds no region, and a mark on it would have no
+/// partner. Before the bound is proved, a candidate is passed over when `e`'s point at the
+/// middle of its interval lies clearly outside the box that holds the candidate's curve
+/// ([`far_from_hull`]), so that, for one, the two arcs of a split circle cost no bound.
+///
 /// # Errors
 ///
 /// The B-rep walks'.
-fn edges_beside(b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
+fn edges_beside(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
     let mut beside = Vec::new();
     let ends = vertex::edge_vertices(b, e)?;
     let [Some(start), Some(end)] = ends.as_slice() else {
@@ -1298,11 +1336,17 @@ fn edges_beside(b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
         if !(candidate_ends.contains(&Some(*start)) && candidate_ends.contains(&Some(*end))) {
             continue;
         }
+        if edge::faces(b, candidate, None)?.is_empty() {
+            continue;
+        }
         let other = b.edge(candidate)?;
         let Some(other_curve) = other.curve.as_ref() else {
             continue;
         };
         let tol = data.tolerance + other.tolerance;
+        if far_from_hull(k, curve, &data.interval, other_curve, &other.interval, tol) {
+            continue;
+        }
         // written so that a NaN bound or tolerance refuses
         if crate::boolean::api_brep::coincidence_bound(
             curve,
@@ -1333,12 +1377,13 @@ fn mark_edges_beside_common(
     (mark, other_mark): (MarkType, MarkType),
 ) -> Result<()> {
     for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
-        for beside in edges_beside(primary, e)? {
+        kernels.primary.check_cancelled(OP)?;
+        for beside in edges_beside(&*kernels.primary, primary, e)? {
             state
                 .primary_marks
                 .mark(&*kernels.primary, Entity::Edge(beside), mark);
         }
-        for beside in edges_beside(other, oe)? {
+        for beside in edges_beside(kernels.other(), other, oe)? {
             state
                 .other_marks
                 .mark(kernels.other(), Entity::Edge(beside), other_mark);
@@ -1347,17 +1392,20 @@ fn mark_edges_beside_common(
     Ok(())
 }
 
-/// Not upstream (#21822): where no face of a common edge's mate is copied and an edge beside the
-/// mate ([`edges_beside`]) has a face that is, mates the common edge with that edge instead
-/// ([`ManifoldIntersector::remate_edge`]), so the copied face is joined to the faces kept at the
-/// common edge. Only a pair proved within the sum of the two edges' tolerances over both their
-/// whole lengths ([`coincidence_bound`](crate::boolean::api_brep::coincidence_bound)) is mated,
-/// the bound by which two edges of one operand stand at one place (`edges_coincide`, #16937);
-/// the relation gives each the larger of the two tolerances, as every edge relation does. Left
-/// mated with the mate, the copied face kept an edge of its own beside the common edge, each
-/// with one face: a union of a bin with a knife-edged insert kept the bin's corner wall on the
-/// floor arc and put the insert's top on an edge 1.66e-5 from it, and the solid leaked out
-/// through the slit.
+/// Not upstream (#21822): joins the faces kept on the two sides of a common edge where one
+/// side keeps them on an edge beside it ([`edges_beside`]). Where no face of the other edge of a
+/// common pair is copied and an edge beside it has a face that is, the common edge is mated with
+/// that edge instead; where the common edge itself keeps no face of the B-rep, the other edge's
+/// copied faces are wanted, and an edge beside the common edge keeps a face, the other edge is
+/// mated with that edge ([`ManifoldIntersector::remate_edge`]). Only a pair proved within the
+/// sum of the two edges' tolerances over both their whole lengths
+/// ([`coincidence_bound`](crate::boolean::api_brep::coincidence_bound)) is mated, the bound by
+/// which two edges of one operand stand at one place (`edges_coincide`, #16937); the edge of the
+/// B-rep that the copied faces then take covers that bound and the other edge's tolerance. Left
+/// as it was, the copied face kept an edge of its own beside the common edge, each with one
+/// face: a union of a bin with a knife-edged insert kept the bin's corner wall on the floor arc
+/// and put the insert's top on an edge 1.66e-5 from it, and the solid leaked out through the
+/// slit.
 ///
 /// # Errors
 ///
@@ -1371,33 +1419,74 @@ fn remate_edges_beside(
     faces: &Faces,
 ) -> Result<()> {
     let (edges, other_edges) = intersector.common_edges(primary, other)?;
-    let mated: BTreeSet<EdgeId> = other_edges.iter().copied().collect();
+    let mut mated: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut other_mated: BTreeSet<EdgeId> = other_edges.iter().copied().collect();
     let copied = |b: &Brep, e: EdgeId| -> Result<bool> {
         Ok(edge::faces(b, e, None)?
             .iter()
             .any(|f| faces.other_keep.contains(f)))
     };
+    let kept = |b: &Brep, e: EdgeId| -> Result<bool> {
+        Ok(edge::faces(b, e, None)?
+            .iter()
+            .any(|f| !faces.delete.contains(f)))
+    };
+    // the bound of the primary edge `e` and the other edge `oe` when it is within the sum of
+    // their tolerances, with `oe`'s tolerance; written so that a NaN bound or tolerance refuses
+    let proved = |primary: &Brep, e: EdgeId, other: &Brep, oe: EdgeId| -> Result<Option<f64>> {
+        let (a, b) = (primary.edge(e)?, other.edge(oe)?);
+        let (Some(ca), Some(cb)) = (a.curve.as_ref(), b.curve.as_ref()) else {
+            return Ok(None);
+        };
+        let tol = a.tolerance + b.tolerance;
+        Ok(
+            crate::boolean::api_brep::coincidence_bound(ca, &a.interval, cb, &b.interval)
+                .filter(|&d| d <= tol)
+                .map(|d| d + b.tolerance),
+        )
+    };
     for (e, oe) in edges.into_iter().zip(other_edges) {
-        if copied(other, oe)? {
+        kernels.primary.check_cancelled(OP)?;
+        let (from, to, gap) = if !copied(other, oe)? {
+            let mut found = None;
+            for beside in edges_beside(kernels.other(), other, oe)? {
+                if other_mated.contains(&beside) || !copied(other, beside)? {
+                    continue;
+                }
+                if let Some(gap) = proved(primary, e, other, beside)? {
+                    found = Some(((e, oe), (e, beside), gap));
+                    break;
+                }
+            }
+            let Some(found) = found else { continue };
+            found
+        } else if !kept(primary, e)? {
+            let mut found = None;
+            for beside in edges_beside(&*kernels.primary, primary, e)? {
+                if mated.contains(&beside) || !kept(primary, beside)? {
+                    continue;
+                }
+                if let Some(gap) = proved(primary, beside, other, oe)? {
+                    found = Some(((e, oe), (beside, oe), gap));
+                    break;
+                }
+            }
+            let Some(found) = found else { continue };
+            found
+        } else {
             continue;
-        }
-        for beside in edges_beside(other, oe)? {
-            if mated.contains(&beside) || !copied(other, beside)? {
-                continue;
-            }
-            let (a, b) = (primary.edge(e)?, other.edge(beside)?);
-            let (Some(ca), Some(cb)) = (a.curve.as_ref(), b.curve.as_ref()) else {
-                continue;
-            };
-            let tol = a.tolerance + b.tolerance;
-            // written so that a NaN bound or tolerance refuses
-            if crate::boolean::api_brep::coincidence_bound(ca, &a.interval, cb, &b.interval)
-                .is_some_and(|d| d <= tol)
-            {
-                intersector.remate_edge(kernels, primary, other, attributes, e, oe, beside)?;
-                break;
-            }
-        }
+        };
+        intersector.remate_edge(kernels, primary, other, attributes, from, to)?;
+        mated.remove(&from.0);
+        other_mated.remove(&from.1);
+        mated.insert(to.0);
+        other_mated.insert(to.1);
+        // The relation gives each edge the larger of the two tolerances. A copied face lies
+        // within the other edge's tolerance of its curve, which lies within the proved bound of
+        // the primary edge's, so the primary edge, which the face now takes, covers their sum,
+        // rounded up (`docs/validity-and-tolerances.md` §8: a constructed gap sets the tolerance
+        // to its proved bound).
+        edge::set_tolerance(primary, to.0, gap * (1.0 + 2.0 * f64::EPSILON), true, true)?;
     }
     Ok(())
 }
@@ -1665,17 +1754,17 @@ fn classify_edge_faces(
             // an edge beside it (`edges_beside`), which lie in the same place: at a knife the
             // sector of its bottom faces put the bin's wall above the knife in the insert's
             // material. The face is classified at another common edge or by a point.
-            let (opposite, mated) = if reverse {
-                (&*primary, edge_id)
+            let (opposite, mated, k) = if reverse {
+                (&*primary, edge_id, &*kernels.primary)
             } else {
-                (&*other, other_edge)
+                (&*other, other_edge, kernels.other())
             };
             if matches!(
                 operation,
                 BooleanOperation::Union
                     | BooleanOperation::Difference
                     | BooleanOperation::Intersection
-            ) && !edges_beside(opposite, mated)?.is_empty()
+            ) && !edges_beside(k, opposite, mated)?.is_empty()
             {
                 continue;
             }
