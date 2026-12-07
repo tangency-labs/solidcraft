@@ -265,10 +265,7 @@ pub type OffsetQuad = ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4]);
 /// corners moved `lift` along it and `lift` against it; `None` for numbers that are not finite or
 /// edges that give no normal.
 #[must_use]
-pub fn offset_quad(
-    corners: [[f64; 3]; 4],
-    lift: f64,
-) -> Option<([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4])> {
+pub fn offset_quad(corners: [[f64; 3]; 4], lift: f64) -> Option<OffsetQuad> {
     if !(corners.iter().all(|p| finite3(*p)) && lift.is_finite()) {
         return None;
     }
