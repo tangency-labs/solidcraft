@@ -3378,9 +3378,19 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    // Its menu closed with Esc, the value box takes the keyboard back: a typed value goes in.
+    right_click_menu(&mut h, [17.0, 15.0]);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&mut h));
+    h.step(&json!({"text": "18"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
-    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 16.0).abs() < 1e-6));
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 18.0).abs() < 1e-6),
+        "{:?}",
+        sketch_dimensions(&h)
+    );
 
     // First arc: defaults to Radius ("R"), `sketch.toggle_diameter` switches to Diameter ("Ø") and places Diameter.
     h.step(&json!({"click": {"sketch": [7.071, -22.929]}})).unwrap();

@@ -304,6 +304,7 @@ pub fn cancel() {
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
+    MENU_OVER_PLACEMENT.set(false);
     PAD_AT.set(None);
     CHIP_RECT.with(|r| r.set(None));
     PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
@@ -2237,8 +2238,13 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.input(|i| i.pointer.any_down() || i.pointer.primary_clicked() || i.pointer.primary_released()) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
-    MENU_OVER_PLACEMENT.set(crate::context_menu::open_while_placing_radial(app));
+    let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
+    if menu_was_over && !MENU_OVER_PLACEMENT.get() {
+        // The menu closed (Esc, a click outside it, or a row that leaves the placement on): the
+        // value box takes the keyboard back, so typing a value goes on working.
+        e.fresh = FRESH;
+    }
     if !ctx.input(|i| i.pointer.any_down()) {
         e.caret = egui::TextEdit::load_state(ctx, egui::Id::unique("sc_dim_edit")).and_then(|s| s.cursor.char_range()).or(e.selection);
     }
