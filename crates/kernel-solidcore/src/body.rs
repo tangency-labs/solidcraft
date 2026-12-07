@@ -833,7 +833,7 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) {
+        if let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()) {
             let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
@@ -1442,7 +1442,7 @@ impl Body {
         }
         let record = self.record.arc();
         let e = record.edges.get(edge)?;
-        let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
@@ -3777,7 +3777,7 @@ impl Body {
         faces: &[usize],
         tol: f64,
     ) -> Option<Vec<solidcore_record::Seg2>> {
-        use solidcraft_geom::brep::eval::CurveEval;
+        use solidcraft_kernel_services::brep::eval::CurveEval;
         const SAMPLES: u16 = 32;
         let e = record.edges.get(edge)?;
         let curve = CurveEval::new(e.parameters()).ok()?;
@@ -4920,7 +4920,7 @@ pub struct EdgeCurve(EdgeCurveForm);
 #[derive(Debug)]
 enum EdgeCurveForm {
     /// The record's curve, evaluated here: edge `edge` of `record`.
-    Record { curve: solidcraft_geom::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    Record { curve: solidcraft_kernel_services::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -5148,7 +5148,7 @@ fn crossed_segment_budget(edges: usize) -> usize {
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     if let Curve::Line { .. } = e.curve {
@@ -5184,7 +5184,7 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
-            if let Ok(e) = solidcraft_geom::brep::eval::CurveEval::new(c) {
+            if let Ok(e) = solidcraft_kernel_services::brep::eval::CurveEval::new(c) {
                 let [t0, t1] = interval;
                 for i in 0..=16 {
                     if let Some(p) = e.point(t0 + (t1 - t0) * f64::from(i) / 16.0) {

@@ -18,7 +18,7 @@ path = "src/main.rs"
 path = "src/compute_protocol.rs"
 
 [features]
-default = ["profile", "usage-stats", "mesh-convert", "solidcore"]
+default = ["profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-engine/solidcore"]
@@ -32,6 +32,9 @@ profile = ["solidcraft-engine/profile"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
 # mesh-fit port is not done); left out of the kernel stub build.
 mesh-convert = ["solidcraft-engine/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir"]
 
 [dependencies]
 solidcraft-engine = { workspace = true }
