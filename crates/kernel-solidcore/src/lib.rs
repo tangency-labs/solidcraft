@@ -566,8 +566,6 @@ pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::shell;
 pub use route::sphere;
-pub use route::step_brep_with_forms;
-pub use route::step_string;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
