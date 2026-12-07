@@ -6775,6 +6775,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
+ "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-solidcore",
 ]
@@ -6967,6 +6968,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 

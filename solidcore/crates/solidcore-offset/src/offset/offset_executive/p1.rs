@@ -3958,25 +3958,36 @@ fn offset_sheet_surface(
         return Ok((sheet, made.bound));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
-    // not proved again on the sheet
+    // not proved again on the sheet. On: the bound the sheet's record states and its reader
+    // proves again from the stored numbers (`sheet_bound`), which the construction's last round
+    // already took on every patch (`CertifiedOffset::record_bound`, the same value bit for bit),
+    // proved here only where that round could not give it.
     let bound = if kernel.uncertified() {
         made.bound
+    } else if let Some(bound) = made.record_bound {
+        bound
     } else {
         crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?
     };
+    // the proof is the one the sheet's record states: the kernel's certificates keep it by the
+    // numbers' content, so the body's writer and its reader read it, not prove it again (a bound
+    // the construction reached another way, the same value bit for bit, is kept under the same
+    // key; one `sheet_bound` just proved is kept already)
+    if !kernel.uncertified() {
+        crate::surface::offset_definition::keep_sheet_bound(
+            kernel,
+            &base_surface,
+            &net,
+            distance,
+            bound,
+        );
+    }
     let sheet = crate::surface::offset_definition::certified_sheet_surface(
         made.surface,
         base_surface,
         distance,
         bound,
     )?;
-    // the proof just made is the one the sheet's record states (its writer and reader prove the
-    // same numbers): kept, so it is not made again when the body is written or read back
-    if let Some(definition) = sheet.offset_definition() {
-        crate::surface::procedural_blend::convert::remember_offset_sheet_proof(
-            kernel, definition, &net, bound,
-        );
-    }
     Ok((sheet, bound))
 }
 

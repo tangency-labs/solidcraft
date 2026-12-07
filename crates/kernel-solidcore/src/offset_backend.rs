@@ -289,6 +289,11 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             // rigor, left or tried, so the evaluation neither keeps nor settles that refusal
             // whatever its kind.
             let error = match failure {
+                // A fold the kernel bounds (the smallest radius the face curves at on the
+                // wall's side) is refused at once with that bound, as a fillet names the
+                // largest radius that fits: trying thinner walls instead cost a whole shell
+                // each, minutes on a dense body (T-5017: 16 minutes after a 4 s refusal).
+                Some(f) if fold_bound(&f, thickness).is_some() => first,
                 Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
                     crate::rigor::worded_by_rigor();
                     first
@@ -306,6 +311,16 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
+/// face curves at on the wall's side, where the kernel names one under the wall. `None` for
+/// any other refusal, or a fold without that bound.
+pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
+    match e {
+        SmError::WallFolds { largest: Some(l), .. } if l.is_finite() && *l >= 0.0 && *l < thickness => Some(*l),
+        _ => None,
+    }
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
@@ -388,7 +403,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
             Why::WallsMeetAcross { largest, .. } => format!(
-                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
