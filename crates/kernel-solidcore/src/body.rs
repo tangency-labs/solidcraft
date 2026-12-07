@@ -1670,7 +1670,7 @@ impl Body {
                 // the operation runs on solidcore, a fallback counted by where it was asked.
                 if let RecordCell::Held(cell) = &self.record {
                     let at = std::panic::Location::caller();
-                    crate::route::held_kernel::fell_back(&format!(
+                    crate::held_kernel::fell_back(&format!(
                         "a solidcore operation on a body of {} ({}:{})",
                         cell.body.backend(),
                         at.file(),
@@ -2511,7 +2511,7 @@ impl Body {
         if let RecordCell::Held(h) = &self.record {
             // Solidcore's operation on a body another kernel holds: a fallback, counted.
             let at = std::panic::Location::caller();
-            crate::route::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
+            crate::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
             let _ = h.record(at);
             if let Some(why) = h.failure() {
                 return Err(KernelError::Failed(format!("{what}: {why}")));

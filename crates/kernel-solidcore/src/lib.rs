@@ -105,6 +105,7 @@ pub use solidcore_ops::fuel::polar_boxes_built;
 pub mod fuzz;
 mod heal;
 mod held;
+mod held_kernel;
 mod helix;
 pub mod history;
 pub mod hlr;
@@ -203,7 +204,6 @@ pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
 mod repair;
-pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -564,8 +564,6 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-#[cfg(feature = "backend-loopback")]
-pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -1188,9 +1186,10 @@ mod tests;
 #[cfg(test)]
 mod trimmed_face_mesh_tests;
 
-// A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
+// Open CASCADE compiled in beside solidcore, for measurement (`backend-occt`): the exchange the
+// router's `foreign` calls when it chooses that kernel.
 #[cfg(feature = "backend-occt")]
-pub use route::foreign;
+pub mod occt_exchange;
 
 /// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
 pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =

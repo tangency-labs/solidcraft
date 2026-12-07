@@ -9,7 +9,7 @@
 pub fn active_backend() -> &'static str {
     #[cfg(feature = "backend-occt")]
     {
-        solidcraft_kernel_solidcore::foreign::kernel().name()
+        crate::foreign::kernel().name()
     }
     #[cfg(not(feature = "backend-occt"))]
     {
@@ -95,7 +95,7 @@ pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String
 pub fn persistent_cache_backend() -> Option<&'static str> {
     #[cfg(feature = "backend-occt")]
     {
-        solidcraft_kernel_solidcore::foreign::cache_kernel().map(|k| k.name())
+        crate::foreign::cache_kernel().map(|k| k.name())
     }
     #[cfg(not(feature = "backend-occt"))]
     {
