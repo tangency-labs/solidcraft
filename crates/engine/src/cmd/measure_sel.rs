@@ -548,7 +548,7 @@ fn sample<T: Copy>(v: &[T], max: usize) -> Vec<T> {
 }
 
 /// An origin plane (XY, XZ, YZ) or a construction plane's point and normal.
-pub(super) fn plane_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
+pub(crate) fn plane_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
     match name {
         "XY" => Some((Vec3::ZERO, Vec3::Z)),
         "XZ" => Some((Vec3::ZERO, Vec3::Y)),
@@ -558,7 +558,7 @@ pub(super) fn plane_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
 }
 
 /// An origin axis (X, Y, Z) or a construction axis's point and unit direction.
-pub(super) fn axis_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
+pub(crate) fn axis_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
     match name {
         "X" => Some((Vec3::ZERO, Vec3::X)),
         "Y" => Some((Vec3::ZERO, Vec3::Y)),

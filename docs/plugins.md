@@ -1075,8 +1075,11 @@ key is the argument the plugin receives. The design follows the
 ```
 
 - **What it takes.** `accept` lists one or more of `profile`, `edge`, `face`, `body`,
-  `sketch_point` and `sketch_curve`. Sketch points and curves are picked with their sketch, because
-  ids repeat from one sketch to the next. A profile field takes profiles from any number of
+  `sketch_point`, `sketch_curve`, `vertex`, `plane`, `axis` and `component`. Sketch points and
+  curves are picked with their sketch, because ids repeat from one sketch to the next. `plane` takes
+  the origin and construction planes (add `face` for model faces), `axis` the origin and
+  construction axes and straight sketch lines, and `component` a placed component: a click on a
+  body or its Browser row picks the placement it belongs to. A profile field takes profiles from any number of
   sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
@@ -1088,8 +1091,13 @@ key is the argument the plugin receives. The design follows the
   takes it: `{"type": "edge", "body": "Body1", "index": 3, "point": [x, y, z]}`,
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,
   `{"type": "profile", "sketch": 2, "index": 0}`,
-  `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}` and
-  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`, in pick order. `items`, if given,
+  `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}`,
+  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`,
+  `{"type": "vertex", "body": "Body1", "point": [x, y, z]}`, `{"type": "plane", "name": "XY"}`
+  (or a construction plane's name), `{"type": "axis", "name": "Z"}` (or a construction axis's
+  name; a straight sketch line in an axis field comes as `{"type": "sketch_curve", "id": "c1",
+  "sketch": 2}`) and `{"type": "occurrence", "path": [3]}` (the placement's occurrence ids from the
+  top of the design), in pick order. `items`, if given,
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,

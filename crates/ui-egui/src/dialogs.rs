@@ -2428,8 +2428,12 @@ impl Dialog {
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
-    /// Does the active input pick component occurrences rather than bodies?
+    /// Does the active input pick component occurrences rather than bodies? A plugin's field
+    /// does when it takes components, whichever of its fields it is.
     pub(crate) fn takes_components(&self) -> bool {
+        if matches!(self.kind, Kind::PluginPick { .. }) {
+            return self.active_input().is_some_and(|i| i.accept & selection::OCCURRENCES != 0);
+        }
         self.active == 0
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())

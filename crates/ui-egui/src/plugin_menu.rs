@@ -264,6 +264,8 @@ pub(crate) const SELECTION_KEY: &str = "x-solidcraft-selection";
 
 /// What a selection field may take (`"accept"` in [`SELECTION_KEY`]), and the pick kind each is.
 /// Sketch points and curves are picked with their sketch: ids repeat from one sketch to the next.
+/// Planes and axes are the origin's and construction ones (an axis also a straight sketch line),
+/// and a component is a placement, picked on its bodies or its Browser row.
 pub(crate) const CATEGORIES: &[(&str, Accept)] = &[
     ("profile", crate::selection::PROFILES),
     ("edge", crate::selection::EDGES),
@@ -271,7 +273,17 @@ pub(crate) const CATEGORIES: &[(&str, Accept)] = &[
     ("body", crate::selection::BODIES),
     ("sketch_point", crate::selection::EXTERNAL_POINTS),
     ("sketch_curve", crate::selection::SKETCH_LINES),
+    ("vertex", crate::selection::VERTICES),
+    ("plane", crate::selection::PLANES),
+    ("axis", crate::selection::AXES),
+    ("component", crate::selection::OCCURRENCES),
 ];
+
+/// Whether a selection field that takes `accept` takes `sel` as it is selected: as a native
+/// dialog's input does, and a placement for a component field.
+fn takes_pick(accept: Accept, sel: &Sel) -> bool {
+    crate::dialogs::fits(accept, sel) || (accept & crate::selection::OCCURRENCES != 0 && matches!(sel, Sel::Occurrence { path } if !path.is_empty()))
+}
 
 /// A field's current value.
 #[derive(Clone, Debug, PartialEq)]
@@ -707,7 +719,7 @@ fn default_input(field: &Field, value: &Value) -> Option<Input> {
             .iter()
             .map(|value| {
                 let pick = if *names { Sel::Body { name: value.as_str()?.to_owned() } } else { serde_json::from_value::<Sel>(value.clone()).ok()? };
-                crate::dialogs::fits(*accept, &pick).then_some(pick)
+                takes_pick(*accept, &pick).then_some(pick)
             })
             .collect::<Option<Vec<_>>>()
             .map(Input::Selection),
@@ -1825,7 +1837,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
     if let Some((Field { kind: Kind::Selection { accept, max, .. }, .. }, Input::Selection(picks))) =
         fields.as_mut().and_then(|f| f.iter_mut().find(|(field, _)| field.visible && field.enabled && matches!(field.kind, Kind::Selection { .. })))
     {
-        picks.extend(app.session.selection.iter().filter(|s| crate::dialogs::fits(*accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
+        picks.extend(app.session.selection.iter().filter(|s| takes_pick(*accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
         prefilled = !picks.is_empty();
     }
     let hook = entry.dialog_hook.then(|| HookState {

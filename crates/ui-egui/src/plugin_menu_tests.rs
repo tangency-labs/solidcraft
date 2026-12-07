@@ -2172,6 +2172,49 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     assert_eq!(reserved("points", Value::Null), None, "any other list is not guessed");
 }
 
+/// A field can take vertices, origin and construction planes and axes, and placed components. Each
+/// is sent as the engine's own reference, and a selected component fills a component field.
+#[test]
+fn vertex_plane_axis_and_component_fields_pick_and_send_their_kinds() {
+    use crate::selection::{AXES, OCCURRENCES, PLANES, VERTICES};
+    use cad_values::Vec3;
+    let schema = json!({"type":"object","required":["part","corner"],"properties":{
+        "part":{"type":"array","x-solidcraft-selection":{"version":1,"accept":["component"]}},
+        "corner":{"type":"array","maxItems":1,"x-solidcraft-selection":{"version":1,"accept":["vertex"]}},
+        "datum":{"type":"array","x-solidcraft-selection":{"version":1,"accept":["plane","axis"]}}
+    }});
+    let mut fields = form(&schema).expect("drawn");
+    let index = |fields: &[(Field, Input)], key: &str| fields.iter().position(|(f, _)| f.key == key).unwrap();
+    let (part, corner, datum) = (index(&fields, "part"), index(&fields, "corner"), index(&fields, "datum"));
+    assert!(matches!(fields[part].0.kind, Kind::Selection { accept, .. } if accept == OCCURRENCES));
+    assert!(matches!(fields[corner].0.kind, Kind::Selection { accept, max: Some(1), .. } if accept == VERTICES));
+    assert!(matches!(fields[datum].0.kind, Kind::Selection { accept, .. } if accept == PLANES | AXES));
+    let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(1.0, 2.0, 3.0) };
+    fields[part].1 = Input::Selection(vec![Sel::Occurrence { path: vec![7] }]);
+    fields[corner].1 = Input::Selection(vec![vertex.clone()]);
+    fields[datum].1 = Input::Selection(vec![Sel::Plane { name: "XY".into() }, Sel::Axis { name: "Z".into() }]);
+    let sent = params(&fields).unwrap();
+    assert_eq!(sent["part"], json!([{"type":"occurrence","path":[7]}]));
+    assert_eq!(sent["corner"], json!([serde_json::to_value(&vertex).unwrap()]));
+    assert_eq!(sent["corner"][0]["type"], "vertex");
+    assert_eq!(sent["datum"], json!([{"type":"plane","name":"XY"},{"type":"axis","name":"Z"}]));
+
+    // A selected placement fills the first field when it takes components.
+    let mut h = crate::scenario::Harness::new();
+    let occurrence = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("select.set", json!({"items":[{"type":"occurrence","path":[occurrence]}]})).unwrap();
+    let mut pick = entry("pick", "edit", json!([]));
+    pick.input_schema = json!({"type":"object","properties":{
+        "part":{"type":"array","x-solidcraft-selection":{"version":1,"accept":["component"]}}}});
+    h.app.plugin_menu.listed = vec![listed("parts", vec![pick])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(2);
+    assert_eq!(picks(&h), vec![vec![Sel::Occurrence { path: vec![occurrence] }]]);
+}
+
 #[test]
 fn a_selection_annotation_this_host_cannot_honour_is_not_guessed() {
     let one = |property: Value| form(&json!({"type":"object","properties":{"p":property}}));
