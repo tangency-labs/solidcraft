@@ -8013,7 +8013,8 @@ fn a_long_revolved_spline_patch_is_no_huge_sphere() {
 /// reparameterised along its own circle (its weights times c^k, the same circle run at another
 /// speed) still passes as a circle about the axis, but blends with its neighbours at other angles,
 /// so the patch is no revolution between its rows (#27334 review). So is a row whose start is
-/// turned off the others' half-plane.
+/// turned off the others' half-plane, a net off by less than the 1e-9 once allowed, and a net
+/// whose rows all share one ring that is not quite a circle.
 #[test]
 fn a_net_with_one_row_turned_differently_is_no_revolution() {
     let quarter = std::f64::consts::FRAC_PI_4;
@@ -8042,7 +8043,8 @@ fn a_net_with_one_row_turned_differently_is_no_revolution() {
             .collect()
     };
     let (o, a) = (Vec3::new(0., 0., 0.), Vec3::new(0., 0., 1.));
-    let one_turn = |rows: &[Vec<[f64; 4]>]| surface::one_turn(rows, o, a);
+    let knots = [0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.];
+    let one_turn = |rows: &[Vec<[f64; 4]>]| surface::one_turn(rows, &knots, o, a).is_some();
     assert!(one_turn(&rows(&|_, _, q| q)));
     // Row 1 run at another speed round the same circle.
     let faster = rows(&|m, k, q| {
@@ -8082,17 +8084,29 @@ fn a_net_with_one_row_turned_differently_is_no_revolution() {
         }
     });
     assert!(!one_turn(&aside));
+    // Every row turned alike, but round a ring whose first middle control sits 1e-10 further
+    // out: the rows agree with each other, yet none is a circle (#27334 review).
+    let swerved = rows(&|_, k, [x, y, z, w]| {
+        if k == 1 {
+            [x * (1. + 1e-10), y * (1. + 1e-10), z, w]
+        } else {
+            [x, y, z, w]
+        }
+    });
+    assert!(!one_turn(&swerved));
 }
 
 /// A profile is the silhouette turned only when it lies in its meridian half-plane to the
 /// rounding: a line turned about the axis is, a line whose ends lie in planes 5e-7 apart on a
-/// 1e6 long profile is not, though that is within 1e-12 of its size (#27334 review).
+/// 1e6 long profile is not, though that is within 1e-12 of its size, and neither decision
+/// depends on where along the axis its point is given, or how far along it the whole profile
+/// lies (#27334 review).
 #[test]
 fn a_profile_leaving_its_meridian_by_more_than_the_rounding_is_not_turned_as_the_silhouette() {
     use super::curve::C3;
-    let rev = |a: Vec3, b: Vec3| {
+    let rev = |z: f64, a: Vec3, b: Vec3| {
         surface::Rev::new(
-            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 0., z),
             Vec3::new(0., 0., 1.),
             None,
             C3::Line { a, b },
@@ -8102,12 +8116,35 @@ fn a_profile_leaving_its_meridian_by_more_than_the_rounding_is_not_turned_as_the
     };
     let (c, s) = (det::cos(0.3), det::sin(0.3));
     let turned = |x: f64, z: f64| Vec3::new(x * c, x * s, z);
-    assert!(rev(turned(5., 0.), turned(20., 1e6))
-        .meridian_angle()
-        .is_some());
-    assert!(rev(Vec3::new(5e-7, 0., 0.), Vec3::new(0., 1e-6, 1e6))
-        .meridian_angle()
-        .is_none());
+    // The same decisions wherever the axis's own point lies along it, even 1e15 away.
+    for z in [0., 1e15] {
+        let on = rev(z, turned(5., 0.), turned(20., 1e6));
+        assert!(on.meridian_angle().is_some(), "{z}");
+        let off = rev(z, Vec3::new(5e-7, 0., 0.), Vec3::new(0., 1e-6, 1e6));
+        assert!(off.meridian_angle().is_none(), "{z}");
+        let off = rev(z, Vec3::new(5., 0., 0.), Vec3::new(0., 10., 30.));
+        assert!(off.meridian_angle().is_none(), "{z}");
+    }
+    // The whole profile translated far along the axis: its coordinates across the axis stay
+    // exact, so the allowance must not grow with the translation. Seen along Y, the outline then
+    // starts at the start's radius 5e-7 and ends at the end's 1e-6; turned as if it were a
+    // meridian profile, its start would come out near the axis instead.
+    for z in [0., 1e8] {
+        let off = rev(z, Vec3::new(5e-7, 0., z), Vec3::new(0., 1e-6, z + 1.));
+        assert!(off.meridian_angle().is_none(), "{z}");
+        let sils = S3::Rev(Box::new(off)).rev_silhouette(Vec3::new(0., 1., 0.));
+        assert_eq!(sils.len(), 2, "{z}");
+        for (c, _) in &sils {
+            let [t0, t1] = c.domain();
+            let mut ends = [c.at(t0).x.abs(), c.at(t1).x.abs()];
+            ends.sort_by(f64::total_cmp);
+            let [near, far] = ends;
+            assert!(
+                (near - 5e-7).abs() <= 1e-12 && (far - 1e-6).abs() <= 1e-12,
+                "{z}: {ends:?}"
+            );
+        }
+    }
 }
 
 /// A tube whose side is the cubic B-spline `profile` (radius, height) on `knots` turned a whole

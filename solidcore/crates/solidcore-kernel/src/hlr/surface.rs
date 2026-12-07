@@ -53,6 +53,10 @@ pub(crate) struct Rev {
     /// A tighter box of the surface when it was charted from a spline patch: that patch's
     /// control hull, which a part turn fills less than the turned profile's box does.
     hull: Option<(Vec3, Vec3)>,
+    /// How far the true axis may lie from `o` and `a` (moved and tilted, in length at the
+    /// profile): 0 for an axis given as data, the net's proof allowance when the axis was found
+    /// from a spline patch ([`one_turn`]).
+    axis_slack: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1056,6 +1060,7 @@ impl Rev {
             rmax,
             hrange: [hlo, hhi],
             hull: None,
+            axis_slack: 0.,
         })
     }
 
@@ -1065,32 +1070,75 @@ impl Rev {
     /// `None` for any other profile, or one that reaches across the axis or leaves the
     /// half-plane by more than the rounding, as a profile turned off its meridian does.
     pub(super) fn meridian_angle(&self) -> Option<f64> {
-        // To the rounding only (#27334 review): every point and vector taken here is within
-        // `reach` of the world origin, and its radial part and the dots below round to ε of it.
-        let reach = self.o.len() + self.rmax + self.hrange[0].abs().max(self.hrange[1].abs());
-        let tol = ROUNDING * reach;
-        let radial = |p: Vec3| {
-            let w = p - self.o;
-            w - self.a * w.dot(self.a)
+        // To the rounding only, bounded coordinate by coordinate (#27334 review). Radial parts
+        // are taken from the axis's foot at the profile's start, not from `o`, which may lie
+        // anywhere on the axis. The foot, a point's offset from it and its radial part round to
+        // ε of the coordinates they come from, so the rounding of a dot with a unit `dir` is
+        // `ROUNDING` times `err(p, dir)`: the coordinates along `dir` only, as a far translation
+        // along the axis leaves the coordinates across it exact, plus the offset's own length.
+        let (o, a) = (self.o, self.a);
+        // A stored point of the profile, not an evaluated one, whose own rounding would not be
+        // counted: the line's start, the arc's centre or the spline's first control point.
+        let p0 = match &self.profile {
+            C3::Line { a, .. } => *a,
+            C3::Arc { o, .. } => *o,
+            C3::Spline { points, .. } => {
+                let [x, y, z, w] = *points.first()?;
+                (w > 0.).then(|| Vec3::new(x / w, y / w, z / w))?
+            }
+            C3::Polyline(_) => return None,
         };
-        if let C3::Arc { o, x, y, r, range } = &self.profile {
+        let t = (p0 - o).dot(a);
+        let foot = o + a * t;
+        let abs = |v: Vec3| Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
+        let reach_t = t.abs() + (abs(p0) + abs(o)).dot(abs(a));
+        let foot_err = abs(o) + abs(a) * reach_t + abs(foot);
+        let radial = |p: Vec3| {
+            let w = p - foot;
+            w - a * w.dot(a)
+        };
+        let err = |p: Vec3, dir: Vec3| (abs(p) + foot_err).dot(abs(dir)) + 4. * (p - foot).len();
+        // The allowance for a dot with `dir`: its rounding, and how far the axis may lie off.
+        let tol = |p: Vec3, dir: Vec3| ROUNDING * err(p, dir) + self.axis_slack;
+        // A unit `e` from the radial part `r` of `p` is off by err(p, side) / |r| across the
+        // plane, which turns into a residual of that times another radial part's length.
+        let in_plane = |items: &[(Vec3, f64)], e: Vec3, turn: f64| {
+            let side = a.cross(e);
+            items
+                .iter()
+                .all(|&(r, own)| r.dot(side).abs() <= own + r.len() * turn)
+        };
+        if let C3::Arc {
+            o: c,
+            x,
+            y,
+            r,
+            range,
+        } = &self.profile
+        {
             // A circular or elliptic arc in the plane through the axis at its centre's angle, or
-            // at its widest point's where its centre is on the axis: o + x r0 cos t + y r1 sin t
+            // at its widest point's where its centre is on the axis: c + x r0 cos t + y r1 sin t
             // there, and its distance out along that plane's radial e never below 0 over `range`
-            // (the least of A + B cos t + C sin t, at the ends or where the sum turns).
+            // (the least of A + B cos t + C sin t, at the ends or where the sum turns). The
+            // vectors u and v round to ε of their own length.
             let (u, v) = (*x * r[0], *y * r[1]);
-            let tol = ROUNDING * (reach + r[0].abs() + r[1].abs());
-            let centre = radial(*o);
-            let e = centre.normalized().or_else(|| {
-                [u, v, u + v, u - v]
-                    .into_iter()
-                    .find_map(|w| (w - self.a * w.dot(self.a)).normalized())
-            })?;
-            let side = self.a.cross(e);
-            if !(centre.dot(side).abs() <= tol
-                && u.dot(side).abs() <= tol
-                && v.dot(side).abs() <= tol)
-            {
+            let centre = radial(*c);
+            let flat = |w: Vec3| w - a * w.dot(a);
+            let (e, turn) = match centre.normalized() {
+                Some(e) => (e, tol(*c, a.cross(e)) / centre.len()),
+                None => [u, v, u + v, u - v].into_iter().find_map(|w| {
+                    let f = flat(w);
+                    f.normalized()
+                        .map(|e| (e, (ROUNDING * 8. * w.len() + self.axis_slack) / f.len()))
+                })?,
+            };
+            let side = a.cross(e);
+            let items = [
+                (centre, tol(*c, side)),
+                (flat(u), ROUNDING * 4. * u.len() + self.axis_slack),
+                (flat(v), ROUNDING * 4. * v.len() + self.axis_slack),
+            ];
+            if !in_plane(&items, e, turn) {
                 return None;
             }
             let (a0, b0, c0) = (centre.dot(e), u.dot(e), v.dot(e));
@@ -1105,6 +1153,7 @@ impl Rev {
                 .chain(inside(lowest).then_some(lowest))
                 .map(f)
                 .fold(f64::INFINITY, f64::min);
+            let tol = tol(*c, e) + ROUNDING * 4. * (u.len() + v.len()) + self.axis_slack;
             return (least >= -tol).then(|| det::atan2(e.dot(self.e2), e.dot(self.e1)));
         }
         let pts: Vec<Vec3> = match &self.profile {
@@ -1117,13 +1166,13 @@ impl Rev {
         };
         let far = pts
             .iter()
-            .map(|p| radial(*p))
-            .max_by(|x, y| x.len().total_cmp(&y.len()))?;
-        let e = far.normalized()?;
-        let side = self.a.cross(e);
-        pts.iter()
-            .map(|p| radial(*p))
-            .all(|r| r.dot(side).abs() <= tol && r.dot(e) >= -tol)
+            .copied()
+            .max_by(|x, y| radial(*x).len().total_cmp(&radial(*y).len()))?;
+        let e = radial(far).normalized()?;
+        let side = a.cross(e);
+        let turn = tol(far, side) / radial(far).len();
+        let items: Vec<(Vec3, f64)> = pts.iter().map(|p| (radial(*p), tol(*p, side))).collect();
+        (in_plane(&items, e, turn) && pts.iter().all(|p| radial(*p).dot(e) >= -tol(*p, e)))
             .then(|| det::atan2(e.dot(self.e2), e.dot(self.e1)))
     }
 
@@ -2062,9 +2111,9 @@ impl Nurbs {
             // Every row the same turn of its start: one angular basis for the whole net, so the
             // patch is the profile turned, between the grid points too (#27334 review).
             let rows: Option<Vec<Vec<[f64; 4]>>> = (0..nm).map(&row).collect();
-            if !rows.is_some_and(|rows| one_turn(&rows, o, a)) {
+            let Some(axis_slack) = rows.and_then(|rows| one_turn(&rows, kk, o, a)) else {
                 continue;
-            }
+            };
             // The profile: the boundary at the start of the turn, exactly.
             let column: Option<Vec<[f64; 4]>> = (0..nm)
                 .map(|m| if k == 0 { at(0, m) } else { at(m, 0) })
@@ -2106,6 +2155,7 @@ impl Nurbs {
             if on {
                 return Some(Rev {
                     hull: Some((lo, hi)),
+                    axis_slack,
                     ..rev
                 });
             }
@@ -2310,57 +2360,50 @@ pub(super) const ROUNDING: f64 = 64. * f64::EPSILON;
 /// turned exactly, not only where a grid samples it. Both to the rounding only (#27334 review):
 /// lengths to `ROUNDING` times the net's reach from the world origin, which bounds every
 /// coordinate taken here (each goes through a projection, a difference and a few products and
-/// dots, each rounded to ε of that reach), and weight ratios to `ROUNDING`.
-pub(super) fn one_turn(rows: &[Vec<[f64; 4]>], o: Vec3, a: Vec3) -> bool {
+/// dots, each rounded to ε of that reach), and weight ratios to `ROUNDING`. The widest row,
+/// on `knots`, must itself be a circle to the rounding ([`circle_to_rounding`]): the rows only
+/// share its turn, so a common swerve in it would pass the comparisons. Returns how far the true
+/// axis may lie from the given one, at most, as the net proves it only to the rounding; `None`
+/// when the net is no turn.
+pub(super) fn one_turn(rows: &[Vec<[f64; 4]>], knots: &[f64], o: Vec3, a: Vec3) -> Option<f64> {
     let cart = |q: &[f64; 4]| {
         let [.., w] = *q;
         project(q).map(|p| (p - o, w))
     };
-    let Some(reach) = rows
+    let reach = rows
         .iter()
         .flatten()
         .map(|q| project(q).map(|p| p.len()))
-        .try_fold(o.len(), |m, l| l.map(|l| m.max(l)))
-    else {
-        return false;
-    };
+        .try_fold(o.len(), |m, l| l.map(|l| m.max(l)))?;
     let (len, rel) = (ROUNDING * 2. * reach, ROUNDING);
-    let Some(starts) = rows
+    let starts = rows
         .iter()
         .map(|r| r.first().and_then(cart))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+        .collect::<Option<Vec<_>>>()?;
     // The reference row: the one whose start is furthest from the axis, setting the half-plane
     // and the circle's basis with the least relative rounding.
-    let Some((reference, radial)) = rows
+    let (reference, radial) = rows
         .iter()
         .zip(&starts)
         .map(|(r, (v, _))| (r, *v - a * v.dot(a)))
-        .max_by(|x, y| x.1.len().total_cmp(&y.1.len()))
-    else {
-        return false;
-    };
-    let Some(e1) = (radial.len() > len).then(|| radial.normalized()).flatten() else {
-        return false;
-    };
+        .max_by(|x, y| x.1.len().total_cmp(&y.1.len()))?;
+    let e1 = (radial.len() > len)
+        .then(|| radial.normalized())
+        .flatten()?;
     let b = a.cross(e1);
     let local = |v: Vec3| (v.dot(e1), v.dot(b), v.dot(a));
-    let Some((rv, rw)) = reference.first().and_then(cart) else {
-        return false;
-    };
+    let (rv, rw) = reference.first().and_then(cart)?;
     let r0 = local(rv).0;
     // The circle's basis: each control point's place across and along e1 per unit radius, and
     // its weight per the start's.
-    let Some(basis) = reference
+    let basis = reference
         .iter()
         .map(|q| cart(q).map(|(v, w)| (local(v).0 / r0, local(v).1 / r0, w / rw)))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    rows.iter().zip(&starts).all(|(r, (v0, w0))| {
+        .collect::<Option<Vec<_>>>()?;
+    if !circle_to_rounding(reference, knots, o, e1, b, r0, reach) {
+        return None;
+    }
+    let same = rows.iter().zip(&starts).all(|(r, (v0, w0))| {
         let (x0, y0, h0) = local(*v0);
         r.len() == basis.len()
             && y0.abs() <= len
@@ -2374,5 +2417,63 @@ pub(super) fn one_turn(rows: &[Vec<[f64; 4]>], o: Vec3, a: Vec3) -> bool {
                         && (w - w0 * bw).abs() <= rel * (w0 * bw).abs()
                 })
             })
-    })
+    });
+    // How far the true axis may lie from the given one: off by δ, the ring's identity is off
+    // by about 2 r0 δ w², within its 12 reach² w² allowance only for δ up to 6 reach² / r0;
+    // tilted by α, a row's controls rise by α r0, within `len` only for α up to 2 len / r0,
+    // which moves a point up to 2 reach along the axis by 8 reach² / r0, all times `ROUNDING`.
+    same.then_some(ROUNDING * (14. * reach * reach / r0 + 2. * reach))
+}
+
+/// Whether the row `ctrl` on `knots` is the circle of radius `r0` about the axis through `o` in
+/// the plane of `e1` and `b`, to the rounding (#27334 review). On each Bézier piece of degree p,
+/// with X, Y its homogeneous coordinates along `e1` and `b` from the axis and W its weight,
+/// X² + Y² − r0² W² is a polynomial of degree 2p whose Bernstein coefficients are
+/// c_k = Σ_{i+j=k} C(p,i) C(p,j) / C(2p,k) (X_i X_j + Y_i Y_j − r0² W_i W_j). It vanishes
+/// identically, and with positive weights the row lies on the circle at every parameter, exactly
+/// when every c_k does. Each is a convex combination of products of coordinates within `reach`
+/// times the weight, so each rounds to `ROUNDING` times 12 reach² w²; the height is checked by
+/// the caller.
+fn circle_to_rounding(
+    ctrl: &[[f64; 4]],
+    knots: &[f64],
+    o: Vec3,
+    e1: Vec3,
+    b: Vec3,
+    r0: f64,
+    reach: f64,
+) -> bool {
+    let choose = |n: usize, k: usize| (0..k).fold(1., |c, i| c * (n - i) as f64 / (i + 1) as f64);
+    let pieces = super::spline::pieces(knots, ctrl);
+    !pieces.is_empty()
+        && pieces.iter().all(|(_, piece)| {
+            let terms: Vec<(f64, f64, f64)> = piece
+                .iter()
+                .map(|&[x, y, z, w]| {
+                    let v = Vec3::new(x, y, z) - o * w;
+                    (v.dot(e1), v.dot(b), w)
+                })
+                .collect();
+            let p = terms.len().saturating_sub(1);
+            let w_max = terms.iter().fold(0f64, |m, t| m.max(t.2));
+            let tol = ROUNDING * 12. * reach * reach * w_max * w_max;
+            terms.iter().all(|t| t.2 > 0.)
+                && (0..=2 * p).all(|k| {
+                    let c: f64 = terms
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, ti)| {
+                            terms
+                                .iter()
+                                .enumerate()
+                                .filter(move |(j, _)| i + j == k)
+                                .map(move |(j, tj)| {
+                                    choose(p, i) * choose(p, j) / choose(2 * p, k)
+                                        * (ti.0 * tj.0 + ti.1 * tj.1 - r0 * r0 * ti.2 * tj.2)
+                                })
+                        })
+                        .sum();
+                    c.abs() <= tol
+                })
+        })
 }
