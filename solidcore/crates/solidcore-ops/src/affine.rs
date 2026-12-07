@@ -49,7 +49,7 @@ pub fn linear_determinant(matrix: &Matrix) -> f64 {
 
 /// Unit direction with the input's sense, even for very large or very small axes.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
-    vec3(axis).length_and_unit().map(|(_, v)| v.to_array())
+    cad_geom::affine::directed_unit(axis)
 }
 
 /// Point carried by a displacement in the same frame.
@@ -82,7 +82,7 @@ pub fn translation(by: [f64; 3]) -> Result<Matrix> {
 /// # Errors
 /// [`Error::Argument`] for a point, axis or angle not finite, or an axis of no length.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix> {
-    taken(Transform::rotation(vec3(point), vec3(axis), angle))
+    cad_geom::affine::rotation(point, axis, angle).map_err(|_| Error::Argument)
 }
 
 /// Whether a map is a rotation or reflection and a translation, with the caller's
@@ -133,8 +133,7 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2]> {
 /// `y` would follow the rounding and not `v`. Past that, `y`'s direction is off `v`'s part square
 /// to `d` by about `4ε / sin`; a caller that needs it closer compares that sine itself.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2]> {
-    let [x, y] = Transform::frame_axes(vec3(d), vec3(v)).ok_or(Error::Argument)?;
-    Ok([[x.x, x.y, x.z], [y.x, y.y, y.z]])
+    cad_geom::affine::frame_axes(d, v).ok_or(Error::Argument)
 }
 
 /// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit

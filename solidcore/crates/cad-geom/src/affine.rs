@@ -128,3 +128,85 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
     vector::distance_along(point, origin, direction)
 }
+
+/// Whether every coordinate is finite.
+fn finite3(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// The unit direction of `axis`, with its sense, however long or short it is; `None` for a zero
+/// or non-finite axis.
+#[must_use]
+pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
+    vector::length_and_unit(axis).map(|(_, v)| v)
+}
+
+/// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
+#[must_use]
+pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
+    let image = vector::add(
+        vector::add(vector::scaled(x, fixed[0]), vector::scaled(y, fixed[1])),
+        vector::scaled(z, fixed[2]),
+    );
+    let t = vector::sub(fixed, image);
+    [
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// Why [`rotation`] refuses a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnRefused {
+    /// The point, the axis or the angle has a number that is not finite.
+    NotFinite,
+    /// The axis's squared length is below [`vector::EFF_ZERO_SQ`].
+    NoAxis,
+}
+
+/// The turn by `angle` radians, right-handed about `axis` (any length, made unit here), about the
+/// line through `point` along it: Rodrigues' formula, `R = c I + s [k]x + (1 - c) k kᵀ` with `k`
+/// the unit axis, transposed for the row-vector convention.
+///
+/// # Errors
+/// [`TurnRefused`]: numbers that are not finite, or an axis of no length.
+pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, TurnRefused> {
+    if !(finite3(point) && finite3(axis) && angle.is_finite()) {
+        return Err(TurnRefused::NotFinite);
+    }
+    let [x, y, z] = vector::unit(axis).ok_or(TurnRefused::NoAxis)?;
+    let (s, c) = crate::det::sin_cos(angle);
+    let v = 1.0 - c;
+    Ok(about(
+        point,
+        [c + x * x * v, x * y * v + z * s, x * z * v - y * s],
+        [x * y * v - z * s, c + y * y * v, y * z * v + x * s],
+        [x * z * v + y * s, y * z * v - x * s, c + z * z * v],
+    ))
+}
+
+/// What [`frame_axes`] refuses: taking the unit `v`'s part along the unit `d` out leaves a
+/// remainder of length `sin` of the angle between them, but for rounding; a remainder this short
+/// is `v` along `d`.
+pub const FRAME_LEAN: f64 = 16.0 * f64::EPSILON;
+
+/// The plane's x and y axes for the direction `d` square to it and `v` in it: `y` is `v` made
+/// square to `d`, `x = y × d`, then `d × x`, all unit. `None` for numbers that are not finite, a
+/// direction of no length, or `v` along `d`.
+#[must_use]
+pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Option<[[f64; 3]; 2]> {
+    if !(finite3(d) && finite3(v)) {
+        return None;
+    }
+    let (_, d) = vector::length_and_unit(d)?;
+    let (_, v) = vector::length_and_unit(v)?;
+    let (square, y) =
+        vector::length_and_unit(vector::sub(v, vector::scaled(d, vector::dot(v, d))))?;
+    if square <= FRAME_LEAN {
+        return None;
+    }
+    let (_, x) = vector::length_and_unit(vector::cross(y, d))?;
+    Some([x, vector::cross(d, x)])
+}

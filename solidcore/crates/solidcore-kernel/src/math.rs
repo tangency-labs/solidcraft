@@ -29,7 +29,9 @@
 //! in upstream order, so results are bit-identical to the C++ (built with
 //! `-ffp-contract=off`).
 
-pub mod det;
+/// The transcendental functions, called through one module: cad-geom's, so a kernel and an
+/// application without one get the same bits.
+pub use cad_geom::det;
 
 pub use crate::geom::vector2d::{Point2, Vec2};
 pub use crate::geom::vector3d::{Point3, Vec3};
@@ -47,7 +49,7 @@ pub const SQRT3: f64 = 1.7320508075688772935274463415058723669428052538104;
 /// `SM_EFF_ZERO`: numeric zero tolerance.
 pub const EFF_ZERO: f64 = 1.0e-12;
 /// `SM_EFF_ZERO_SQ`: `EFF_ZERO` squared.
-pub const EFF_ZERO_SQ: f64 = 1.0e-24;
+pub const EFF_ZERO_SQ: f64 = cad_geom::vector::EFF_ZERO_SQ;
 /// `SM_EFF_ZERO_SQRT`: square root of `EFF_ZERO`.
 pub const EFF_ZERO_SQRT: f64 = 1.0e-6;
 /// `SM_EFF_ZERO_PARAM`: numeric zero tolerance for knot/parameter values.
@@ -603,17 +605,8 @@ impl Transform {
     /// and `d`; a caller that needs it closer compares that sine itself.
     #[must_use]
     pub fn frame_axes(d: Vec3, v: Vec3) -> Option<[Vec3; 2]> {
-        if !(finite3(d) && finite3(v)) {
-            return None;
-        }
-        let (_, d) = d.length_and_unit()?;
-        let (_, v) = v.length_and_unit()?;
-        let (square, y) = (v - d * v.dot(d)).length_and_unit()?;
-        if square <= FRAME_LEAN {
-            return None;
-        }
-        let (_, x) = y.cross(d).length_and_unit()?;
-        Some([x, d.cross(x)])
+        let [x, y] = cad_geom::affine::frame_axes(d.to_array(), v.to_array())?;
+        Some([Vec3::from_array(x), Vec3::from_array(y)])
     }
 
     /// Carry a plane's axes by a rigid motion, preserving its UV scales and orthogonality.
@@ -738,7 +731,7 @@ const OP_MAPS: &str = "math::Transform";
 /// `|1 - |d|²|` for `d` unit within 2 ulps (4), the three-term `v · d` (`γ₃`, 3), and the product,
 /// the difference and the length (an ulp each). So a remainder no longer than 16 ulps is
 /// rounding, not `v`, and gives no direction (brett19 on #22066).
-pub const FRAME_LEAN: f64 = 16.0 * f64::EPSILON;
+pub const FRAME_LEAN: f64 = cad_geom::affine::FRAME_LEAN;
 
 /// Whether every coordinate of `v` is finite.
 fn finite3(v: Vec3) -> bool {
@@ -1378,8 +1371,9 @@ impl Transform {
     /// The linear map whose rows are `x`, `y` and `z`, about the point `fixed`, which it
     /// keeps: `p' = (p - fixed) A + fixed`, its translation `fixed - fixed A`.
     fn about(fixed: Point3, x: Vec3, y: Vec3, z: Vec3) -> Self {
-        let image = x * fixed.x + y * fixed.y + z * fixed.z;
-        Self::from_axes(x, y, z, fixed - image)
+        Self {
+            m: cad_geom::affine::about(fixed.to_array(), x.to_array(), y.to_array(), z.to_array()),
+        }
     }
 
     /// The turn by `angle` radians, right-handed about `axis`, about the line through
@@ -1393,24 +1387,17 @@ impl Transform {
     /// length is below [`EFF_ZERO_SQ`].
     pub fn rotation(point: Point3, axis: Vec3, angle: f64) -> crate::error::Result<Self> {
         use crate::error::SolidError;
-        if !(finite3(point) && finite3(axis) && angle.is_finite()) {
-            return Err(SolidError::invalid_input(
-                OP_MAPS,
-                "a turn's numbers not finite",
-            ));
-        }
-        let k = axis
-            .unitize()
-            .map_err(|_| SolidError::invalid_input(OP_MAPS, "a turn's axis of no length"))?;
-        let (s, c) = det::sin_cos(angle);
-        let v = 1.0 - c;
-        let (x, y, z) = (k.x, k.y, k.z);
-        Ok(Self::about(
-            point,
-            Vec3::new(c + x * x * v, x * y * v + z * s, x * z * v - y * s),
-            Vec3::new(x * y * v - z * s, c + y * y * v, y * z * v + x * s),
-            Vec3::new(x * z * v + y * s, y * z * v - x * s, c + z * z * v),
-        ))
+        use cad_geom::affine::TurnRefused;
+        cad_geom::affine::rotation(point.to_array(), axis.to_array(), angle)
+            .map(|m| Self { m })
+            .map_err(|refused| match refused {
+                TurnRefused::NotFinite => {
+                    SolidError::invalid_input(OP_MAPS, "a turn's numbers not finite")
+                }
+                TurnRefused::NoAxis => {
+                    SolidError::invalid_input(OP_MAPS, "a turn's axis of no length")
+                }
+            })
     }
 
     /// The scale by `factor` in every direction about `centre`, which it keeps. A negative
@@ -3032,6 +3019,7 @@ mod cad_geom_pins {
     /// The kernel's code before it called cad-geom, verbatim on its own types.
     mod before {
         use super::{Point3, Transform, Vec3};
+        use crate::math::det;
 
         pub fn triple_product(a: Vec3, b: Vec3, c: Vec3) -> f64 {
             a.x * ((b.y * c.z) - (b.z * c.y))
@@ -3078,6 +3066,107 @@ mod cad_geom_pins {
 
         fn finite(v: &[f64]) -> bool {
             v.iter().all(|x| x.is_finite())
+        }
+
+        /// `sm_sqrt` before it called cad-geom.
+        pub fn sm_sqrt(x: f64) -> f64 {
+            if x <= 0.0 {
+                0.0
+            } else {
+                det::sqrt(x)
+            }
+        }
+
+        pub fn length_squared(v: Vec3) -> f64 {
+            (v.x * v.x) + (v.y * v.y) + (v.z * v.z)
+        }
+
+        pub fn max_dimension(v: Vec3) -> f64 {
+            let mut d = if v.x.abs() > v.y.abs() {
+                v.x.abs()
+            } else {
+                v.y.abs()
+            };
+            if v.z.abs() > d {
+                d = v.z.abs();
+            }
+            d
+        }
+
+        pub fn cross(a: Vec3, o: Vec3) -> Vec3 {
+            Vec3::new(
+                (a.y * o.z) - (a.z * o.y),
+                (a.z * o.x) - (a.x * o.z),
+                (a.x * o.y) - (a.y * o.x),
+            )
+        }
+
+        fn unitize_nonzero(v: Vec3, len_sq: f64) -> Vec3 {
+            if (len_sq - 1.0).abs() > 1.0e-24 {
+                let len = sm_sqrt(len_sq);
+                Vec3::new(v.x / len, v.y / len, v.z / len)
+            } else {
+                v
+            }
+        }
+
+        pub fn unitize(v: Vec3) -> Option<Vec3> {
+            let len_sq = length_squared(v);
+            if len_sq < 1.0e-24 {
+                return None;
+            }
+            Some(unitize_nonzero(v, len_sq))
+        }
+
+        pub fn length_and_unit(v: Vec3) -> Option<(f64, Vec3)> {
+            let finite = v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+            let scale = max_dimension(v);
+            if !(finite && scale > 0.0) {
+                return None;
+            }
+            let scaled = v / scale;
+            let len_sq = length_squared(scaled);
+            Some((scale * sm_sqrt(len_sq), unitize_nonzero(scaled, len_sq)))
+        }
+
+        fn about(fixed: Point3, x: Vec3, y: Vec3, z: Vec3) -> Transform {
+            let image = x * fixed.x + y * fixed.y + z * fixed.z;
+            Transform::from_axes(x, y, z, fixed - image)
+        }
+
+        fn finite3(v: Vec3) -> bool {
+            v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+        }
+
+        /// `Err(true)` for numbers not finite, `Err(false)` for an axis of no length.
+        pub fn rotation(point: Point3, axis: Vec3, angle: f64) -> Result<Transform, bool> {
+            if !(finite3(point) && finite3(axis) && angle.is_finite()) {
+                return Err(true);
+            }
+            let k = unitize(axis).ok_or(false)?;
+            let (s, c) = det::sin_cos(angle);
+            let v = 1.0 - c;
+            let (x, y, z) = (k.x, k.y, k.z);
+            Ok(about(
+                point,
+                Vec3::new(c + x * x * v, x * y * v + z * s, x * z * v - y * s),
+                Vec3::new(x * y * v - z * s, c + y * y * v, y * z * v + x * s),
+                Vec3::new(x * z * v + y * s, y * z * v - x * s, c + z * z * v),
+            ))
+        }
+
+        pub fn frame_axes(d: Vec3, v: Vec3) -> Option<[Vec3; 2]> {
+            if !(finite3(d) && finite3(v)) {
+                return None;
+            }
+            let (_, d) = length_and_unit(d)?;
+            let (_, v) = length_and_unit(v)?;
+            let (square, y) = length_and_unit(v - d * v.dot(d))?;
+            if square <= 16.0 * f64::EPSILON {
+                return None;
+            }
+            let (_, x) = length_and_unit(cross(y, d))?;
+            Some([x, cross(d, x)])
         }
 
         /// solidcore-ops' `then` before it called cad-geom.
@@ -3251,6 +3340,102 @@ mod cad_geom_pins {
                     .ok()
                     .map(|t| bits16(t.m)),
                 before::translation_between(v(a), v(b)).map(|t| bits16(t.m))
+            );
+        }
+    }
+
+    /// Slice 2: lengths, units, cross products, turns and frames, against the kernel's code.
+    #[test]
+    fn cad_geom_units_turns_and_frames_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0xF4A3_E5);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let opt3 = |o: Option<Vec3>| o.map(|p| bits3(p.to_array()));
+        for _ in 0..N {
+            let (a, b, c) = (g.v(), g.v(), g.v());
+            // near-parallel pairs, for frames
+            let b = if g.next() % 4 == 0 {
+                [a[0] * (1.0 + 1e-15), a[1], a[2] * (1.0 - 1e-15)]
+            } else {
+                b
+            };
+            let x = g.f();
+            assert_eq!(
+                cad_geom::vector::non_negative_sqrt(x).to_bits(),
+                before::sm_sqrt(x).to_bits(),
+                "{x}"
+            );
+            assert_eq!(
+                crate::geom::vector3d::sqrt(x).to_bits(),
+                before::sm_sqrt(x).to_bits(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::length_squared(a).to_bits(),
+                before::length_squared(v(a)).to_bits()
+            );
+            assert_eq!(
+                cad_geom::vector::max_dimension(a).to_bits(),
+                before::max_dimension(v(a)).to_bits()
+            );
+            assert_eq!(
+                bits3(cad_geom::vector::cross(a, b)),
+                bits3(before::cross(v(a), v(b)).to_array())
+            );
+            assert_eq!(
+                bits3(v(a).cross(v(b)).to_array()),
+                bits3(before::cross(v(a), v(b)).to_array())
+            );
+            assert_eq!(
+                cad_geom::vector::unit(a).map(bits3),
+                opt3(before::unitize(v(a))),
+                "{a:?}"
+            );
+            assert_eq!(
+                v(a).unitize().ok().map(|p| bits3(p.to_array())),
+                opt3(before::unitize(v(a))),
+                "{a:?}"
+            );
+            let lu = |o: Option<(f64, Vec3)>| o.map(|(l, p)| (l.to_bits(), bits3(p.to_array())));
+            assert_eq!(
+                cad_geom::vector::length_and_unit(a).map(|(l, p)| (l.to_bits(), bits3(p))),
+                lu(before::length_and_unit(v(a))),
+                "{a:?}"
+            );
+            assert_eq!(
+                lu(v(a).length_and_unit()),
+                lu(before::length_and_unit(v(a))),
+                "{a:?}"
+            );
+            assert_eq!(
+                cad_geom::affine::directed_unit(a).map(bits3),
+                before::length_and_unit(v(a)).map(|(_, p)| bits3(p.to_array()))
+            );
+            let angle = g.f();
+            let old = before::rotation(v(c), v(a), angle);
+            let new = cad_geom::affine::rotation(c, a, angle);
+            match (&new, &old) {
+                (Ok(m), Ok(t)) => assert_eq!(bits16(*m), bits16(t.m), "{c:?} {a:?} {angle}"),
+                (Err(cad_geom::affine::TurnRefused::NotFinite), Err(true))
+                | (Err(cad_geom::affine::TurnRefused::NoAxis), Err(false)) => {}
+                _ => panic!("{c:?} {a:?} {angle}: {new:?} vs {old:?}"),
+            }
+            assert_eq!(
+                Transform::rotation(v(c), v(a), angle)
+                    .ok()
+                    .map(|t| bits16(t.m)),
+                old.ok().map(|t| bits16(t.m))
+            );
+            let fa =
+                |o: Option<[Vec3; 2]>| o.map(|[p, q]| [bits3(p.to_array()), bits3(q.to_array())]);
+            assert_eq!(
+                cad_geom::affine::frame_axes(a, b).map(|[p, q]| [bits3(p), bits3(q)]),
+                fa(before::frame_axes(v(a), v(b))),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                fa(Transform::frame_axes(v(a), v(b))),
+                fa(before::frame_axes(v(a), v(b))),
+                "{a:?} {b:?}"
             );
         }
     }
