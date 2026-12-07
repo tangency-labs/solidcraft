@@ -1999,6 +1999,95 @@ fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
     assert_eq!(c["points"].as_array().unwrap().len(), 3);
 }
 
+/// Project to Surface along the normal of the curves' own sketch (#6994): a rectangle drawn on a
+/// front (XZ) plane, projected while a top (XY) sketch is open, lands on a vertical cylinder.
+/// Along the open sketch's normal (the default, kept) the lines run parallel to the cylinder's
+/// wall and meet nothing.
+#[test]
+fn project_to_surface_along_the_curves_sketch() {
+    fn on_surface_links(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("on_surface") {
+                    out.push(v.clone());
+                }
+                o.values().for_each(|x| on_surface_links(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| on_surface_links(x, out)),
+            _ => {}
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this rectangle is x -8..8, z 10..30, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let curves: Vec<Value> = ["l0", "l1", "l2", "l3"].iter().map(|c| json!({"sketch": src, "curve": c})).collect();
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
+    assert!(error.contains("`direction` must be sketch or curve"), "{error}");
+
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 4, "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    let near_y = (400.0f64 - 64.0).sqrt();
+    let sketch = s.active_sketch.unwrap();
+    let check = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 4);
+        for w in &sk.wires {
+            assert!(!w.exact.is_empty(), "{}", w.id);
+            for p in &w.pts {
+                assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0 && p.z > 10.0 - tol && p.z < 30.0 + tol, "{}: {p:?}", w.id);
+            }
+            for e in [*w.pts.first().unwrap(), *w.pts.last().unwrap()] {
+                assert!((e.x.abs() - 8.0).abs() < tol && (e.y - near_y).abs() < tol, "{}: {e:?}", w.id);
+                assert!((e.z - 10.0).abs() < tol || (e.z - 30.0).abs() < tol, "{}: {e:?}", w.id);
+            }
+            for c in &w.exact {
+                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                for k in 0..=32 {
+                    let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
+                    assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0, "{}: {p:?}", w.id);
+                }
+            }
+        }
+    };
+    check(&s);
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 4);
+    assert!(found.iter().all(|l| l["direction"] == "curve"), "{found:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened);
+
+    // The default saves no `direction`, as before.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20}));
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "l"}], "face": [0, 0, 20], "direction": "sketch"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut found = Vec::new();
+    on_surface_links(&saved, &mut found);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].get("direction").is_none(), "{found:?}");
+}
+
 #[test]
 fn sweeps_and_pipes_follow_3d_sketch_curves() {
     // A line projected onto a sphere: a 3D arc on its top.

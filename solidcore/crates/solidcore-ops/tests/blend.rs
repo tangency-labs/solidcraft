@@ -5092,6 +5092,7 @@ fn a_distance_angle_chamfer_on_a_curved_tip_names_its_distance_edge_and_limiting
             at: Some(at),
             face: Some(face),
             why: Some(RoomReason::BandsOverlap),
+            ..
         } = e
         else {
             panic!("{e:?}");
@@ -10480,9 +10481,19 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         assert_eq!(*case, named);
         match r {
             Err(Error::TooLarge {
-                size, kind, why, ..
+                size,
+                kind,
+                why,
+                builds,
+                ..
             }) if reason.is_some() => {
-                assert!((size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                // the kernel's 2.99 (the full round less its margin), built at; with the
+                // setback 2.99 does not build at its corner, so no size is named (0)
+                if *case == "plate setback" {
+                    assert!(!*builds && *size == 0.0, "{case}: {r:?}");
+                } else {
+                    assert!(*builds && (size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                }
                 assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
             }
             Err(Error::NoRoom) if reason.is_none() => {}
