@@ -254,7 +254,7 @@ fn invalid(what: impl Into<String>) -> KernelError {
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib {what}"), e)
+    crate::smlib_error(format!("SMLib {what}"), e)
 }
 
 fn a3(v: Vec3) -> [f64; 3] {
@@ -684,7 +684,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
 pub(crate) fn inner_points(body: &Body) -> Result<Vec<Option<Vec3>>> {
     let (sm, order) = crate::native::smlib_body_ordered(body)?;
     let order = order.ok_or_else(|| KernelError::Failed("SMLib numbers the body's faces differently from its record".into()))?;
-    let points = sm.face_points().map_err(|e| KernelError::smlib("SMLib: a point inside each face", e))?;
+    let points = sm.face_points().map_err(|e| crate::smlib_error("SMLib: a point inside each face", e))?;
     let mut out = vec![None; body.face_count()];
     for (i, p) in points.iter().enumerate() {
         let face = if order.faces.is_empty() { i } else { order.faces.get(i).copied().unwrap_or(usize::MAX) };

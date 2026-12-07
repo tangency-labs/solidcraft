@@ -933,14 +933,12 @@ const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 pub const MAX_LOFT_RAILS: usize = 16;
 
 /// The mesher's error as the kernel's: the same words.
-impl From<solidcore_tess::TessError> for KernelError {
-    fn from(e: solidcore_tess::TessError) -> KernelError {
-        match e {
-            solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
-            solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
-            solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
-            e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
-        }
+pub(crate) fn tess_error(e: solidcore_tess::TessError) -> KernelError {
+    match e {
+        solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
+        solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
+        solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
+        e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
     }
 }
 
@@ -952,7 +950,7 @@ pub(crate) trait Cause: std::fmt::Display {
         None
     }
 
-    /// The wrapper's error, when the cause is one: [`KernelError::smlib`] keeps it whole.
+    /// The wrapper's error, when the cause is one: [`smlib_error`] keeps it whole.
     fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
         None
     }
@@ -988,20 +986,20 @@ impl<T: Cause + ?Sized> Cause for &T {
     }
 }
 
-impl KernelError {
-    /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
-    /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other error of the wrapper is the operation's failure
-    /// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
-    /// failure in its words.
-    pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match (e.panic(), e.wrapper()) {
-            (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
-            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
-            (None, None) => KernelError::Failed(format!("{context}: {e}")),
-        }
+/// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
+/// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
+/// so the engine reports it as one; any other error of the wrapper is the operation's failure
+/// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
+/// failure in its words.
+pub(crate) fn smlib_error(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
+    match (e.panic(), e.wrapper()) {
+        (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+        (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
+        (None, None) => KernelError::Failed(format!("{context}: {e}")),
     }
+}
 
+impl KernelError {
     /// The words after "the operation failed: " of the operation's failure:
     /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
     /// ([`KernelError::Wrapper`]). `None` for any other error.
@@ -1067,7 +1065,7 @@ pub fn guarded() -> bool {
 /// A panic inside a solidcore call, caught there and reported as the kernel's internal error
 /// ([`KernelError::Internal`]): the crash-report check (`diagnostics.crash_test`'s kernel mode).
 pub fn crash_test() -> Result<()> {
-    solidcraft_smlib::crash_test().map_err(|e| KernelError::smlib("crash test", e))
+    solidcraft_smlib::crash_test().map_err(|e| crate::smlib_error("crash test", e))
 }
 
 /// Is this thread a Rayon pool thread?

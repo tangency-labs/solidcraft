@@ -131,7 +131,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             cached
         } else {
             let m = crate::guard("SMLib mass properties", || {
-                b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
+                b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e))
             })?;
             let [x, y, z] = m.centroid;
             let computed = (m.volume, m.area, Vec3::new(x, y, z));

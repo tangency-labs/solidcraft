@@ -55,7 +55,7 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
         let (target, order) = crate::splitface::tagged("trim sheet", body)?;
         let tool = crate::native::smlib_body(sheet)?;
         let points: Vec<[f64; 3]> = keep.points().iter().map(|p| [p.x, p.y, p.z]).collect();
-        let result = target.trim_sheet(&tool, &points).map_err(|e| KernelError::smlib("trim sheet", e))?;
+        let result = target.trim_sheet(&tool, &points).map_err(|e| crate::smlib_error("trim sheet", e))?;
         let (mut out, history) = crate::splitface::brought_back("trim sheet", body, &order, &result)?;
         out.regularization_protected = true;
         Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
@@ -87,7 +87,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
         let parts = match target.split_sheet(&tool) {
             Ok(parts) => parts,
             Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
-            Err(e) => return Err(KernelError::smlib("split sheet", e)),
+            Err(e) => return Err(crate::smlib_error("split sheet", e)),
         };
         let counts = crate::record::counts(&[body]);
         parts
@@ -275,7 +275,7 @@ fn dropped_refusal(e: solidcraft_smlib::Error) -> KernelError {
                 .into(),
         ),
         solidcraft_smlib::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
-        e => KernelError::smlib("SMLib trim", e),
+        e => crate::smlib_error("SMLib trim", e),
     }
 }
 
