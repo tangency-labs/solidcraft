@@ -119,7 +119,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
         Kind::Note(_) => Some(crate::model_notes::ADD),
-        Kind::ModelGdt(k) => Some(k.command()),
+        Kind::ModelGdt(k) => k.dialog_command(),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),

@@ -923,6 +923,7 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "INSPECT", panel: "HISTORY", promoted: 3, ids: &["timeline.play", "timeline.dependents", "document.inspect"] },
     // Annotations on the model (RFC 0025): the drawing's Annotate tab, in its order, with the model's
     // planes. Any tool here enters Annotate mode, which Finish or Cancel leaves, as a sketch does.
+    Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
     Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
@@ -2321,7 +2322,7 @@ mod tests {
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["GD&T", "NOTES", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "FINISH ANNOTATE"]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
         let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
         let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());

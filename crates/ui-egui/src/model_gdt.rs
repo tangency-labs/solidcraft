@@ -15,6 +15,10 @@
 //!   places it again. The fields are the drawing's own editor ([`gdt::fields`]), never a copy.
 //! - A click on a placed frame or datum opens the same tool on it: OK runs `annotation.frame.edit` or
 //!   `annotation.datum.edit`, and a new pick in Feature changes what it controls.
+//! - Dimension: the sketch Dimension command, outside a sketch (its button in Annotate, its key in
+//!   the model), runs the same tool on a plane. Pick one or two edges or vertices, click to place the
+//!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
+//!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
@@ -41,6 +45,12 @@ pub(crate) const FRAME: &str = "annotation.frame.add";
 /// What Feature takes: the face or edge a frame controls, or a datum is.
 const FEATURE: selection::Accept = selection::FACES | selection::EDGES;
 
+/// The sketch Dimension command, which outside a sketch dimensions on a plane.
+pub(crate) const DIMENSION: &str = "sketch.dimension";
+
+/// What a plane dimension measures: one or two edges or vertices.
+const MEASURE: selection::Accept = selection::EDGES | selection::VERTICES;
+
 /// The standard views a new plane can be square to, as `annotation.plane.add {on: {view}}` names them.
 const VIEWS: [(&str, &str); 6] = [("front", "Front"), ("top", "Top"), ("right", "Right"), ("back", "Back"), ("bottom", "Bottom"), ("left", "Left")];
 
@@ -56,9 +66,20 @@ pub(crate) enum On {
     View(&'static str),
 }
 
-/// One frame or datum being placed, or a placed one being edited.
+/// What the tool places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum What {
+    /// A datum feature or a feature control frame, by the drawing's GD&T fields.
+    Gdt,
+    /// A plane dimension: its value and tolerance are the sketch dimension's own, edited once it
+    /// is placed, so the GD&T fields go unused.
+    Dimension,
+}
+
+/// One frame or datum being placed, or a placed one being edited; or a plane dimension.
 #[derive(Clone, Debug)]
 pub struct Tool {
+    pub(crate) what: What,
     /// Its fields, as the drawing's editor keeps them.
     pub(crate) fields: Draft,
     /// The placed one being edited.
@@ -75,11 +96,14 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None }
+        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
     fn tool(&self) -> &'static str {
+        if self.what == What::Dimension {
+            return DIMENSION;
+        }
         match self.fields.kind {
             Kind::Frame => FRAME,
             Kind::Datum => DATUM,
@@ -88,6 +112,9 @@ impl Tool {
 
     /// The command OK runs, which names the window: the add, or the edit of a placed one.
     pub(crate) fn command(&self) -> &'static str {
+        if self.what == What::Dimension {
+            return DIMENSION;
+        }
         match (self.fields.kind, self.editing.is_some()) {
             (Kind::Frame, false) => FRAME,
             (Kind::Datum, false) => DATUM,
@@ -96,8 +123,17 @@ impl Tool {
         }
     }
 
+    /// The command that names the window and its help: a plane dimension's window has its own
+    /// title instead, not the sketch tool's name.
+    pub(crate) fn dialog_command(&self) -> Option<&'static str> {
+        (self.what == What::Gdt).then(|| self.command())
+    }
+
     /// The window's title.
     pub(crate) fn title(&self) -> &'static str {
+        if self.what == What::Dimension {
+            return "ui.model_gdt.dimension_title";
+        }
         match self.fields.kind {
             Kind::Frame => "ui.drawing_gdt.frame_title",
             Kind::Datum => "ui.drawing_gdt.datum_title",
@@ -119,8 +155,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         _ => return None,
     };
     let mut tool = Tool::new(kind);
-    // In Annotate mode it goes on the mode's plane; Plane can still choose another.
-    tool.on = app.session.annotation_plane_active().filter(|id| model_annotations::plane_of(app, *id).is_some()).map(On::Plane);
+    tool.on = mode_plane(app);
     if kind == Kind::Datum {
         tool.fields.letters = next_letter(app).unwrap_or_default();
     }
@@ -129,6 +164,11 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         Kind::Datum => "ui.model_gdt.feature_datum_tip",
     });
     Some((DialogKind::ModelGdt(Box::new(tool)), vec![feature]))
+}
+
+/// In Annotate mode, a new one goes on the mode's plane; Plane can still choose another.
+fn mode_plane(app: &SolveApp) -> Option<On> {
+    app.session.annotation_plane_active().filter(|id| model_annotations::plane_of(app, *id).is_some()).map(On::Plane)
 }
 
 /// The Annotate tab's tools, which enter Annotate mode: its GD&T tools wherever they are started
@@ -156,6 +196,33 @@ pub(crate) fn enter_mode_for(app: &mut SolveApp, id: &str) {
         Ok(_) => {}
         Err(why) => app.set_status(why, true),
     }
+}
+
+/// Whether the Dimension command dimensions on a plane here: in Annotate mode, or on the Annotate
+/// tab, whose tools enter it, with no sketch open, in the model's own view. Anywhere else it is the
+/// sketch's Dimension, as before.
+pub(crate) fn dimensions_on_a_plane(app: &SolveApp) -> bool {
+    (app.session.annotating() || app.ui.tab == "ANNOTATE")
+        && crate::workspace::focused_sketch(app).is_none()
+        && app.ui.tab != "SKETCH"
+        && !crate::drawing_workspace::active(app)
+        && !crate::render_workspace::active(app)
+}
+
+/// Dimension on a plane: what it measures, then the text's place, then OK.
+pub(crate) fn start_dimension(app: &mut SolveApp) {
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+        app.dialog = None;
+    }
+    app.tool = None;
+    let mut tool = Tool::new(Kind::Frame);
+    tool.what = What::Dimension;
+    tool.on = mode_plane(app);
+    let mut measure = SelInput::new("ui.model_gdt.measure", MEASURE, true).tip("ui.model_gdt.measure_tip");
+    // Edges or vertices selected before it started are what it measures.
+    measure.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Edge { .. } | Sel::Vertex { .. })).take(2).cloned().collect();
+    app.dialog = Some(Dialog::new(DialogKind::ModelGdt(Box::new(tool)), vec![measure]));
 }
 
 /// The datum letters the component's datum features have.
@@ -356,7 +423,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         }
     }
     // The step it waits for.
-    let hint = if k.editing.is_none() && selection::items(inputs, 0).is_empty() {
+    let hint = if k.what == What::Dimension {
+        match (selection::items(inputs, 0).len(), k.placing(inputs)) {
+            (0, _) => tr!(app, "ui.model_gdt.pick_dimension"),
+            (1, true) => tr!(app, "ui.model_gdt.place_dimension"),
+            (_, true) => tr!(app, "ui.model_gdt.place"),
+            _ => "",
+        }
+    } else if k.editing.is_none() && selection::items(inputs, 0).is_empty() {
         match k.fields.kind {
             Kind::Frame => tr!(app, "ui.model_gdt.pick_frame"),
             Kind::Datum => tr!(app, "ui.model_gdt.pick_datum"),
@@ -375,6 +449,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         if clicked {
             k.moving = true;
         }
+    }
+    if k.what == What::Dimension {
+        return false;
     }
     // The fields: the drawing's own editor.
     let letters = letters(app);
@@ -406,6 +483,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
 /// The commands OK runs: the new view plane's `annotation.plane.add` when it goes on one (its
 /// plane is then the one that command makes), and the add or the edit.
 pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    if k.what == What::Dimension {
+        return dimension_commands(app, k, inputs);
+    }
     let controls = controls(k, inputs);
     if k.editing.is_none() && controls.is_none() {
         return Err(tr!(app, "ui.model_gdt.pick_first").into());
@@ -448,6 +528,35 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
     Ok(out)
 }
 
+/// What OK runs for a plane dimension: `sketch.dimension` on the plane (made first when it is a new
+/// view plane), measuring the edges and vertices picked, its text where it was placed.
+fn dimension_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let at3 = |p: &Vec3| json!([p.x, p.y, p.z]);
+    let entities: Vec<Value> = selection::items(inputs, 0)
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Edge { body, point, .. } => Some(json!({"edge": at3(point), "body": body})),
+            Sel::Vertex { body, point } => Some(json!({"vertex": at3(point), "body": body})),
+            _ => None,
+        })
+        .collect();
+    if entities.is_empty() {
+        return Err(tr!(app, "ui.model_gdt.pick_dimension").into());
+    }
+    let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
+    let mut out = Vec::new();
+    let sketch = match on(app, k).map(|(on, _)| on) {
+        Some(On::Plane(plane)) => json!(plane),
+        Some(On::View(view)) => {
+            out.push(("annotation.plane.add".to_string(), json!({"component": COMPONENT, "on": {"view": view}})));
+            Value::Null
+        }
+        None => return Err(tr!(app, "ui.model_gdt.place_first").into()),
+    };
+    out.push((DIMENSION.to_string(), json!({"sketch": sketch, "entities": entities, "text_at": at})));
+    Ok(out)
+}
+
 /// OK: the commands, one undo step. The add goes on the plane the plane command made; when the
 /// add is refused, that plane goes again.
 pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(), String> {
@@ -456,8 +565,11 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
     let mut made = None;
     let mut result = Ok(());
     for (command, mut params) in commands {
-        if params.get("plane").is_some_and(Value::is_null) {
-            params["plane"] = json!(made);
+        // The plane the plane command made: a frame's or datum's `plane`, a dimension's `sketch`.
+        for key in ["plane", "sketch"] {
+            if params.get(key).is_some_and(Value::is_null) {
+                params[key] = json!(made);
+            }
         }
         match app.run(&command, params) {
             Ok(reply) if command == "annotation.plane.add" => made = reply["plane"].as_u64(),
@@ -504,6 +616,14 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             if !k.placing(&d.inputs) {
                 return false;
             }
+            // A dimension measures one or two: a click on an edge or vertex is the second pick.
+            let second = k.what == What::Dimension
+                && !k.moving
+                && selection::items(&d.inputs, 0).len() < 2
+                && matches!(app.viewport.hover, Some(Hit::Edge { .. } | Hit::Vertex { .. }));
+            if second {
+                return false;
+            }
             let Some((on, plane)) = on(app, k) else { return false };
             let Some(local) = crate::dim_view::on_plane(proj, &plane, p) else { return true };
             if let Some(DialogKind::ModelGdt(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -535,6 +655,23 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         _ => None,
     };
     let Some(local) = local else { return };
+    if k.what == What::Dimension {
+        // The text's place, with a line from each thing measured: the dimension itself is drawn
+        // by the sketch's own code once it is made.
+        let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
+        let t = Tokens::get();
+        for sel in selection::items(&d.inputs, 0) {
+            if let Sel::Edge { point, .. } | Sel::Vertex { point, .. } = sel
+                && let Some(from) = proj.to_screen(*point)
+            {
+                painter.line_segment([from, at], egui::Stroke::new(1.0, t.accent));
+                painter.circle_filled(from, 3.0, t.accent);
+            }
+        }
+        painter.circle_stroke(at, 6.0, egui::Stroke::new(1.5, t.accent));
+        crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
+        return;
+    }
     let standard = standard(app);
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let (layout, kind) = match k.fields.kind {
@@ -632,6 +769,46 @@ mod tests {
         let edit_item = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.editAnnotation").unwrap();
         crate::context_menu::run_item(&mut h.app, &edit_item, egui::Pos2::ZERO);
         assert_eq!(editing(&h.app), Some(datum), "the menu's Edit opens the tool on it");
+    }
+
+    /// In Annotate mode, the Dimension command dimensions on a plane: the edge picked, the text
+    /// placed, OK makes the view's plane and the dimension on it, one undo step. Outside the mode
+    /// and the Annotate tab it is the sketch's Dimension, as before.
+    #[test]
+    fn in_annotate_mode_dimension_dimensions_on_a_plane_in_one_step() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let spec = solidcraft_engine::find_command(DIMENSION).unwrap();
+        h.app.ui.tab = "MODEL".into();
+        assert!(!crate::render_workspace::interactive_command_info(&h.app, spec).enabled, "outside Annotate, the sketch's Dimension");
+        h.app.ui.tab = "ANNOTATE".into();
+        assert!(crate::render_workspace::interactive_command_info(&h.app, spec).enabled, "its button and key work on the Annotate tab");
+        h.app.start(DIMENSION);
+        assert!(h.app.session.annotating(), "it enters Annotate mode");
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the plane dimension tool opens") };
+        let mut k = (**k).clone();
+        assert_eq!(k.what, What::Dimension);
+        let mut inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
+        assert!(commands(&h.app, &k, &inputs).is_err(), "nothing measured yet");
+        inputs[0].items = vec![Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(40.0, 0.0, 30.0) }];
+        k.at = Some([40.0, -10.0]);
+        k.on = Some(On::View("top"));
+        let cmds = commands(&h.app, &k, &inputs).unwrap();
+        assert_eq!(
+            cmds[1],
+            (DIMENSION.to_string(), json!({"sketch": null, "entities": [{"edge": [40.0, 0.0, 30.0], "body": "Box"}], "text_at": [40.0, -10.0]}))
+        );
+        let steps = h.app.session.undo.len();
+        run(&mut h.app, &k, &inputs).unwrap();
+        let planes = &h.app.session.doc.annotations.planes;
+        assert_eq!((planes.len(), planes[0].sketch.constraints.len()), (1, 1), "the Top plane, with the dimension");
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        h.app.dialog = None;
+        h.app.run("annotation.finish", json!({})).unwrap();
+        h.app.ui.tab = "MODEL".into();
+        h.app.start(DIMENSION);
+        assert!(!matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::ModelGdt(_))), "outside the mode, Dimension is the sketch's");
+        assert!(!h.app.session.annotating());
     }
 
     /// A refused add takes the plane it made away again and leaves no undo step.
