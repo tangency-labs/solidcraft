@@ -4942,6 +4942,12 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("occurrences").is_none(), "{p}");
     h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
     assert!(h.app.session.doc.features.iter().any(|f| f.name == "Row"), "the pattern is in the timeline");
+    // A name that two components share does not say which one: the id is sent.
+    let other = h.app.run("component.create", json!({"name": "Other"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).components.iter_mut().find(|c| c.id == other).unwrap().name = "Peg".into();
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!([comp.to_string()]), "{p}");
     // A second placement of the same component is placed once, as before.
     let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
     let p = params_for(&h, vec![second]);

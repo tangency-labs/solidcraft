@@ -10826,6 +10826,8 @@ pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &m
             let Sel::Occurrence { path } = x else { continue };
             let Ok(place) = s.occurrence_placement(path) else { continue };
             let Some(name) = s.doc.components.iter().find(|c| c.id == place.component).map(|c| c.name.clone()) else { continue };
+            // A name two components share is refused by the engine: send the id instead.
+            let name = if s.doc.find_component(&name) == Some(place.component) { name } else { place.component.to_string() };
             if !names.contains(&name) {
                 names.push(name);
             }
