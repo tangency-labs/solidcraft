@@ -3870,6 +3870,15 @@ impl SolveApp {
                 }
             }
         }
+        // A curve selected in the open sketch names no sketch. Once the sketch is finished, another
+        // sketch's curve can have the same id, so a construction command gets it with its sketch.
+        if let Some(sketch) = previous_sketch.filter(|_| id.starts_with("construct.")) {
+            for sel in &mut self.session.selection {
+                if let solidcraft_engine::Sel::SketchCurve { sketch: owner @ None, .. } = sel {
+                    *owner = Some(sketch);
+                }
+            }
+        }
         self.prepared_edit_starts.remove(&self.session.uid);
         // Finishing the sketch puts the timeline back and drops the selection, because a face
         // picked on a later feature would no longer exist. A profile of this sketch still does,
