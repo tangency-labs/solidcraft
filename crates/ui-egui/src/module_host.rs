@@ -10,6 +10,7 @@ use crate::ui_kit::{PresentationState, present::status_line};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 #[derive(Default)]
@@ -26,6 +27,18 @@ pub(super) struct DesktopState {
     waiting: Option<(egui::Context, bool)>,
     /// The instance each module last described, which a focus request belongs to.
     instances: BTreeMap<ModuleId, InstanceEpoch>,
+    catalog: Option<CatalogPaint>,
+    catalog_menu: Option<(crate::ui_intent::NodeId, Vec<crate::ui_intent::Node>)>,
+    catalog_opener: Option<(crate::ui_intent::NodeId, egui::Rect)>,
+}
+
+struct CatalogPaint {
+    viewport: egui::ViewportId,
+    frame: u64,
+    document: u64,
+    tab: String,
+    render: bool,
+    description: Arc<Described>,
 }
 
 struct DesktopHost<'a> {
@@ -77,6 +90,16 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
+        for (module, effect) in effects {
+            if module.as_str() == "catalog"
+                && let Effect::OpenMenu { target, context } = effect
+                && let Some(children) = context.get("children")
+                && let Ok(choices) = serde::Deserialize::deserialize(children)
+            {
+                self.state.catalog_menu = Some((target.clone(), choices));
+                self.ctx.request_repaint();
+            }
+        }
         let effects: Vec<_> =
             effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
         self.state.presentation.apply_effects(self.ctx, &effects);
@@ -84,6 +107,63 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    #[cfg(test)]
+    pub(crate) fn painted_ribbon(&self) -> Option<&Arc<Described>> {
+        self.module_presentation.catalog.as_ref().map(|p| &p.description)
+    }
+
+    /// The ribbon lives in several hosts (including an animated overlay). All
+    /// presentations in this frame borrow the same validated module description.
+    pub(crate) fn ribbon_catalog(&mut self, ctx: &egui::Context) -> Option<Arc<Described>> {
+        let previous = self.module_presentation.catalog.as_ref();
+        let render = crate::render_workspace::active(self);
+        if let Some(p) = previous
+            && p.viewport == ctx.viewport_id()
+            && p.frame == ctx.cumulative_frame_nr()
+            && p.document == self.session.uid
+            && p.tab == self.ui.tab
+            && p.render == render
+        {
+            return Some(p.description.clone());
+        }
+        let catalog = self.ui_runtime.placement(self, "catalog", previous.map(|p| &p.description))?;
+        self.module_presentation.catalog = Some(CatalogPaint {
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            document: self.session.uid,
+            tab: self.ui.tab.clone(),
+            render,
+            description: catalog.clone(),
+        });
+        Some(catalog)
+    }
+
+    pub(crate) fn activate_ribbon_node(&mut self, ctx: &egui::Context, node: &crate::ui_intent::NodeId, rect: Option<egui::Rect>) {
+        use crate::ui_intent::{Act, Intent, Phase};
+        let Some(module) = self.ribbon_catalog(ctx) else { return };
+        let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
+        if let Err(error) = self.ui_runtime.post().post(intent) {
+            log::warn!("Ribbon input for {node}: {error}");
+            return;
+        }
+        let mut rt = std::mem::take(&mut self.ui_runtime);
+        let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
+        self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
+        let mut report = rt.dispatch_placement(self, &module, &mut host);
+        self.ui_runtime = rt;
+        self.module_presentation = host.state;
+        self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take_ribbon_menu(&mut self, target: &crate::ui_intent::NodeId) -> Option<Vec<crate::ui_intent::Node>> {
+        self.module_presentation.catalog_menu.take_if(|(id, _)| id == target).map(|(_, choices)| choices)
+    }
+
+    pub(crate) fn ribbon_opener(&self, node: &crate::ui_intent::NodeId) -> Option<egui::Rect> {
+        self.module_presentation.catalog_opener.as_ref().filter(|(id, _)| id == node).map(|(_, rect)| *rect)
+    }
+
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         let state = &self.module_presentation;

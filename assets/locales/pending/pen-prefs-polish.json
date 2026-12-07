@@ -23,6 +23,9 @@
     "prefs.pen.buttons_empty": "아직 보고된 펜 버튼이 없습니다.",
     "prefs.pen.input_readings": "입력 값"
   },
+  "lv": {
+    "prefs.pen.input_readings": "Ko ziņo jūsu pildspalva"
+  },
   "vi": {
     "prefs.pen.buttons_empty": "Chưa có nút bút nào được báo cáo.",
     "prefs.pen.input_readings": "Giá trị đầu vào"

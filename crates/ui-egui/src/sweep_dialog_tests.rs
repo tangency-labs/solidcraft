@@ -599,10 +599,10 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
 }
 
 #[test]
-fn a_box_from_the_dialog_can_make_a_new_component_and_coil_does_not_offer_it() {
+fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
     use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
-    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone"].into_iter().all(primitive_offers));
-    assert!(!primitive_offers("solid.coil"));
+    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.coil"].into_iter().all(primitive_offers));
+    assert!(!primitive_offers("solid.wedge"), "Wedge has no window");
     let mut h = Harness::new();
     h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
     h.frames(3);
