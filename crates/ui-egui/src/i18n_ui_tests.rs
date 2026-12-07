@@ -378,6 +378,15 @@ fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
         }
     }
     assert_eq!(solidcraft_ui_text::Locale::for_language("en").label("ui.sheet_jog.measure"), "Measure");
+    // The row's id by language: its own where the language has a text for it (and in English);
+    // a language without one keeps its word for Measure instead of the English one.
+    for (language, id) in [("en", "ui.sheet_jog.measure"), ("ja", "ui.sheet_jog.measure"), ("de", "ui.measure"), ("fr", "ui.measure")] {
+        let _language = solidcraft_ui_text::scope(language);
+        assert_eq!(crate::dialogs_sheet::jog_measure_label(), id, "{language}");
+        assert_ne!(solidcraft_ui_text::tr_label(id), id, "{language}");
+    }
+    let _german = solidcraft_ui_text::scope("de");
+    assert_ne!(solidcraft_ui_text::tr_label(crate::dialogs_sheet::jog_measure_label()), "Measure", "German has its own word");
     // Japanese words the three differently; the command must not take the model dimension's.
     let ja = solidcraft_ui_text::Locale::for_language("ja");
     assert_ne!(ja.label("Measure"), ja.text("ui.model_gdt.measure"));
