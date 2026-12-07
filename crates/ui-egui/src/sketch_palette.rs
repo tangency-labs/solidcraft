@@ -760,11 +760,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // The Dimension tool's orientation (#26398), after the Line Type and display rows rather
         // than first: Auto, where the pointer decides, is what most dimensions want.
-        let shown = dim_orientation.map(|current| dimension_orientation_row(&*app, ui, current));
-        if let Some((choice, _)) = shown {
+        let orientation_row = dim_orientation.map(|current| dimension_orientation_row(&*app, ui, current));
+        if let Some((choice, _)) = orientation_row {
             chosen_dim_orientation = choice;
         }
-        crate::dim_view::set_palette_orientation_rect(shown.map(|(_, area)| area));
+        crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
