@@ -6868,7 +6868,12 @@ name = "solidcraft-math"
 version = "0.58.0"
 dependencies = [
  "cad-values",
+ "either",
+ "memchr",
+ "num-traits",
  "serde",
+ "smallvec",
+ "syn 2.0.119",
  "syn 3.0.6",
 ]
 
