@@ -264,10 +264,12 @@ fn rotation(r: &Value, cmd: &str) -> Result<DragRotate> {
     }
     let origin = move_vector(r, "origin", Vec3::ZERO, true, cmd)?;
     let axis = move_vector(r, "axis", Vec3::Z, false, cmd)?;
-    // A length too small to normalise (`[1e-300, 0, 0]`) would turn about Z instead.
-    let length = axis.x.hypot(axis.y).hypot(axis.z);
-    if !length.is_finite() || length <= 1e-9 {
-        return Err(bad(cmd, "rotate: axis must have a finite length above 1e-9"));
+    // The turn normalises the axis and falls back to Z when it can't: an axis too short
+    // (`[1e-300, 0, 0]`) or so long its length overflows is refused instead. Its largest component
+    // above 1e-9 and below 1e150 keeps the length above 1e-9 and finite.
+    let largest = axis.x.abs().max(axis.y.abs()).max(axis.z.abs());
+    if largest.is_nan() || largest <= 1e-9 || largest >= 1e150 {
+        return Err(bad(cmd, "rotate: axis is too short or too long to give a direction (largest component above 1e-9 and below 1e150)"));
     }
     let angle = r
         .get("angle")

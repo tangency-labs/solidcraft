@@ -2223,7 +2223,7 @@ pub struct DragTurned {
 pub struct DragRotate {
     /// A point on the line turned about, in world coordinates (mm).
     pub origin: Point3,
-    /// The line's direction, in world coordinates (any length above 1e-9).
+    /// The line's direction, in world coordinates; its largest component above 1e-9 and below 1e150.
     pub axis: Direction3,
     /// How far to turn, in radians (right-handed about `axis`).
     pub angle: f64,
