@@ -3023,11 +3023,15 @@ mod cad_geom_pins {
     }
 
     impl Canon for f64 {
+        // Not inlined, and the value behind a black box: what is compared is the value the code
+        // under test returned, never one the optimiser reasons about across the call.
+        #[inline(never)]
         fn canon(self) -> u64 {
-            if self.is_nan() {
+            let x = std::hint::black_box(self);
+            if x.is_nan() {
                 u64::MAX
             } else {
-                self.to_bits()
+                x.to_bits()
             }
         }
     }
