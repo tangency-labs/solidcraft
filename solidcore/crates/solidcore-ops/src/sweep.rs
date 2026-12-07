@@ -1827,6 +1827,13 @@ pub enum LoftPointRefusal {
         /// The most cells.
         most: usize,
     },
+    /// The walls between `section` and the next, paired as matched, would fold through
+    /// themselves: the outlines run opposite ways at paired points, and no start of a smooth
+    /// section pairs them without it.
+    WallsFold {
+        /// The first of the two sections.
+        section: usize,
+    },
 }
 
 impl LoftPointRefusal {
@@ -1892,6 +1899,7 @@ impl LoftPointRefusal {
                 second,
                 most,
             },
+            SweepFailure::LoftWallsFold { section } => Self::WallsFold { section },
             _ => return None,
         })
     }
@@ -2814,12 +2822,21 @@ pub enum LoftEnd {
     /// Square to the section's plane, towards the side the next section is on. Each point
     /// of the section leaves with `weight` times the speed of its straight way to the point it
     /// is joined to in the next section: 1 is that speed, less turns towards the next section
-    /// sooner, more runs on square to the plane for longer.
+    /// sooner, more runs on square to the plane for longer. `order` is how many derivatives
+    /// across the section it fixes: 1 the direction alone, tangent (G1) to the section's
+    /// prism square to its plane (an extrusion of it); 2 also no bend across the section,
+    /// curvature continuous (G2) with that prism; 3 also no change of that bend (G3). Orders
+    /// past 1 make the skin of degree 3 (order 2) or 4 (order 3) across the sections.
     Square {
         /// The weight, above 0.
         weight: f64,
+        /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
+        order: usize,
     },
 }
+
+/// The most derivatives across its section a [`LoftEnd::Square`] fixes: G3.
+pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_ORDER;
 
 /// A capped skin through `sections` as [`loft`] makes it, cubic across them, with how it
 /// leaves its first section and arrives at its last (`ends`; at least one of them
@@ -2827,9 +2844,10 @@ pub enum LoftEnd {
 /// conditions.
 ///
 /// # Errors
-/// [`Error::Argument`] for a section or number refused, both ends free, and a weight that is
-/// not a number above 0; the kernel's status (sections that are not closed planar loops, an
-/// end whose next section's centre lies in its plane); [`Error::Empty`], [`Error::NotSolid`].
+/// [`Error::Argument`] for a section or number refused, both ends free, a weight that is not a
+/// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
+/// (sections that are not closed planar loops, an end whose next section's centre lies in its
+/// plane); [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
@@ -2858,8 +2876,8 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free and a
-/// weight that is not a number above 0.
+/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// that is not a number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`].
 pub fn skin_with_ends(
     k: &mut Kernel,
     counts: &[usize],
@@ -2872,11 +2890,12 @@ pub fn skin_with_ends(
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
-        if let LoftEnd::Square { weight } = end {
-            if !(weight > 0.0 && weight.is_finite()) {
+        if let LoftEnd::Square { weight, order } = end {
+            if !(weight > 0.0 && weight.is_finite()) || !(1..=LOFT_END_MOST_ORDER).contains(&order)
+            {
                 return Ok(Err(Error::Argument));
             }
-            *to = SkinEnd::Square { weight };
+            *to = SkinEnd::Square { weight, order };
         }
     }
     create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)

@@ -180,8 +180,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -290,7 +289,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
 }
 
 /// The points a patch passes through (at most 64, each a finite point).
-fn patch_points(p: &Value, cmd: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn patch_points(p: &Value, cmd: &str) -> Result<Vec<cad_values::Vec3>> {
     let Some(v) = p.get("points") else { return Ok(Vec::new()) };
     let list = v
         .as_array()
@@ -315,8 +314,7 @@ fn crown_param(p: &Value, cmd: &str) -> Result<f64> {
 fn blend_side(p: &Value, cmd: &str, key: &str) -> Result<BlendSide> {
     let side = p.get(key).ok_or_else(|| bad(cmd, format!("`{key}` must be {{body, edges}}")))?;
     let body = str_(side, "body").ok_or_else(|| bad(cmd, format!("`{key}.body` must name a body")))?;
-    let edges: Vec<solidcore_record::Vec3> =
-        side.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = side.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, format!("`{key}.edges` must list 1 to 10000 points on the edges of a chain")));
     }
@@ -396,13 +394,12 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
-fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<solidcore_record::Vec3>)> {
+fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let faces: Vec<solidcore_record::Vec3> =
-        p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.len() > 10_000 {
         return Err(bad(cmd, "too many faces"));
     }
@@ -434,7 +431,7 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
             if points.len() > 10_000 {
                 return Err(bad(cmd, "too many holes"));
             }
-            let points: Option<Vec<solidcore_record::Vec3>> = points.iter().map(vec3).collect();
+            let points: Option<Vec<cad_values::Vec3>> = points.iter().map(vec3).collect();
             Some(points.ok_or_else(|| bad(cmd, "`holes` must list points [x, y, z] on the inner loops"))?)
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
@@ -555,7 +552,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         // A section is a chain of sketch curves, or an edge chain of a body whose face the end of
         // the loft repeats.
         if let Some(body) = str_(sec, "body") {
-            let edges: Vec<solidcore_record::Vec3> =
+            let edges: Vec<cad_values::Vec3> =
                 sec.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
             if edges.is_empty() || edges.len() > 10_000 {
                 return Err(bad(cmd, "`sections.edges` must list 1 to 10000 points on the edges of a chain"));
@@ -580,14 +577,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
-    let continuity = match p.get("continuity") {
-        None => [Continuity::G0, Continuity::G0],
-        Some(v) => {
-            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
-            [word(list.first())?, word(list.get(1))?]
-        }
-    };
+    let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
         None | Some(Value::Null) => [0.0, 0.0],
         Some(v) => {
@@ -615,8 +605,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
-    let faces: Vec<solidcore_record::Vec3> =
-        p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
@@ -706,7 +695,7 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
 }
 
 /// A list of points under `key`, or an error naming the form.
-fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<cad_values::Vec3>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) if items.len() <= 10_000 => {
@@ -782,7 +771,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let max_expr = input.max_expr.unwrap_or_else(|| Expr::from(format!("{} mm", input.max)));
     // The aspect limit is stored when asked for, so the rebuild's warning judges pairs by it.
     let min_aspect = p.get("min_aspect").filter(|v| !v.is_null()).map(|_| input.min_aspect);
-    let faces: Vec<FacePick> = chosen.iter().flat_map(|x| x.points).map(|[x, y, z]| FacePick(solidcore_record::Vec3::new(x, y, z))).collect();
+    let faces: Vec<FacePick> = chosen.iter().flat_map(|x| x.points).map(|[x, y, z]| FacePick(cad_values::Vec3::new(x, y, z))).collect();
     let kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
@@ -971,8 +960,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
     }
@@ -1117,8 +1105,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<solidcore_record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on the edges to extend"));
     }
@@ -1186,7 +1173,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Points to keep: one `[x, y, z]`, or a list of them (at most 10 000).
-fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<solidcore_record::Vec3>> {
+fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<cad_values::Vec3>> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
     if let Some(p) = vec3(v) {
         return Ok(vec![p]);
@@ -2141,7 +2128,7 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::Vec3;
         use solidcraft_kernel::history::{BodyHistory, FaceOrigin};
         use std::collections::BTreeSet;
 
@@ -2294,8 +2281,8 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
-        use solidcore_record::Vec3;
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
+        use solidcraft_kernel::api::Vec3;
         use std::collections::BTreeSet;
 
         for shape in ["base", "refined", "collapsed"] {
@@ -2627,6 +2614,79 @@ mod tests {
         assert_eq!(kind(&s, "T"), (false, true), "a redefine keeps what the design built");
     }
 
+    /// #2693: thickening a closed hexagonal torus sheet (`surface.sweep` of a closed hexagon round
+    /// a circle) produces a hollow two-shell solid with exact Pappus volume, both one-sided and
+    /// symmetric; an inward thickness past the hexagon's inradius is refused clearly.
+    #[test]
+    fn surface_thicken_closed_hexagonal_torus_builds_hollow_solid() {
+        use std::f64::consts::PI;
+        let r0 = 5.0 * 3.0_f64.sqrt();
+        let build_hex_torus = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Hex"}));
+            run(s, "sketch.line", json!({"points": [[50, 0], [45, r0], [35, r0], [30, 0], [35, -r0], [45, -r0]], "closed": true}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.sweep", json!({"sketch": "Hex", "curves": ["l1", "l2", "l3", "l4", "l5", "l6"], "path_sketch": "Path", "path": ["c1"]}));
+        };
+        let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
+        let v_out = hex_vol(r0 + 2.0) - hex_vol(r0);
+        let v_in = hex_vol(r0) - hex_vol(r0 - 2.0);
+        let v_sym = hex_vol(r0 + 1.0) - hex_vol(r0 - 1.0);
+
+        let mut s = Session::default();
+        build_hex_torus(&mut s);
+        assert!(s.world_state().unwrap().body("Body1").unwrap().is_closed_sheet());
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": false, "operation": "new_body"}));
+        let st = s.world_state().unwrap();
+        let solid = st.body("Body2").unwrap();
+        assert!(solid.is_closed() && !solid.is_surface());
+        assert_eq!(solid.body.shell_count(), 2);
+        assert_eq!(solid.body.face_count(), 12);
+        assert!(solid.body.validity().is_empty());
+        let got_pos = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+        let outward = (got_pos - v_out).abs() < (got_pos - v_in).abs();
+        let want_pos = if outward { v_out } else { v_in };
+        assert!((got_pos - want_pos).abs() < want_pos * 1e-7, "{got_pos} vs {want_pos}");
+
+        // Symmetric thicken: exact volume 9600*pi mm^3.
+        let mut s_sym = Session::default();
+        build_hex_torus(&mut s_sym);
+        run(&mut s_sym, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "operation": "new_body"}));
+        let st_sym = s_sym.world_state().unwrap();
+        let solid_sym = st_sym.body("Body2").unwrap();
+        assert!(solid_sym.is_closed() && solid_sym.body.shell_count() == 2 && solid_sym.body.face_count() == 12);
+        let got_sym = solidcraft_kernel::measure(&solid_sym.body).unwrap().volume;
+        assert!((got_sym - v_sym).abs() < v_sym * 1e-7, "{got_sym} vs {v_sym}");
+
+        // Too thick inward (> r0 ≈ 8.660 mm) is refused clearly.
+        let mut s_bad = Session::default();
+        build_hex_torus(&mut s_bad);
+        let bad_t = if outward { "-9 mm" } else { "9 mm" };
+        let err = s_bad
+            .execute("surface.thicken", &json!({"bodies": ["Body1"], "thickness": bad_t, "symmetric": false, "operation": "new_body"}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // An ordinary closed solid (not a surface body) is refused by name.
+        let mut s_solid = Session::default();
+        run(&mut s_solid, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Solid"}));
+        assert!(!s_solid.world_state().unwrap().body("Solid").unwrap().is_surface());
+        for sym in [false, true] {
+            let err = s_solid
+                .execute(
+                    "surface.thicken",
+                    &json!({"bodies": ["Solid"], "thickness": "2 mm", "symmetric": sym, "operation": "new_body", "body_name": "Rind"}),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is a solid, not a surface body"), "sym={sym}: {err}");
+            assert!(s_solid.world_state().unwrap().body("Rind").is_none());
+        }
+    }
+
     /// Surface Sweep: a line along y carried up a path in the XZ plane, straight then round a
     /// quarter turn (every point of it 5 from the arc's axis: 10 × (5 + 5π/2)), or round a
     /// corner (10 × both legs); a rectangle's walls up the straight leg; undo, redo, reopening.
@@ -2926,7 +2986,7 @@ mod tests {
             let st = s.world_state().unwrap();
             let faces = st.body(body).unwrap().body.faces(1e-6).unwrap();
             assert_eq!(faces.len(), 4);
-            faces.iter().filter(|f| f.plane_normal.unwrap().dot(f.centroid - solidcore_record::Vec3::new(5.0, 5.0, f.centroid.z)) > 0.0).count()
+            faces.iter().filter(|f| f.plane_normal.unwrap().dot(f.centroid - cad_values::Vec3::new(5.0, 5.0, f.centroid.z)) > 0.0).count()
         };
         let faced = |s: &Session, name: &str| matches!(s.doc.find_feature(name).unwrap().kind, FeatureKind::SurfaceLoft { faced: true, .. });
         assert_eq!(out(&s, "Walls"), 4);
@@ -3114,7 +3174,7 @@ mod tests {
 
         let off = |s: &Session, body_name: &str, pt: [f64; 3]| -> f64 {
             let st = s.world_state().unwrap();
-            let p = solidcore_record::Vec3::new(pt[0], pt[1], pt[2]);
+            let p = cad_values::Vec3::new(pt[0], pt[1], pt[2]);
             st.body(body_name)
                 .unwrap()
                 .body
@@ -3507,16 +3567,16 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
         let (edge, on_skin) = (json!([300, 132.3496, 47.1065]), json!([300, 80.1792, 107.2936]));
-        let ends = [solidcore_record::Vec3::new(0.0, 111.8447, 36.2358), solidcore_record::Vec3::new(600.0, 107.1845, 32.6122)];
+        let ends = [cad_values::Vec3::new(0.0, 111.8447, 36.2358), cad_values::Vec3::new(600.0, 107.1845, 32.6122)];
         for (mode, name) in [("normal", "Lip"), ("tangent", "Run")] {
             run(&mut s, "surface.ruled", json!({"body": "Skin", "edges": [edge], "distance": 20, "mode": mode, "face": on_skin, "body_name": name}));
             let st = s.world_state().unwrap();
             let lip = &st.body(name).unwrap().body;
             assert!(lip.is_surface() && lip.face_count() == 1, "{mode}");
-            let corners: Vec<solidcore_record::Vec3> =
-                lip.record().vertices.iter().map(|v| solidcore_record::Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+            let corners: Vec<cad_values::Vec3> =
+                lip.record().vertices.iter().map(|v| cad_values::Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
             assert_eq!(corners.len(), 4, "{mode}: {corners:?}");
-            let to_end = |p: &solidcore_record::Vec3| p.dist(ends[0]).min(p.dist(ends[1]));
+            let to_end = |p: &cad_values::Vec3| p.dist(ends[0]).min(p.dist(ends[1]));
             let (near, far): (Vec<f64>, Vec<f64>) = corners.iter().map(to_end).partition(|d| *d < 10.0);
             assert!(near.len() == 2 && near.iter().all(|d| *d < 1e-6), "{mode}: {corners:?}");
             assert!(far.len() == 2 && far.iter().all(|d| (d - 20.0).abs() < 1e-6), "{mode}: {far:?}");
@@ -3577,8 +3637,7 @@ mod tests {
         let mut s = Session::default();
         plate_with_three_holes(&mut s);
         let top = [5.0, 5.0, 2.0];
-        let name =
-            solidcraft_doc::naming::face_name_at_body(s.model.state().body("Plate").unwrap(), solidcore_record::Vec3::new(5.0, 5.0, 2.0)).unwrap();
+        let name = solidcraft_doc::naming::face_name_at_body(s.model.state().body("Plate").unwrap(), cad_values::Vec3::new(5.0, 5.0, 2.0)).unwrap();
         run(&mut s, "surface.untrim", json!({"face": {"body": "Plate", "point": top}, "body_name": "Top"}));
         let st = s.world_state().unwrap();
         let made = &st.body("Top").unwrap().body;
@@ -5059,7 +5118,7 @@ mod tests {
         run(&mut s, "surface.patch", json!({"edges": rim, "body": "Saddle", "body_name": "Shell"}));
         let st = s.world_state().unwrap();
         assert!(st.body("Shell").unwrap().body.is_surface(), "a patch on a rim is a sheet");
-        let before: Vec<solidcore_record::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
+        let before: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert!(!before.is_empty());
         let area_before = area(&s, "Shell");
         // The fairing reports both energies. The fit is not the fairest surface on its own rim, so
@@ -5072,7 +5131,7 @@ mod tests {
         // The edges do not move: every boundary point of the faired body is where it was, bit for
         // bit, and the sheet is still the one face.
         let st = s.world_state().unwrap();
-        let after: Vec<solidcore_record::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
+        let after: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert_eq!(after, before, "fairing must not move the face's edges");
         assert_eq!(st.body("Shell").unwrap().body.face_count(), 1);
         // Undo takes the fairing back, redo puts it back, and a cold reopen rebuilds the same.

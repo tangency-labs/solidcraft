@@ -2027,7 +2027,14 @@ pub(super) fn graph_g1_curved(
                 free,
             )?;
             let sp = el(&signs, p)?;
-            rows.add_patch(&theta, sp, scale, 1.0e-12 * strict.factor * scale, pc0, pcf)?;
+            rows.add_patch(
+                &theta,
+                sp,
+                scale,
+                1.0e-12 * strict.factor * scale,
+                pc0,
+                &pcf,
+            )?;
         }
         stats.solves += 1;
         stats.curved_degrees += 1;
