@@ -38,13 +38,16 @@ use solidcore_kernel::math::PI;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::Surface;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
-use solidcore_kernel::topology::{face, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use solidcore_kernel::topology::{
+    face, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
+};
 
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 
 use self::edges::{
     build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
-    is_lamina_edge, offset_edge_curve, sharp_mitre_curve, trim_curve_between_points,
+    is_lamina_edge, offset_edge_curve, select_curve_for_endpoints, sharp_mitre_curves,
+    trim_curve_between_points,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
 use self::vertices::{build_apex_cap, solve_vertex_mitre};
@@ -359,8 +362,8 @@ struct PendingSharedEdge {
     sheet_b: SheetId,
     v_start_key: CornerKey,
     v_end_key: CornerKey,
-    raw_curve: Curve,
-    raw_ivl: Extent1d,
+    expected_mid: Point3,
+    candidates: Vec<(Curve, Extent1d)>,
 }
 
 /// Pending step wall connecting two rails (`sheet_a` and `sheet_b`) along an original edge.
@@ -393,10 +396,19 @@ fn contract_spine_faces(
     let mut collapsed_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
 
     for &spine_face in &plan.spine_faces {
-        let Some(fu) = face::outer_faceuse(brep, spine_face)?.or(brep.face(spine_face)?.faceuse)
+        let Some(fu) =
+            face::p2::outer_faceuse(brep, spine_face)?.or(brep.face(spine_face)?.faceuse)
         else {
             continue;
         };
+        let spine_axis = brep.face(spine_face)?.surface.as_ref().and_then(|s| {
+            if let solidcore_kernel::surface::surface::p2::SurfaceKind::Cone(cone) = s.kind() {
+                cone.rev.position.z_axis().unitize().ok()
+            } else {
+                None
+            }
+        });
+
         let mut surviving_rails: Vec<(EdgeuseId, EdgeuseId, FaceId)> = Vec::new();
         let loopuses = brep.faceuse(fu)?.loopuses.clone();
         for lu in loopuses {
@@ -409,13 +421,29 @@ fn contract_spine_faces(
                     let Some(other_face) = eu1::face(brep, rad)? else {
                         continue;
                     };
-                    if plan.spine_faces.contains(&other_face) {
-                        // Cross-section arc between two collapsed spine faces: merge its ends
-                        // and mark the edgeuse collapsed.
-                        let (vs, ve) = edgeuse_vertices(brep, eu)?;
+                    let (vs, ve) = edgeuse_vertices(brep, eu)?;
+                    let is_cross_section_arc = if plan.spine_faces.contains(&other_face) {
+                        true
+                    } else if let Some(axis) = spine_axis {
+                        // A circular/cross-section end-cap arc of a collapsed cylinder lies in a
+                        // plane nearly perpendicular to the cylinder axis (endpoints have the same
+                        // axial projection), so it collapses to a single point on the spine axis.
+                        let p0 = brep.vertex(vs)?.point;
+                        let p1 = brep.vertex(ve)?.point;
+                        let chord = p1 - p0;
+                        let chord_len = chord.length();
+                        chord_len > 1e-12 && chord.dot(axis).abs() < 0.1 * chord_len
+                    } else {
+                        false
+                    };
+
+                    if is_cross_section_arc {
                         uf.union(vs, ve);
                         collapsed_eus.insert(eu);
                         collapsed_eus.insert(rad);
+                        if let Some(m) = eu1::mate(brep, rad)? {
+                            collapsed_eus.insert(m);
+                        }
                     } else if other_face != spine_face {
                         surviving_rails.push((eu, rad, other_face));
                     }
@@ -602,7 +630,9 @@ pub fn build_raw_offset_surface(
                 if sheet_a.side != SheetSide::Forward {
                     continue;
                 }
-                let Some(&sid_bot) = plan.by_face.get(&(sheet_a.source_face, SheetSide::Reversed))
+                let Some(&sid_bot) = plan
+                    .by_face
+                    .get(&(sheet_a.source_face, SheetSide::Reversed))
                 else {
                     continue;
                 };
@@ -610,10 +640,8 @@ pub fn build_raw_offset_surface(
                     continue;
                 };
 
-                let (rail_top_c, rail_top_ivl) =
-                    offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
-                let (rail_bot_c, rail_bot_ivl) =
-                    offset_edge_curve(k, brep, eu_a, &sheet_bot, tol)?;
+                let (rail_top_c, rail_top_ivl) = offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
+                let (rail_bot_c, rail_bot_ivl) = offset_edge_curve(k, brep, eu_a, &sheet_bot, tol)?;
 
                 let rail_top_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
@@ -780,8 +808,8 @@ pub fn build_raw_offset_surface(
                     sheet_b: sid_b,
                     d_a: sheet_a.displacement,
                     d_b: sheet_b.displacement,
-                    rail_a_id: rail_a_id,
-                    rail_b_id: rail_b_id,
+                    rail_a_id,
+                    rail_b_id,
                     rail_a_curve: rail_a_c,
                     rail_a_ivl,
                     rail_b_curve: rail_b_c,
@@ -795,26 +823,27 @@ pub fn build_raw_offset_surface(
             }
 
             // Shared mitre edge (`Sharp`, `AcrossSpine`, `TangentSame`, or `Seam`).
-            let (raw_curve, raw_ivl) = match kind {
+            let expected_mid = expected_edge_midpoint(
+                k,
+                brep,
+                eu_a,
+                sheet_a.displacement,
+                eu_b,
+                sheet_b.displacement,
+            )?;
+            let candidates = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
-                    let expected_mid = expected_edge_midpoint(
-                        k,
-                        brep,
-                        eu_a,
-                        sheet_a.displacement,
-                        eu_b,
-                        sheet_b.displacement,
-                    )?;
                     let p0 = brep.vertex(vs)?.point;
                     let p1 = brep.vertex(ve)?.point;
                     let span = p0.distance(p1).max(1.0);
-                    sharp_mitre_curve(k, &sheet_a, &sheet_b, expected_mid, span, tol, options)?
+                    sharp_mitre_curves(k, &sheet_a, &sheet_b, expected_mid, span, tol, options)?
                 }
-                MitreKind::TangentSame | MitreKind::Seam => {
-                    offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?
-                }
-                MitreKind::StepWall | MitreKind::VertexGraph | MitreKind::ApexCap => {
-                    offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?
+                MitreKind::TangentSame
+                | MitreKind::Seam
+                | MitreKind::StepWall
+                | MitreKind::VertexGraph
+                | MitreKind::ApexCap => {
+                    vec![offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?]
                 }
             };
 
@@ -906,8 +935,8 @@ pub fn build_raw_offset_surface(
                 sheet_b: sid_b,
                 v_start_key: ks,
                 v_end_key: ke,
-                raw_curve,
-                raw_ivl,
+                expected_mid,
+                candidates,
             });
         }
     }
@@ -933,27 +962,18 @@ pub fn build_raw_offset_surface(
                 inc_sheets.push(s);
             }
         }
-        let adj = vertex_adj_pairs
-            .get(ckey)
-            .cloned()
-            .unwrap_or_default();
+        let adj = vertex_adj_pairs.get(ckey).cloned().unwrap_or_default();
 
         let mut inc_curves: Vec<(SheetId, SheetId, &Curve, Extent1d)> = Vec::new();
         for se in &shared_edges {
             if se.v_start_key == *ckey || se.v_end_key == *ckey {
-                inc_curves.push((se.sheet_a, se.sheet_b, &se.raw_curve, se.raw_ivl));
+                for (c, ivl) in &se.candidates {
+                    inc_curves.push((se.sheet_a, se.sheet_b, c, *ivl));
+                }
             }
         }
 
-        let sol = solve_vertex_mitre(
-            k,
-            orig_pt,
-            &inc_sheets,
-            &adj,
-            &inc_curves,
-            tol,
-            options,
-        )?;
+        let sol = solve_vertex_mitre(k, orig_pt, &inc_sheets, &adj, &inc_curves, tol, options)?;
 
         let mut allocated = Vec::new();
         let prov = if ckey.disp_key.is_some() {
@@ -1025,11 +1045,12 @@ pub fn build_raw_offset_surface(
     }
 
     // Helper: pick the resolved MitreVertexId at `ckey` for the sheet pair `(sa, sb)`.
-    let resolve_pair_vertex = |ckey: CornerKey, sa: SheetId, sb: SheetId| -> Option<MitreVertexId> {
-        let sol = corner_solutions.get(&ckey)?;
-        let idx = sol.vertex_for_pair(sa, sb);
-        corner_vertex_ids.get(&ckey)?.get(idx).copied()
-    };
+    let resolve_pair_vertex =
+        |ckey: CornerKey, sa: SheetId, sb: SheetId| -> Option<MitreVertexId> {
+            let sol = corner_solutions.get(&ckey)?;
+            let idx = sol.vertex_for_pair(sa, sb);
+            corner_vertex_ids.get(&ckey)?.get(idx).copied()
+        };
 
     // 6. Finalize trimmed MitreEdges for shared edges and step walls.
     let mut final_edges: BTreeMap<MitreEdgeId, MitreEdge> = BTreeMap::new();
@@ -1053,8 +1074,13 @@ pub fn build_raw_offset_surface(
             .map(|v| v.point)
             .ok_or_else(|| Failure::new(OP, OffsetFailure::VertexNotGiven).into_error())?;
 
+        let chosen =
+            select_curve_for_endpoints(k, &se.candidates, p_start, p_end, se.expected_mid, tol)?
+                .or_else(|| se.candidates.first())
+                .ok_or_else(|| Failure::new(OP, OffsetFailure::VertexNotGiven).into_error())?;
+
         let (trimmed_curve, trimmed_ivl) =
-            trim_curve_between_points(k, &se.raw_curve, se.raw_ivl, p_start, p_end, tol)?;
+            trim_curve_between_points(k, &chosen.0, chosen.1, p_start, p_end, tol)?;
 
         final_edges.insert(
             se.mitre_id,
@@ -1077,9 +1103,8 @@ pub fn build_raw_offset_surface(
         BTreeMap::new();
     let mut step_ruling_uses: BTreeMap<MitreEdgeId, (usize, usize)> = BTreeMap::new();
     let mut built_step_sheets: Vec<TrimmedSheet> = Vec::new();
-    let mut next_sheet_idx = plan.sheets.len();
 
-    for sw in &step_walls {
+    for (next_sheet_idx, sw) in (plan.sheets.len()..).zip(step_walls.iter()) {
         k.check_cancelled(OP)?;
         let va_s = resolve_pair_vertex(sw.va_start_key, sw.sheet_a, sw.sheet_a)
             .ok_or_else(|| Failure::new(OP, OffsetFailure::VertexNotGiven).into_error())?;
@@ -1204,10 +1229,12 @@ pub fn build_raw_offset_surface(
         for &(u, v, oe) in &[(va_s, vb_s, r_start), (vb_e, va_e, r_end)] {
             for s in &plan.sheets {
                 if s.id != sw.sheet_a && s.id != sw.sheet_b {
-                    sheet_vertex_splices.entry((s.id, v, u)).or_insert(OrientedEdge {
-                        edge: oe.edge,
-                        direction: oe.direction.flip(),
-                    });
+                    sheet_vertex_splices
+                        .entry((s.id, v, u))
+                        .or_insert_with(|| OrientedEdge {
+                            edge: oe.edge,
+                            direction: oe.direction.flip(),
+                        });
                 }
             }
         }
@@ -1215,7 +1242,6 @@ pub fn build_raw_offset_surface(
         let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl)?;
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
         let wall_id = SheetId(next_sheet_idx);
-        next_sheet_idx += 1;
 
         built_step_sheets.push(TrimmedSheet {
             id: wall_id,

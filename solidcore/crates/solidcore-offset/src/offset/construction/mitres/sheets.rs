@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
-use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::kernel::Kernel;
@@ -74,8 +73,6 @@ pub(crate) struct PreparedSheet {
     pub base_surface: Surface,
     /// Extended offset surface used for sharp-edge SSI mitring.
     pub extended_surface: Surface,
-    /// Natural UV domain of `base_surface`.
-    pub uv_domain: Extent2d,
     /// Original un-offset surface of `source_face` (used to evaluate exact input face normals
     /// for displacement along `S + d n`).
     pub source_surface: Surface,
@@ -114,11 +111,13 @@ pub(crate) struct SheetPlan {
     pub is_thicken: bool,
 }
 
+type DisplacementEntry = (FaceId, SheetSide, f64);
+
 /// Computes the signed displacement for a face under `spec`.
 fn face_displacements(
     spec: &OffsetSpec,
     faces: &[FaceId],
-) -> Result<(Vec<(FaceId, SheetSide, f64)>, bool)> {
+) -> Result<(Vec<DisplacementEntry>, bool)> {
     let mut entries = Vec::new();
     match spec {
         OffsetSpec::Shell {
@@ -213,6 +212,36 @@ fn cone_offset_sign(cone: &Cone) -> f64 {
     (if cone.rev.swap_uv() { -1.0 } else { 1.0 }) * (if cone.inside_out() { -1.0 } else { 1.0 })
 }
 
+/// Axial `[z_min, z_max]` extent of `cone`'s current NURB/domain projected onto its axis
+/// measured from `cone.rev.position.origin()`.
+fn cone_axial_span(k: &Kernel, cone: &Cone) -> Result<(f64, f64)> {
+    let surf = Surface::from(cone.clone());
+    let dom = surf.natural_uv_domain_with_nurb(k)?;
+    let origin = cone.rev.position.origin();
+    let z_axis = cone.rev.position.z_axis();
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for su in [0.0, 0.5, 1.0] {
+        let u = dom.min.x + su * (dom.max.x - dom.min.x);
+        for sv in [0.0, 0.5, 1.0] {
+            let v = dom.min.y + sv * (dom.max.y - dom.min.y);
+            let p = surf.evaluate_point(k, Point2::new(u, v))?;
+            let z = (p - origin).dot(z_axis);
+            if z < z_min {
+                z_min = z;
+            }
+            if z > z_max {
+                z_max = z;
+            }
+        }
+    }
+    if !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
+        let h = cone.height(k)?;
+        return Ok((0.0, h.abs().max(1.0)));
+    }
+    Ok((z_min, z_max))
+}
+
 fn offset_cone(
     k: &Kernel,
     cone: &Cone,
@@ -224,7 +253,9 @@ fn offset_cone(
     }
     let sign = cone_offset_sign(cone);
     let cos = det::cos(cone.semi_angle_deg * PI / 180.0);
+    let sin = det::sin(cone.semi_angle_deg * PI / 180.0);
     let dr = cos * sign * signed_surf_d;
+    let off_z_dist = -sin * sign * signed_surf_d;
     let r_bot = cone.bot_radius() + dr;
     let r_top = cone.top_radius() + dr;
 
@@ -240,10 +271,16 @@ fn offset_cone(
             }
             SheetClass::Inverted => {
                 // Exact swallowtail cylinder: full 360-degree coaxial cylinder of radius |r_bot|
-                // so the antipodal swallowtail quadrant lies inside the NURB domain (§1.1).
+                // spanning the original cylinder's exact axial range so the antipodal swallowtail
+                // quadrant lies inside the NURB domain (§1.1).
                 let target_r = r_bot.abs();
-                let height = cone.height(k)?;
-                let pos = cone.rev.position;
+                let (z_min, z_max) = cone_axial_span(k, cone)?;
+                let mut pos = cone.rev.position;
+                let origin = pos.origin();
+                let z_axis = pos.z_axis();
+                let margin = (z_max - z_min).max(1.0) * 0.25 + signed_surf_d.abs() * 2.0;
+                pos.set_origin(origin + z_axis * (z_min - margin));
+                let height = (z_max - z_min) + 2.0 * margin;
                 let off = Cone::create_canonical(
                     k,
                     &pos,
@@ -273,8 +310,12 @@ fn offset_cone(
     // Both ends strictly negative: full 360-degree inverted cone (exact swallowtail).
     let target_bot = r_bot.abs();
     let target_top = r_top.abs();
-    let height = cone.height(k)?;
-    let pos = cone.rev.position;
+    let (z_min, z_max) = cone_axial_span(k, cone)?;
+    let mut pos = cone.rev.position;
+    let origin = pos.origin();
+    let z_axis = pos.z_axis();
+    pos.set_origin(origin + z_axis * (z_min + off_z_dist));
+    let height = (z_max - z_min).max(cone.height(k)?).max(tol * 100.0);
     let off = Cone::create_canonical(
         k,
         &pos,
@@ -481,7 +522,7 @@ pub(crate) fn build_offset_sheets(
         plan.displacements.insert((face, side), d);
 
         let face_rec = brep.face(face)?;
-        let fu = face::outer_faceuse(brep, face)?
+        let fu = face::p2::outer_faceuse(brep, face)?
             .or(face_rec.faceuse)
             .ok_or_else(|| missing(OffsetFailure::FaceHasNoFaceuse { face }))?;
         let surface = face_rec
@@ -493,22 +534,21 @@ pub(crate) fn build_offset_sheets(
         let face_sign = if source_fu_opposite { -1.0 } else { 1.0 };
         let signed_surf_d = face_sign * d;
 
-        let built = match offset_analytic_surface(k, &surface, signed_surf_d, tol)? {
-            Some(pair) => Some(pair),
-            None => {
-                // Distinguish analytic Spine (returned None above) from non-analytic kinds.
-                let is_pure_analytic = matches!(
-                    surface.kind(),
-                    SurfaceKind::Plane(_)
-                        | SurfaceKind::Cone(_)
-                        | SurfaceKind::Sphere(_)
-                        | SurfaceKind::Torus(_)
-                );
-                if is_pure_analytic {
-                    None
-                } else {
-                    offset_general_surface(k, face, &surface, signed_surf_d, tol)?
-                }
+        let built = if let Some(pair) = offset_analytic_surface(k, &surface, signed_surf_d, tol)? {
+            Some(pair)
+        } else {
+            // Distinguish analytic Spine (returned None above) from non-analytic kinds.
+            let is_pure_analytic = matches!(
+                surface.kind(),
+                SurfaceKind::Plane(_)
+                    | SurfaceKind::Cone(_)
+                    | SurfaceKind::Sphere(_)
+                    | SurfaceKind::Torus(_)
+            );
+            if is_pure_analytic {
+                None
+            } else {
+                offset_general_surface(k, face, &surface, signed_surf_d, tol)?
             }
         };
 
@@ -531,14 +571,7 @@ pub(crate) fn build_offset_sheets(
                 0.0
             }
         } else {
-            let r = reach::extension_reach(
-                k,
-                brep,
-                fu,
-                d,
-                &unmoved,
-                options.tangency_tol_rad,
-            )?;
+            let r = reach::extension_reach(k, brep, fu, d, &unmoved, options.tangency_tol_rad)?;
             r.unwrap_or(0.0) + d.abs()
         };
 
@@ -552,7 +585,6 @@ pub(crate) fn build_offset_sheets(
             base_surface.clone()
         };
 
-        let uv_domain = base_surface.natural_uv_domain_with_nurb(k)?;
         let flip_for_side = side == SheetSide::Reversed;
         let flip_for_class = class == SheetClass::Inverted;
         let outward_reversed = source_fu_opposite ^ flip_for_side ^ flip_for_class;
@@ -568,7 +600,6 @@ pub(crate) fn build_offset_sheets(
             class,
             base_surface,
             extended_surface,
-            uv_domain,
             source_surface: surface,
             source_fu_opposite,
             outward_reversed,
@@ -647,7 +678,10 @@ pub(crate) fn sheet_displacement_normal_at(
 /// outward normal (not flipped for `SheetSide::Reversed`), matching the sign of `displacement`.
 pub(crate) fn sheet_plane(
     sheet: &PreparedSheet,
-) -> Option<(solidcore_kernel::geom::vector3d::Point3, solidcore_kernel::math::Vec3)> {
+) -> Option<(
+    solidcore_kernel::geom::vector3d::Point3,
+    solidcore_kernel::math::Vec3,
+)> {
     if let SurfaceKind::Plane(plane) = sheet.base_surface.kind() {
         let (origin, n, _) = plane.is_planar();
         let n = n.unitize().ok()?;

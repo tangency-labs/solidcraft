@@ -146,6 +146,7 @@ pub(crate) fn closest_param_on_curve(
     interval: Extent1d,
     target: Point3,
 ) -> Result<(f64, Point3, f64)> {
+    const SAMPLES: u32 = 64;
     // Exact projection for straight lines.
     if let CurveKind::Line(line) = curve.kind() {
         let p0 = curve.evaluate_point(k, interval.min())?;
@@ -153,7 +154,7 @@ pub(crate) fn closest_param_on_curve(
         let v = p1 - p0;
         let len_sq = v.dot(v);
         if len_sq > 1e-24 {
-            let s = ((target - p0).dot(v) / len_sq).min(1.0).max(0.0);
+            let s = ((target - p0).dot(v) / len_sq).clamp(0.0, 1.0);
             let t = interval.evaluate(s);
             let p = curve.evaluate_point(k, t)?;
             return Ok((t, p, p.distance(target)));
@@ -169,11 +170,12 @@ pub(crate) fn closest_param_on_curve(
                 if d.is_finite() {
                     // Map into the curve's natural interval by checking sampled bracket below
                     // if step parameter differs from natural parameter.
-                    let t_nat = if t_step >= interval.min() - 1e-9 && t_step <= interval.max() + 1e-9 {
-                        t_step.min(interval.max()).max(interval.min())
-                    } else {
-                        interval.evaluate(0.5)
-                    };
+                    let t_nat =
+                        if t_step >= interval.min() - 1e-9 && t_step <= interval.max() + 1e-9 {
+                            t_step.min(interval.max()).max(interval.min())
+                        } else {
+                            interval.evaluate(0.5)
+                        };
                     if let Ok(pn) = curve.evaluate_point(k, t_nat) {
                         if pn.distance(target) <= d + 1e-6 {
                             return Ok((t_nat, pn, pn.distance(target)));
@@ -185,7 +187,6 @@ pub(crate) fn closest_param_on_curve(
     }
 
     // Deterministic coarse bracket + golden-section refinement on the natural interval.
-    const SAMPLES: u32 = 64;
     let mut best_t = interval.min();
     let mut best_p = curve.evaluate_point(k, best_t)?;
     let mut best_d = best_p.distance(target);
@@ -227,10 +228,9 @@ pub(crate) fn closest_param_on_curve(
     }
 }
 
-/// Builds the sharp mitre curve between `sheet_a` and `sheet_b`, selecting the intersection
-/// branch closest to `expected_mid` (the original edge midpoint shifted along the average
-/// offset direction).
-pub(crate) fn sharp_mitre_curve(
+/// Builds the sharp mitre intersection curves between `sheet_a` and `sheet_b`, returning all
+/// non-degenerate SSI branches ordered with the branch closest to `expected_mid` first.
+pub(crate) fn sharp_mitre_curves(
     k: &Kernel,
     sheet_a: &PreparedSheet,
     sheet_b: &PreparedSheet,
@@ -238,7 +238,7 @@ pub(crate) fn sharp_mitre_curve(
     span_hint: f64,
     tol: f64,
     options: &MitreOptions,
-) -> Result<(Curve, Extent1d)> {
+) -> Result<Vec<(Curve, Extent1d)>> {
     // Fast exact plane-plane intersection.
     if let (Some((p1, n1)), Some((p2, n2))) = (sheet_plane(sheet_a), sheet_plane(sheet_b)) {
         let reach = span_hint
@@ -249,7 +249,7 @@ pub(crate) fn sharp_mitre_curve(
         if let Some(line) = plane_plane_line(p1, n1, p2, n2, expected_mid, reach) {
             let curve = Curve::from(line);
             let ivl = curve.natural_interval();
-            return Ok((curve, ivl));
+            return Ok(vec![(curve, ivl)]);
         }
     }
 
@@ -276,24 +276,18 @@ pub(crate) fn sharp_mitre_curve(
         .into_error());
     }
 
-    // Pick the non-degenerate intersection curve closest to `expected_mid`.
-    let mut best: Option<(f64, Curve, Extent1d)> = None;
+    // Collect all non-degenerate intersection curves, sorted closest to `expected_mid` first.
+    let mut scored: Vec<(f64, Curve, Extent1d)> = Vec::new();
     for curve in ssi.curves_3d {
         let ivl = curve.natural_interval();
         if ivl.length() <= 1e-12 {
             continue;
         }
         let (_, _, d) = closest_param_on_curve(k, &curve, ivl, expected_mid)?;
-        let better = match &best {
-            None => true,
-            Some((bd, _, _)) => d < *bd,
-        };
-        if better {
-            best = Some((d, curve, ivl));
-        }
+        scored.push((d, curve, ivl));
     }
 
-    let Some((_, curve, ivl)) = best else {
+    if scored.is_empty() {
         return Err(Failure::new(
             OP,
             OffsetFailure::FacesApart {
@@ -302,8 +296,47 @@ pub(crate) fn sharp_mitre_curve(
         )
         .with_status(SM_ERR)
         .into_error());
-    };
-    Ok((curve, ivl))
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(scored.into_iter().map(|(_, c, ivl)| (c, ivl)).collect())
+}
+
+/// Selects the SSI branch from `candidates` that passes through both `p_start` and `p_end`
+/// (breaking ties by proximity to `expected_mid`).
+pub(crate) fn select_curve_for_endpoints<'a>(
+    k: &Kernel,
+    candidates: &'a [(Curve, Extent1d)],
+    p_start: Point3,
+    p_end: Point3,
+    expected_mid: Point3,
+    tol: f64,
+) -> Result<Option<&'a (Curve, Extent1d)>> {
+    let mut best: Option<(bool, f64, f64, &'a (Curve, Extent1d))> = None;
+    let end_tol = tol * 50.0;
+    for cand in candidates {
+        let (t0, _, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start)?;
+        let (t1, _, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end)?;
+        let end_err = d0.max(d1);
+        let distinct_params = (t1 - t0).abs() > 1e-9 || p_start.distance(p_end) <= end_tol;
+        let matches_ends = end_err <= end_tol && distinct_params;
+        let (_, _, d_mid) = closest_param_on_curve(k, &cand.0, cand.1, expected_mid)?;
+        let better = match best {
+            None => true,
+            Some((b_match, b_err, b_mid, _)) => {
+                if matches_ends != b_match {
+                    matches_ends
+                } else if matches_ends {
+                    d_mid < b_mid
+                } else {
+                    end_err < b_err
+                }
+            }
+        };
+        if better {
+            best = Some((matches_ends, end_err, d_mid, cand));
+        }
+    }
+    Ok(best.map(|(_, _, _, cand)| cand))
 }
 
 /// Computes the exact offset image `e + d n` of an original edgeuse `eu` on `sheet`.
@@ -325,11 +358,9 @@ pub(crate) fn offset_edge_curve(
         Failure::new(OP, OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu }).into_error()
     })?;
     let e_orient = eu1::orientation(brep, eu)?;
-    let orig_curve = brep
-        .edge(e_id)?
-        .curve
-        .clone()
-        .ok_or_else(|| Failure::new(OP, OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }).into_error())?;
+    let orig_curve = brep.edge(e_id)?.curve.clone().ok_or_else(|| {
+        Failure::new(OP, OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }).into_error()
+    })?;
     let orig_ivl = edge::interval(brep, e_id)?;
 
     let d = sheet.displacement;
@@ -374,9 +405,16 @@ pub(crate) fn offset_edge_curve(
     // 3. Coaxial circle / arc on a cylinder, cone, sphere, or torus:
     //    check if offset points lie on a circle with shifted radius and center.
     if let CurveKind::Ellipse(ell) = orig_curve.kind() {
-        if let Some((circle_curve, circle_ivl)) =
-            try_exact_offset_circle(k, brep, eu, ell, orig_ivl, d, e_orient == OrientType::Opposite, tol)?
-        {
+        if let Some((circle_curve, circle_ivl)) = try_exact_offset_circle(
+            k,
+            brep,
+            eu,
+            ell,
+            orig_ivl,
+            d,
+            e_orient == OrientType::Opposite,
+            tol,
+        )? {
             return Ok((circle_curve, circle_ivl));
         }
     }
@@ -571,17 +609,37 @@ pub(crate) fn trim_curve_between_points(
         return Ok((line, line_ivl));
     }
 
+    let c0 = curve.evaluate_point(k, ivl.min())?;
+    let c1 = curve.evaluate_point(k, ivl.max())?;
+    let is_closed = c0.distance(c1) <= tol * 10.0;
+
     // Closed curve whose start and end coincide at the same seam vertex.
-    if p_start.distance(p_end) <= tol * 10.0 {
-        let c0 = curve.evaluate_point(k, ivl.min())?;
-        let c1 = curve.evaluate_point(k, ivl.max())?;
-        if c0.distance(c1) <= tol * 10.0 {
-            return Ok((curve.clone(), ivl));
+    if is_closed && p_start.distance(p_end) <= tol * 10.0 {
+        return Ok((curve.clone(), ivl));
+    }
+
+    let (mut t0, _, _) = closest_param_on_curve(k, curve, ivl, p_start)?;
+    let (mut t1, _, _) = closest_param_on_curve(k, curve, ivl, p_end)?;
+
+    // For a closed periodic curve, if either endpoint sits at the seam (`ivl.min()` == `ivl.max()`),
+    // pick the seam end that selects the shorter arc instead of wrapping around the long way.
+    if is_closed {
+        if p_start.distance(c0) <= tol * 10.0 {
+            t0 = if (t1 - ivl.min()).abs() <= (t1 - ivl.max()).abs() {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
+        }
+        if p_end.distance(c0) <= tol * 10.0 {
+            t1 = if (t0 - ivl.min()).abs() <= (t0 - ivl.max()).abs() {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
         }
     }
 
-    let (t0, _, _) = closest_param_on_curve(k, curve, ivl, p_start)?;
-    let (t1, _, _) = closest_param_on_curve(k, curve, ivl, p_end)?;
     if (t1 - t0).abs() <= 1e-12 {
         let line = Curve::from(Line::from_points(p_start, p_end, 3));
         let line_ivl = line.natural_interval();
@@ -602,6 +660,7 @@ pub(crate) fn trim_curve_between_points(
 
 /// Converts a trimmed `Curve` into a `BSplineCurve` suitable as a rail of a ruled step wall.
 fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSplineCurve> {
+    const N: u32 = 32;
     if let CurveKind::Line(_) = curve.kind() {
         let p0 = curve.evaluate_point(k, ivl.min())?;
         let p1 = curve.evaluate_point(k, ivl.max())?;
@@ -611,7 +670,6 @@ fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSp
         return Ok(bsp.clone());
     }
     let mut pts = Vec::new();
-    const N: u32 = 32;
     for i in 0..=N {
         let t = ivl.evaluate(f64::from(i) / f64::from(N));
         pts.push(curve.evaluate_point(k, t)?);
@@ -746,7 +804,10 @@ pub(crate) fn expected_edge_midpoint(
 pub(crate) fn edgeuse_vertices(
     brep: &Brep,
     eu: EdgeuseId,
-) -> Result<(solidcore_kernel::topology::VertexId, solidcore_kernel::topology::VertexId)> {
+) -> Result<(
+    solidcore_kernel::topology::VertexId,
+    solidcore_kernel::topology::VertexId,
+)> {
     let vu = eu1::vertexuse(brep, eu)?
         .ok_or_else(|| Failure::new(OP, OffsetFailure::VertexNotGiven).into_error())?;
     let v_start = brep

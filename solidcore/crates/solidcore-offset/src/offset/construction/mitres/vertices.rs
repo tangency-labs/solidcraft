@@ -146,15 +146,17 @@ pub(crate) fn intersect_curve_with_sheet(
     }
 
     let dom = sheet.extended_surface.natural_uv_domain_with_nurb(k)?;
-    let sols = sheet.extended_surface.global_curve_intersect_in::<NoObject>(
-        k,
-        [None, None],
-        None,
-        &dom,
-        curve,
-        &ivl,
-        tol.max(1e-6),
-    );
+    let sols = sheet
+        .extended_surface
+        .global_curve_intersect_in::<NoObject>(
+            k,
+            [None, None],
+            None,
+            &dom,
+            curve,
+            &ivl,
+            tol.max(1e-6),
+        );
     if let Ok(sols) = sols {
         let mut best: Option<(f64, Point3)> = None;
         for sol in sols.as_slice() {
@@ -222,20 +224,35 @@ pub(crate) fn solve_vertex_mitre(
         planes.push(local_offset_plane(k, s, orig_point, tol)?);
     }
 
-    // Check if all incident sheets are co-normal (smooth/tangent vertex with equal displacement).
-    if let Some(first) = planes.first() {
-        let mut smooth = true;
-        let d0 = incident_sheets.first().map_or(0.0, |s| s.displacement);
-        for (lp, s) in planes.iter().zip(incident_sheets.iter()) {
-            if lp.normal.dot(first.normal) < 1.0 - 1e-6 || (s.displacement - d0).abs() > tol {
-                smooth = false;
+    // Group tangent-coincident local offset planes so rank-1 (smooth) and rank-2 (e.g., two
+    // sharp walls each carrying a tangent fillet at the same corner, or a cylinder seam
+    // meeting a planar cap) vertices are solved directly instead of falling through an empty
+    // 3-plane triple solve.
+    let mut distinct_planes: Vec<(LocalPlane, BTreeSet<SheetId>)> = Vec::new();
+    for &lp in &planes {
+        let mut matched = false;
+        for (rep, group) in &mut distinct_planes {
+            let aligned = lp.normal.dot(rep.normal).abs() > 1.0 - 1e-6;
+            let same_offset = (lp.point - rep.point).dot(rep.normal).abs() <= tol * 20.0;
+            if aligned && same_offset {
+                group.insert(lp.sheet);
+                matched = true;
                 break;
             }
         }
-        if smooth {
+        if !matched {
+            let mut group = BTreeSet::new();
+            group.insert(lp.sheet);
+            distinct_planes.push((lp, group));
+        }
+    }
+
+    // Rank-1 (smooth/coplanar) vertex: all incident offset planes coincide.
+    if distinct_planes.len() == 1 {
+        if let Some((rep, _)) = distinct_planes.first() {
             return Ok(VertexSolution {
                 vertices: vec![LocalCornerVertex {
-                    point: orig_point + first.normal * d0,
+                    point: rep.point,
                     sheets: all_ids,
                 }],
                 graph_edges: Vec::new(),
@@ -243,43 +260,71 @@ pub(crate) fn solve_vertex_mitre(
         }
     }
 
-    // 2-sheet vertex (e.g., cylinder/cone seam meeting a planar cap, or 2-face lens corner):
-    // compute exact intersection of the two local offset planes near `orig_point`, then
-    // refine by intersecting any seam curve with the other sheet.
-    if planes.len() == 2 {
-        if let (Some(lp0), Some(lp1)) = (planes.first(), planes.get(1)) {
-            let guess = if let Some(line) =
-                super::edges::plane_plane_line(lp0.point, lp0.normal, lp1.point, lp1.normal, orig_point, 1.0)
-            {
+    // Rank-2 vertex (e.g., cylinder/cone seam meeting a planar cap, or two sharp walls +
+    // tangent fillets sharing only two distinct offset planes): intersect the two distinct
+    // offset planes into a line `L`, then pin the point along `L` using any seam or
+    // within-plane tangent curve intersected against a sheet on the opposite plane.
+    if distinct_planes.len() == 2 {
+        if let (Some((lp0, group0)), Some((lp1, group1))) =
+            (distinct_planes.first(), distinct_planes.get(1))
+        {
+            let guess = if let Some(line) = super::edges::plane_plane_line(
+                lp0.point, lp0.normal, lp1.point, lp1.normal, orig_point, 1.0,
+            ) {
                 let c = Curve::from(line);
                 closest_param_on_curve(k, &c, c.natural_interval(), orig_point)?.1
             } else {
                 (lp0.point + lp1.point) * 0.5
             };
 
-            // If a seam curve (sa == sb) meets the other sheet at this vertex, intersect
-            // that seam curve directly with the other sheet for machine-precision placement.
             let mut refined = None;
             for &(sa, sb, curve, ivl) in incident_curves {
-                if sa == sb {
+                let in_g0 = group0.contains(&sa) && group0.contains(&sb);
+                let in_g1 = group1.contains(&sa) && group1.contains(&sb);
+                let target_group = if in_g0 {
+                    Some(group1)
+                } else if in_g1 {
+                    Some(group0)
+                } else {
+                    None
+                };
+                if let Some(other_group) = target_group {
+                    // Prefer a planar sheet from the opposite group for exact line/curve-plane solve.
+                    let mut chosen: Option<&PreparedSheet> = None;
                     for s in incident_sheets {
-                        if s.id != sa {
-                            if let Some(p) = intersect_curve_with_sheet(k, curve, ivl, s, guess, tol)? {
+                        if other_group.contains(&s.id) {
+                            if matches!(s.base_surface.kind(), SurfaceKind::Plane(_)) {
+                                chosen = Some(s);
+                                break;
+                            }
+                            if chosen.is_none() {
+                                chosen = Some(s);
+                            }
+                        }
+                    }
+                    if let Some(target_sheet) = chosen {
+                        if let Some(p) =
+                            intersect_curve_with_sheet(k, curve, ivl, target_sheet, guess, tol)?
+                        {
+                            let d0 = (p - lp0.point).dot(lp0.normal).abs();
+                            let d1 = (p - lp1.point).dot(lp1.normal).abs();
+                            if d0 <= tol * 50.0 && d1 <= tol * 50.0 {
                                 refined = Some(p);
                                 break;
                             }
                         }
-                    }
-                    if refined.is_some() {
-                        break;
                     }
                 }
             }
             let pt = match refined {
                 Some(p) => p,
                 None => {
-                    if let Some((_, _, curve, ivl)) = incident_curves.first() {
-                        closest_param_on_curve(k, curve, *ivl, guess)?.1
+                    if planes.len() == 2 {
+                        if let Some((_, _, curve, ivl)) = incident_curves.first() {
+                            closest_param_on_curve(k, curve, *ivl, guess)?.1
+                        } else {
+                            guess
+                        }
                     } else {
                         guess
                     }
@@ -301,8 +346,7 @@ pub(crate) fn solve_vertex_mitre(
     for i in 0..count {
         for j in (i + 1)..count {
             for m in (j + 1)..count {
-                let (Some(pi), Some(pj), Some(pm)) =
-                    (planes.get(i), planes.get(j), planes.get(m))
+                let (Some(pi), Some(pj), Some(pm)) = (planes.get(i), planes.get(j), planes.get(m))
                 else {
                     continue;
                 };
@@ -322,9 +366,7 @@ pub(crate) fn solve_vertex_mitre(
 
     // k == 3 (generic corner): single vertex, refined on curved sheets via curve/surface intersection.
     if count == 3 {
-        let guess = triple_pts
-            .first()
-            .map_or(orig_point, |(p, _)| *p);
+        let guess = triple_pts.first().map_or(orig_point, |(p, _)| *p);
         let all_planar = incident_sheets
             .iter()
             .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
@@ -433,7 +475,7 @@ pub(crate) fn solve_vertex_mitre(
         let mut sum = Vec3::ZERO;
         let mut n_pts = 0usize;
         for &(x, _) in &triple_pts {
-            sum = sum + x;
+            sum += x;
             n_pts += 1;
         }
         let fallback = if n_pts > 0 {
@@ -473,9 +515,10 @@ pub(crate) fn solve_vertex_mitre(
         }
         if let (Some(&v0), Some(&v1)) = (verts.first(), verts.get(1)) {
             if v0 != v1 {
-                if let (Some(p0), Some(p1)) =
-                    (kept_vertices.get(v0).map(|v| v.point), kept_vertices.get(v1).map(|v| v.point))
-                {
+                if let (Some(p0), Some(p1)) = (
+                    kept_vertices.get(v0).map(|v| v.point),
+                    kept_vertices.get(v1).map(|v| v.point),
+                ) {
                     let line = Curve::from(Line::from_points(p0, p1, 3));
                     let ivl = line.natural_interval();
                     graph_edges.push(LocalGraphEdge {
