@@ -10,7 +10,6 @@ use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::{Mesh, UnitVec3};
@@ -23,13 +22,7 @@ use crate::history::faces_of;
 use crate::offset::{Surf, surf_from, surf_of};
 use crate::topology::{BodyTopology, TopoLoop, Topology};
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct TopoCounts {
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub face_types: BTreeMap<String, usize>,
-}
+pub use solidcraft_kernel_api::measure::TopoCounts;
 
 /// The kind of a face's surface, as counted.
 fn name(s: Option<&Surf>) -> &'static str {

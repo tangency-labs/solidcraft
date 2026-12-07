@@ -1,0 +1,42 @@
+//! solidcore's measurements ([`Measures`]): the calls of this crate's measure module, unchanged.
+
+use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, Measures};
+
+use super::Solidcore;
+use crate::Result;
+use crate::body::Body;
+
+impl Measures for Solidcore {
+    fn measure(&self, body: &Body) -> Result<BodyMeasure> {
+        crate::measure::measure(body)
+    }
+
+    fn measure_mass(&self, body: &Body) -> Result<MassMeasure> {
+        crate::measure::measure_mass(body)
+    }
+
+    fn measure_inertia(&self, body: &Body) -> Result<Option<[[f64; 3]; 3]>> {
+        crate::measure::measure_inertia(body)
+    }
+
+    fn levels_along(&self, body: &Body, plane: &Plane) -> Result<[f64; 2]> {
+        crate::measure::levels_along(body, plane)
+    }
+
+    fn levels_along_direction(&self, body: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]> {
+        crate::measure::levels_along_direction(body, at, dir)
+    }
+
+    fn box_levels(&self, body: &Body, plane: &Plane) -> Result<[f64; 2]> {
+        crate::measure::box_levels(body, plane)
+    }
+
+    fn reaches_past_plane(&self, body: &Body, plane: &Plane, tol: f64) -> Result<bool> {
+        crate::measure::reaches_past_plane(body, plane, tol)
+    }
+
+    fn reach_past(&self, body: &Body, end: Vec3, toward: Vec3) -> Result<f64> {
+        crate::measure::reach_past(body, end, toward)
+    }
+}

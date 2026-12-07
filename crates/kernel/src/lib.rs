@@ -80,6 +80,7 @@ pub mod evaluate;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+pub mod measure;
 #[cfg(feature = "solidcore")]
 mod modelling;
 #[cfg(feature = "solidcore")]
@@ -155,6 +156,10 @@ pub mod tessellate;
 pub mod threads;
 
 pub use continuity::{Builds, built_by, continuity_levels};
+pub use measure::{
+    BodyMeasure, MassMeasure, TopoCounts, box_levels, levels_along, levels_along_direction, measure, measure_inertia, measure_many, measure_mass,
+    measure_mass_many, reach_past, reaches_past_plane,
+};
 pub use rigor::with_rigor;
 pub use runtime::stop_token;
 /// Progress and cancellation for long kernel work, kernel-api's in every build: the same watch the
