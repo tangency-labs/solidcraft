@@ -10707,6 +10707,57 @@ mod tests {
     }
 
     #[test]
+    fn thinned_cache_final_only_restores_configuration_body_names() {
+        use solidcraft_doc::config::{Column, ConfigRow};
+
+        let mut source = build_synthetic_multi_feature_assembly(1);
+        run(&mut source, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Nut"}));
+        let alt1 = source.doc.features.last().unwrap().id;
+        run(&mut source, "solid.box", json!({"corner": [120, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "BodyTemp"}));
+        let alt2 = source.doc.features.last().unwrap().id;
+
+        {
+            let doc = source.doc_mut();
+            if let Some(f1) = doc.feature_mut(alt1) {
+                f1.suppressed = true;
+                f1.body_names = vec!["Nut".to_string()];
+            }
+            if let Some(f2) = doc.feature_mut(alt2) {
+                f2.body_names = vec!["BodyTemp".to_string()];
+                f2.requested_body_names = vec!["Nut".to_string()];
+            }
+            doc.configs.columns = vec![Column::Suppress(alt1), Column::Suppress(alt2)];
+            doc.configs.rows = vec![
+                ConfigRow { id: 9001, name: "Alt1".to_string(), cells: vec!["false".to_string(), "true".to_string()] },
+                ConfigRow { id: 9002, name: "Alt2".to_string(), cells: vec!["true".to_string(), "false".to_string()] },
+            ];
+        }
+        source.refresh();
+
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+        assert!(Session::doc_needs_configuration_body_name_restoration(&parsed_doc));
+
+        let shown = "config_restore_thinned.sc";
+        let validation = solidcraft_kernel::Validation::default();
+        let (full_part, full_repairs) = Session::opened_at_validating_with_repairs(parsed_doc.clone(), Some(&parsed_saved), Some(shown), validation);
+        let (fast_part, fast_repairs) =
+            Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some(shown), validation);
+
+        assert_eq!(fast_repairs, full_repairs);
+        assert!(!fast_part.model.has_unkept());
+        assert_eq!(full_part.doc.feature(alt2).unwrap().body_names, vec!["Nut".to_string()]);
+        assert_eq!(fast_part.doc.feature(alt2).unwrap().body_names, vec!["Nut".to_string()]);
+        let ((_, full_feat, full_faces, ..), full_tree) = session_bodies(&full_part, shown, true, false).expect("full");
+        let ((_, fast_feat, fast_faces, ..), fast_tree) = session_bodies(&fast_part, shown, true, false).expect("fast");
+        assert_eq!(fast_feat.body_names, full_feat.body_names);
+        assert_eq!(fast_feat.kind, full_feat.kind);
+        assert_eq!(fast_faces, full_faces);
+        assert_eq!(fast_tree, full_tree);
+    }
+
+    #[test]
     fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
         // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
         let mut small = LruCache::new(2);
@@ -11066,27 +11117,48 @@ mod tests {
         assert_eq!(tree_a, tree_b);
 
         let iters = 10usize;
-        let t_a = std::time::Instant::now();
+        let mut elapsed_a = std::time::Duration::ZERO;
+        let mut elapsed_b = std::time::Duration::ZERO;
         let mut recomputed_a = 0usize;
-        for _ in 0..iters {
-            let (part, _) = Session::opened_at_validating_with_repairs(doc.clone(), Some(&saved), Some(shown), validation);
-            recomputed_a += part.model.last_recomputed;
-            let _ = std::hint::black_box(session_bodies(&part, shown, true, false).expect("A"));
-        }
-        let elapsed_a = t_a.elapsed();
-
-        let t_b = std::time::Instant::now();
         let mut recomputed_b = 0usize;
-        for _ in 0..iters {
+        let mut samples = Vec::with_capacity(iters);
+
+        let run_a = |recomputed: &mut usize| -> std::time::Duration {
+            let t = std::time::Instant::now();
+            let (part, _) = Session::opened_at_validating_with_repairs(doc.clone(), Some(&saved), Some(shown), validation);
+            *recomputed += part.model.last_recomputed;
+            let _ = std::hint::black_box(session_bodies(&part, shown, true, false).expect("A"));
+            t.elapsed()
+        };
+        let run_b = |recomputed: &mut usize| -> std::time::Duration {
+            let t = std::time::Instant::now();
             let (part, _) = Session::opened_at_validating_with_repairs_final_only(doc.clone(), Some(&saved), Some(shown), validation);
-            recomputed_b += part.model.last_recomputed;
+            *recomputed += part.model.last_recomputed;
             let _ = std::hint::black_box(session_bodies(&part, shown, true, false).expect("B"));
+            t.elapsed()
+        };
+
+        for i in 0..iters {
+            let (order, a_dt, b_dt) = if i % 2 == 0 {
+                let a_dt = run_a(&mut recomputed_a);
+                let b_dt = run_b(&mut recomputed_b);
+                ("AB", a_dt, b_dt)
+            } else {
+                let b_dt = run_b(&mut recomputed_b);
+                let a_dt = run_a(&mut recomputed_a);
+                ("BA", a_dt, b_dt)
+            };
+            elapsed_a += a_dt;
+            elapsed_b += b_dt;
+            samples.push((i, order, a_dt.as_secs_f64() * 1000.0, b_dt.as_secs_f64() * 1000.0));
         }
-        let elapsed_b = t_b.elapsed();
 
         let ms_a = elapsed_a.as_secs_f64() * 1000.0 / (iters as f64);
         let ms_b = elapsed_b.as_secs_f64() * 1000.0 / (iters as f64);
         let speedup = ms_a / ms_b.max(1e-9);
+        for (i, order, a_ms, b_ms) in &samples {
+            eprintln!("  sample {i} ({order}): A={a_ms:.2} ms, B={b_ms:.2} ms");
+        }
         eprintln!(
             "bench_thinned_cache_linked_load_ab (features={}, iters={}): A_full_adopt={:.2} ms/iter (recomputed={}) vs B_final_only={:.2} ms/iter (recomputed={}) -> {:.2}x speedup",
             doc.features.len(),

@@ -3504,7 +3504,9 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let opened = if final_only {
+        // Configuration alternatives needing body-name restoration trigger `refresh()` inside
+        // `located_with`; fall back to full validation so intermediates are not left unkept.
+        let opened = if final_only && !Self::doc_needs_configuration_body_name_restoration(&doc) {
             let mut session = Self::opened_validating_final_only(doc, saved, validation);
             if session.model.has_unkept() {
                 session.path = path.map(str::to_owned);

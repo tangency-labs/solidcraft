@@ -3806,14 +3806,14 @@ impl Session {
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
-    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+    fn doc_configuration_alternatives(doc: &Document, first: u64, second: u64) -> bool {
         use solidcraft_doc::config::{Column, suppression_cell};
 
-        let table = &self.doc.configs;
+        let table = &doc.configs;
         if first == second || table.rows.is_empty() {
             return false;
         }
-        let driven = self.doc.configuration_suppression_targets();
+        let driven = doc.configuration_suppression_targets();
         if !driven.contains(&first) || !driven.contains(&second) {
             return false;
         }
@@ -3827,30 +3827,32 @@ impl Session {
         }
         // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
-            let mut trial = self.doc.as_ref().clone();
+            let mut trial = doc.clone();
             trial.apply_configuration(row.id).is_ok()
                 && matches!((trial.feature(first), trial.feature(second)), (Some(a), Some(b)) if a.suppressed || b.suppressed)
         })
     }
 
-    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
-    /// Include suppressed features: their next activation must request the shared name too.
-    fn restore_configuration_body_names(&mut self) {
-        if self.doc.configs.rows.is_empty() {
-            return;
+    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+        Self::doc_configuration_alternatives(&self.doc, first, second)
+    }
+
+    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, Vec<String>)> {
+        if doc.configs.rows.is_empty() {
+            return Vec::new();
         }
         let mut restored = Vec::new();
-        for feature in &self.doc.features {
+        for feature in &doc.features {
             if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
             }
             let mut names = feature.body_names.clone();
             for (index, slot) in names.iter_mut().enumerate() {
                 let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
-                if self.doc.features.iter().any(|other| {
+                if doc.features.iter().any(|other| {
                     other.id != feature.id
                         && other.body_names.iter().any(|name| name == base)
-                        && self.configuration_alternatives(feature.id, other.id)
+                        && Self::doc_configuration_alternatives(doc, feature.id, other.id)
                 }) {
                     *slot = base.to_string();
                 }
@@ -3859,6 +3861,19 @@ impl Session {
                 restored.push((feature.id, names));
             }
         }
+        restored
+    }
+
+    /// Whether opening `doc` would rewrite any feature's pinned body names via
+    /// [`Self::restore_configuration_body_names`] and refresh the model.
+    pub(crate) fn doc_needs_configuration_body_name_restoration(doc: &Document) -> bool {
+        !Self::doc_configuration_body_name_restorations(doc).is_empty()
+    }
+
+    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
+    /// Include suppressed features: their next activation must request the shared name too.
+    fn restore_configuration_body_names(&mut self) {
+        let restored = Self::doc_configuration_body_name_restorations(&self.doc);
         if restored.is_empty() {
             return;
         }
