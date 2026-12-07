@@ -106,23 +106,8 @@ pub struct Hole {
     pub why: Option<String>,
 }
 
-/// Why a repair that found no gap, hole or face SMLib refuses does nothing
-/// ([`KernelError::Repair`]): SMLib's full check of the part decides which.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum RepairRefusal {
-    /// The check passes: the part needs no repair.
-    #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
-    NothingToRepair,
-    /// The check fails the part, at the tests it names, for nothing the repair fixes.
-    #[error("SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {0}")]
-    CheckFails(crate::validation::CheckFailure),
-    /// The check fails the part and the bad-gap repair could not cover the bad gaps.
-    #[error(
-        "SMLib's check fails the part ({check}), and the bad-gap repair could not cover it: {}",
-        .refused.join("; ")
-    )]
-    GapRepairRefused { check: crate::validation::CheckFailure, refused: Vec<String> },
-}
+/// Why a repair that found nothing to do does nothing ([`KernelError::Repair`]): the interface's.
+pub use solidcraft_kernel_api::RepairRefusal;
 
 /// What a repair did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -960,7 +945,7 @@ mod tests {
         assert!(bad.record().edges.iter().all(|e| e.uses.len() == 2), "it is closed");
         assert_eq!((bad.face_count(), bad.edge_count(), bad.vertex_count()), (6, 12, 8), "a box's topology");
         let check = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
-        let failure = crate::validation::CheckFailure::of(&check).expect("the check fails it");
+        let failure = crate::validation::check_failure_of(&check).expect("the check fails it");
         let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap_err();
         let refused = match &err {
             KernelError::Repair(RepairRefusal::GapRepairRefused { check, refused }) => {
