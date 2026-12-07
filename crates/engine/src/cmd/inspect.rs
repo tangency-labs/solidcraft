@@ -19,11 +19,11 @@ use crate::schema::inspect::{
     BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
-    FaceCylinder, FaceSphere, FaceTorus, KernelCounts, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, TimelineEntry, TimelineSummary,
-    WireArcInfo, WireControlInfo,
+    FaceCylinder, FaceSphere, FaceTorus, FeatureError, FeatureWarning, KernelCounts, ListedMaterial, MaterialAssignParams, MaterialAssignResult,
+    MaterialListParams, MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures,
+    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelHealth, ModelHealthParams, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy,
+    RevisionResult, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle,
+    SurfaceType, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -41,6 +41,7 @@ const SKETCH_INSPECT_CONTRACT: TypedContract<SketchInspectParams> = TypedContrac
 const MATERIAL_ASSIGN_CONTRACT: TypedContract<MaterialAssignParams> = TypedContract::new();
 const MATERIAL_LIST_CONTRACT: TypedContract<MaterialListParams> = TypedContract::new();
 const COMMANDS_CONTRACT: TypedContract<CommandsParams> = TypedContract::new();
+const MODEL_HEALTH_CONTRACT: TypedContract<ModelHealthParams> = TypedContract::new();
 
 #[path = "appearance_chain.rs"]
 mod appearance_chain;
@@ -150,6 +151,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "body?: name (a placed copy's name means the body it shows; default every body) → bodies: [{body, features: [{id, name}]}], \
              in timeline order the feature that created each body, every later one that changed it, and those of bodies consumed into it. Read-only",
+        ),
+    CommandSpec::new("model.health", "Design Health", crate::checked!("model.health", model_health))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&MODEL_HEALTH_CONTRACT)
+        .output(output_schema_for::<ModelHealth>)
+        .params(
+            "→ document_id and revision (as document.revision), features, errors: [{feature, name, error}], \
+             warnings: [{feature, name, warning}], parameter_errors: {name: why}, undo: [the last 20 undo steps' labels, oldest first], \
+             undo_depth, redo_depth, rolled_back (timeline marker or null), dirty (changes not saved), path. Cheap: nothing is measured. \
+             With design feedback on, the MCP server reads it around every tool call. Read-only",
         ),
     CommandSpec::new("material.assign", "Physical Material", crate::checked!("material.assign", physical_material))
         .at("SOLID", "MODIFY")
@@ -706,6 +719,41 @@ impl Session {
 fn revision(s: &mut Session, _p: &Value) -> Result<Value> {
     let revision = s.design_revision();
     reply("document.revision", RevisionResult { document_id: s.document_id.clone(), revision, param_warnings: Vec::new() })
+}
+
+/// How many undo labels `model.health` reports.
+const HEALTH_UNDO: usize = 20;
+
+/// `model.health`: the design's state in brief, so that a client can tell what changed between
+/// two of its calls, and who changed it.
+fn model_health(s: &mut Session, _p: &Value) -> Result<Value> {
+    let revision = s.design_revision();
+    let results = &s.model.results;
+    let errors =
+        results.iter().filter_map(|r| r.error.as_ref().map(|e| FeatureError { feature: r.id, name: r.name.clone(), error: e.clone() })).collect();
+    let warnings = results
+        .iter()
+        .filter_map(|r| r.warning.as_ref().map(|w| FeatureWarning { feature: r.id, name: r.name.clone(), warning: w.clone() }))
+        .collect();
+    let skip = s.undo.len().saturating_sub(HEALTH_UNDO);
+    reply(
+        "model.health",
+        ModelHealth {
+            document_id: s.document_id.clone(),
+            revision,
+            features: s.doc.features.len(),
+            errors,
+            warnings,
+            parameter_errors: s.model.param_errors.clone(),
+            undo: s.undo.iter().skip(skip).map(|u| u.label.clone()).collect(),
+            undo_depth: s.undo.len(),
+            redo_depth: s.redo.len(),
+            rolled_back: s.doc.marker,
+            dirty: s.is_dirty(),
+            path: s.path.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// What imports and partial repairs found wrong with the bodies and components they made
@@ -1687,3 +1735,7 @@ mod unmeasured_tests {
         assert!(unmeasured.is_empty() && warnings.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "health_tests.rs"]
+mod health_tests;

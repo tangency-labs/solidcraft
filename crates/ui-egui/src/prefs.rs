@@ -8928,7 +8928,7 @@ mod tests {
     fn mcp_compact_output_is_an_ai_preference_the_server_reads() {
         use serde_json::json;
         let mut h = crate::scenario::Harness::new();
-        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": false}));
+        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": false, "design_feedback": false}));
         h.call("ui.prefs", json!({"ai_features": false, "open": "AI"}));
         h.frames(3);
         assert!(crate::scenario::handle_at("prefs:mcp_compact").is_some(), "the checkbox is on the AI page with the chat off");
@@ -8936,9 +8936,25 @@ mod tests {
         h.call("ui.prefs", json!({"mcp_compact": true}));
         h.frames(2);
         assert!(h.app.preferences.mcp_compact);
-        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": true}));
+        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": true, "design_feedback": false}));
         h.call("ui.prefs", json!({"button": "defaults"}));
-        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": false}));
+        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": false, "design_feedback": false}));
+    }
+
+    /// Design feedback for MCP agents (#3382): off by default, a checkbox beside compact output,
+    /// reported to the bridged MCP server as `mcp.options`, reset by Restore Defaults.
+    #[test]
+    fn mcp_design_feedback_is_an_ai_preference_the_server_reads() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"ai_features": false, "open": "AI"}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:mcp_design_feedback").is_some(), "the checkbox is on the AI page with the chat off");
+        h.call("ui.prefs", json!({"mcp_design_feedback": true}));
+        h.frames(2);
+        assert_eq!(h.call("mcp.options", json!({}))["result"], json!({"compact": false, "design_feedback": true}));
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert_eq!(h.call("mcp.options", json!({}))["result"]["design_feedback"], json!(false));
     }
 
     /// Theme files (#2255): a built-in one and an imported one turn on through `ui.prefs`, the

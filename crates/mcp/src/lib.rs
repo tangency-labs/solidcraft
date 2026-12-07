@@ -12,6 +12,7 @@
 
 mod backend;
 mod batch_report;
+mod feedback;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
@@ -32,10 +33,12 @@ pub use backend::DesignStructure;
 pub use backend::Headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Remote;
+pub use feedback::PREFIX as FEEDBACK_PREFIX;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
+pub use options::DESIGN_FEEDBACK_FLAG;
 pub use options::Options;
 pub use options::STRUCTURED_FLAG;
 pub use server::MAX_RESOURCE_SUBSCRIPTIONS;

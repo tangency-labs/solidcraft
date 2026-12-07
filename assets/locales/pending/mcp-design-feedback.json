@@ -1,0 +1,17 @@
+{
+  "en": {
+    "cmd.model_health": "Design Health",
+    "ui.mcp_design_feedback": "Design feedback",
+    "ui.mcp_design_feedback_note": "Tool results tell agents connected through the MCP server, and the Assistant's agent, what each call broke or mended in the design and what you changed in the window between their calls. Applies to agent sessions started after the change; --design-feedback also turns it on."
+  },
+  "ja": {
+    "cmd.model_health": "設計の状態",
+    "ui.mcp_design_feedback": "設計フィードバック",
+    "ui.mcp_design_feedback_note": "MCP サーバー経由で接続したエージェントとアシスタントのエージェントに、各呼び出しが設計の何を壊し何を直したか、また呼び出しの合間にウィンドウで行った変更を、ツールの結果で伝えます。変更後に開始したエージェントのセッションに適用されます。--design-feedback でもオンになります。"
+  },
+  "zh": {
+    "cmd.model_health": "设计状态",
+    "ui.mcp_design_feedback": "设计反馈",
+    "ui.mcp_design_feedback_note": "工具结果会告诉通过 MCP 服务器连接的智能体以及助手的智能体：每次调用在设计中破坏或修复了什么，以及在它们两次调用之间你在窗口中做了哪些更改。对更改之后开始的智能体会话生效；--design-feedback 也可开启。"
+  }
+}

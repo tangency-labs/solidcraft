@@ -4095,7 +4095,11 @@ fn pump_tools_for(
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
         if req.method == "mcp.options" {
-            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            let _ = req.reply.send(json!({"ok": true, "result": {
+                "compact": preferences.mcp_compact,
+                "design_feedback": preferences.mcp_design_feedback,
+                "in_app_assistant": true,
+            }}));
             continue;
         }
         let refuse = |req: ControlRequest, e: String| {
