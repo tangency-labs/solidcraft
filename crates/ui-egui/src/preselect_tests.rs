@@ -2,8 +2,8 @@
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
 use crate::test_support::app_with_script as app_with;
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
@@ -315,7 +315,7 @@ fn offset_plane_world_bases_reopen_after_the_component_moves_again() {
         app.session.execute(&command, &params).unwrap();
         let world_plane =
             |app: &crate::SolveApp| solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == "Plane1").unwrap().2;
-        let picked = solidcore_record::Plane::named(name).unwrap();
+        let picked = cad_values::Plane::named(name).unwrap();
         let made = world_plane(&app);
         assert!(made.origin.dist(picked.normal() * -12.) < 1e-8, "{name}: {made:?}");
         assert!(made.normal().dist(picked.normal()) < 1e-8, "{name}: {made:?}");
@@ -2792,7 +2792,7 @@ fn align_takes_sketch_frames_and_joint_origins() {
     assert!(p.get("from_face").is_none() && p["angle"] == json!("45"), "{p}");
     // A sketch point is a frame too, and the command runs.
     d.inputs[2].items.clear();
-    let at = solidcore_record::Vec2::new(70.0, 5.0);
+    let at = cad_values::Vec2::new(70.0, 5.0);
     let point = d.candidate(&app.session, &crate::viewport::Hit::SketchPoint { sketch, id: "p".into(), at }).unwrap();
     d.pick(&app.session, point);
     assert_eq!(apply_commands(&app, &d).unwrap().remove(0).1["to_frame"], json!({"sketch": sketch, "point": "p"}));
@@ -4300,9 +4300,11 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
 
 #[test]
 fn patch_dialog_rows_are_translated() {
-    for (lang, continuity, through, tangent) in
-        [("en", "Continuity", "Pass through", "Tangent"), ("de", "Stetigkeit", "Durch Punkte", "Tangential"), ("ja", "連続性", "通過点", "接線")]
-    {
+    for (lang, continuity, through, tangent) in [
+        ("en", "Continuity", "Pass through", "Tangent (G1)"),
+        ("de", "Stetigkeit", "Durch Punkte", "Tangente (G1)"),
+        ("ja", "連続性", "通過点", "接線 (G1)"),
+    ] {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = lang.into();
         h.app.home.open = false;
@@ -4310,7 +4312,7 @@ fn patch_dialog_rows_are_translated() {
         h.frames(3);
         assert!(h.widget(continuity).is_some(), "{lang}: the Continuity row must show {continuity:?}");
         assert!(h.widget(through).is_some(), "{lang}: the points input must show {through:?}");
-        // The continuity in the language too, in words (the code is in the hover text).
+        // The continuity in the language too: the word, then its code (the shared picker).
         if let Some(crate::dialogs::Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity }), .. }) = h.app.dialog.as_mut() {
             *continuity = solidcraft_engine::kernel::Continuity::G1;
         }
