@@ -37,7 +37,8 @@
 //! `|S(a) - S(b)| <= L_u |du| + L_v |dv| <= sqrt(L_u^2 + L_v^2) |a - b|` (Cauchy-Schwarz). The
 //! boxes are the source's spans' control polygons' boxes grown by `g` (a hundredth of the
 //! member's UV extent) and cut to the surface's natural domain; `L` is the largest of their
-//! certified partial bounds ([`MoveBound::speed_over`]: a B-spline surface or an offset of one,
+//! certified partial bounds ([`MoveBound::speed_over`] of [`MoveBound::of_refit`]: a B-spline
+//! surface or an offset of one, or a plane or an offset of one, whose partials are constant,
 //! rounding included). The UV budget is the smaller of `g` and `budget / sqrt(L_u^2 + L_v^2)`.
 //! An offset that evaluates past its base's domain on the extension it holds (the shell's
 //! extended offsets, `OffsetSurface::with_extended_base_surface`) is bounded over a box running
@@ -588,7 +589,7 @@ fn uv_budget(
     budget: f64,
     member: usize,
 ) -> Result<core::result::Result<UvBudget, TraceSkip>> {
-    let Some(speed) = MoveBound::of(k, s, 0.0) else {
+    let Some(speed) = MoveBound::of_refit(k, s) else {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
     // an offset that evaluates past its base's domain on the extension it holds: the
