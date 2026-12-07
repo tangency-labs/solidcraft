@@ -2248,10 +2248,11 @@ const COMPACT_SPAN_SHARE: f64 = 1e-3;
 /// The refit is certified in 3D through the surface's partials, on the edge's own parameter,
 /// so the trim's distance from the edge curve is at most `d` plus its bound.
 ///
-/// `created` is kept as it is where the check passes it (every other trim is unchanged to the
-/// bit), where the drop leaves no room under the tolerance, where the refit does not take the
-/// trim (`refit_trace`'s `None`) and where the refit is refused by the check as well: no trim
-/// is refused here that was not before.
+/// Only a drop with a span under the floor is checked here, on that trim alone (never the
+/// body). `created` is kept as it is where it has no such span, where the check passes it
+/// (every other trim is unchanged to the bit), where the drop leaves no room under the
+/// tolerance, where the refit does not take the trim (`refit_trace`'s `None`) and where the
+/// refit is refused by the check as well: no trim is refused here that was not before.
 ///
 /// # Errors
 ///
@@ -2288,14 +2289,20 @@ fn compact_refused_trim(
         Ok(ignored(c.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
             .unwrap_or(false))
     };
-    if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
-        .unwrap_or(true)
-    {
-        return Ok(created);
-    }
     let domain = created.curve.natural_interval();
     let floor = COMPACT_SPAN_SHARE * (domain.max() - domain.min());
     if !(floor.is_finite() && floor > 0.0) {
+        return Ok(created);
+    }
+    // only a drop with a span under the floor is checked here: the refit changes nothing
+    // else, and every other trim is left to the body check as before
+    let (knots, _) = dense.knots(None)?;
+    if !knots.iter().zip(knots.iter().skip(1)).any(|(a, b)| b - a < floor) {
+        return Ok(created);
+    }
+    if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
+        .unwrap_or(true)
+    {
         return Ok(created);
     }
     let members = [TraceMember::OnSurface(&created.curve, surface)];
