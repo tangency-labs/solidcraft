@@ -1210,9 +1210,6 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 
 // ---- Sheets swept from sketch curves ------------------------------------------------------
 
-/// Most curve chains one surface sweep takes.
-const MAX_CHAINS: usize = 10_000;
-
 /// A sketch segment with its number across all the chains (chain after chain).
 type Numbered = (Seg2, usize);
 
@@ -1230,24 +1227,6 @@ fn numbered(chains: &[Vec<Seg2>]) -> Vec<Vec<Numbered>> {
                 .collect()
         })
         .collect()
-}
-
-fn check_chains(chains: &[Vec<Seg2>], what: &str) -> Result<()> {
-    if chains.is_empty() || chains.len() > MAX_CHAINS {
-        return Err(invalid(format!("pick the curves or profiles to {what}")));
-    }
-    for c in chains {
-        if c.is_empty() || c.len() > 4096 {
-            return Err(invalid("a curve chain has no curves, or too many"));
-        }
-        if c.iter().any(|s| !(s.start().is_finite() && s.end().is_finite())) {
-            return Err(invalid("a curve chain is not finite"));
-        }
-        if c.windows(2).any(|w| w[0].end().dist(w[1].start()) > 1e-6) {
-            return Err(invalid("a curve chain has a gap: its curves must run end to end"));
-        }
-    }
-    Ok(())
 }
 
 /// The faces of the sheet `r` swept from `pieces` that start on `start`: each face comes from the
@@ -1354,10 +1333,7 @@ pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<Face
 /// mm). The walls it sweeps form one surface body with no caps. Its history has no operands:
 /// every face is new, from the segments it was swept from.
 pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> Result<Body> {
-    let (lo, hi) = sheet_range(plane, chains, start, end)?;
-    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
-        return made;
-    }
+    let (lo, hi) = crate::checks::extrude_sheet(plane, chains, start, end)?;
     let base = plane.offset(lo);
     let n = plane.normal().normalized().ok_or_else(|| invalid("extrude frame has no normal"))?;
     let pieces = numbered(chains)
@@ -1385,10 +1361,7 @@ pub fn extrude_sheet_whole_curves(
     end: f64,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    let (lo, hi) = sheet_range(plane, chains, start, end)?;
-    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
-        return made;
-    }
+    let (lo, hi) = crate::checks::extrude_sheet(plane, chains, start, end)?;
     let base = plane.offset(lo);
     let n = crate::body::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
     let joins = joining(one_curve);
@@ -1471,23 +1444,6 @@ fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
     runs
 }
 
-/// The nearer and farther ends of a sheet extrusion of `chains` on `plane` from `start` to `end`,
-/// checked: an orthonormal frame, finite ends apart, and chains that run end to end.
-fn sheet_range(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> Result<(f64, f64)> {
-    if !crate::build::frame_ok(plane) {
-        return Err(invalid("extrude frame is not finite and orthonormal"));
-    }
-    if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
-        return Err(invalid("extrude distance is not finite"));
-    }
-    let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
-    if hi - lo < 1e-6 {
-        return Err(invalid("extrude distance is zero"));
-    }
-    check_chains(chains, "extrude")?;
-    Ok((lo, hi))
-}
-
 /// [`extrude_sheet`] with leaning walls: the side walls of [`crate::extrude_tapered_between`]'s
 /// solids, without their caps. Each region stands as drawn on `plane` moved `start` along its
 /// normal and is swept from there to `end` (offsets in mm), its walls leaning by `taper` as they
@@ -1506,14 +1462,14 @@ pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crat
     if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
         return Err(invalid("extrude distance is not finite"));
     }
-    if regions.is_empty() || regions.len() > MAX_CHAINS {
+    if regions.is_empty() || regions.len() > crate::checks::MAX_CHAINS {
         return Err(invalid("pick the profiles to extrude"));
     }
     if corners.len() != regions.len() {
         return Err(invalid("a tapered extrude takes one corner rule for each profile"));
     }
     let loops: Vec<Vec<Seg2>> = crate::numbered::profile_loops(regions).map(|l| l.segs.clone()).collect();
-    check_chains(&loops, "extrude")?;
+    crate::checks::chains(&loops, "extrude")?;
     let closes = |c: &Vec<Seg2>| c.first().zip(c.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
     if !loops.iter().all(closes) {
         return Err(invalid("a taper needs closed profiles: a chain of curves is open"));
@@ -1608,20 +1564,7 @@ fn revolved_sheet(
     joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     use std::f64::consts::TAU;
-    if !crate::build::frame_ok(plane) || !axis_origin.is_finite() || !axis_dir.is_finite() {
-        return Err(invalid("revolve frame is not finite and orthonormal"));
-    }
-    if !(start.is_finite() && sweep.is_finite() && start.abs() <= TAU && sweep.abs() <= TAU + 1e-9) {
-        return Err(invalid("revolve angles must be finite, a full turn at most"));
-    }
-    if sweep.abs() < 1e-6 {
-        return Err(invalid("revolve angle is zero"));
-    }
-    check_chains(chains, "revolve")?;
-    let axis = solidcraft_kernel_api::Axis2 { origin: axis_origin, dir: axis_dir };
-    if let Some(made) = crate::route::held_make_named("revolve sheet", |k| k.revolve_sheet(plane, chains, axis, start, sweep, faced)) {
-        return made;
-    }
+    crate::checks::revolve_sheet(plane, chains, axis_origin, axis_dir, start, sweep)?;
     let d = axis_dir.normalized().ok_or_else(|| invalid("revolve axis has no direction"))?;
     let side = |p: Vec2| d.cross(p - axis_origin);
     let on_axis = |p: Vec2| side(p).abs() < 1e-7;
@@ -1703,19 +1646,7 @@ fn swept_sheet(
     ctl: &crate::SweepControl,
     joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
-    ctl.check()?;
-    if !crate::build::frame_ok(plane) {
-        return Err(invalid("sweep frame is not finite and orthonormal"));
-    }
-    check_chains(chains, "sweep")?;
-    if path.is_empty() || path.len() > 1000 {
-        return Err(invalid("the path needs 1…1000 segments"));
-    }
-    if let Some(made) = crate::route::held_make_named("sweep sheet", |k| {
-        k.sweep_sheet(plane, chains, &crate::sweep_api::spans(path), &crate::sweep_api::options(ctl))
-    }) {
-        return made;
-    }
+    crate::checks::sweep_sheet(plane, chains, path, ctl)?;
     let runs = smooth_runs(path)?;
     let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
     if controlled && runs.len() > 1 {
@@ -1767,9 +1698,7 @@ pub fn sweep_sheet_points(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3]) ->
 
 /// [`sweep_sheet_points`] with sweep options (see [`sweep_sheet_with`]).
 pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &crate::SweepControl) -> Result<Body> {
-    let pts = crate::sweep_path::clean(path)?;
-    let segs: Vec<crate::PathSeg> = pts.windows(2).map(|w| crate::PathSeg::Line { a: w[0], b: w[1] }).collect();
-    sweep_sheet_with(plane, chains, &segs, ctl)
+    sweep_sheet_with(plane, chains, &crate::adopt::polyline_path(path)?, ctl)
 }
 
 /// A surface swept from chains of sketch segments on `plane` along a path through 3D sketch curves
@@ -1801,9 +1730,6 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
 /// The k-th segments of every section make a column: one skin runs through every column, so the
 /// walls share their seams (#14048), each wall named by its column's segments.
 pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    if let Some(made) = crate::route::held_make_named("loft sheet", |k| k.loft_sheet(sections, rails, fit)) {
-        return made;
-    }
     lofted_sheet(sections, None, rails, fit, true, &LoftShape::default())
 }
 
@@ -1975,7 +1901,7 @@ fn sheet_sections_closed(sections: &[(Plane, Vec<Seg2>)]) -> Result<bool> {
         if !crate::build::frame_ok(plane) {
             return Err(invalid("a loft section's frame is not finite and orthonormal"));
         }
-        check_chains(std::slice::from_ref(chain), "loft")?;
+        crate::checks::chains(std::slice::from_ref(chain), "loft")?;
     }
     Ok(all_closed)
 }
@@ -2467,7 +2393,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 if segs.is_empty() || segs.len() > 4096 {
                     return Err(invalid("a loft section has no curves, or too many"));
                 }
-                check_chains(std::slice::from_ref(segs), "loft")?;
+                crate::checks::chains(std::slice::from_ref(segs), "loft")?;
                 if loft_section_closed(segs) {
                     return Err(KernelError::Failed("not supported yet: a closed section in a loft through 3D sketch curves".into()));
                 }

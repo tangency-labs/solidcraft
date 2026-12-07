@@ -3,75 +3,22 @@
 //! read through the kernel interface alone, so a kernel built outside this tree makes bodies with
 //! no type the router names (`docs/design/kernel-layer.md` §12, "Decoupling stages").
 //!
-//! The router chooses and registers the kernel; the choice and the fallback counts live in the
-//! kernel interface ([`solidcraft_kernel_api::asked`]), because solidcore's operations ask the
-//! kernel from inside (a body another kernel holds, met mid-operation) and this crate cannot depend
-//! on the router. Each operation routed this way asks the kernel first; one the kernel does not
-//! take (`None`), or answers with an error or a panic (logged), runs on solidcore as it would with
-//! no kernel registered. Builds we ship register none.
+//! The router chooses and registers the kernel, and asks it first for each operation it routes;
+//! the choice and the fallback counts live in the kernel interface
+//! ([`solidcraft_kernel_api::asked`]), because solidcore's operations count from inside (a body
+//! another kernel holds, met mid-operation) and this crate cannot depend on the router. What is
+//! left here is that count ([`fell_back`]) and the kernel a report names ([`registered`]). Builds
+//! we ship register none.
 
 #[cfg(feature = "backend-loopback")]
 pub(crate) use solidcraft_kernel_api::asked::bypassed;
 #[cfg(test)]
 pub(crate) use solidcraft_kernel_api::asked::{fallbacks, with};
-use solidcraft_kernel_api::{BackendError, HeldKernel};
 
 /// The kernel registered for the whole program, whatever a thread set with `with`: its name and
 /// version, for what a report records ([`solidcraft_kernel_api::asked::registered`]).
 pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<String>)> {
     solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
-}
-
-/// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
-/// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
-/// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
-/// fallback is counted ([`fell_back`]), whatever the run's fallback policy: for what is no
-/// modelling operation (a stored body read back).
-pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
-    asked(what, ask, false).and_then(crate::Result::ok)
-}
-
-/// [`run`] for a modelling operation: `Some(Err(..))` when the kernel did not make it and the
-/// run refuses solidcore's answer instead ([`solidcraft_kernel_api::asked::Fallback::Refuse`],
-/// [`crate::KernelError::Refused`]); `None` when no kernel is asked or solidcore runs it,
-/// counted.
-pub(crate) fn ask<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<crate::Result<T>> {
-    asked(what, ask, true)
-}
-
-fn asked<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>, may_refuse: bool) -> Option<crate::Result<T>> {
-    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
-    use solidcraft_kernel_api::asked::{Outcome, counted};
-    let name = kernel.backend().0;
-    // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
-    // loopback) runs them on its own forms of the bodies, which it does not hold as bodies, and
-    // asking it for those would count fallbacks that are its own answer.
-    let answer = || solidcraft_kernel_api::asked::bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
-    let why = match crate::guard(what, answer) {
-        Ok(Some(made)) => {
-            counted(what, name, Outcome::Made);
-            return Some(Ok(made));
-        }
-        Ok(None) => {
-            counted(what, name, Outcome::Declined);
-            fell_back(&format!("{what}: {name} does not take it"));
-            "does not take it".to_owned()
-        }
-        Err(e) => {
-            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
-            counted(what, name, Outcome::Failed);
-            fell_back(&format!("{what}: {name} failed"));
-            format!("failed ({e})")
-        }
-    };
-    refused(may_refuse, what, name, why).map(Err)
-}
-
-/// The refusal of operation `what` the kernel `kernel` did not make (`why`), when the run takes
-/// no fallback to solidcore ([`solidcraft_kernel_api::asked::Fallback::Refuse`]).
-fn refused(may_refuse: bool, what: &str, kernel: &str, why: String) -> Option<crate::KernelError> {
-    use solidcraft_kernel_api::asked::{Fallback, fallback};
-    (may_refuse && fallback() == Fallback::Refuse).then(|| crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.to_owned(), why })
 }
 
 /// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
@@ -87,7 +34,7 @@ pub(crate) fn fell_back(what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel_api::BackendId;
+    use solidcraft_kernel_api::{BackendId, HeldKernel};
     use std::sync::Arc;
 
     #[derive(Debug)]

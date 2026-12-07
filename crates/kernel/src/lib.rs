@@ -14,6 +14,7 @@
 //! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
 //! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
 //! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
+//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; the
 //! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
@@ -45,7 +46,7 @@ pub mod developables;
 #[cfg(feature = "solidcore")]
 mod exchange;
 #[cfg(feature = "solidcore")]
-pub use exchange::{step_brep_with_forms, step_string};
+pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
 #[cfg(feature = "solidcore")]
@@ -88,6 +89,14 @@ pub mod query;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
+#[cfg(feature = "solidcore")]
+mod sheets;
+#[cfg(feature = "solidcore")]
+pub use sheets::{
+    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides,
+    revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
+    sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
+};
 /// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
 #[cfg(not(feature = "solidcore"))]
 pub mod stub;

@@ -498,11 +498,11 @@ pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;
 pub use native::brep_record;
-pub use native::decode_native_body;
 pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;
 pub use native::smlib_body;
+pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
@@ -564,7 +564,7 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-#[cfg(any(test, feature = "backend-loopback"))]
+#[cfg(feature = "backend-loopback")]
 pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;

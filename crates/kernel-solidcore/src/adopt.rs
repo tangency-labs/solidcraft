@@ -351,3 +351,21 @@ pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepO
 pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
     crate::sweep_api::point_path(path)
 }
+
+/// The segments a sweep follows along a path through 3D sketch curves: each spline as its
+/// spans, each polyline as the lines between its points.
+///
+/// # Errors
+/// A path with no segment, or one that is not finite.
+pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
+    path.segs()
+}
+
+/// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.
+///
+/// # Errors
+/// A path of fewer than 2 or more than 100 000 points, or a point that is not finite.
+pub fn polyline_path(points: &[solidcore_record::Vec3]) -> crate::Result<Vec<crate::PathSeg>> {
+    let pts = crate::sweep_path::clean(points)?;
+    Ok(pts.windows(2).map(|w| crate::PathSeg::Line { a: w[0], b: w[1] }).collect())
+}
