@@ -196,6 +196,8 @@ pub struct WeldPanelState {
     pub staggered: bool,
     pub ends: usize,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -244,6 +246,7 @@ impl Default for WeldPanelState {
             staggered: false,
             ends: 0,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
