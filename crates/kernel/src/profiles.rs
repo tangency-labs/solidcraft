@@ -3,17 +3,17 @@
 //! planar faces, a ball, the pieces a record curve gives a profile, and a planar segment's Bézier
 //! spans.
 
-use solidcore_record::Seg2;
-use solidcore_record::brep::Curve;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::affine::Matrix;
 use solidcraft_kernel_api::profiles::Profiles;
+use solidcraft_kernel_api::record::Seg2;
+use solidcraft_kernel_api::record::brep::Curve;
 
 pub use solidcraft_kernel_api::profiles::{ProfileCurve, ProfileRefused};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
-use crate::body::Body;
+use crate::Body;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel that makes bodies from profiles.
 fn kernel() -> Solidcore {

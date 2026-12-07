@@ -1366,7 +1366,7 @@ fn three_d_sketch_curves() {
     assert!((ends[0].x + ends[1].x).abs() < tol, "{ends:?}");
     // Along its exact curves (the wire's points are its spans' polygon), on the sphere's top.
     for c in &w.exact {
-        let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+        let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&c.curve).unwrap();
         for k in 0..=32 {
             let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
             assert!((p.len() - 20.0).abs() < tol && p.y.abs() < tol && p.z >= top - tol, "{p:?}");
@@ -4969,7 +4969,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let on_top =
         |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
     let rim = record.edges.iter().find(|e| on_top(e) && !matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })).unwrap();
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(rim.parameters()).unwrap();
+    let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rim.parameters()).unwrap();
     let [t0, t1] = rim.interval;
     let line: Vec<_> = (0..=200_000).map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 200_000.0).unwrap()).collect();
     let ci = ss.sketch.curve_index(lc[0]["id"].as_str().unwrap()).unwrap();
@@ -5314,4 +5314,39 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     let sk = &st.sketch(coplanar).unwrap().sketch;
     assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
+}
+
+/// Where a spline's extrusion meets a sphere, the intersection curve's pieces come from the kernel
+/// as cubic spans joined at knots held three times. They meet with one derivative there, so each
+/// joint keeps two copies: about two control points a span instead of three (a 21-span piece holds
+/// 44, not 64), the same curve within rounding of the bodies' size.
+#[test]
+fn intersection_curve_pieces_keep_no_joint_they_run_through_smoothly() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 30, "center": [20, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": 2, "curve": "s1"}, "b": {"body": "Body1"}}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let mut pieces = 0;
+    for w in &sk.wires {
+        for piece in &w.exact {
+            let solidcraft_kernel::api::record::brep::Curve::Spline { knots, points } = &piece.curve else { continue };
+            pieces += 1;
+            let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+            let mut inner: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            inner.dedup();
+            let spans = inner.len() + 1;
+            // A cubic on single or double inner knots holds at most 2 spans + 2 points; the Bezier
+            // form held 3 spans + 1.
+            assert!(points.len() <= 2 * spans + 2, "{} points over {spans} spans", points.len());
+            assert!(
+                knots.windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2] && w[0] > lo && w[2] < hi)),
+                "a joint is still held three times: {knots:?}"
+            );
+        }
+    }
+    assert!(pieces > 0, "the intersection curve has spline pieces");
 }

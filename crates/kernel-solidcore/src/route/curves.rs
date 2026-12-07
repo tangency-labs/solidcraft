@@ -66,6 +66,13 @@ pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Cu
     }
 }
 
+/// `curve` with the joints it does not need taken out ([`Curves::without_smooth_joints`]).
+pub fn without_smooth_joints(curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.without_smooth_joints(curve, tolerance),
+    }
+}
+
 /// The cubic Bézier through `points` as pieces a model keeps, each with its standing.
 pub fn cubic_pieces(points: [[f64; 3]; 4]) -> Result<Vec<CubicPiece>, CurveRefused> {
     match which(OpKind::Curves) {

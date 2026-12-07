@@ -4,7 +4,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
 use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::SurfaceEval;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::*;
 
