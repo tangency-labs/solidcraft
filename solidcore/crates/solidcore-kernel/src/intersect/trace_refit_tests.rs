@@ -788,6 +788,72 @@ fn a_run_of_spans_under_the_floor_is_collapsed_into_one_joint_within_its_bound()
     assert_eq!(kept.after, before);
 }
 
+/// Two runs under the floor inside one trace piece (simple knots between the stations `0.5`
+/// and `0.525`) are each collapsed over the run and the one span after it, so their moves do
+/// not meet: the family's bound with both collapsed is the larger of the two alone, not their
+/// sum, and each member stays within it of its source at every parameter.
+#[test]
+fn runs_under_the_floor_in_one_piece_are_collapsed_over_parameters_that_do_not_meet() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (_, c3, c2) = trace();
+    let (t3, t2) = (nl(&c3), nl(&c2));
+    let family = |ins: &[f64]| {
+        let r3 = t3.refine(ins).unwrap();
+        let mut r2 = t2.refine(ins).unwrap();
+        for q in r2.cpts_mut() {
+            q.z = NOZ;
+        }
+        (
+            Curve::from(BSplineCurve::from_nurb(r3, 3, false)),
+            Curve::from(BSplineCurve::from_nurb(r2, 2, false)),
+        )
+    };
+    let (floor, budget) = (1e-3, 1e-2);
+    let collapsed = |ins: &[f64]| {
+        let (c3, c2) = family(ins);
+        let before = nl(&c3).cpts().len();
+        let refit = TraceRefit {
+            curves: vec![c3.clone(), c2.clone()],
+            bounds: vec![0.0, 0.0],
+            // (a dense source: the joints inserted at the runs and past them add points)
+            before: before + 100,
+            after: before,
+        };
+        let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+        (collapse_short_runs(&k, &members, refit, budget, floor), c3, c2)
+    };
+    let (one, _, _) = collapsed(&[0.505, 0.505 + 2e-8, 0.52]);
+    let (two, _, _) = collapsed(&[0.515, 0.515 + 2e-8, 0.52]);
+    let (both, c3, c2) = collapsed(&[0.505, 0.505 + 2e-8, 0.515, 0.515 + 2e-8, 0.52]);
+    let mut breaks = nl(&both.curves[0]).knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    for m in 0..2 {
+        let (a, b, ab) = (one.bounds[m], two.bounds[m], both.bounds[m]);
+        assert!(a > 0.0 && b > 0.0, "{a:e} {b:e}");
+        assert!(ab <= a.max(b) * (1.0 + 1e-9), "member {m}: {ab:e} past {a:e}, {b:e}");
+    }
+    let (f3, f2, s3, s2) = (
+        nl(&both.curves[0]),
+        nl(&both.curves[1]),
+        nl(&c3),
+        nl(&c2),
+    );
+    let mut samples: Vec<f64> = (0..=4000).map(|i| 0.49 + 0.04 * f64::from(i) / 4000.0).collect();
+    samples.extend([0.505, 0.505 + 1e-8, 0.505 + 2e-8, 0.515, 0.515 + 1e-8, 0.515 + 2e-8]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(gap <= both.bounds[0], "3D at {t}: {gap:e} > {:e}", both.bounds[0]);
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(gap <= both.bounds[1], "UV image at {t}: {gap:e} > {:e}", both.bounds[1]);
+    }
+}
+
 /// The path `(0.6 + (0.4 + 1e-7) t, 0.3 + 0.4 t + 0.05 sin 3t)`: it ends `1e-7` past the
 /// saddle's `u = 1`.
 fn a_rounding_past(t: f64) -> ([f64; 2], [f64; 2]) {

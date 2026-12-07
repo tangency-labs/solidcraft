@@ -88,11 +88,10 @@
 //! **Runs under the floor.** A fit can still hold spans under `min_span`: between two corners
 //! it holds (the source's knots there), or in a kept span (the source's own). Each maximal run
 //! of such spans `[a, b]` is collapsed into one C0 joint where the family's bounds allow it
-//! ([`collapse_short_runs`]): every member holds `a` and `b` `p` times (knot insertion, exact),
-//! the run's points are dropped and the piece after it, up to the next knot held `p` times
-//! (`d`), is moved onto `[a, d]` by an affine map, its first point replaced by the member's
-//! point at `a` (at the curve's end the piece before it is moved instead, so the ends stay
-//! exact). Proof of the bound: one control point moved by `m` moves the curve by at most `m`
+//! ([`collapse_short_runs`]): every member holds `a`, `b` and the next knot past the run (`d`)
+//! `p` times (knot insertion, exact), the run's points are dropped and the span after it is
+//! moved onto `[a, d]` by an affine map, its first point replaced by the member's point at `a`
+//! (at the curve's end the span before it is moved instead, so the ends stay exact). Proof of the bound: one control point moved by `m` moves the curve by at most `m`
 //! (the basis is nonnegative and sums to one); the map moves a parameter by at most `b - a`;
 //! over `[a, b]` the source lies in the hull of the run's points. So at every parameter the
 //! collapsed member is within `D + L (b - a)` of the fit, `D` the largest distance from the
@@ -101,9 +100,9 @@
 //! replaced). For a UV member that is turned into 3D through the surface's partials over the
 //! box of the run's and the piece's points (the joints of the old and new curve there lie in
 //! it), with the offset's proved jump across a C0 knot line in it; a box holding a crease (no
-//! jump proved) is not collapsed. A collapse moves the members over `[a, d]` only, so its
-//! bound adds to those of earlier collapses over the same parameters and a member's bound grows
-//! by the largest such sum; a run is collapsed only where that stays within the budget. The
+//! jump proved) is not collapsed. A collapse moves the members over `[a, d]` only, and keeps
+//! their points at `a` and `d` to the bit, so its bound adds to those of earlier collapses over
+//! the same open parameters and a member's bound grows by the largest such sum; a run is collapsed only where that stays within the budget. The
 //! parameters move inside that bound, so every
 //! reader that pairs a member with another curve at one parameter stays within it too. Where a
 //! run is left for want of room (the fit took most of the budget), the family is fitted again
@@ -662,10 +661,11 @@ fn collapse_short_runs(
             break;
         };
         let collapsed = collapse_run(k, members, &curves, run).map(|(next, extra, over)| {
-            // (the extra over earlier collapses meeting these parameters)
+            // (the extra over earlier collapses meeting these parameters: one ending where
+            // this one starts moves nothing there, the joint's point is kept to the bit)
             let mut sum = extra;
             for (r, s) in &regions {
-                if r[0] <= over[1] && over[0] <= r[1] {
+                if r[0] < over[1] && over[0] < r[1] {
                     for (x, y) in sum.iter_mut().zip(s) {
                         *x = up(*x + y);
                     }
@@ -767,19 +767,15 @@ fn collapse_run(
         return None;
     }
     let held = |x: f64| kv.iter().filter(|&&q| q == x).count();
-    // the piece's far joint: the next knot held p times (or the end)
+    // the piece's far joint: the next knot past the run (or the end), held p times after the
+    // insertion below, so the collapse moves the members over the run and one span only
     let far = if right {
-        kv.iter()
-            .copied()
-            .find(|&q| q > b && (q == hi || held(q) >= p))?
+        kv.iter().copied().find(|&q| q > b)?
     } else {
-        kv.iter()
-            .rev()
-            .copied()
-            .find(|&q| q < a && (q == lo || held(q) >= p))?
+        kv.iter().rev().copied().find(|&q| q < a)?
     };
     let mut insert = Vec::new();
-    for x in [a, b] {
+    for x in [a, b, far] {
         if x > lo && x < hi {
             insert.extend(core::iter::repeat_n(x, p.saturating_sub(held(x))));
         }
