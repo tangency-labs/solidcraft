@@ -2524,6 +2524,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 least.radius,
                 Judge::StaysInside(&faces),
                 &mut probe,
+                false,
             )?;
             if s.found && s.keeps {
                 continue;
