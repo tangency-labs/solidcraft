@@ -630,9 +630,10 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
 }
 
 #[test]
-fn a_pitch_circle_draws_one_chain_circle_and_a_radial_line_per_hole() {
+fn a_pitch_circle_draws_two_chain_half_circles_and_a_radial_line_per_hole() {
     use solidcraft_geom::paper::{Item, ObjectKind};
     use solidcraft_kernel::api::record::Seg2;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
     let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
     let id = ids::decode(circle.as_str().unwrap()).unwrap();
@@ -652,14 +653,23 @@ fn a_pitch_circle_draws_one_chain_circle_and_a_radial_line_per_hole() {
             _ => None,
         })
         .collect();
+    // Two half circles about one centre, split a quarter turn either side of the first hole, so a
+    // dash sits on the first hole and opposite it.
     let round: Vec<_> = paths.iter().flatten().filter(|seg| matches!(seg, Seg2::Arc { .. })).collect();
-    assert!(
-        matches!(round.as_slice(), [Seg2::Arc { radius, sweep, .. }] if (radius - 30.0).abs() < 1e-9 && (sweep - std::f64::consts::TAU).abs() < 1e-12),
-        "{round:?}"
-    );
-    let Seg2::Arc { center, .. } = round[0] else { panic!("{round:?}") };
+    let [Seg2::Arc { center, radius, start, sweep }, Seg2::Arc { center: other, radius: r2, start: s2, sweep: w2 }] = round.as_slice() else {
+        panic!("{round:?}")
+    };
+    for (r, w) in [(radius, sweep), (r2, w2)] {
+        assert!((r - 30.0).abs() < 1e-9 && (w - PI).abs() < 1e-12, "{round:?}");
+    }
+    assert!(center.dist(*other) < 1e-9, "{round:?}");
+    // The same angle, a whole number of turns apart.
+    let same = |a: f64, b: f64| ((a - b).rem_euclid(TAU) + 1e-9).rem_euclid(TAU) < 2e-9;
+    assert!(same(*s2, start + PI), "together a full turn: {round:?}");
     let radial: Vec<_> = paths.iter().flatten().filter_map(|seg| if let Seg2::Line { a, b } = seg { Some((*a, *b)) } else { None }).collect();
     assert_eq!(radial.len(), 4, "{radial:?}");
+    let first = (radial[0].0 + radial[0].1) * 0.5 - *center;
+    assert!(same(*start, first.y.atan2(first.x) - FRAC_PI_2), "split a quarter turn before the first hole: {round:?} {first:?}");
     for (a, b) in radial {
         // 2 x (hole radius 4 + overshoot 2), along the line from the circle's centre.
         assert!((a.dist(b) - 12.0).abs() < 1e-9, "{a:?} {b:?}");
