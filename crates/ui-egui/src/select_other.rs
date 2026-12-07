@@ -248,10 +248,181 @@ pub struct State {
     armed: Option<(Pos2, Held, By, HoldContext)>,
     /// The armed press moved on: the viewport draws a selection box from it.
     area: bool,
+    /// Keep the filter available through the release frame, after `area` is cleared.
+    area_chips: bool,
+    chip_rects: Vec<(AreaFilter, Rect)>,
+    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, egui::InputState)>,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
     cycle: Option<Cycle>,
+}
+
+/// The held box uses the toolbar's modes and category switches, with no separate picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AreaFilter {
+    All,
+    Bodies,
+    Faces,
+    Edges,
+}
+
+impl AreaFilter {
+    fn active(self, app: &SolveApp) -> bool {
+        let mode = crate::selection_mode::picks(app);
+        let on = |id: &str| !app.ui.pick_off.iter().any(|x| x == id);
+        match self {
+            Self::All => mode == solidcraft_engine::PickMode::Faces && app.ui.pick_off.is_empty(),
+            Self::Bodies => mode.whole(),
+            Self::Faces => mode == solidcraft_engine::PickMode::Faces && on("faces") && !on("edges"),
+            Self::Edges => mode == solidcraft_engine::PickMode::Faces && !on("faces") && on("edges"),
+        }
+    }
+
+    fn apply(self, app: &mut SolveApp) {
+        crate::selection_mode::set(app, if self == Self::Bodies { solidcraft_engine::PickMode::Bodies } else { solidcraft_engine::PickMode::Faces });
+        for id in
+            crate::selection_mode::SOLID_FILTERS.iter().map(|(id, _)| *id).chain(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, ..)| *id))
+        {
+            let enabled = self == Self::All || self == Self::Faces && id == "faces" || self == Self::Edges && id == "edges";
+            let off = app.ui.pick_off.iter().any(|x| x == id);
+            if enabled == off {
+                crate::selection_mode::toggle_filter(app, id);
+            }
+        }
+    }
+}
+
+/// The existing box picker accepts the same categories as a dialog's selection input.
+/// A mouse marquee keeps its established whole-body behaviour.
+pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
+    if !app.viewport.select_other.area_chips {
+        return None;
+    }
+    use crate::selection::{BODIES, EDGES, FACES, PROFILES};
+    let on = |id: &str| !app.ui.pick_off.iter().any(|x| x == id);
+    Some(if crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Sketch {
+        if on("sketch") { PROFILES } else { 0 }
+    } else if crate::selection_mode::picks(app).whole() {
+        BODIES
+    } else if !on("faces") && on("edges") {
+        EDGES
+    } else if on("faces") && !on("edges") {
+        FACES
+    } else {
+        let accepted = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(BODIES | PROFILES, |input| input.accept);
+        let mut mask = if on("faces") || on("edges") { accepted } else { accepted & PROFILES };
+        if !on("sketch") {
+            mask &= !PROFILES;
+        }
+        mask
+    })
+}
+
+/// Reserve a contact that starts on a chip before Pencil mode or camera navigation sees it.
+/// Only a lift on the same chip counts; a slide or cancellation leaves the filter alone.
+pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    if !app.viewport.select_other.area_chips && app.viewport.select_other.chip_touch.is_none() {
+        return;
+    }
+    let mut picked = None;
+    let mut pointer_rects = Vec::new();
+    let time = raw.time;
+    raw.events.retain(|event| {
+        let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return true };
+        let s = &mut app.viewport.select_other;
+        if *phase == egui::TouchPhase::Start
+            && s.area_chips
+            && s.chip_touch.is_none()
+            && let Some((filter, _)) = s.chip_rects.iter().find(|(_, r)| r.contains(*pos))
+        {
+            s.chip_touch = Some((*device_id, *id, *filter, egui::InputState::default()));
+        }
+        let Some((device, contact, filter, input)) = s.chip_touch.as_mut() else { return true };
+        if (*device, *contact) != (*device_id, *id) {
+            return true;
+        }
+        let mut events = vec![egui::Event::PointerMoved(*pos)];
+        if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End) {
+            events.push(egui::Event::PointerButton {
+                pos: *pos,
+                button: egui::PointerButton::Primary,
+                pressed: *phase == egui::TouchPhase::Start,
+                modifiers: Default::default(),
+            });
+        }
+        // Let egui judge this secondary contact independently of the first finger's drag.
+        // Preserve the hold gesture's generous click allowance for direct input.
+        *input = std::mem::take(input).begin_pass(
+            egui::RawInput { time, events, ..Default::default() },
+            false,
+            1.0,
+            egui::InputOptions { max_click_dist: TOUCH_HOLD_SLOP, ..Default::default() },
+        );
+        pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
+        if *phase == egui::TouchPhase::End
+            && s.area_chips
+            && input.pointer.could_any_button_be_click()
+            && !input.pointer.is_decidedly_dragging()
+            && s.chip_rects.iter().any(|(f, r)| *f == *filter && r.contains(*pos))
+        {
+            picked = Some(*filter);
+        }
+        if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+            s.chip_touch = None;
+        }
+        false
+    });
+    // Some backends also promote the second contact to pointer events. Keep the first
+    // contact's motion and release, which are outside these chip contact positions.
+    raw.events.retain(|e| match e {
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => !pointer_rects.iter().any(|r| r.contains(*pos)),
+        egui::Event::PointerGone => pointer_rects.is_empty(),
+        _ => true,
+    });
+    if let Some(filter) = picked {
+        filter.apply(app);
+    }
+}
+
+pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(bx) = app.viewport.boxsel.as_ref().filter(|_| app.viewport.select_other.area_chips) else {
+        app.viewport.select_other.area_chips = false;
+        app.viewport.select_other.chip_rects.clear();
+        return;
+    };
+    let t = Tokens::get();
+    let size = vec2(320.0, 60.0);
+    let origin = app.viewport.select_other.armed.map_or(bx.rect.left_top(), |(p, _, _, _)| p);
+    let at = crate::context_menu::place(origin, vec2(0.0, 8.0), size, ctx.content_rect());
+    let mut rects = Vec::new();
+    Container::new(ctx, Surface::Popup).area(egui::Id::unique("held_box_filters")).fixed_pos(at).constrain(true).order(egui::Order::Foreground).show(
+        ctx,
+        |ui| {
+            ui.horizontal(|ui| {
+                for (filter, text) in [
+                    (AreaFilter::All, tr!(app, "ui.area_filter_all")),
+                    (AreaFilter::Bodies, tr!(app, "ui.area_filter_bodies")),
+                    (AreaFilter::Faces, tr!(app, "ui.area_filter_faces")),
+                    (AreaFilter::Edges, tr!(app, "ui.area_filter_edges")),
+                ] {
+                    let (r, _) = ui.allocate_exact_size(vec2(68.0, 44.0), Sense::hover());
+                    let active = filter.active(app);
+                    ui.painter().rect(
+                        r,
+                        t.radius_sm,
+                        if active { t.accent_soft } else { t.panel_header },
+                        Stroke::new(1.0, t.border),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(t.font_panel), t.text);
+                    crate::scenario::publish_handle(&format!("area_filter:{filter:?}"), r.center());
+                    rects.push((filter, r));
+                }
+            });
+        },
+    );
+    app.viewport.select_other.chip_rects = rects;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -357,17 +528,17 @@ fn body_of(h: &Hit) -> Option<&str> {
 fn hit_depth(
     st: &solidcraft_engine::doc::ModelState,
     index: &std::collections::HashMap<&str, usize>,
-    o: solidcore_record::Vec3,
-    d: solidcore_record::Vec3,
+    o: cad_values::Vec3,
+    d: cad_values::Vec3,
     h: &Hit,
 ) -> Option<f64> {
-    let along = |p: solidcore_record::Vec3| Some((p - o).dot(d)).filter(|t| t.is_finite());
+    let along = |p: cad_values::Vec3| Some((p - o).dot(d)).filter(|t| t.is_finite());
     match h {
         Hit::Vertex { point, .. } | Hit::Face { point, .. } => along(*point),
         Hit::Edge { body, index: ei, mid, .. } => {
             let under = index.get(body.as_str()).and_then(|i| st.bodies.get(*i)).and_then(|b| {
                 let (m, place) = b.mesh_in_place();
-                let at = |p: solidcore_record::Vec3| solidcraft_engine::doc::apply_point(&place, p);
+                let at = |p: cad_values::Vec3| solidcraft_engine::doc::apply_point(&place, p);
                 let dd = d.dot(d);
                 m.edges
                     .get(*ei)?
@@ -964,7 +1135,11 @@ pub fn track_hold(
             area = false;
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
-            area |= hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
+            let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
+            if !area && moved {
+                app.viewport.select_other.area_chips = true;
+            }
+            area |= moved;
             app.viewport.select_other.area = area;
             if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
