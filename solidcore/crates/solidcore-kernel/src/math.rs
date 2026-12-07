@@ -3800,6 +3800,121 @@ mod cad_geom_pins {
         }
     }
 
+    /// Slice 5's kernel code from before it called cad-geom, verbatim on free functions.
+    mod before5 {
+        use crate::math::{det, Vec3, EFF_ZERO_SQ, PI};
+
+        /// `Err(true)` for no length, `Err(false)` for no perpendicular.
+        pub fn make_unit_ortho_vectors(
+            v: Vec3,
+            y_reference: Option<Vec3>,
+        ) -> Result<[Vec3; 3], bool> {
+            let x_axis = v.unitize().map_err(|_| true)?;
+            if let Some(y_ref) = y_reference {
+                let z_axis = x_axis.cross(y_ref);
+                let len_sq = z_axis.length_squared();
+                if len_sq > EFF_ZERO_SQ {
+                    let z_axis = z_axis.unitize_or_z();
+                    let y_axis = z_axis.cross(x_axis).unitize_or_z();
+                    return Ok([x_axis, y_axis, z_axis]);
+                }
+            }
+            let mut z_axis = x_axis.cross(Vec3::new(0.0, 1.0, 0.0));
+            let len_sq = z_axis.length_squared();
+            if len_sq < EFF_ZERO_SQ {
+                z_axis = x_axis.cross(Vec3::new(0.0, 0.0, 1.0));
+                if z_axis.length_squared() < EFF_ZERO_SQ {
+                    return Err(false);
+                }
+            }
+            let z_axis = z_axis.unitize_or_z();
+            let y_axis = z_axis.cross(x_axis).unitize_or_z();
+            Ok([x_axis, y_axis, z_axis])
+        }
+
+        pub fn signed_unit_angle(n: Vec3, start: Vec3, end: Vec3) -> Option<f64> {
+            if ![n, start, end]
+                .iter()
+                .all(|v| (v.length_squared() - 1.0).abs() <= 1e-9)
+                || n.dot(start).abs() > 1e-9
+                || n.dot(end).abs() > 1e-9
+            {
+                return None;
+            }
+            let sin = n.dot(start.cross(end));
+            let cos = start.dot(end).clamp(-1.0, 1.0);
+            Some(if cos < 0.0 && sin.abs() < 1e-12 {
+                PI
+            } else {
+                det::atan2(sin, cos)
+            })
+        }
+    }
+
+    /// Slice 5: orthonormal frames and signed angles between unit directions.
+    #[test]
+    fn cad_geom_frames_and_signed_angles_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0005_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let b3 = |p: [f64; 3]| bits3(p);
+        let fr = |r: Result<[Vec3; 3], bool>| r.map(|f| f.map(|p| b3(p.to_array())));
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // references along the vector, and vectors along the y axis
+            let a = if g.next() % 5 == 0 {
+                [1e-9 * a[0], a[1], 0.0]
+            } else {
+                a
+            };
+            let y_ref = match g.next() % 3 {
+                0 => None,
+                1 => Some([a[0] * 2.0, a[1] * 2.0, a[2] * 2.0]),
+                _ => Some(b),
+            };
+            let new = cad_geom::vector::unit_ortho_vectors(a, y_ref)
+                .map(|f| f.map(b3))
+                .map_err(|e| e == cad_geom::vector::OrthoRefused::NoLength);
+            assert_eq!(
+                new,
+                fr(before5::make_unit_ortho_vectors(v(a), y_ref.map(v))),
+                "{a:?} {y_ref:?}"
+            );
+            assert_eq!(
+                v(a).make_unit_ortho_vectors(y_ref.map(v))
+                    .ok()
+                    .map(|f| f.map(|p| b3(p.to_array()))),
+                before5::make_unit_ortho_vectors(v(a), y_ref.map(v))
+                    .ok()
+                    .map(|f| f.map(|p| b3(p.to_array())))
+            );
+            // unit directions square to a unit normal, from random frames
+            if let Ok([n, s, _]) = cad_geom::vector::unit_ortho_vectors(a, Some(b)) {
+                let t = g.f();
+                let (sn, cs) = (det::sin(t), det::cos(t));
+                let e = cad_geom::vector::unit_or_z([s[0] * cs, s[1] * cs, s[2] * cs]);
+                for (start, end) in [
+                    (s, e),
+                    (s, [-s[0], -s[1], -s[2]]),
+                    (s, s),
+                    (n, s),
+                    (s, [s[0] * sn, s[1], s[2]]),
+                ] {
+                    assert_eq!(
+                        cad_geom::vector::signed_unit_angle(n, start, end).map(Canon::canon),
+                        before5::signed_unit_angle(v(n), v(start), v(end)).map(Canon::canon),
+                        "{n:?} {start:?} {end:?}"
+                    );
+                    assert_eq!(
+                        v(n).signed_unit_angle(v(start), v(end))
+                            .ok()
+                            .map(Canon::canon),
+                        before5::signed_unit_angle(v(n), v(start), v(end)).map(Canon::canon)
+                    );
+                }
+            }
+        }
+    }
+
     /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.
     #[test]
     fn a_refusal_reads_invalid_argument() {

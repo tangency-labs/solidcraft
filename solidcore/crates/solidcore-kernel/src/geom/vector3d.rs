@@ -683,34 +683,19 @@ impl Vec3 {
     /// [`SolidError::InvalidInput`] when `self` has zero length; `SM_ERR`
     /// ([`GeomFailure`](crate::error::geom::GeomFailure)) if no perpendicular can be found.
     pub fn make_unit_ortho_vectors(self, y_reference: Option<Self>) -> Result<[Self; 3]> {
-        let x_axis = self.unitize()?;
-
-        if let Some(y_ref) = y_reference {
-            let z_axis = x_axis.cross(y_ref);
-            let len_sq = z_axis.length_squared();
-            if len_sq > EFF_ZERO_SQ {
-                let z_axis = z_axis.unitize_or_z();
-                let y_axis = z_axis.cross(x_axis).unitize_or_z();
-                return Ok([x_axis, y_axis, z_axis]);
-            }
+        use cad_geom::vector::OrthoRefused;
+        match cad_geom::vector::unit_ortho_vectors(self.to_array(), y_reference.map(Self::to_array))
+        {
+            Ok(frame) => Ok(frame.map(Self::from_array)),
+            Err(OrthoRefused::NoLength) => Err(SolidError::InvalidInput {
+                operation: "geom::vector3d::Vec3::unitize",
+                reason: "zero-length vector",
+            }),
+            Err(OrthoRefused::NoPerpendicular) => Err(SolidError::geom(
+                "geom::vector3d::Vec3::make_unit_ortho_vectors",
+                GeomFailure::NoPerpendicular,
+            )),
         }
-        // If made it to here choose arbitrary axis
-        let mut z_axis = x_axis.cross(Self::new(0.0, 1.0, 0.0));
-        let len_sq = z_axis.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            z_axis = x_axis.cross(Self::new(0.0, 0.0, 1.0));
-            if z_axis.length_squared() < EFF_ZERO_SQ {
-                // reached when `self` overflows: unitizing a vector whose squared
-                // length is infinite gives a zero vector
-                return Err(SolidError::geom(
-                    "geom::vector3d::Vec3::make_unit_ortho_vectors",
-                    GeomFailure::NoPerpendicular,
-                ));
-            }
-        }
-        let z_axis = z_axis.unitize_or_z();
-        let y_axis = z_axis.cross(x_axis).unitize_or_z();
-        Ok([x_axis, y_axis, z_axis])
     }
 
     /// The out-params upstream's `MakeUnitOrthoVectors` has written when it fails
@@ -881,24 +866,11 @@ impl Vec3 {
     /// # Errors
     /// [`SolidError::InvalidInput`] for non-finite, non-unit or non-perpendicular directions.
     pub fn signed_unit_angle(self, start: Self, end: Self) -> Result<f64> {
-        if ![self, start, end]
-            .iter()
-            .all(|v| (v.length_squared() - 1.0).abs() <= 1e-9)
-            || self.dot(start).abs() > 1e-9
-            || self.dot(end).abs() > 1e-9
-        {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::signed_unit_angle(self.to_array(), start.to_array(), end.to_array())
+            .ok_or(SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::signed_unit_angle",
                 reason: "expected unit directions perpendicular to a unit normal",
-            });
-        }
-        let sin = self.dot(start.cross(end));
-        let cos = start.dot(end).clamp(-1.0, 1.0);
-        Ok(if cos < 0.0 && sin.abs() < 1e-12 {
-            PI
-        } else {
-            det::atan2(sin, cos)
-        })
+            })
     }
 
     /// Counter-clockwise angle in radians, in `[-PI, PI]`, from `start` to `end`

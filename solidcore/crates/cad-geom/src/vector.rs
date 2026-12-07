@@ -17,7 +17,7 @@ pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// The dot product, summed x, y, z in that order.
 #[must_use]
 #[inline]
-pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (a[0] * b[0]) + (a[1] * b[1]) + (a[2] * b[2])
 }
 
@@ -132,4 +132,74 @@ pub fn length_and_unit(v: [f64; 3]) -> Option<(f64, [f64; 3])> {
 #[inline]
 pub fn length(v: [f64; 3]) -> f64 {
     non_negative_sqrt(length_squared(v))
+}
+
+/// `v` made unit, or `[0, 0, 1]` for a squared length below [`EFF_ZERO_SQ`].
+#[must_use]
+pub fn unit_or_z(v: [f64; 3]) -> [f64; 3] {
+    unit(v).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// Why [`unit_ortho_vectors`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrthoRefused {
+    /// The vector's squared length is below [`EFF_ZERO_SQ`].
+    NoLength,
+    /// No perpendicular was found (a vector whose square overflows).
+    NoPerpendicular,
+}
+
+/// An orthonormal frame `[x, y, z]` with `x` along `v`: `y` in the plane of `v` and `y_reference`
+/// (on its side) when that is given and not parallel to `v`, else perpendicular to `x` trying
+/// `(0, 1, 0)` then `(0, 0, 1)`; `z = x × y`.
+///
+/// # Errors
+/// [`OrthoRefused`]: `v` of no length, or no perpendicular found.
+pub fn unit_ortho_vectors(
+    v: [f64; 3],
+    y_reference: Option<[f64; 3]>,
+) -> Result<[[f64; 3]; 3], OrthoRefused> {
+    let x_axis = unit(v).ok_or(OrthoRefused::NoLength)?;
+    if let Some(y_ref) = y_reference {
+        let z_axis = cross(x_axis, y_ref);
+        let len_sq = length_squared(z_axis);
+        if len_sq > EFF_ZERO_SQ {
+            let z_axis = unit_or_z(z_axis);
+            let y_axis = unit_or_z(cross(z_axis, x_axis));
+            return Ok([x_axis, y_axis, z_axis]);
+        }
+    }
+    let mut z_axis = cross(x_axis, [0.0, 1.0, 0.0]);
+    let len_sq = length_squared(z_axis);
+    if len_sq < EFF_ZERO_SQ {
+        z_axis = cross(x_axis, [0.0, 0.0, 1.0]);
+        if length_squared(z_axis) < EFF_ZERO_SQ {
+            return Err(OrthoRefused::NoPerpendicular);
+        }
+    }
+    let z_axis = unit_or_z(z_axis);
+    let y_axis = unit_or_z(cross(z_axis, x_axis));
+    Ok([x_axis, y_axis, z_axis])
+}
+
+/// The signed angle in radians about the unit `normal`, from the unit `start` to the unit `end`
+/// (both square to `normal`, to 1e-9), in `(-PI, PI]`: a half turn is `PI`. `None` for inputs that
+/// are not unit or not square to the normal.
+#[must_use]
+pub fn signed_unit_angle(normal: [f64; 3], start: [f64; 3], end: [f64; 3]) -> Option<f64> {
+    if ![normal, start, end]
+        .iter()
+        .all(|v| (length_squared(*v) - 1.0).abs() <= 1e-9)
+        || dot(normal, start).abs() > 1e-9
+        || dot(normal, end).abs() > 1e-9
+    {
+        return None;
+    }
+    let sin = dot(normal, cross(start, end));
+    let cos = dot(start, end).clamp(-1.0, 1.0);
+    Some(if cos < 0.0 && sin.abs() < 1e-12 {
+        core::f64::consts::PI
+    } else {
+        crate::det::atan2(sin, cos)
+    })
 }
