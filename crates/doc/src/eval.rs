@@ -7846,6 +7846,10 @@ fn now() -> web_time::Instant {
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
 ///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+/// - a wall thicker than a face of the input curves ([`kernel::KernelError::WallFolds`]): the
+///   fold is proved on the input face's own net (`certify_regular` over its parameter box),
+///   before any wall is built and whatever the rigor, so a certified run proves the same fold
+///   (T-5017: 4.2 s fast and 4.2 s again certified, the same fold at the same point);
 /// - a blend whose corner's edges the kernel could not compute
 ///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
@@ -7861,7 +7865,10 @@ fn proofs_cannot_change(error: &DocError) -> bool {
     use kernel::KernelError as K;
     matches!(
         error,
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
+            | DocError::Unknown(_)
+            | DocError::Reselect { .. }
+            | DocError::LostProjections { .. }
     )
 }
 
