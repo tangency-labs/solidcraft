@@ -176,15 +176,92 @@ const MAX_CACHED: usize = 2 * MAX_PAIRS;
 
 /// Pairs measured before, by the two bodies' geometry where they stood
 /// ([`solidcraft_doc::ModelBody::geometry_key`]) and the settings that shape the result
-/// (clearance, smallest overlap, tolerance).
+/// (clearance, smallest overlap, tolerance); and the bodies' triangle sets ([`SetCache`]).
 #[derive(Default)]
-pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>);
+pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>, SetCache);
 
 impl PairCache {
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+        self.1 = SetCache::default();
     }
 }
+
+/// A triangle set's key: the address of the shared mesh it was built from and the bits of the
+/// placement that moved it (`None`: unmoved).
+type SetKey = (usize, Option<[[u64; 4]; 4]>);
+
+/// The triangle sets `inspect.clearance` indexed its bodies' meshes into, by the mesh and the
+/// placement they were built from, so a body that neither changed nor moved since (one that
+/// stays put at each step of a sweep) is not indexed again.
+///
+/// Why a set taken from here is the set a new build would make, bit for bit: a set is a function
+/// of the mesh's points, triangles and faces and of the placement's bits alone
+/// ([`TriangleSet::try_from_indexed`]), and the key holds those bits. Each entry keeps a weak
+/// reference to its mesh. While it does, no other mesh can be given that address, and the mesh
+/// cannot be changed in place: [`Arc::get_mut`] refuses a shared mesh and [`Arc::make_mut`]
+/// moves it to a new address. So the mesh found at an entry's address is the very one its set
+/// was built from.
+///
+/// It holds at most the live shapes' budget ([`shape_cache_budget`]): the sets of meshes that are
+/// gone are dropped, and it starts over when full.
+#[derive(Default)]
+struct SetCache {
+    sets: HashMap<SetKey, (std::sync::Weak<Mesh>, Arc<TriangleSet>)>,
+    bytes: usize,
+    /// Sets built, and sets taken from here instead.
+    #[cfg(test)]
+    built: usize,
+    #[cfg(test)]
+    reused: usize,
+}
+
+impl SetCache {
+    fn key(mesh: &Arc<Mesh>, transform: Option<&solidcraft_doc::Mat>) -> SetKey {
+        (Arc::as_ptr(mesh) as usize, transform.map(|m| m.map(|column| column.map(f64::to_bits))))
+    }
+
+    /// The set built before from `mesh` moved by `transform`, if it is kept.
+    fn get(&mut self, mesh: &Arc<Mesh>, transform: Option<&solidcraft_doc::Mat>) -> Option<Arc<TriangleSet>> {
+        // The key holds `mesh`'s address, which the entry's weak reference has kept for it.
+        let (_, set) = self.sets.get(&Self::key(mesh, transform))?;
+        #[cfg(test)]
+        {
+            self.reused += 1;
+        }
+        Some(set.clone())
+    }
+
+    /// Keeps sets just built, each with the mesh and placement it was built from, within `budget`
+    /// bytes.
+    fn keep<'m>(&mut self, fresh: impl IntoIterator<Item = (&'m Arc<Mesh>, Option<&'m solidcraft_doc::Mat>, Arc<TriangleSet>)>, budget: usize) {
+        // A set whose mesh is gone can never be asked for again.
+        self.sets.retain(|_, (held, _)| held.strong_count() > 0);
+        self.bytes = self.sets.values().fold(0, |sum, (_, set)| sum.saturating_add(set.estimated_bytes()));
+        for (mesh, transform, set) in fresh {
+            #[cfg(test)]
+            {
+                self.built += 1;
+            }
+            let bytes = set.estimated_bytes();
+            if bytes > budget {
+                continue;
+            }
+            if self.bytes.saturating_add(bytes) > budget {
+                self.sets.clear();
+                self.bytes = 0;
+            }
+            if let Some((_, old)) = self.sets.insert(Self::key(mesh, transform), (Arc::downgrade(mesh), set)) {
+                self.bytes = self.bytes.saturating_sub(old.estimated_bytes());
+            }
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "clearance_set_cache_tests.rs"]
+mod set_cache_tests;
 
 /// What one pair came to.
 #[derive(Clone, Default)]
@@ -556,22 +633,45 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let missing: Vec<usize> = chunk_bodies.iter().copied().filter(|&i| shapes.get(i).is_some_and(Option::is_none)).collect();
         if !missing.is_empty() {
-            let build_threads = clearance_worker_limit(missing.len(), avail);
-            let built = solidcraft_kernel::map_on_threads(&missing, build_threads, |&i| -> Result<Option<DistanceShape<'_>>> {
-                let (Some(b), Some((m, mat))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
+            // A body whose mesh and placement an earlier chunk or call indexed (one that stays put
+            // at each step of a sweep) takes that triangle set again ([`SetCache`]); the others
+            // are built.
+            let placed = |i: usize| placed_meshes.get(i).and_then(Option::as_ref);
+            let known: Vec<Option<Arc<TriangleSet>>> = {
+                let mut cache = s.clearance_cache.lock().ok();
+                missing.iter().map(|&i| cache.as_mut().zip(placed(i)).and_then(|(c, (m, mat))| c.1.get(m, mat.as_ref()))).collect()
+            };
+            let jobs: Vec<(usize, Option<Arc<TriangleSet>>)> = missing.iter().copied().zip(known).collect();
+            let build_threads = clearance_worker_limit(jobs.iter().filter(|(_, set)| set.is_none()).count(), avail);
+            let built = solidcraft_kernel::map_on_threads(&jobs, build_threads, |(i, known)| -> Result<Option<Arc<TriangleSet>>> {
+                let (Some(b), Some((m, mat))) = (solid.get(*i), placed(*i)) else {
                     return Ok(None);
                 };
+                if let Some(set) = known {
+                    return Ok(Some(set.clone()));
+                }
                 let set = TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat.as_ref()).map_err(|_| {
                     bad(cmd, format!("not enough memory to index body `{}` for inspect.clearance; reduce the number of bodies/pairs", b.name))
                 })?;
-                Ok(Some(DistanceShape::with_triangle_set(&b.body, m, *mat, set, b.display_tol())))
+                Ok(Some(Arc::new(set)))
             });
-            for (&i, item) in missing.iter().zip(built) {
-                let shape = item.ok_or_else(|| bad(cmd, "worker failed while indexing body for inspect.clearance"))??;
-                if let (Some(slot), Some(shape)) = (shapes.get_mut(i), shape) {
+            let mut fresh = Vec::new();
+            for ((i, known), item) in jobs.iter().zip(built) {
+                let set = item.ok_or_else(|| bad(cmd, "worker failed while indexing body for inspect.clearance"))??;
+                let (Some(b), Some((m, mat)), Some(set)) = (solid.get(*i), placed(*i), set) else { continue };
+                if known.is_none() {
+                    fresh.push((m, mat.as_ref(), set.clone()));
+                }
+                if let Some(slot) = shapes.get_mut(*i) {
+                    let shape = DistanceShape::with_shared_triangle_set(&b.body, m, *mat, set, b.display_tol());
                     active_shape_bytes = active_shape_bytes.saturating_add(shape.estimated_bytes());
                     *slot = Some(shape);
                 }
+            }
+            if !fresh.is_empty()
+                && let Ok(mut cache) = s.clearance_cache.lock()
+            {
+                cache.1.keep(fresh, shape_cache_budget(avail));
             }
         }
 
