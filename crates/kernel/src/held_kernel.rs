@@ -70,6 +70,13 @@ pub fn route_of(kernel: Option<&str>, route: Option<&str>, compiled: &[Arc<dyn H
 /// and asks each operation of its kernel, and says which kernel is asked first (else the first
 /// it routes any operation to). What it cannot use is logged and solidcore runs it.
 pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
+    install_with(compiled, None, None)
+}
+
+/// [`install`], with a kernel and a route given on the command line (`solidcraft-cli --kernel
+/// NAME --kernel-route SPEC ...`): the kernel named there wins over [`KERNEL_ENV`], and the route
+/// given there goes over [`ROUTE_ENV`]'s, operation by operation.
+pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, route: Option<&str>) -> Option<&'static str> {
     // The loopback's operations, asked first as a registered kernel's are, when a measurement
     // asks for them (`loopback::operations_on`).
     #[cfg(feature = "backend-loopback")]
@@ -79,8 +86,9 @@ pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
         register(Arc::new(LoopbackKernel));
         return Some(NAME);
     }
-    let (kernel, route) = (std::env::var(KERNEL_ENV).ok(), std::env::var(ROUTE_ENV).ok());
-    let (route, kernels, notes) = route_of(kernel.as_deref(), route.as_deref(), &compiled);
+    let kernel = kernel.map(str::to_owned).or_else(|| std::env::var(KERNEL_ENV).ok());
+    let route = [std::env::var(ROUTE_ENV).ok(), route.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(",");
+    let (route, kernels, notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
     for note in &notes {
         log::warn!("{note}");
     }
