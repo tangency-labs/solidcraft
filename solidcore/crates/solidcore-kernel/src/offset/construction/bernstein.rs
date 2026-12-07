@@ -483,7 +483,9 @@ fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
 fn eval_1d_in(c: &[f64], t: f64, buf: &mut [f64]) -> f64 {
     match buf.get_mut(..c.len()) {
         Some(cur) => {
-            cur.copy_from_slice(c);
+            for (slot, &x) in cur.iter_mut().zip(c) {
+                *slot = x;
+            }
             casteljau(cur, t)
         }
         None => eval_1d(c, t, &mut Vec::new()),
