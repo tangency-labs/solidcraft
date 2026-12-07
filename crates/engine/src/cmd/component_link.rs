@@ -3819,7 +3819,14 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         sf.warnings.push(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", shown)]));
     }
     let read = FileDigests::of(&bytes, importer.is_some()).current().to_string();
-    let name = str_(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or(design_name);
+    // Named as asked, else after the file it comes from (a copy of `A.sc` saved as `B.sc` is
+    // "B"), as Extract names its new file's design; the name stored in the design only when
+    // there is no file (one held in memory).
+    let name = str_(p, "name")
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| source.file().and_then(crate::cmd::file::import::file_stem_name))
+        .unwrap_or(design_name);
     let mut create = json!({"name": name, "activate": false});
     // Clipboard insertion uses reuse even for the first paste, which must stay movable.
     if p.get("reuse").and_then(Value::as_bool).unwrap_or(false) {
@@ -6836,6 +6843,47 @@ mod tests {
             let shown: Vec<&String> = added.iter().filter(|b| s.body_visible(b)).collect();
             assert_eq!((added.len(), shown.len()), (2, 1), "{command}: {added:?} {:?}", s.visibility.hidden_bodies);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A design inserted from a file is named after the file, not the name stored inside it: a
+    /// copy of `A.sc` saved as `B.sc` comes in as "B". The stored name is used only when there is
+    /// no file (a design held in memory), and a name the call gives wins over both.
+    #[test]
+    fn inserted_design_is_named_after_its_file_not_its_stored_name() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-stem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.sc"), dir.join("B.sc"));
+        let mut source = Session::default();
+        run(&mut source, "file.new", json!({"name": "A"}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut source, "file.save", json!({"path": a}));
+        std::fs::copy(&a, &b).unwrap();
+        assert_eq!(solidcraft_io::read_design_with_model(&std::fs::read(&b).unwrap()).unwrap().0.name, "A", "B.sc stores the name A");
+
+        let mut s = Session::default();
+        let name = |s: &Session, inserted: &Value| {
+            let id = inserted["component"].as_u64().unwrap();
+            s.doc.components.iter().find(|c| c.id == id).unwrap().name.clone()
+        };
+        let first = run(&mut s, "component.insert_design", json!({"path": b}));
+        assert_eq!(name(&s, &first), "B", "{first}");
+        // Inserting the same file again makes a second component with the same name, as
+        // inserting any file twice does; one more occurrence of the first keeps its component.
+        let second = run(&mut s, "component.insert_design", json!({"path": b, "translate": [40, 0, 0]}));
+        assert_ne!(second["component"], first["component"], "{second}");
+        assert_eq!(name(&s, &second), "B", "{second}");
+        let reused = run(&mut s, "component.insert_design", json!({"path": b, "reuse": true, "translate": [80, 0, 0]}));
+        assert!(reused["component"] == first["component"] || reused["component"] == second["component"], "{reused}");
+        assert_eq!(name(&s, &reused), "B", "{reused}");
+        // The file A.sc is still "A", a name the call gives is kept, and a design with no file
+        // takes the name it stores.
+        let original = run(&mut s, "component.insert_design", json!({"path": a, "translate": [0, 40, 0]}));
+        assert_eq!(name(&s, &original), "A", "{original}");
+        let named = run(&mut s, "component.insert_design", json!({"path": b, "name": "Bracket", "translate": [0, 80, 0]}));
+        assert_eq!(name(&s, &named), "Bracket", "{named}");
+        let held = run(&mut s, "component.insert_design", json!({"document": source.doc.to_json(), "translate": [0, 120, 0]}));
+        assert_eq!(name(&s, &held), "A", "{held}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
