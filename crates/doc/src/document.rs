@@ -8307,6 +8307,11 @@ impl Document {
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }
+        // A text parameter built from parameters (`'Size ' + number(w)`) is never pruned, so what it
+        // reads stays, whether or not a sketch word uses it.
+        for p in self.text_params.iter().filter(|p| p.built) {
+            used.extend(crate::text_params::references(&p.text));
+        }
         used
     }
 

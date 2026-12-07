@@ -7777,9 +7777,16 @@ fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
 fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
     let mut doc = Document::new("t");
     let model = |name: &str| Param { name: name.into(), expr: "3".into(), unit: String::new(), comment: String::new(), model: true };
-    for name in ["in_words", "in_height", "unused"] {
+    for name in ["in_words", "in_height", "in_label", "unused"] {
         doc.params.push(model(name));
     }
+    // A text parameter built from a parameter, which a sketch word then uses by its name.
+    doc.text_params.push(crate::text_params::TextParam {
+        name: "label".into(),
+        text: "'Size ' + number(in_label)".into(),
+        comment: String::new(),
+        built: true,
+    });
     let source = serde_json::json!({"type": "text", "text": "", "at": [0.0, 0.0], "height": 5.0, "exprs": {"text": "'Size ' + number(in_words)", "height": "in_height"}});
     let link: solidcraft_sketch::Link = serde_json::from_value(serde_json::json!({"id": "j0", "kind": "text", "source": source})).unwrap();
     let mut sketch = Sketch::new();
@@ -7788,5 +7795,6 @@ fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
     doc.prune_model_params();
     assert!(doc.param("in_height").is_some(), "the text's height expression");
     assert!(doc.param("in_words").is_some(), "the text's words");
+    assert!(doc.param("in_label").is_some(), "a built text parameter's own words");
     assert!(doc.param("unused").is_none(), "a parameter nothing uses goes");
 }
