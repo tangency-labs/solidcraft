@@ -2053,6 +2053,54 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     Some(into_b.dot(rec.normal_at(ua.face as usize, p, accept)?) < 0.0)
 }
 
+/// After a blend of exactly `edges` (the record's edges the picks took) has FAILED: the middle
+/// of the first edge one of them runs on into tangentially that is not blended with them, if
+/// any (solidcore's walk, [`chain_of`]; `hidden` marks the edges a pick passes over). Asked
+/// only once the blend has failed, never before it: it decides nothing, it only names why a
+/// tangent chain cut short may be the cause ([`with_continuation`]). A walk that fails names
+/// nothing.
+fn continued_into(body: &Body, edges: &[usize], hidden: &[bool]) -> Option<Vec3> {
+    let rec = Faces::of(body).ok()?;
+    let mut seeds: Vec<usize> = Vec::new();
+    for &e in edges {
+        if !seeds.contains(&e) {
+            seeds.push(e);
+        }
+    }
+    chain_of(&rec, &seeds, hidden).ok()?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next))
+}
+
+/// A blend's failure `e` on exactly `edges` of `body` (the record's edges the picks took),
+/// with the tangent-chain note where a picked edge continues tangentially into an edge left
+/// out ([`continued_into`], asked only now): solidcore blends a tangent chain as one sequence
+/// and could not end the blend there, so the reason and the way out are named. A failure that
+/// already says so (solidcore's typed `ContinuesInto`) is left as it is.
+pub(crate) fn noting_continuation(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool]) -> KernelError {
+    if e.to_string().contains("continues tangentially") {
+        return e;
+    }
+    with_continuation(e, continued_into(body, edges, hidden))
+}
+
+/// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
+/// ([`continued_into`]): the note is appended, the failure's kind and code kept.
+pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
+    let Some(p) = next else { return e };
+    let code = crate::failure::code_for(&e);
+    let why = format!(
+        " (a picked edge continues tangentially into the edge at ({:.3}, {:.3}, {:.3}), which is not blended with it, and the blend \
+         cannot end there: with tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
+        p.x, p.y, p.z
+    );
+    let error = match e {
+        KernelError::Invalid(m) => KernelError::Invalid(m + &why),
+        e @ (KernelError::Failed(_) | KernelError::Wrapper { .. }) => e.failed_and(&why),
+        KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
+        e => e,
+    };
+    crate::failure::remember(error, code)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3226,6 +3274,7 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_reads_as_the_call_then_the_wrappers_words() {
         const CALL: &str = "SMLib chamfer: operation";
+        let next = Some(Vec3::new(1.0, 2.0, 3.0));
         let errors = wrapper_errors();
         assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
         for e in errors {
@@ -3235,6 +3284,7 @@ mod tests {
                 e => KernelError::Failed(format!("{CALL}: {e}")),
             };
             assert_eq!(made.to_string(), text.to_string(), "{e:?}");
+            assert_eq!(with_continuation(made, next).to_string(), with_continuation(text, next).to_string(), "{e:?}");
         }
     }
 
@@ -3261,8 +3311,15 @@ mod tests {
             );
             // The words stay the wrapper's error's own, byte for byte (KernelError into kernel-api, A3).
             assert_eq!(made.to_string(), format!("the operation failed: {CALL}: {e}"));
-            assert_eq!(made.wrapper_status() == Some(1001), made.to_string().contains("(status 1001)"), "{made:?}");
-            assert_eq!(made.failed_words().map(|w| format!("the operation failed: {w}")), Some(made.to_string()));
+            let continued = with_continuation(made.clone(), Some(Vec3::new(1.0, 2.0, 3.0)));
+            assert!(
+                matches!(&continued, KernelError::Wrapper { error, note, .. } if *error == crate::call_error(&e) && !note.is_empty()),
+                "{continued:?}"
+            );
+            for err in [&made, &continued] {
+                assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
+                assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
+            }
         }
         assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
     }
@@ -3284,6 +3341,10 @@ mod tests {
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
+        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
+        let why = noted.failed_words().unwrap();
+        let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
+        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = KernelError::smlib("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());

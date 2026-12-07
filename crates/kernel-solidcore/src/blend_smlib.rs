@@ -313,13 +313,14 @@ mod imp {
                 Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
                 None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
-            .map(|(out, dropped, _)| (out, dropped));
+            .map(|(out, dropped, _)| (out, dropped))
+            .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden));
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
         let fillet_turn = turn;
         let turn = smlib_turn(fillet_turn);
-        match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
+        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
             Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
                 // A picked seam has no round of its own: only the new edges can be removed.
                 let dropped = picked
@@ -336,7 +337,8 @@ mod imp {
             .map(|(out, dropped, _)| {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
             }),
-        }
+        };
+        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     /// Where two picked edges end at a vertex where both their creases close up
@@ -453,6 +455,7 @@ mod imp {
             .map(|r| (r, ()))
         })
         .map(|(out, (), _)| out)
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     /// [`blend_setback`] with the set-back corners left open (`super::OpenCorners`).
@@ -474,7 +477,8 @@ mod imp {
         let (sheet, holes, order) = run_with(body, what, &picked.edges, &at, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
-        })?;
+        })
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
         let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
@@ -532,6 +536,7 @@ mod imp {
             Some(edge_ids) => b.chamfer_sides_edges(edge_ids, d1, second, [first.x, first.y, first.z]),
             None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
         })
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -555,6 +560,7 @@ mod imp {
             Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {

@@ -98,8 +98,9 @@ mod tests {
     }
 
     #[test]
-    fn translated_blend_code_survives_a_restored_error() {
+    fn translated_blend_code_survives_continuation_and_restored_error() {
         use crate::KernelError;
+        use solidcore_record::Vec3;
 
         clear();
         let code = error_code(FailureCode { call: "blend", kind: 6, operation: "blend::original", class: ErrorClass::Refusal });
@@ -111,8 +112,11 @@ mod tests {
         let restored = remember(original, saved);
         assert_eq!(code_for(&restored), Some(code.clone()));
         assert!(code_for(&fallback).is_none());
+        let continued = crate::blend::with_continuation(restored, Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(code_for(&continued), Some(code));
+        assert!(continued.to_string().contains("continues tangentially"));
         clear();
-        assert!(code_for(&restored).is_none());
+        assert!(code_for(&continued).is_none());
     }
 
     /// A code saved before #22148 has no `class`: it still reads, as `unclassed`.
