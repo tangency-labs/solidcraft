@@ -19,12 +19,15 @@
 //! `-ma`: faces are hashed by their normal into cells twice that wide, and the cells next to
 //! the cell of `-ma` hold every such `b`. Within that cell the faces are sorted by their offset
 //! `-(p . m)` along their own normal: where the normals are opposite within that bound,
-//! `(pb - pa) . ma` differs from `u_b - u_a` by at most a few tolerances (the points lie in
-//! their boxes), so the gap test `|gap - 2 wall| <= tolerance` keeps a window of that offset,
-//! widened by a margin of eight tolerances. A face whose numbers do not meet those
-//! assumptions (a value not finite, a box inside out or empty, a point outside its box by
-//! more than its size, a tolerance too coarse for a cell to be narrow) is left out of the
-//! cells: it is tested against every other face, and every face against it, as before.
+//! `(pb - pa) . ma` differs from `u_b - u_a` by at most a few tolerances (no coordinate of a
+//! point exceeds twice the largest absolute coordinate of its box), so the gap test
+//! `|gap - 2 wall| <= tolerance` keeps a window of that offset, widened by a margin of eight
+//! tolerances. A face whose numbers do not meet those assumptions (a value not finite, its
+//! offset `p . m` and its reach `p . m + 2 wall` among them, a box inside out or empty, a point
+//! with an absolute coordinate above twice the largest absolute coordinate of its box, a
+//! tolerance too coarse for a cell to be narrow) is left out of the cells: it is tested against
+//! every other face, and every face against it, as before. A face whose window of offsets does
+//! not come out finite is tested against every later face too.
 //!
 //! **The cap.** A face `c` caps `(a, b)` where it shares an edge with each. Only the faces on
 //! an edge of `a` can, so they are found from an index of edge to faces and the same test
@@ -36,7 +39,8 @@ use super::p2::PlanarWall;
 use crate::math::{Point3, Vec3};
 use crate::topology::EdgeId;
 
-/// The points of a face lie in its box up to this many box sizes.
+/// No absolute coordinate of a face's point exceeds this many times the largest absolute
+/// coordinate of its box.
 const POINT_OUTSIDE_BOX: f64 = 2.0;
 /// The widest angular bound `tolerance / D` that a normal cell is built for; a coarser one
 /// leaves the face to the full scan.
@@ -52,6 +56,8 @@ pub(super) struct MeetingCounts {
     pub pairs: usize,
     /// Faces the cap test ran its depth test on.
     pub cap_scans: usize,
+    /// Offset faces tested against every later face, as before the pre-filter.
+    pub full_scans: usize,
 }
 
 /// The cells of the pre-filter.
@@ -89,8 +95,8 @@ fn finite3(p: Point3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
-/// The face's `tolerance / D` where it can go in the cells.
-fn cell_bound(w: &PlanarWall, tolerance: f64) -> Option<f64> {
+/// The face's `tolerance / D` where it can go in the cells, for an inset of `wall`.
+fn cell_bound(w: &PlanarWall, tolerance: f64, wall: f64) -> Option<f64> {
     let (lo, hi) = (w.extent.min, w.extent.max);
     let sound = finite3(w.at)
         && finite3(w.inward)
@@ -101,6 +107,12 @@ fn cell_bound(w: &PlanarWall, tolerance: f64) -> Option<f64> {
         && lo.z <= hi.z
         && w.inward.length() <= 2.0;
     if !sound {
+        return None;
+    }
+    // its offset and its reach, as the cells and the window compute them; finite coordinates
+    // near the largest float can still overflow there
+    let u = w.at.dot(w.inward);
+    if !(u.is_finite() && (u + 2.0 * wall).is_finite()) {
         return None;
     }
     let size = w.extent.max_dimension();
@@ -124,7 +136,7 @@ impl<'a> MeetingIndex<'a> {
             }
         }
         let cells = if tolerance.is_finite() && tolerance > 0.0 && wall.is_finite() {
-            Self::cells(walls, tolerance)
+            Self::cells(walls, tolerance, wall)
         } else {
             None
         };
@@ -139,12 +151,12 @@ impl<'a> MeetingIndex<'a> {
         }
     }
 
-    fn cells(walls: &[PlanarWall], tolerance: f64) -> Option<Cells> {
+    fn cells(walls: &[PlanarWall], tolerance: f64, wall: f64) -> Option<Cells> {
         let bounds: Vec<Option<f64>> = walls
             .iter()
             .map(|w| {
                 if w.offset {
-                    cell_bound(w, tolerance)
+                    cell_bound(w, tolerance, wall)
                 } else {
                     None
                 }
@@ -184,20 +196,22 @@ impl<'a> MeetingIndex<'a> {
 
     /// The indices `j > i` that may pair with offset face `i`, ascending.
     fn candidates(&self, i: usize) -> Vec<usize> {
-        let n = self.walls.len();
         let (Some(a), Some(cells)) = (self.walls.get(i), self.cells.as_ref()) else {
-            return (i + 1..n).collect();
+            return self.every_later(i);
         };
         if !cells.indexed.get(i).copied().unwrap_or(false) {
-            return (i + 1..n).collect();
+            return self.every_later(i);
         }
-        let mut out: Vec<usize> = cells.wild.iter().copied().filter(|&j| j > i).collect();
         let u_a = a.at.dot(a.inward);
         let reach = u_a + 2.0 * self.wall;
         let (lo, hi) = (
             reach - self.tolerance - cells.margin,
             reach + self.tolerance + cells.margin,
         );
+        if !(lo.is_finite() && hi.is_finite()) {
+            return self.every_later(i);
+        }
+        let mut out: Vec<usize> = cells.wild.iter().copied().filter(|&j| j > i).collect();
         let [cx, cy, cz] = cell_of(-a.inward, cells.width);
         for dx in -1..=1i64 {
             for dy in -1..=1i64 {
@@ -225,6 +239,13 @@ impl<'a> MeetingIndex<'a> {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Every face after `i`, as the pair loop before the pre-filter tested.
+    fn every_later(&self, i: usize) -> Vec<usize> {
+        #[cfg(test)]
+        self.count(|c| c.full_scans += 1);
+        (i + 1..self.walls.len()).collect()
     }
 
     /// The pairs `(j, gap)` with offset face `i` that the opposite-normals test, the gap test

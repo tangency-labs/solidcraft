@@ -245,6 +245,15 @@ fn duplicated_and_degenerate_faces_pair_as_before() {
     };
     let nan = f64::NAN;
     let inf = f64::INFINITY;
+    // face 1's point is 2 from the origin, its box's largest absolute coordinate 0.75: it goes
+    // to the full scan, and still pairs with face 0
+    let far = || {
+        vec![
+            mk(origin, z, boxed(origin, 5.0), &[1, 3]),
+            mk(top, -z, boxed(Point3::new(0.0, 0.0, 0.5), 0.25), &[2, 4]),
+            mk(mid, Vec3::new(0.0, -1.0, 0.0), boxed(mid, 5.0), &[1, 2]),
+        ]
+    };
     let cases: Vec<Vec<PlanarWall>> = vec![
         // duplicates
         vec![
@@ -303,16 +312,7 @@ fn duplicated_and_degenerate_faces_pair_as_before() {
             mk(mid, Vec3::new(0.0, -1.0, 0.0), boxed(mid, 5.0), &[1, 2]),
         ],
         // a point far outside its box
-        vec![
-            mk(
-                Point3::new(0.0, 0.0, 0.0),
-                z,
-                boxed(Point3::new(1.0, 1.0, 1.0), 0.5),
-                &[1, 3],
-            ),
-            mk(top, -z, boxed(top, 5.0), &[2, 4]),
-            mk(mid, Vec3::new(0.0, -1.0, 0.0), boxed(mid, 5.0), &[1, 2]),
-        ],
+        far(),
     ];
     for (n, planar) in cases.iter().enumerate() {
         for tol in [
@@ -333,6 +333,172 @@ fn duplicated_and_degenerate_faces_pair_as_before() {
                 assert_eq!(bits(&old), bits(&new), "case {n} tol {tol} wall {w}");
             }
         }
+    }
+    // the far point is a real fallback: face 1 is out of the cells and scans every later face
+    let planar = far();
+    let index = MeetingIndex::new(&planar, tolerance, 1.0);
+    let cells = index.cells.as_ref().expect("cells");
+    assert_eq!(cells.indexed, vec![true, false, true]);
+    assert_eq!(cells.wild, vec![1]);
+    assert!(index.pairs_with(1).is_empty());
+    assert_eq!(index.counts().full_scans, 1);
+    assert_eq!(assert_parity(&planar, tolerance, 1.0), 1);
+}
+
+/// Normals opposite to within the bound whose cells differ: `-ma` and `mb` straddle a cell
+/// boundary, so the pair is found only in a neighbouring cell.
+#[test]
+fn a_pair_across_neighbouring_normal_cells_pairs_as_before() {
+    let tolerance = 1.0e-6;
+    // the widest bound is face 0's, its box reaching 5 from the origin
+    let width = 2.0 * (tolerance / 5.0);
+    let a = Point3::new(0.0, 0.0, 0.0);
+    let b = Point3::new(0.0, 0.0, 2.0);
+    let mid = Point3::new(0.0, 3.0, 1.0);
+    let normals = [
+        // `-ma` just under a boundary in x and y, `mb` just over it
+        (
+            Vec3::new(-0.975 * width, -0.975 * width, 1.0),
+            Vec3::new(1.025 * width, 1.025 * width, -1.0),
+        ),
+        // `-ma` just over the boundary at 0, `mb` just under it
+        (
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-0.025 * width, -0.025 * width, -1.0),
+        ),
+    ];
+    for (ma, mb) in normals {
+        let planar = vec![
+            plane(0, a, ma, boxed(a, 5.0), &[1, 3], true),
+            plane(1, b, mb, boxed(b, 5.0), &[2, 4], true),
+            plane(
+                2,
+                mid,
+                Vec3::new(0.0, -1.0, 0.0),
+                boxed(mid, 5.0),
+                &[1, 2],
+                true,
+            ),
+        ];
+        let index = MeetingIndex::new(&planar, tolerance, 1.0);
+        let cells = index.cells.as_ref().expect("cells");
+        assert_eq!(cells.width.to_bits(), width.to_bits());
+        assert_eq!(cells.indexed, vec![true, true, true]);
+        assert!(cells.wild.is_empty());
+        let (from, to) = (cell_of(-ma, width), cell_of(mb, width));
+        assert_ne!(from, to, "same cell: {ma:?} {mb:?}");
+        assert!(from.iter().zip(&to).all(|(p, q)| (p - q).abs() <= 1));
+        let kept: Vec<usize> = index.pairs_with(0).iter().map(|&(j, _)| j).collect();
+        assert_eq!(kept, vec![1]);
+        assert_eq!(index.counts().full_scans, 0);
+        assert_eq!(assert_parity(&planar, tolerance, 1.0), 1);
+    }
+}
+
+/// A face left out of the cells after a face in them: the pair is found through the faces
+/// left out, not by the full scan.
+#[test]
+fn a_wild_face_after_an_indexed_one_pairs_as_before() {
+    let tolerance = 1.0e-6;
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let a = Point3::new(0.0, 0.0, 0.0);
+    let b = Point3::new(0.0, 0.0, 2.0);
+    let mid = Point3::new(0.0, 3.0, 1.0);
+    let planar = vec![
+        plane(0, a, z, boxed(a, 5.0), &[1, 3], true),
+        // its box is inside out: wild
+        plane(
+            1,
+            b,
+            -z,
+            Extent3d {
+                min: Point3::new(5.0, 5.0, 2.0),
+                max: Point3::new(-5.0, -5.0, 2.0),
+            },
+            &[2, 4],
+            true,
+        ),
+        plane(
+            2,
+            mid,
+            Vec3::new(0.0, -1.0, 0.0),
+            boxed(mid, 5.0),
+            &[1, 2],
+            true,
+        ),
+    ];
+    let index = MeetingIndex::new(&planar, tolerance, 1.0);
+    let cells = index.cells.as_ref().expect("cells");
+    assert_eq!(cells.indexed, vec![true, false, true]);
+    assert_eq!(cells.wild, vec![1]);
+    let kept: Vec<usize> = index.pairs_with(0).iter().map(|&(j, _)| j).collect();
+    assert_eq!(kept, vec![1]);
+    assert_eq!(index.counts().full_scans, 0, "face 0 went to the full scan");
+    assert_eq!(assert_parity(&planar, tolerance, 1.0), 1);
+}
+
+/// Three offset-face triples near the largest float whose gap is finite: face 0's offset
+/// `p . m` is `inf - inf`; its reach `p . m + 2 wall` overflows; its reach is finite but its
+/// window of offsets is not. Each face 0 is tested against every later face, and pairs as
+/// before.
+#[test]
+fn offsets_that_overflow_near_the_largest_float_pair_as_before() {
+    let triple = |m: Vec3, pa: Point3, pb: Point3, pc: Point3, boxes: [Extent3d; 3]| {
+        let [ea, eb, ec] = boxes;
+        vec![
+            plane(0, pa, m, ea, &[1, 3], true),
+            plane(1, pb, -m, eb, &[2, 4], true),
+            plane(2, pc, Vec3::new(0.0, 0.0, 1.0), ec, &[1, 2], false),
+        ]
+    };
+    let mut cases = Vec::new();
+    {
+        // each term of `pa . m` overflows, one each way; `pb - pa` does not
+        let m = Vec3::new(1.4, 1.4, 0.0);
+        let s = 1.0e306;
+        let pa = Point3::new(1.5e308, -1.5e308, 0.0);
+        let pb = Point3::new(pa.x + s, pa.y + s, 0.0);
+        let pc = Point3::new(pa.x + s / 2.0, pa.y + s / 2.0, 0.0);
+        assert!(pa.dot(m).is_nan());
+        let wall = (pb - pa).dot(m) / 2.0;
+        let boxes = [boxed(pa, s), boxed(pb, s), boxed(pc, s)];
+        cases.push((triple(m, pa, pb, pc, boxes), 1.0e-6, wall, false));
+    }
+    let m = Vec3::new(1.0, 0.0, 0.0);
+    let h = 1.0e306;
+    let pa = Point3::new(1.6e308, 0.0, 0.0);
+    let pb = Point3::new(f64::MAX, 0.0, 0.0);
+    let pc = Point3::new(1.7e308, 0.0, 0.0);
+    let eb = Extent3d {
+        min: Point3::new(pb.x - h, -h, -h),
+        max: Point3::new(f64::MAX, h, h),
+    };
+    let gap = (pb - pa).dot(m);
+    let tolerance = 1.0e300;
+    {
+        // two walls are the gap and half a tolerance: `pa . m + 2 wall` passes the largest float
+        let wall = (gap + tolerance / 2.0) / 2.0;
+        assert!(pa.dot(m).is_finite() && (pa.dot(m) + 2.0 * wall).is_infinite());
+        let boxes = [boxed(pa, h), eb, boxed(pc, h)];
+        cases.push((triple(m, pa, pb, pc, boxes), tolerance, wall, false));
+    }
+    {
+        // two walls are the gap less a tenth of a tolerance: the reach is finite, the window's
+        // top is not
+        let wall = (gap - tolerance / 10.0) / 2.0;
+        let reach = pa.dot(m) + 2.0 * wall;
+        assert!(reach.is_finite() && (reach + tolerance).is_infinite());
+        let boxes = [boxed(pa, h), eb, boxed(pc, h)];
+        cases.push((triple(m, pa, pb, pc, boxes), tolerance, wall, true));
+    }
+    for (n, (planar, tolerance, wall, indexed)) in cases.iter().enumerate() {
+        let index = MeetingIndex::new(planar, *tolerance, *wall);
+        let cells = index.cells.as_ref().expect("cells");
+        assert_eq!(cells.indexed.first(), Some(indexed), "case {n}");
+        let kept: Vec<usize> = index.pairs_with(0).iter().map(|&(j, _)| j).collect();
+        assert_eq!(kept, vec![1], "case {n}");
+        assert_eq!(index.counts().full_scans, 1, "case {n}");
+        assert_eq!(assert_parity(planar, *tolerance, *wall), 1, "case {n}");
     }
 }
 
