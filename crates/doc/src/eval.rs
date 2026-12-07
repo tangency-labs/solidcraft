@@ -20079,7 +20079,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {

@@ -38,34 +38,20 @@ pub struct OccurrenceMirror {
     pub local: Mat,
 }
 
-/// The reflection across `pl`, as a column-major matrix.
+/// The reflection across `pl`, as a column-major matrix (the Mirror feature's map).
 pub fn reflection(pl: &Plane) -> Mat {
-    let n = pl.normal();
-    let d = pl.origin.dot(n);
-    let c = [n.x, n.y, n.z];
-    let mut m = crate::IDENTITY;
-    for (j, col) in m.iter_mut().enumerate().take(3) {
-        for (i, cell) in col.iter_mut().enumerate().take(3) {
-            *cell = if i == j { 1.0 } else { 0.0 } - 2.0 * c[i] * c[j];
-        }
-    }
-    m[3] = [2.0 * d * n.x, 2.0 * d * n.y, 2.0 * d * n.z, 1.0];
-    m
+    crate::eval::mirror_matrix(pl)
 }
 
-/// Whether `m` is a reflection in a plane: orthonormal, turned inside out, finite and in range.
+/// Whether `m` is a reflection in a plane: rigid and turned inside out, as the kernel judges it,
+/// finite and in range.
 pub fn is_reflection(m: &Mat) -> bool {
-    let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    let (x, y, z) = (axis(0), axis(1), axis(2));
     m.iter().flatten().all(|v| v.is_finite())
         && m[3][..3].iter().all(|v| v.abs() <= 1e9)
-        && [x, y, z].iter().all(|v| (v.dot(*v) - 1.0).abs() < 1e-6)
-        && x.dot(y).abs() < 1e-6
-        && x.dot(z).abs() < 1e-6
-        && y.dot(z).abs() < 1e-6
-        && x.cross(y).dot(z) < 0.0
         && [m[0][3], m[1][3], m[2][3]].iter().all(|v| v.abs() < 1e-9)
         && (m[3][3] - 1.0).abs() < 1e-9
+        && solidcraft_kernel::affine::is_rigid(m, 1e-6, 1e-9)
+        && solidcraft_kernel::affine::linear_determinant(m) < 0.0
 }
 
 /// The mirror plane of `m` in world coordinates.
