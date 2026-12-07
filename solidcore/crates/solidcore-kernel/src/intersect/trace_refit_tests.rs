@@ -733,7 +733,7 @@ fn a_family_with_spans_under_the_floor_between_joints_is_respaced_point_for_poin
         after: 0,
     };
     let floor = 1e-3;
-    let moved = respace(&refit, floor).expect("respaced");
+    let (moved, _) = respace(&refit, floor).expect("respaced");
     assert_eq!(moved.bounds, refit.bounds);
     for (old, new) in [(&c3, &moved.curves[0]), (&c2, &moved.curves[1])] {
         let (o, n) = (nl(old), nl(new));
@@ -786,4 +786,43 @@ fn a_family_with_spans_under_the_floor_between_joints_is_respaced_point_for_poin
         after: 0,
     };
     assert!(respace(&one, floor).is_none());
+}
+
+/// A curve read on a respaced family's parameter (an edge's curve, its other trims) mapped by
+/// the respace's [`ParamMap`] stays point for point where it was at the old parameter, its
+/// knots raised at the joints it did not hold `p` times; with the members it meets at equal
+/// parameters as before (a curve not mapped is up to about the floor's slip apart).
+#[test]
+fn a_curve_on_the_family_parameter_is_mapped_point_for_point() {
+    let (_, c3, c2) = trace();
+    let refit = TraceRefit {
+        curves: vec![c2.clone()],
+        bounds: vec![2e-5],
+        before: 0,
+        after: 0,
+    };
+    let floor = 1e-3;
+    let (moved, map) = respace(&refit, floor).expect("respaced");
+    // a curve on the same parameter with knots of its own (one held once): c3 with an extra
+    // simple knot inside a piece and its joints not all held
+    let mut other = nl(&c3);
+    other = other.refine(&[0.123_456]).unwrap();
+    let other = Curve::from(BSplineCurve::from_nurb(other, 3, false));
+    let mapped = map.apply(&other).expect("mapped");
+    let (o, n, m2, s2) = (nl(&other), nl(&mapped), nl(&moved.curves[0]), nl(&c2));
+    for j in 0..=2000 {
+        let t = f64::from(j) / 2000.0;
+        let u = map.at(t);
+        assert!((at(&o, t) - at(&n, u)).length() <= 1e-9, "at {t}");
+        // the trim and the curve stay paired at one parameter
+        assert!((at(&s2, t) - at(&m2, u)).length() <= 1e-9, "trim at {t}");
+    }
+    // a line is no B-spline: not mapped
+    assert!(map
+        .apply(&Curve::from(crate::curve::line::Line::from_points(
+            crate::geom::vector3d::Point3::ZERO,
+            crate::geom::vector3d::Point3::new(1.0, 0.0, 0.0),
+            3
+        )))
+        .is_none());
 }

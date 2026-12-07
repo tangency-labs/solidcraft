@@ -13,6 +13,7 @@
 //! | [`TraceSkip`]     | none     |
 //! | [`refit_trace_or_skip`] | none |
 //! | [`respace`]       | none     |
+//! | [`ParamMap`]      | none     |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -345,15 +346,21 @@ pub fn refit_trace_or_skip(
 /// `min_span` stretched until that span is `min_span`, the others shrunk by one factor so the
 /// family keeps its domain; the control points are not touched. Within a piece the B-spline
 /// basis on the mapped knots at the mapped parameter is the basis at the old one (the basis is
-/// invariant under an affine map of all its knots and its parameter), and no basis function
-/// reaches across a joint held `p` times, so each piece's image is its old image point for
-/// point: every member at a new parameter is where it was at the old one, the members still
-/// meet where they met, and each bound holds as the distance to the source at the old
-/// parameter. `None` where nothing is under `min_span` or no such map keeps every span at
+/// invariant under an affine map of all its knots and its parameter), and a span next to a
+/// joint held `p` times reads only knots on its own side of it (and the joint), so each piece's
+/// image is its old image point for point: every member at a new parameter is where it was at
+/// the old one, the members still meet where they met, and each bound holds as the distance to
+/// the source at the old parameter.
+///
+/// The map moves parameters by up to about `min_span`: a curve the caller keeps on the old
+/// parameters (an edge's 3D curve, or its other trims, read with this one at one edge
+/// parameter) is then that far apart from the respaced members at equal parameters, though
+/// not as curves. Such a caller maps those curves too ([`ParamMap::apply`]), or does not
+/// respace. `None` where nothing is under `min_span` or no such map keeps every span at
 /// `min_span` or more (a single piece, or too little room in the other pieces): the caller
 /// keeps the refit as it is.
 #[must_use]
-pub fn respace(refit: &TraceRefit, min_span: f64) -> Option<TraceRefit> {
+pub fn respace(refit: &TraceRefit, min_span: f64) -> Option<(TraceRefit, ParamMap)> {
     if !(min_span.is_finite() && min_span > 0.0) {
         return None;
     }
@@ -419,28 +426,23 @@ pub fn respace(refit: &TraceRefit, min_span: f64) -> Option<TraceRefit> {
     if !(shrink.is_finite() && shrink > 0.0 && shrink <= 1.0 && room) {
         return None;
     }
-    // each knot through its piece's map (a joint is its piece's end, the next one's start)
-    let mut mapped = Vec::new();
+    // each piece's map (a joint is its piece's end, the next one's start)
+    let mut map = ParamMap {
+        lo,
+        hi,
+        pieces: Vec::new(),
+    };
     let mut at = lo;
-    let mut starts = Vec::new();
     for x in &pieces {
         let scale = if x.2 < min_span {
             min_span / x.2
         } else {
             shrink
         };
-        starts.push((x.0, x.1, at, scale));
+        map.pieces.push((x.0, at, scale));
         at += (x.1 - x.0) * scale;
     }
-    for &q in &knots {
-        let new = if q == hi {
-            hi
-        } else {
-            let (a, _, start, scale) = *starts.iter().rfind(|x| x.0 <= q)?;
-            start + (q - a) * scale
-        };
-        mapped.push(new);
-    }
+    let mapped: Vec<f64> = knots.iter().map(|&q| map.at(q)).collect();
     let mut breaks_new = mapped.clone();
     breaks_new.dedup();
     if !breaks_new
@@ -454,12 +456,86 @@ pub fn respace(refit: &TraceRefit, min_span: f64) -> Option<TraceRefit> {
         let moved = NlCurve::new(c.cpts().to_vec(), p, mapped.clone()).ok()?;
         curves.push(Curve::from(BSplineCurve::from_nurb(moved, b.dim(), false)));
     }
-    Some(TraceRefit {
-        curves,
-        bounds: refit.bounds.clone(),
-        before: refit.before,
-        after: refit.after,
-    })
+    Some((
+        TraceRefit {
+            curves,
+            bounds: refit.bounds.clone(),
+            before: refit.before,
+            after: refit.after,
+        },
+        map,
+    ))
+}
+
+/// The parameter map of a [`respace`]: affine on each piece between its joints, the identity
+/// at and outside the ends of the family's domain (which it keeps).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamMap {
+    lo: f64,
+    hi: f64,
+    /// Each piece's old start, new start and scale, in order.
+    pieces: Vec<(f64, f64, f64)>,
+}
+
+impl ParamMap {
+    /// The new parameter of the old parameter `t`.
+    #[must_use]
+    pub fn at(&self, t: f64) -> f64 {
+        if t <= self.lo || t >= self.hi {
+            return t;
+        }
+        match self.pieces.iter().rfind(|x| x.0 <= t) {
+            Some(&(a, start, scale)) => start + (t - a) * scale,
+            None => t,
+        }
+    }
+
+    /// The parameters where the map changes its scale: the domain's ends and the joints.
+    fn joints(&self) -> impl Iterator<Item = f64> + '_ {
+        self.pieces
+            .iter()
+            .map(|x| x.0)
+            .chain(core::iter::once(self.hi))
+    }
+
+    /// The B-spline `c` on the new parameters, point for point: `c` at the old parameter `t` is
+    /// the result at `at(t)`, for a curve read on the family's parameter (an edge's 3D curve
+    /// or another trim of it, with the respaced members at one parameter). Each joint inside
+    /// `c`'s domain is first inserted until `c` holds it `p` times (exact: knot insertion
+    /// keeps the curve), so each piece is moved by its own affine map as in [`respace`].
+    /// `None` for a curve that is not a B-spline, whose domain does not hold the map's, or whose
+    /// mapped knots would not keep their order.
+    #[must_use]
+    pub fn apply(&self, c: &Curve) -> Option<Curve> {
+        let CurveKind::BSpline(b) = c.kind() else {
+            return None;
+        };
+        let nurb = b.nurb_ref().ok()?;
+        let p = nurb.degree();
+        let knots = nurb.knots();
+        let (&k0, &k1) = (knots.first()?, knots.last()?);
+        if !(k0 <= self.lo && self.hi <= k1) {
+            return None;
+        }
+        let mut insert = Vec::new();
+        for x in self.joints() {
+            if x > k0 && x < k1 {
+                let held = knots.iter().filter(|&&q| q == x).count();
+                insert.extend(core::iter::repeat_n(x, p.saturating_sub(held)));
+            }
+        }
+        let refined = if insert.is_empty() {
+            nurb.clone()
+        } else {
+            nurb.refine(&insert).ok()?
+        };
+        let mapped: Vec<f64> = refined.knots().iter().map(|&q| self.at(q)).collect();
+        if !mapped.windows(2).all(|w| w[0] <= w[1]) {
+            return None;
+        }
+        let moved = NlCurve::new(refined.cpts().to_vec(), p, mapped).ok()?;
+        Some(Curve::from(BSplineCurve::from_nurb(moved, b.dim(), false)))
+    }
 }
 
 /// The family fitted round spans kept as they are ([`UvBudget::kept_spans`]: a UV member's
