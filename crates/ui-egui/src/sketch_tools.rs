@@ -109,6 +109,9 @@ thread_local! {
     static DETACH_PREVIEW: RefCell<Option<DetachPreview>> = const { RefCell::new(None) };
     /// Active automatic constraint/snap badges and target entities at the cursor.
     static SNAP: RefCell<Option<SnapState>> = const { RefCell::new(None) };
+    /// The point-cloud sample the cursor snapped to (#14352): the measured sample, where it
+    /// projects onto the sketch plane, and how far off the plane it lies, for the snap feedback.
+    static CLOUD_SNAP: Cell<Option<solidcraft_engine::point_cloud_pick::SketchProjection>> = const { Cell::new(None) };
     /// The comb tool's options: comb length (a multiplier on the automatic length) and teeth.
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
@@ -812,6 +815,19 @@ pub(crate) fn clear_snap() {
     crate::inference::clear();
     SNAP.with(|s| *s.borrow_mut() = None);
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// The point-cloud sample the last drawing snap took (#14352), if it took one.
+pub(crate) fn cloud_snap() -> Option<solidcraft_engine::point_cloud_pick::SketchProjection> {
+    CLOUD_SNAP.with(Cell::get)
+}
+
+/// Forget the point-cloud sample of the last snap (#14352). Each sketch point query starts with
+/// it, so a query that returns before `refine_snap` (an existing sketch point under the cursor,
+/// snapping suppressed) can't leave the ring and offset of a sample it no longer uses.
+pub(crate) fn clear_cloud_snap() {
+    CLOUD_SNAP.with(|c| c.set(None));
 }
 
 /// Whether `cmd` is an extra sketch constraint-picking tool (`Mode::Entities(_)`).
@@ -831,6 +847,7 @@ pub fn refine_snap(
 ) -> Option<(Vec2, Option<String>)> {
     crate::inference::clear();
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
     // Millimetres per pixel here.
     let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
     let px = 1.0 / (a.distance(b) as f64).max(1e-9);
@@ -877,7 +894,8 @@ pub fn refine_snap(
     // crossings, off-circle tangent points, and circle centers/rims.
     let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
-    for h in pick(app, proj, a) {
+    let hits = pick(app, proj, a);
+    for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
             let vertex = Some(format!("vertex:{},{},{}", point.x, point.y, point.z));
@@ -919,6 +937,23 @@ pub fn refine_snap(
         if let Some((_, id, m)) = best_mid {
             locked = Some((m, "Mid", Some(format!("mid:{id}")), vec![SnapTarget::Curve(id)], None));
         }
+    }
+    // A shown point-cloud sample under the cursor (#14352), when Sketch preferences ask for it:
+    // the point goes where the sample projects straight onto the sketch plane, not where the
+    // cursor's ray meets the plane. The model's vertices and the sketch's own crossings and
+    // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
+    // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
+    // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
+    if locked.is_none()
+        && !mid_only
+        && app.preferences.sketch_snap_to_point_clouds
+        && let Some(projection) = hits.iter().find_map(|h| match h {
+            Hit::PointCloudPoint { point, .. } => solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane),
+            _ => None,
+        })
+    {
+        CLOUD_SNAP.with(|c| c.set(Some(projection)));
+        locked = Some((projection.local, "Scan", None, vec![SnapTarget::Point(projection.local)], None));
     }
     // The two most recent midpoints or centres: snap where their axes meet. Off unless Sketch
     // preferences ask for it. One reference stays a visual guide. Shift skips this. With
@@ -3475,7 +3510,50 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.add(egui::Shape::dashed_line(&[from, sp], Stroke::new(1.0, tk.rubber_band), 5.0, 4.0));
     }
     crate::scenario::publish_count("sketch_align_guides", guides.len() as f64);
+    if let Some(cloud) = cloud_snap().filter(|c| snap.labels.contains(&"Scan") && c.local.dist(snap.at) < 1e-9) {
+        paint_cloud_snap(app, painter, proj, sp, &cloud);
+    }
     paint_snap_badges(app, painter, proj.rect, sp, &snap.labels, true);
+}
+
+/// The point-cloud snap's feedback (#14352): the measured sample in 3D, a dashed line from it
+/// straight down to where the sketch point goes (`at`, on screen), and how far off the plane the
+/// sample lies, so the projection is never read as a measurement on the plane.
+fn paint_cloud_snap(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &Proj,
+    at: egui::Pos2,
+    cloud: &solidcraft_engine::point_cloud_pick::SketchProjection,
+) {
+    let Some(sample) = proj.to_screen(cloud.sample) else { return };
+    let view = solidcraft_theme::Tokens::view();
+    let tk = solidcraft_theme::Tokens::get();
+    // The sample: a ring, so it reads apart from the filled point the sketch will get.
+    painter.circle_stroke(sample, 5.0, Stroke::new(2.0, view.sketch_projected));
+    // Where the sample lies on the plane's normal through the point, the line has no length and
+    // draws nothing.
+    painter.add(egui::Shape::dashed_line(&[sample, at], Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
+    crate::tools::highlight_point(painter, at);
+    let distance = crate::length_input::model(&app.session.doc, cloud.off_plane.abs());
+    let label = tr!(app, "sketch.cloud_snap_off_plane", distance = &distance).to_string();
+    let font = egui::FontId::proportional(tk.font_micro);
+    let anchor = sample + egui::vec2(9.0, -9.0);
+    let galley = painter.layout_no_wrap(label, font, tk.text);
+    // Kept inside the view, so the offset still reads with the sample by an edge or corner.
+    let rect = keep_inside(egui::Align2::LEFT_BOTTOM.anchor_size(anchor, galley.size()), proj.rect.shrink(3.0));
+    painter.rect_filled(rect.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
+    painter.galley(rect.min, galley, tk.text);
+    crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
+    crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
+}
+
+/// `rect` moved the least that puts it inside `within` (its top left corner when it is larger).
+fn keep_inside(rect: egui::Rect, within: egui::Rect) -> egui::Rect {
+    let dx = (within.right() - rect.right()).min(0.0) + (within.left() - rect.left()).max(0.0);
+    let dy = (within.bottom() - rect.bottom()).min(0.0) + (within.top() - rect.top()).max(0.0);
+    let moved = rect.translate(egui::vec2(dx, dy));
+    moved.translate(egui::vec2((within.left() - moved.left()).max(0.0), (within.top() - moved.top()).max(0.0)))
 }
 
 /// Per frame, after the viewport is drawn: constraint glyphs, snap hints and analysis marks.
@@ -3788,6 +3866,7 @@ mod glyph_zoom_tests {
             ("+", None),
             ("Ext", None),
             ("Ctr", None),
+            ("Scan", None),
         ] {
             assert_eq!(crate::icons::markers::snap_icon(snap), expected, "snap label {snap}");
             if let Some(icon) = expected {

@@ -17,7 +17,22 @@ fn ray() -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ViewPickParams>(),
-        &["all", "bodies", "cloud_radius", "clouds", "edge_px", "edges", "frame", "height", "include_ghosted", "pixels", "point_px", "rays", "width"],
+        &[
+            "all",
+            "bodies",
+            "cloud_radius",
+            "clouds",
+            "edge_px",
+            "edges",
+            "frame",
+            "height",
+            "include_ghosted",
+            "pixels",
+            "point_px",
+            "rays",
+            "sketch",
+            "width",
+        ],
     );
 }
 
