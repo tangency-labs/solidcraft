@@ -91,11 +91,7 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> Vec<Point>
     let face = Sel::Face { body: body.to_string(), index, point: on };
     snap_points_from(&app.session, &face)
         .into_iter()
-        .map(|(p, from)| Point {
-            at: p.at,
-            kind: p.kind,
-            axis: matches!(p.kind, SnapKind::Centre).then_some(from.normal).flatten().and_then(|n| n.normalized()),
-        })
+        .map(|(p, from)| Point { at: p.at, kind: p.kind, axis: from.normal.filter(|_| p.kind == SnapKind::Centre).and_then(|n| n.normalized()) })
         .collect()
 }
 
@@ -136,11 +132,6 @@ pub fn snap(points: &Points, kinds: Kinds, proj: &Proj, view: Vec3, world: &Mat,
     }
     let view = view.normalized()?;
     let mut best: Option<(f32, Snapped)> = None;
-    let mut consider = |score: f32, s: Snapped, best: &mut Option<(f32, Snapped)>| {
-        if best.as_ref().is_none_or(|(b, _)| score < *b) {
-            *best = Some((score, s));
-        }
-    };
     let origin = apply_point(world, Vec3::ZERO);
     for own in &points.own {
         let now = apply_point(world, own.at);
@@ -217,4 +208,11 @@ pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     k.middles ^= middles;
     k.corners ^= corners;
     k.axes ^= axes;
+}
+
+/// Keep `s` when it scores below the best so far.
+fn consider(score: f32, s: Snapped, best: &mut Option<(f32, Snapped)>) {
+    if best.as_ref().is_none_or(|(b, _)| score < *b) {
+        *best = Some((score, s));
+    }
 }

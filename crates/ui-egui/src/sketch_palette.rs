@@ -482,7 +482,7 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
-        return image_tool_presentation(app).or_else(|| crate::assemble_snap::presentation(app));
+        return if image_tool(app) { image_tool_presentation(app) } else { crate::assemble_snap::presentation(app) };
     }
     if crate::brush_3d::active(app) {
         return Some(crate::panel_runtime::PanelPresentation {
