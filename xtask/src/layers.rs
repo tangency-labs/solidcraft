@@ -56,6 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
+    // Reported pen samples and gesture motion, independent of app tools and rendering.
+    ("pen-input", Class::Standalone),
     // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
     ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)

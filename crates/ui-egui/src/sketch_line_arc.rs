@@ -26,122 +26,14 @@ const AWAY: f32 = 20.0;
 /// How far a resting pointer may drift, as a hand does (screen points).
 const STILL: f32 = 2.0;
 
-/// A deliberate shake stays local and backtracks at least five points on each reversal,
-/// twice within 300 ms. The dead band ignores ordinary pen jitter; the corridor rejects loops.
-const WIGGLE_SECONDS: f64 = 0.30;
-const WIGGLE_LEG: f32 = 5.0;
-/// Establish direction before a full leg, so a small incoming move does not skew the shake.
-const WIGGLE_DIRECTION: f32 = 2.0;
-const WIGGLE_RADIUS: f32 = 12.0;
-const WIGGLE_CORRIDOR: f32 = 3.0;
-const WIGGLE_COOLDOWN: f64 = 0.45;
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PenWiggle {
     pub(crate) switched: bool,
     contact: Option<i64>,
-    origin: Option<(Pos2, f64)>,
-    axis: Option<egui::Vec2>,
-    extreme: Pos2,
-    reversals: u8,
-    latest: Option<(Pos2, f64)>,
-    quiet_until: f64,
+    motion: solidcraft_pen_input::Wiggle,
 }
 
 impl PenWiggle {
-    fn seed(&mut self, p: Pos2, time: f64) {
-        self.origin = Some((p, time));
-        self.axis = None;
-        self.extreme = p;
-        self.reversals = 0;
-    }
-
-    fn sample(&mut self, p: Pos2, time: f64) -> bool {
-        if !p.is_finite() || !time.is_finite() || self.latest.is_some_and(|(_, last)| time <= last) {
-            return false;
-        }
-        let previous = self.latest;
-        self.latest = Some((p, time));
-        if time < self.quiet_until {
-            self.seed(p, time);
-            return false;
-        }
-        let Some((origin, since)) = self.origin else {
-            self.seed(p, time);
-            return false;
-        };
-        let delta = p - origin;
-        if (self.reversals > 0 && time - since > WIGGLE_SECONDS) || delta.length() > WIGGLE_RADIUS {
-            self.seed(p, time);
-            return false;
-        }
-        let Some(mut axis) = self.axis else {
-            if delta.length() >= WIGGLE_DIRECTION {
-                self.axis = Some(delta);
-                self.origin = Some((p, time));
-                self.extreme = p;
-            }
-            return false;
-        };
-        // Follow signed travel on both screen axes. A direction seeded during a corner can
-        // include the incoming axis, so a stationary coordinate must not mask a reversal.
-        let signed_travel = |step: egui::Vec2, axis: egui::Vec2| {
-            let x = if axis.x > 0.0 {
-                step.x
-            } else if axis.x < 0.0 {
-                -step.x
-            } else {
-                0.0
-            };
-            let y = if axis.y > 0.0 {
-                step.y
-            } else if axis.y < 0.0 {
-                -step.y
-            } else {
-                0.0
-            };
-            [x, y]
-        };
-        let [dx, dy] = signed_travel(delta, axis);
-        let corridor = delta.x * axis.y - delta.y * axis.x;
-        if corridor * corridor > WIGGLE_CORRIDOR * WIGGLE_CORRIDOR * axis.length_sq() {
-            if self.reversals == 0 && dx + dy < 0.0 {
-                axis = -delta;
-                self.axis = Some(axis);
-            } else {
-                let step = previous.map(|(at, _)| p - at);
-                self.seed(p, time);
-                if let Some(step) = step.filter(|step| step.length() > 0.0 && step.length() <= WIGGLE_RADIUS) {
-                    self.axis = Some(step);
-                }
-                return false;
-            }
-        }
-        let [dx, dy] = signed_travel(delta, axis);
-        let travel = p - self.extreme;
-        let [tx, ty] = signed_travel(travel, axis);
-        let backtrack = egui::vec2((-tx).max(0.0), (-ty).max(0.0));
-        if tx + ty >= 0.0 {
-            self.extreme = p;
-            if self.reversals == 0 && dx + dy > 0.0 {
-                self.origin = Some((p, time));
-            }
-        } else if backtrack.length() >= WIGGLE_LEG {
-            self.axis = Some(-axis);
-            self.extreme = p;
-            self.reversals += 1;
-            if self.reversals == 1 {
-                self.origin = Some((origin, time));
-            }
-            if self.reversals >= 2 {
-                self.quiet_until = time + WIGGLE_COOLDOWN;
-                self.seed(p, time);
-                return true;
-            }
-        }
-        false
-    }
-
     pub(crate) fn switches(&mut self, e: &crate::input_sources::PointerEvent) -> usize {
         use crate::input_sources::{Phase, Source};
         if e.source != Source::Pen {
@@ -149,14 +41,14 @@ impl PenWiggle {
         }
         if e.phase == Phase::Down {
             // egui can paint another pass with the same platform frame.
-            if self.contact == Some(e.id) && self.latest.is_some_and(|(_, last)| e.sample.time <= last) {
+            if self.contact == Some(e.id) && self.motion.latest_time().is_some_and(|last| e.sample.time <= last) {
                 return 0;
             }
             *self = Self::default();
             self.contact = (e.on_canvas && e.buttons == 1 && e.button == Some(0)).then_some(e.id);
             // A press starts contact at its own sample; earlier history can be hovering.
             if self.contact.is_some() {
-                self.sample(e.sample.pos, e.sample.time);
+                self.motion.sample(e.sample.pos, e.sample.time);
             }
             return 0;
         }
@@ -172,7 +64,7 @@ impl PenWiggle {
         let mut detected = 0;
         // Predicted positions never count as travel. Duplicate coalesced timestamps count once.
         for s in e.coalesced.iter().chain(std::iter::once(&e.sample)) {
-            detected += usize::from(self.sample(s.pos, s.time));
+            detected += usize::from(self.motion.sample(s.pos, s.time));
         }
         if lift {
             let switched = self.switched;

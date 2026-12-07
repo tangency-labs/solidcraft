@@ -1,0 +1,12 @@
+[package]
+name = "solidcraft-pen-input"
+description = "Pen gesture detection on reported screen samples, independent of tools and rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emath = { workspace = true }

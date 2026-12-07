@@ -830,57 +830,6 @@ fn wiggle_event(
 }
 
 #[test]
-fn pen_wiggle_synthetic_samples_require_two_local_quick_reversals() {
-    use crate::input_sources::{Phase, Source};
-    for axis in [egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0), egui::vec2(0.6, 0.8)] {
-        let mut detector = crate::sketch_line_arc::PenWiggle::default();
-        for (i, x) in [0.0, 3.0, 6.0, 5.0, 0.0, 2.0, 6.0].into_iter().enumerate() {
-            let e = wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::Pos2::ZERO + axis * x, i as f64 * 0.04);
-            assert_eq!(detector.event(&e), i == 6, "axis {axis:?}, sample {i}");
-        }
-        for (i, x) in [0.0, 6.0, 0.0, 6.0].into_iter().enumerate() {
-            assert!(!detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO + axis * x, 0.25 + i as f64 * 0.04)), "cooldown");
-        }
-        let switches = [0.0, 6.0, 0.0, 6.0]
-            .into_iter()
-            .enumerate()
-            .filter(|(i, x)| detector.event(&wiggle_event(Source::Pen, Phase::Move, egui::Pos2::ZERO + axis * *x, 0.8 + *i as f64 * 0.04)))
-            .count();
-        assert_eq!(switches, 1, "another deliberate shake switches once");
-        let mut rested = crate::sketch_line_arc::PenWiggle::default();
-        for (i, (x, time)) in [(0., 0.), (6., 1.0), (0., 1.05), (6., 1.1)].into_iter().enumerate() {
-            assert_eq!(
-                rested.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, egui::Pos2::ZERO + axis * x, time)),
-                i == 3,
-                "a pause before the shake does not use its reversal window"
-            );
-        }
-        // Drawing direction, the last forward distance and sampling density do not choose the mode.
-        for incoming in [axis, egui::vec2(-axis.y, axis.x)] {
-            for distance in [0., 1.5, 4., 8.] {
-                for step in [0.5_f32, 2., 6.] {
-                    let mut detector = crate::sketch_line_arc::PenWiggle::default();
-                    detector.event(&wiggle_event(Source::Pen, Phase::Down, egui::Pos2::ZERO, 0.0));
-                    let end = egui::Pos2::ZERO + incoming * distance;
-                    detector.event(&wiggle_event(Source::Pen, Phase::Move, end, 0.005));
-                    let steps = (6.0 / step) as usize;
-                    let (mut sample, mut switches) = (0, 0);
-                    for leg in 0..3 {
-                        for i in 1..=steps {
-                            sample += 1;
-                            let x = if leg == 1 { 6.0 - i as f32 * step } else { i as f32 * step };
-                            switches +=
-                                usize::from(detector.event(&wiggle_event(Source::Pen, Phase::Move, end + axis * x, 0.01 + sample as f64 * 0.005)));
-                        }
-                    }
-                    assert_eq!(switches, 1, "axis {axis:?}, incoming {incoming:?}, distance {distance}, step {step}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn pen_wiggle_ordinary_strokes_jitter_loops_and_other_sources_do_not_switch() {
     use crate::input_sources::{Phase, Source};
     let streams = [
