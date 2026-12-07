@@ -823,7 +823,7 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
     let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
-    let thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half] };
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
     if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
@@ -831,6 +831,7 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
         let one_curve = |s: &Seg2, t: &Seg2| owner(s).is_some_and(|k| owner(t) == Some(k));
         let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), a, b, &one_curve)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
+        thin.owners = owners.iter().filter_map(|(seg, k)| k.map(|(k, left)| (*seg, k, left))).collect();
         let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
         return Ok(roles.tool(body, None));
     }
