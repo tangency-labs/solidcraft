@@ -69,8 +69,13 @@
 //! most [`MAX_SEGMENTS`] pieces in all (past them the span is not proved: an infinite bound).
 //! A piece whose rail middle is itself farther than the tolerance from the surface (by its
 //! projection, which only steers here) is not halved: no correspondence brings it within the
-//! tolerance, and its bound stands. The largest bound over the pieces is returned: the
-//! caller decides (a station there, or a refusal).
+//! tolerance, and its bound stands. Nor is a piece with an end farther than the tolerance from
+//! its rail point: that end (a cut's node, placed on the line, so off the rail by the slide)
+//! stays an end of one half, and `D` there is the first or last coefficient of that half's
+//! bound (#25084: on a loft whose surface has knot lines close together along the rail, each
+//! halving crossed them again, and the cuts' new nodes were halved until the pieces ran out).
+//! The largest bound over the pieces is returned: the caller decides (a station there, or a
+//! refusal).
 //!
 //! **Across a closed surface's seam.** Where the surface closes on itself in a direction (its
 //! two boundary curves there within the kernel's zone tolerance, by
@@ -615,6 +620,18 @@ pub fn span_bound(
             piece, span, *range, rail.err, seg.uv0, seg.uv1, seg.t0, seg.t1, &bi,
         )? + slack;
         if bound > tol && seg.depth < MAX_HALVINGS {
+            // An end farther than the tolerance from its rail point (a cut's node, on the line
+            // where the correspondence slides) stays an end of one half, and `D` there is a
+            // coefficient of that half's bound: no halving brings it within the tolerance, so
+            // the piece's bound stands (the caller adds a station there).
+            let off = |uv: Point2, t: f64| -> Result<bool> {
+                let on_surface = surf.evaluate_point(k, uv)?;
+                Ok(on_surface.distance(rail_curve.evaluate_point(k, t)?) > tol)
+            };
+            if off(seg.uv0, seg.t0)? || off(seg.uv1, seg.t1)? {
+                worst = worst.max(bound);
+                continue;
+            }
             // the rail's middle found on the surface: the new node (its line midpoint where the
             // projection fails). Where the rail's middle is itself farther than the tolerance
             // from the surface, no correspondence can bring the piece within it: halving would
