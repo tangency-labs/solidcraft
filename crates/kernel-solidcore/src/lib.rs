@@ -840,13 +840,14 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
-    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
-    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
-    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
-    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
-    /// a caller reads the cause from `error` and never from the words.
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
+    /// interface's data ([`call_error`]: its words and the status it stands for): `call` names
+    /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
+    /// a caller said after it (the tangent chain a blend cannot end at, a hint), empty where none
+    /// did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so a caller
+    /// reads the cause from `error`'s status and never from the words.
     #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
-    Wrapper { call: String, error: Box<solidcraft_smlib::Error>, note: String },
+    Wrapper { call: String, error: solidcraft_kernel_api::CallError, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -898,8 +899,25 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>)
     }
 }
 
+/// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
+/// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
+/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+/// carries; `None` where it names none.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
+    use solidcore_ops::Error as Ops;
+    use solidcraft_smlib::Error as SmError;
+    let status = match error {
+        SmError::Status(s)
+        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+}
+
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
-pub(crate) fn wrapper_words(call: &str, error: &solidcraft_smlib::Error, note: &str) -> String {
+pub(crate) fn wrapper_words(call: &str, error: &solidcraft_kernel_api::CallError, note: &str) -> String {
     format!("{call}: {error}{note}")
 }
 
@@ -976,7 +994,7 @@ impl KernelError {
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
         match (e.panic(), e.wrapper()) {
             (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
-            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
             (None, None) => KernelError::Failed(format!("{context}: {e}")),
         }
     }
@@ -1004,20 +1022,11 @@ impl KernelError {
     }
 
     /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
-    /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-    /// carries. `None` for a wrapper error that names none, and for every other error.
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// as [`call_error`] read it from the wrapper's error. `None` for a wrapper error that names
+    /// none, and for every other error.
     pub fn wrapper_status(&self) -> Option<i32> {
-        use solidcore_ops::Error as Ops;
-        use solidcraft_smlib::Error as SmError;
         let KernelError::Wrapper { error, .. } = self else { return None };
-        match &**error {
-            SmError::Status(s)
-            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
-            _ => None,
-        }
+        error.status
     }
 
     /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.

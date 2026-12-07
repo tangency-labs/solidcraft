@@ -3305,9 +3305,17 @@ mod tests {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
             }
-            assert!(matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && **error == e && note.is_empty()), "{made:?}");
+            assert!(
+                matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && *error == crate::call_error(&e) && note.is_empty()),
+                "{made:?}"
+            );
+            // The words stay the wrapper's error's own, byte for byte (KernelError into kernel-api, A3).
+            assert_eq!(made.to_string(), format!("the operation failed: {CALL}: {e}"));
             let continued = with_continuation(made.clone(), Some(Vec3::new(1.0, 2.0, 3.0)));
-            assert!(matches!(&continued, KernelError::Wrapper { error, note, .. } if **error == e && !note.is_empty()), "{continued:?}");
+            assert!(
+                matches!(&continued, KernelError::Wrapper { error, note, .. } if *error == crate::call_error(&e) && !note.is_empty()),
+                "{continued:?}"
+            );
             for err in [&made, &continued] {
                 assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
                 assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));

@@ -90,6 +90,23 @@ pub enum HealFailure {
     CouldNotRun(String),
 }
 
+/// A failed call of a kernel's own library, kept as data: the words it gave, and the status it
+/// names for the failure where it names one (the application error's `Wrapper`). A caller reads
+/// the cause from `status`, never from the words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallError {
+    /// The library's words for the failure, as it gave them.
+    pub words: String,
+    /// The status the failure stands for, where the library names one.
+    pub status: Option<i32>,
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
