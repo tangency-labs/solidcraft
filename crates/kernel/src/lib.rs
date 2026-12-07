@@ -39,6 +39,7 @@ pub use blends::{
     chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
     fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
 };
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 #[cfg(feature = "solidcore")]
@@ -65,6 +66,11 @@ pub use modelling::{
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+pub use solidcraft_kernel_api::validation::Validation;
+/// kernel-api's value types the application names at the root, in every build: the same items the
+/// solidcore adapter re-exports, so the stub build has them too.
+pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 #[cfg(feature = "solidcore")]
 pub mod nets;
@@ -90,6 +96,7 @@ pub mod tessellate;
 #[cfg(feature = "solidcore")]
 pub mod threads;
 
+pub use continuity::{Builds, built_by, continuity_levels};
 pub use runtime::stop_token;
 
 use solidcraft_kernel_api::OpKind;

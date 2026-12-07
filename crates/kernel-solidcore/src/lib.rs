@@ -238,7 +238,6 @@ mod sweep_path;
 mod sweep_rails_tests;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
-mod tangent_edge;
 mod text;
 #[cfg(test)]
 mod thin_face_tests;
@@ -380,12 +379,11 @@ pub use continuity::SeamVerdict;
 pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
-pub use continuity_order::Builds;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
 pub use continuity_order::ContinuityLevels;
-pub use continuity_order::continuity_levels;
 pub use continuity_order::solidcore_levels;
+pub use continuity_order::solidcore_shipped;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
@@ -472,6 +470,7 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -576,7 +575,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;

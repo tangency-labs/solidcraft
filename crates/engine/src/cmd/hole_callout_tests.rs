@@ -1672,24 +1672,33 @@ fn a_copy_with_its_rim_on_two_faces_is_unlike_and_the_others_count() {
 #[test]
 fn reading_blind_copies_takes_time_in_proportion_to_their_number() {
     use std::time::{Duration, Instant};
-    // The callout's time for `n` blind copies (best of three: the machine may be busy).
-    let time = |n: usize| {
+    // A plate with `n` blind copies of one hole.
+    let plate = |n: usize| {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10.0 * n as f64 + 20.0, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
         run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10}));
-        let mut best = Duration::MAX;
-        for _ in 0..3 {
-            let t = Instant::now();
-            let c = callout(&mut s, "H");
-            best = best.min(t.elapsed());
-            assert_eq!(lines(&c), [format!("{n}× Ø6.00 ↧ 5.00")], "{c}");
-        }
-        best.as_secs_f64()
+        s
     };
+    let read = |s: &mut Session, n: usize| {
+        let t = Instant::now();
+        let c = callout(s, "H");
+        let took = t.elapsed();
+        assert_eq!(lines(&c), [format!("{n}× Ø6.00 ↧ 5.00")], "{c}");
+        took
+    };
+    // Each callout's best time over five rounds, the two read in turn in each round, so a busy
+    // spell of the machine (other tests running beside this one) slows both alike rather than
+    // only the one read during it.
+    let (mut s_few, mut s_many) = (plate(100), plate(400));
+    let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        few = few.min(read(&mut s_few, 100));
+        many = many.min(read(&mut s_many, 400));
+    }
+    let (few, many) = (few.as_secs_f64(), many.as_secs_f64());
     // Four times the copies: in proportion that is about 4 times as long, with the square about 16.
     // The bound 9 is between them, with room for fixed costs and noise.
-    let (few, many) = (time(100), time(400));
     assert!(many < 9.0 * few, "100 copies took {few} s, 400 took {many} s");
 }
 
