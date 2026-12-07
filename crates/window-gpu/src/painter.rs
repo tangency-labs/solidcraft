@@ -773,6 +773,8 @@ impl Painter {
         let render_state = self.render_state.take();
         let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
         let (done, finished) = std::sync::mpsc::channel();
+        // The crash hook knows this thread by its name: a lost device's poll that panics on it is
+        // survived (`poll_lost_device`), so it is no crash to report (`engine::crash`).
         let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
             drop(surfaces);
             // The swap chains go only once the device lets go of the frames it last presented,
