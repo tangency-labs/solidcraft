@@ -183,7 +183,7 @@ impl Body {
             return false;
         }
         let Some(n) = unit(n_raw) else { return false };
-        let record = self.record();
+        let record = self.kernel_record();
         if !(record.tolerance.is_finite() && record.tolerance >= 0.0) {
             return false;
         }

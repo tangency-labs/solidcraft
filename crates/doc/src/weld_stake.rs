@@ -33,7 +33,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::{Seg2, Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::route as develop;
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, profiles};
 
