@@ -3454,6 +3454,10 @@ pub enum FeatureKind {
         /// is. Designs saved before To Next carry none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_next: bool,
+        /// Sweep each run of spans of one spline or ellipse as one wall, as Extrude's solid walls
+        /// are. Designs saved before keep a wall per span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.

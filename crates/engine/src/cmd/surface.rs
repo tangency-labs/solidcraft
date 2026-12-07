@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extrude")
         .contract(&SURFACE_EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); name?, body_name? (a surface body: walls only, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep); name?, body_name? (a surface body: walls only, no caps)"),
     CommandSpec::new("surface.revolve", "Surface Revolve", crate::checked!("surface.revolve", surface_revolve)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_revolve")
@@ -390,7 +390,11 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     if to_next && extent.direction == solidcraft_doc::Direction::Symmetric {
         return Err(bad(cmd, "not supported yet: `to_next` to both sides (`direction: symmetric`)"));
     }
-    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next })
+    let whole_curves = match p.get("whole_curves") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
+    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next, whole_curves })
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
@@ -1722,6 +1726,52 @@ mod tests {
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["nope"], "distance": 4})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 0})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "through_all": true})).is_err());
+    }
+
+    /// Surface Extrude of a fit spline through five points is one wall over the whole curve, as
+    /// solid.extrude's wall is, where it made one per span (four); with a line after it, two
+    /// walls. A feature saved before (no `whole_curves`) keeps a wall per span, through a save
+    /// and reopening, and an edit of it keeps that; `whole_curves: false` asks for it too.
+    #[test]
+    fn surface_extrude_sweeps_one_wall_over_a_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, -10]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Whole", "name": "WholeFeature"}));
+        assert_eq!(faces(&s, "Whole"), 1, "one wall over the spline");
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "l1"], "distance": 10, "body_name": "Two"}));
+        assert_eq!(faces(&s, "Two"), 2, "the spline's wall and the line's");
+        run(
+            &mut s,
+            "surface.extrude",
+            json!({"sketch": "S", "curves": ["s1"], "distance": 10, "whole_curves": false, "body_name": "Spans", "name": "SpansFeature"}),
+        );
+        assert_eq!(faces(&s, "Spans"), 4, "a wall per span when asked");
+        // The same area either way: the same surface.
+        assert!((area(&s, "Whole") - area(&s, "Spans")).abs() < 1e-6 * area(&s, "Whole"));
+        // A design saved before the field: its surface extrude has none, and keeps a wall per span.
+        let mut old: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            if feature["type"] == "surface_extrude" {
+                feature.as_object_mut().unwrap().remove("whole_curves");
+            }
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(faces(&reopened, "Whole"), 4, "a design saved before keeps its walls");
+        // Edit Feature (the dialog's parameters, which name no `whole_curves`) keeps the walls it has.
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "WholeFeature", "command": "surface.extrude", "params": {"sketch": "S", "curves": ["s1"], "distance": 12, "body_name": "Whole"}}),
+        );
+        assert_eq!(faces(&reopened, "Whole"), 4, "an edit keeps the walls the feature has");
+        // A new design saves the field, and reopens with one wall.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(faces(&cold, "Whole"), 1);
+        assert_eq!(faces(&cold, "Spans"), 4);
     }
 
     /// Surface Extrude of a profile gives its walls alone; patching both ends and stitching
