@@ -29,4 +29,36 @@ impl SheetLines {
     pub const fn all(self) -> [[u8; 3]; 4] {
         [self.hidden, self.centre, self.line, self.text]
     }
+
+    /// This set with each colour in `chosen` (hidden, centre, line, text, as [`Self::all`]) in place
+    /// of its own: a person's own colours over a theme's set or this one.
+    pub fn with(self, chosen: [Option<[u8; 3]>; 4]) -> SheetLines {
+        let [hidden, centre, line, text] = chosen;
+        SheetLines {
+            hidden: hidden.unwrap_or(self.hidden),
+            centre: centre.unwrap_or(self.centre),
+            line: line.unwrap_or(self.line),
+            text: text.unwrap_or(self.text),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SheetLines;
+
+    /// Each chosen colour replaces its own kind's and no other's; none chosen leaves the set as it is.
+    #[test]
+    fn a_chosen_colour_replaces_only_its_own_kind() {
+        let base = SheetLines::LIGHT;
+        assert_eq!(base.with([None; 4]), base);
+        let mine = [0x12, 0x34, 0x56];
+        for kind in 0..4 {
+            let mut chosen = [None; 4];
+            chosen[kind] = Some(mine);
+            let mut want = base.all();
+            want[kind] = mine;
+            assert_eq!(base.with(chosen).all(), want, "kind {kind}");
+        }
+    }
 }

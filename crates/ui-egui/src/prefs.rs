@@ -4931,11 +4931,20 @@ fn prepare_preferences(
     {
         return Err(format!("`graphics_backend` must be one of {}", GRAPHICS_BACKENDS.join(", ")));
     }
-    if let Some(v) = p.get("dimension_colour")
-        && !v.is_null()
-        && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
-    {
-        return Err("`dimension_colour` must be null or three numbers 0…255".into());
+    let colours = [
+        "dimension_colour",
+        "drawing_centre_line_colour",
+        "drawing_dimension_line_colour",
+        "drawing_dimension_text_colour",
+        "drawing_hidden_line_colour",
+    ];
+    for key in colours {
+        if let Some(v) = p.get(key)
+            && !v.is_null()
+            && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
+        {
+            return Err(format!("`{key}` must be null or three numbers 0…255"));
+        }
     }
     let mut new: Prefs = serde_json::from_value(cur).map_err(|e| e.to_string())?;
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {

@@ -384,7 +384,7 @@ fn each_kind_of_line_is_stroked_in_its_colour() {
         ops.into_iter().filter(|(op, _)| ["RG", "rg", "G", "g"].contains(&op.as_str())).collect::<Vec<_>>()
     };
     let rgb = |c: [u8; 3]| c.map(|v| f64::from(v) / 255.0);
-    let got = colours(Lines::Kinds);
+    let got = colours(Lines::default());
     let want = [("RG", rgb(SheetLines::LIGHT.hidden)), ("RG", [0.0; 3]), ("RG", rgb(SheetLines::LIGHT.line))];
     assert_eq!(got.len(), want.len(), "{got:?}");
     for ((op, n), (want_op, want_n)) in got.iter().zip(want) {
@@ -405,7 +405,7 @@ fn real_text_is_filled_in_the_text_colour() {
         ..Scene::new(p(210.0, 297.0), vec![Group { object: 1, kind: ObjectKind::Note, items: runs.into_iter().map(Item::Text).collect() }])
     };
     let painted = |lines| ops(&content(&paper_pdf_pages_with(&[sheet.prepare().unwrap()], &PdfOptions::default(), lines, None).unwrap().0));
-    let kinds = painted(Lines::Kinds);
+    let kinds = painted(Lines::default());
     let first_text = kinds.iter().position(|(op, _)| op == "Tj").expect("real text");
     let fill = kinds[..first_text].iter().rev().find(|(op, _)| op == "rg").expect("a fill colour before the text");
     let want = SheetLines::LIGHT.text.map(|v| f64::from(v) / 255.0);
@@ -1136,7 +1136,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     let prepared = [sheet.prepare().unwrap()];
     let provider = Provider::default();
     let pages: [&dyn Pictures; 1] = [&provider];
-    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::Kinds, Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
+    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
     let file = text(&bytes);
     let page = content(&bytes);
     assert_eq!(page.matches(" Do").count(), 2, "{page}");
@@ -1165,8 +1165,8 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     assert!(!text(&plain).contains("/Subtype /Image"));
     // A source for each page, at a resolution a picture may have.
     let none: [&dyn Pictures; 0] = [];
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::Kinds, Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::Kinds, Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
 }
 
 /// Asked to, a sheet PDF asks a viewer to print it at its true size: `/PrintScaling /None` in the

@@ -41,7 +41,8 @@ use solidcraft_engine::geom::paper::{Clip, Dashes, Group, Item, ObjectKind, Prep
 use solidcraft_engine::geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb2, Region2Geom, Seg2Geom};
-use solidcraft_engine::io::paper::{LineRole, line_role};
+use solidcraft_engine::io::paper::{LineRole, SheetLines, line_role};
+use solidcraft_engine::schema::drawing_export::LineColours;
 use solidcraft_viewport::Camera;
 
 use crate::SolveApp;
@@ -183,10 +184,30 @@ pub fn sheet_colours(app: &SolveApp) -> (Color32, Color32, [Color32; 5]) {
     let colour = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::White);
     let (paper, ink) = colour.paper(&t, dark);
     let (stage, paper) = stage_and_paper(paper, t.viewport_top);
-    // A note is drawn as a dimension is (its words as text, its leader as a line), so its own slot,
-    // the text colour, isn't read here.
-    let [hidden, centre, line, text, _note] = colour.lines(&t, dark).unwrap_or([ink; 5]);
+    let [hidden, centre, line, text] = line_colours(&app.preferences, &t, colour, dark).unwrap_or([ink; 4]);
     (stage, paper, [ink, hidden, centre, line, text])
+}
+
+/// The colours you chose for each kind of line (Preferences › Design › Drawings), as exports and
+/// Print take them.
+pub fn chosen_line_colours(prefs: &crate::prefs::Prefs) -> LineColours {
+    LineColours {
+        hidden: prefs.drawing_hidden_line_colour,
+        centre: prefs.drawing_centre_line_colour,
+        line: prefs.drawing_dimension_line_colour,
+        text: prefs.drawing_dimension_text_colour,
+    }
+}
+
+/// The colour of each kind of line on a sheet of `colour` in a theme (`dark`): hidden, centre, line
+/// and text, or `None` when every line is the paper's one ink. Yours where you chose one, else the
+/// theme's: a theme file's `paper_lines` or `paper_dark_lines`, else SolidCraft's ([`SheetLines`]).
+/// A note is drawn as a dimension is (its words as text, its leader as a line), so the theme's note
+/// colour isn't read.
+pub fn line_colours(prefs: &crate::prefs::Prefs, t: &Tokens, colour: SheetColour, dark: bool) -> Option<[Color32; 4]> {
+    let [hidden, centre, line, text, _note] = colour.lines(t, dark)?.map(|c| [c.r(), c.g(), c.b()]);
+    let theme = SheetLines { hidden, centre, line, text };
+    Some(theme.with(chosen_line_colours(prefs).all()).all().map(|[r, g, b]| Color32::from_rgb(r, g, b)))
 }
 
 /// Points per paper millimetre at 100 %: (96 / 25.4) × `calibration` / `zoom_factor` (the UI scale),
@@ -1106,6 +1127,40 @@ pub(crate) fn colour_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_target("prefs:drawing_sheet_colour", response.rect);
     if let Some(colour) = SheetColour::ALL.get(selected) {
         app.preferences.drawing_sheet_colour = colour.id().to_owned();
+    }
+}
+
+/// Preferences' line colour rows, under Sheet colour: one per kind of line, in the colour it is drawn
+/// in now (yours, else the theme's on this sheet, else on white), with a Reset back to the theme's.
+pub(crate) fn line_colour_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let dark = solidcraft_theme::is_dark();
+    let colour = SheetColour::parse(&app.preferences.drawing_sheet_colour).filter(|c| c.lines(&t, dark).is_some()).unwrap_or(SheetColour::White);
+    let Some(now) = line_colours(&app.preferences, &t, colour, dark) else { return };
+    let p = &mut app.preferences;
+    let rows = [
+        ("hidden", "ui.sheet_page.lines.hidden", &mut p.drawing_hidden_line_colour),
+        ("centre", "ui.sheet_page.lines.centre", &mut p.drawing_centre_line_colour),
+        ("line", "ui.sheet_page.lines.line", &mut p.drawing_dimension_line_colour),
+        ("text", "ui.sheet_page.lines.text", &mut p.drawing_dimension_text_colour),
+    ];
+    let help = solidcraft_ui_text::tr_by_id("ui.sheet_page.lines.help");
+    for ((id, label, chosen), now) in rows.into_iter().zip(now) {
+        ui_kit::settings_row_help(ui, solidcraft_ui_text::tr_by_id(label), help, |ui| {
+            ui.horizontal(|ui| {
+                let mut rgb = [now.r(), now.g(), now.b()];
+                let response = ui_kit::color_field(ui, &mut rgb);
+                crate::scenario::publish_target(&format!("prefs:drawing_line_colour:{id}"), response.rect);
+                if response.changed() {
+                    *chosen = Some(rgb);
+                }
+                let reset = ui_kit::button(ui, solidcraft_ui_text::tr_by_id("ui.sheet_page.lines.reset"), ui_kit::Button::Enabled(chosen.is_some()));
+                crate::scenario::publish_target(&format!("prefs:drawing_line_colour:{id}:reset"), reset.rect);
+                if reset.clicked() {
+                    *chosen = None;
+                }
+            });
+        });
     }
 }
 

@@ -46,6 +46,10 @@ pub struct ExportParams {
     /// blue paper, a grey or black and white PNG and a DXF are one ink either way.
     #[serde(default)]
     pub lines: ExportLines,
+    /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
+    /// SolidCraft's.
+    #[serde(default)]
+    pub line_colours: LineColours,
     /// PDF only: how its text is written (text when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExportText")]
@@ -71,6 +75,10 @@ pub struct PrintParams {
     /// How the lines are coloured (each kind in its own colour when not given).
     #[serde(default)]
     pub lines: ExportLines,
+    /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
+    /// SolidCraft's.
+    #[serde(default)]
+    pub line_colours: LineColours,
 }
 
 /// [`sheet_ref`], for a key that may be absent (`null` is refused).
@@ -199,12 +207,40 @@ pub enum ExportLines {
     Black,
 }
 
-impl From<ExportLines> for solidcraft_io::paper::Lines {
-    fn from(lines: ExportLines) -> Self {
-        match lines {
-            ExportLines::Kinds => Self::Kinds,
-            ExportLines::Black => Self::Black,
+impl ExportLines {
+    /// The writers' lines: each kind in SolidCraft's colour or the one `chosen` for it, or black.
+    pub fn with(self, chosen: LineColours) -> solidcraft_io::paper::Lines {
+        match self {
+            ExportLines::Kinds => solidcraft_io::paper::Lines::Kinds(solidcraft_io::paper::SheetLines::LIGHT.with(chosen.all())),
+            ExportLines::Black => solidcraft_io::paper::Lines::Black,
         }
+    }
+}
+
+/// A person's own colour for each kind of line on white paper, as opaque sRGB bytes; a kind not
+/// given keeps SolidCraft's (hidden magenta, centre red, dimension lines green, their words blue).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LineColours {
+    /// Hidden lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<[u8; 3]>,
+    /// Centre lines and other chain lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre: Option<[u8; 3]>,
+    /// Dimension, extension and leader lines and arrowheads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<[u8; 3]>,
+    /// The words and numbers of dimensions, notes and balloons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<[u8; 3]>,
+}
+
+impl LineColours {
+    /// Hidden, centre, line and text, in `SheetLines::all`'s order.
+    pub fn all(self) -> [Option<[u8; 3]>; 4] {
+        [self.hidden, self.centre, self.line, self.text]
     }
 }
 

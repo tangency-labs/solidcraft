@@ -153,19 +153,27 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
 
 /// How a sheet file colours its lines on white paper. On a blue paper, and in a grey or black and
 /// white PNG, every mark is the one ink either way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
-    /// Each kind of line in its own colour ([`SheetLines::LIGHT`]).
-    #[default]
-    Kinds,
+    /// Each kind of line in its colour in this set: [`SheetLines::LIGHT`], or a person's own.
+    Kinds(SheetLines),
     /// Every mark in black.
     Black,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Lines::Kinds(SheetLines::LIGHT)
+    }
 }
 
 impl Lines {
     /// The colours a writer draws each kind of line in on white paper, or `None` for one ink.
     fn on_white(self) -> Option<[[u8; 3]; 4]> {
-        (self == Lines::Kinds).then(|| SheetLines::LIGHT.all())
+        match self {
+            Lines::Kinds(set) => Some(set.all()),
+            Lines::Black => None,
+        }
     }
 }
 

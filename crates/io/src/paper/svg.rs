@@ -41,7 +41,7 @@ pub type SvgReport = GridReport;
 /// A scene's SVG document, its pictures' pixels from `pictures` at `picture_dpi`, and what
 /// writing it did.
 pub fn paper_svg(scene: &Prepared, pictures: &dyn Pictures, picture_dpi: f64) -> Result<(Vec<u8>, SvgReport)> {
-    paper_svg_on(scene, None, Lines::Kinds, pictures, picture_dpi)
+    paper_svg_on(scene, None, Lines::default(), pictures, picture_dpi)
 }
 
 /// [`paper_svg`] on a coloured paper, or on none, its lines coloured as `lines` says on white paper: a

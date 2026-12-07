@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids;
+use solidcraft_engine::schema::drawing_export::LineColours;
 
 use crate::SolveApp;
 use crate::drawing_sheet_page::active_sheet;
@@ -75,6 +76,15 @@ pub(crate) fn params(form: ExportForm, sheet: Option<u64>) -> Value {
     params
 }
 
+/// `params` for `drawing.export` or `drawing.print` with the line colours you chose, when you chose
+/// any: the file draws each kind of line in yours, and the rest in SolidCraft's.
+pub(crate) fn add_line_colours(app: &SolveApp, params: &mut Value) {
+    let chosen = crate::drawing_sheet_page::chosen_line_colours(&app.preferences);
+    if chosen != LineColours::default() {
+        params["line_colours"] = json!(chosen);
+    }
+}
+
 /// The file name offered: the drawing's name, and the sheet's when only one sheet is written.
 fn file_name(app: &SolveApp, form: ExportForm, sheet: Option<u64>) -> String {
     let (_, _, extension) = FORMATS[form.format.min(FORMATS.len() - 1)];
@@ -113,7 +123,8 @@ pub(crate) fn saved_status(path: &str, reply: &Value) -> String {
 /// Ask where to write it, then write it in the background.
 pub(crate) fn export(app: &mut SolveApp, form: ExportForm) {
     let sheet = active_sheet(app);
-    let params = params(form, sheet);
+    let mut params = params(form, sheet);
+    add_line_colours(app, &mut params);
     let (_, _, extension) = FORMATS[form.format.min(FORMATS.len() - 1)];
     let name = file_name(app, form, sheet);
     app.pick_save(&name, &[extension], move |app, path| {
@@ -352,6 +363,22 @@ pub(super) mod tests {
         assert_eq!(outside_count(&reply["outside_sheet"]), 2);
         assert_eq!(outside_count(&json!({"path": "view.dxf"})["outside_sheet"]), 0, "a reply without the list");
         assert_eq!(outside_count(&json!([])), 0);
+    }
+
+    /// The line colours you chose (Preferences › Design › Drawings) go to the export and to Print, only
+    /// the kinds you chose; none chosen leaves the parameters as they were (#18991).
+    #[test]
+    fn your_line_colours_go_into_the_export() {
+        let mut h = Harness::new();
+        let mut p = params(ExportForm { format: 1, ..Default::default() }, Some(7));
+        let before = p.clone();
+        add_line_colours(&h.app, &mut p);
+        assert_eq!(p, before, "none chosen");
+        h.call("ui.prefs", json!({"drawing_dimension_text_colour": [0x12, 0x34, 0x56]}));
+        add_line_colours(&h.app, &mut p);
+        assert_eq!(p["line_colours"], json!({"text": [0x12, 0x34, 0x56]}));
+        let bad = h.call("ui.prefs", json!({"drawing_hidden_line_colour": [256, 0, 0]}));
+        assert!(bad["error"].as_str().is_some_and(|e| e.contains("drawing_hidden_line_colour")), "{bad}");
     }
 
     /// The parameters each choice gives `drawing.export`.

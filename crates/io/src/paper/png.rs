@@ -96,7 +96,7 @@ pub struct PngReport {
 
 /// The scene as a sheet PNG written to `out`, its pictures' pixels from `pictures`.
 pub fn paper_png(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: impl Write) -> Result<PngReport> {
-    paper_png_with(scene, options, Lines::Kinds, pictures, out)
+    paper_png_with(scene, options, Lines::default(), pictures, out)
 }
 
 /// [`paper_png`], its lines coloured as `lines` says when the PNG holds colour on white paper (Rgb,

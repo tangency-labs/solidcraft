@@ -23,7 +23,7 @@ use crate::drawing_pictures::SheetPictures;
 use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, sheet_id};
 use crate::params::bad;
 use crate::schema::drawing_check::Finding;
-use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
+use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, LineColours, PrintParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -155,7 +155,7 @@ fn chosen_sheets(d: &Drawing, request: &ExportParams) -> Result<Vec<u64>> {
 /// print it at actual size.
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PrintParams = crate::schema::read(PRINT, p)?;
-    let mut params = serde_json::json!({"format": "pdf", "lines": request.lines});
+    let mut params = serde_json::json!({"format": "pdf", "lines": request.lines, "line_colours": request.line_colours});
     if let Some(path) = request.path {
         params["path"] = Value::String(path);
     }
@@ -173,9 +173,11 @@ pub struct PrintedPdf {
 
 /// The open drawing's PDF for printing, every sheet a page, as `drawing.print` writes it: its bytes,
 /// for the app to hand to a viewer, and what lies outside its sheets, as the command's reply says.
-pub fn print_pdf(s: &mut Session) -> Result<PrintedPdf> {
+/// Each kind of line is in the colour `chosen` for it, else SolidCraft's.
+pub fn print_pdf(s: &mut Session, chosen: LineColours) -> Result<PrintedPdf> {
     let mut bytes = Vec::new();
-    let outside_sheet = export_reply(s, &serde_json::json!({"format": "pdf"}), Some(&mut bytes), true)?.outside_sheet;
+    let params = serde_json::json!({"format": "pdf", "line_colours": chosen});
+    let outside_sheet = export_reply(s, &params, Some(&mut bytes), true)?.outside_sheet;
     Ok(PrintedPdf { bytes, outside_sheet })
 }
 
@@ -196,7 +198,7 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
     let sheets = chosen_sheets(&d, &request)?;
     let sheet = sheets[0];
     let paper: Option<PaperColour> = request.paper.into();
-    let lines: Lines = request.lines.into();
+    let lines: Lines = request.lines.with(request.line_colours);
     let png = match request.format {
         ExportFormat::Svg => None,
         ExportFormat::Pdf => {

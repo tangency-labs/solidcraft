@@ -51,7 +51,7 @@ fn everything() -> Scene {
 }
 
 fn svg(scene: &Scene, paper: Option<PaperColour>) -> String {
-    let (bytes, _) = paper_svg_on(&scene.prepare().unwrap(), paper, Lines::Kinds, &Provider::default(), 254.0).unwrap();
+    let (bytes, _) = paper_svg_on(&scene.prepare().unwrap(), paper, Lines::default(), &Provider::default(), 254.0).unwrap();
     String::from_utf8(bytes).unwrap()
 }
 
@@ -206,7 +206,7 @@ fn upper([r, g, b]: [u8; 3]) -> String {
 fn a_white_svg_draws_each_kind_of_line_in_its_colour() {
     let scene = kinds();
     let on = |lines| String::from_utf8(paper_svg_on(&scene.prepare().unwrap(), None, lines, &Provider::default(), 254.0).unwrap().0).unwrap();
-    let kinds = on(Lines::Kinds);
+    let kinds = on(Lines::default());
     let c = SheetLines::LIGHT;
     let paths: Vec<&str> = kinds.lines().filter(|l| l.starts_with("<path")).collect();
     assert_eq!(paths.len(), 6, "{kinds}");
@@ -223,20 +223,34 @@ fn a_white_svg_draws_each_kind_of_line_in_its_colour() {
     assert_eq!(black.matches("fill=\"#000\"").count(), 2);
 }
 
+/// A person's own colours (Preferences › Design › Drawings) are written in place of SolidCraft's,
+/// each for its own kind only.
+#[test]
+fn a_white_svg_draws_a_chosen_colour_for_its_kind() {
+    let scene = kinds();
+    let mine = [0x12, 0x34, 0x56];
+    let chosen = SheetLines::LIGHT.with([Some(mine), None, None, None]);
+    let svg = String::from_utf8(paper_svg_on(&scene.prepare().unwrap(), None, Lines::Kinds(chosen), &Provider::default(), 254.0).unwrap().0).unwrap();
+    let paths: Vec<&str> = svg.lines().filter(|l| l.starts_with("<path")).collect();
+    assert!(paths[1].contains(&format!("stroke=\"{}\"", upper(mine))), "the hidden line: {}", paths[1]);
+    assert!(!svg.contains(&upper(SheetLines::LIGHT.hidden)), "{svg}");
+    assert!(paths[2].contains(&format!("stroke=\"{}\"", upper(SheetLines::LIGHT.centre))), "the centre line keeps ours: {}", paths[2]);
+}
+
 /// A blue paper is one ink whatever the lines ask: everything in white, as a real blueprint.
 #[test]
 fn a_blue_export_is_one_ink_whatever_the_lines() {
     let scene = kinds();
     for paper in BLUES {
         let on = |lines| paper_svg_on(&scene.prepare().unwrap(), Some(paper), lines, &Provider::default(), 254.0).unwrap().0;
-        assert_eq!(on(Lines::Kinds), on(Lines::Black));
+        assert_eq!(on(Lines::default()), on(Lines::Black));
         let png = |lines| {
             let mut out = Vec::new();
             paper_png_with(&scene.prepare().unwrap(), PngOptions { dpi: 254.0, colour: PngColour::On(paper) }, lines, &Provider::default(), &mut out)
                 .unwrap();
             out
         };
-        assert_eq!(png(Lines::Kinds), png(Lines::Black));
+        assert_eq!(png(Lines::default()), png(Lines::Black));
     }
 }
 
@@ -251,9 +265,9 @@ fn a_png_colours_its_lines_only_when_it_holds_colour() {
         out
     };
     for colour in [PngColour::Grey, PngColour::BlackWhite] {
-        assert_eq!(write(colour, Lines::Kinds), write(colour, Lines::Black), "{colour:?}");
+        assert_eq!(write(colour, Lines::default()), write(colour, Lines::Black), "{colour:?}");
     }
-    let (kinds, black) = (read(&write(PngColour::Rgb, Lines::Kinds)), read(&write(PngColour::Rgb, Lines::Black)));
+    let (kinds, black) = (read(&write(PngColour::Rgb, Lines::default())), read(&write(PngColour::Rgb, Lines::Black)));
     // The first dash of the hidden line at y = 8 mm (row 20), x = 2.5 mm (column 25).
     assert_eq!(kinds.at(25, 20), SheetLines::LIGHT.hidden);
     assert_eq!(black.at(25, 20), [0, 0, 0]);

@@ -151,7 +151,7 @@ pub struct PdfPictures<'a> {
 /// writing each page did. The pages share one allowance of content, [`MAX_DRAWING_BYTES`]. Their
 /// pictures are passed over: [`paper_pdf_pages_with`] draws them.
 pub fn paper_pdf_pages(scenes: &[Prepared], options: &PdfOptions) -> Result<(Vec<u8>, Vec<PdfReport>)> {
-    paper_pdf_pages_with(scenes, options, Lines::Kinds, None)
+    paper_pdf_pages_with(scenes, options, Lines::default(), None)
 }
 
 /// [`paper_pdf_pages`], its lines coloured as `lines` says, each page's pictures drawn from its own

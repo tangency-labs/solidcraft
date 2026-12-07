@@ -2612,6 +2612,25 @@ fn a_sheet_colours_its_lines_unless_it_is_one_ink() {
     assert_eq!(SheetColour::parse("white_one_ink"), Some(SheetColour::WhiteOneInk));
 }
 
+/// A sheet's line colours (#18991): yours where you chose one, else the theme file's, else
+/// SolidCraft's ([`SheetLines`]); a one-ink sheet stays one ink whatever you chose.
+#[test]
+fn your_line_colour_comes_before_the_themes_and_ours() {
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let mut prefs = crate::prefs::Prefs::default();
+    assert_eq!(line_colours(&prefs, &Tokens::light(), SheetColour::White, false), Some(SheetLines::LIGHT.all().map(rgb)), "ours");
+    assert_eq!(line_colours(&prefs, &Tokens::dark(), SheetColour::Auto, true), Some(SheetLines::DARK.all().map(rgb)), "ours, dark");
+    let theirs = Color32::from_rgb(1, 2, 3);
+    let mut themed = Tokens::light();
+    themed.paper_lines = [theirs; 5];
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::White, false), Some([theirs; 4]), "a theme file's");
+    prefs.drawing_hidden_line_colour = Some([0x12, 0x34, 0x56]);
+    let mine = rgb([0x12, 0x34, 0x56]);
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::White, false), Some([mine, theirs, theirs, theirs]), "yours, then the theme's");
+    assert_eq!(line_colours(&prefs, &Tokens::dark(), SheetColour::Auto, true).map(|c| c[0]), Some(mine), "on the dark sheet too");
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::Blueprint, false), None, "one ink");
+}
+
 /// Every colour a path or mesh in `shapes` is painted in, in paint order.
 fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
     fn walk(shape: &egui::Shape, out: &mut Vec<Color32>) {

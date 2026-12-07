@@ -224,6 +224,13 @@ fn a_view_with_hidden_lines_exports_dashed() {
     assert_eq!((black.matches(&hidden).count(), black.matches("stroke-dasharray=\"3 0.75\"").count()), (0, 7), "{black}");
     assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str(), Some(svg));
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours; none with black.
+    let mine = json!({"sheet": ids::encode(sheet), "line_colours": {"hidden": [0x12, 0x34, 0x56]}});
+    let chosen = run(&mut s, CMD, mine.clone())["svg"].as_str().unwrap().to_string();
+    assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
+    let black = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black", "line_colours": mine["line_colours"]}));
+    assert!(!black["svg"].as_str().unwrap().contains("#123456"));
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
@@ -2214,7 +2221,7 @@ fn print_is_the_whole_drawings_pdf() {
     assert!(!String::from_utf8_lossy(&export).contains("PrintScaling"), "an export leaves printing to the viewer");
     assert_eq!(printed["pages"], json!([ids::encode(first), second]), "{printed}");
     assert!(String::from_utf8_lossy(&bytes).contains("/PrintScaling /None"));
-    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    assert_eq!(super::print_pdf(&mut s, Default::default()).unwrap().bytes, bytes, "the app's print: the same bytes");
     assert!(s.execute("drawing.print", &json!({})).unwrap_err().to_string().contains("give `path`"));
     for (p, why) in [(json!({"path": folder.path("Drawing.svg")}), "path must be a .pdf file"), (json!({"sheet": "Sheet 1"}), "sheet")] {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
@@ -2292,7 +2299,7 @@ fn a_pdf_of_every_sheet_and_a_print_name_what_is_off_each_sheet() {
     let folder = Folder::new("drawing-print-outside");
     let printed = run(&mut s, "drawing.print", json!({"path": folder.path("Drawing.pdf")}));
     assert_eq!(printed["outside_sheet"], checked, "{printed}");
-    let own = super::print_pdf(&mut s).unwrap();
+    let own = super::print_pdf(&mut s, Default::default()).unwrap();
     assert_eq!(serde_json::to_value(&own.outside_sheet).unwrap(), checked, "the app's print: the same findings");
 }
 
