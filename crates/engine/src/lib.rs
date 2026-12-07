@@ -5652,6 +5652,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
+            play_preview: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
