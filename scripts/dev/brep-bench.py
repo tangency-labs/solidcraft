@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """brep-bench on this checkout, on the kernel the router asks first (local, not CI).
 
-    python3 scripts/dev/brep-bench.py BENCH KERNEL [--case PREFIX] [--timeout S] [--skip CASE]... [--check]
+    python3 scripts/dev/brep-bench.py BENCH KERNEL [--case PREFIX] [--timeout S] [--skip CASE]... [--loopback-operations] [--check]
 
 BENCH is a checkout of brep-bench (https://github.com/bmander/brep-bench, MIT OR Apache-2.0),
 KERNEL `solidcore` or a kernel the router builds in (`loopback`). This is the brep-bench row
@@ -21,6 +21,10 @@ target/brep-bench/KERNEL/results/solidcraft.json, as the bench writes them.
 A case the runner builds on solidcore-ops goes around the router: it is solidcore's whatever
 KERNEL is. Compare two runs case by case (`--compare A.json B.json`) to see what the kernel
 changed.
+
+--loopback-operations (loopback only) also registers the loopback's operations as the kernel the
+router asks first (SOLIDCRAFT_LOOPBACK_OPERATIONS=1), so the cases take a registered kernel's
+whole path, as the naming corpus's `cargo xtask naming-corpus --loopback-operations` does.
 
 --check only checks that the runner builds against this checkout.
 
@@ -131,8 +135,10 @@ def build(runner, out):
         sys.exit("brep-bench: the runner does not build against this checkout")
 
 
-def run(out, kernel, case, timeout):
+def run(out, kernel, case, timeout, operations):
     env = dict(os.environ, SOLIDCRAFT_KERNEL=kernel)
+    if operations:
+        env["SOLIDCRAFT_LOOPBACK_OPERATIONS"] = "1"
     cmd = [sys.executable, "-I", os.path.join("harness", "run.py"), "--kernel", "solidcraft", "--timeout", str(timeout)]
     if case:
         cmd += ["--case", case]
@@ -175,7 +181,7 @@ def main(argv):
         usage(f"no kernel {kernel!r} built into the router (have {', '.join(FEATURES)})")
     if not os.path.isfile(os.path.join(bench, "kernels", "solidcraft", "Cargo.toml")):
         usage(f"{bench} is not a brep-bench checkout with a SolidCraft runner")
-    case, timeout, check, skip = "", 60.0, False, []
+    case, timeout, check, skip, operations = "", 60.0, False, [], False
     it = iter(opts)
     for o in it:
         if o == "--case":
@@ -186,14 +192,18 @@ def main(argv):
             check = True
         elif o == "--skip":
             skip.append(next(it, ""))
+        elif o == "--loopback-operations":
+            operations = True
         else:
             usage(f"unknown option {o}")
+    if operations and kernel != "loopback":
+        usage("--loopback-operations is for the loopback")
     out, runner, _ = prepare(bench, kernel, skip)
     build(runner, out)
     if check:
         print("brep-bench: the runner builds against this checkout")
         return 0
-    status = run(out, kernel, case, timeout)
+    status = run(out, kernel, case, timeout, operations)
     print(f"brep-bench: results in {os.path.join(out, 'results', 'solidcraft.json')}")
     return status
 
