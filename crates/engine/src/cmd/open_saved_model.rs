@@ -632,8 +632,6 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
 pub struct Recheck {
     /// The design the rebuild evaluates.
     doc: Arc<Document>,
-    /// The model the file kept, for the design as it opened; `None` for a design edited since.
-    saved: Option<Arc<SavedModel>>,
     progress: Arc<solidcraft_doc::progress::Progress>,
     /// The rebuild once it ended (`Some(None)` when it was cut short), with the bodies of it that
     /// differ from what the design showed (name, feature, how), and its end's signal.
@@ -645,9 +643,27 @@ pub struct Recheck {
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
+/// (which a save gives it) differs.
+fn edited(rebuilt: &Document, now: &Document) -> bool {
+    if rebuilt.name == now.name {
+        return rebuilt != now;
+    }
+    let mut renamed = rebuilt.clone();
+    renamed.name.clone_from(&now.name);
+    renamed != *now
+}
+
 /// A rebuild and the bodies of it that differ from what the design showed: name, the feature
-/// that made it, and how.
-type Rebuilt = (solidcraft_doc::Model, Vec<(String, u64, String)>);
+/// that made it, and how. Against a saved model, the design with the bodies that differ kept as
+/// saved ([`keep_saved_model`]), worked out on the rebuild's thread: the design, its model and
+/// what to say.
+#[derive(Clone)]
+struct Rebuilt {
+    model: solidcraft_doc::Model,
+    differs: Vec<(String, u64, String)>,
+    kept: Option<(Document, solidcraft_doc::Model, Vec<String>)>,
+}
 
 impl Drop for Recheck {
     /// A rebuild nobody takes any more stops at its next feature.
@@ -670,7 +686,7 @@ impl Recheck {
         let progress = Arc::new(solidcraft_doc::progress::Progress::default());
         let done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)> = Default::default();
         let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
-        let (watched, design, ended, slot) = (progress.clone(), doc.clone(), on_end.clone(), done.clone());
+        let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved);
         let rebuild = move || {
             solidcraft_io::vfs::install_checks();
             let mut model = solidcraft_doc::Model::new();
@@ -678,12 +694,21 @@ impl Recheck {
             solidcraft_doc::progress::watch(watched.clone(), || model.evaluate_shared(&design));
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
-                let differs = differing(&shown, &model.state())
+                let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
                     .into_iter()
                     .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
                     .collect();
-                (model, differs)
+                // The bodies that differ are kept as saved here, not on the window's thread: the
+                // comparison, freezing each body and evaluating the features that keep it take
+                // seconds on a large design.
+                let kept = against.as_ref().filter(|_| !differs.is_empty()).map(|saved| {
+                    let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
+                    let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
+                    ((*on.doc).clone(), on.model, said)
+                });
+                Rebuilt { model, differs, kept }
             });
+            let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             if let Ok(mut done) = slot.0.lock() {
                 *done = Some(rebuilt);
             }
@@ -704,7 +729,7 @@ impl Recheck {
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, saved: saved.map(Arc::new), progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
     }
 
     /// Start the rebuild, once.
@@ -778,7 +803,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let (mut rebuilt, differs) = match recheck.rebuilt(wait) {
+        let Rebuilt { model: mut rebuilt, differs, kept } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -786,32 +811,47 @@ impl Session {
             Some(None) => return Vec::new(),
             Some(Some(rebuilt)) => rebuilt,
         };
-        if recheck.doc.features != self.doc.features || recheck.doc.params != self.doc.params {
+        // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
+        // can change what it builds, and the design the bodies were kept in is the one rebuilt.
+        if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
             // Edited meanwhile: rebuilt again as it is now, compared with what it shows then.
             self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
             return if wait { self.settle_recheck(true) } else { Vec::new() };
         }
-        // The rebuild's results become the model's (on the design as it is now, renamed say:
-        // every result is reused).
+        if let Some((mut doc, mut model, said)) = kept {
+            // Named after the file a save gave it meanwhile, as the design is now.
+            doc.name.clone_from(&self.doc.name);
+            // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
+            // gives the rebuilt bodies back, and a design that is another one for plugins.
+            let changed = doc != *self.doc;
+            let before = Snapshot::of(self, LABEL);
+            if changed {
+                self.set_doc(doc);
+                self.commit_design_token();
+            }
+            model.set_validation(self.validation());
+            model.evaluate_shared(&self.doc);
+            self.model = model;
+            self.refresh();
+            if changed {
+                self.undo.push(before);
+                self.trim_undo_history();
+            }
+            return said;
+        }
+        // The rebuild's results become the model's (on the design as it is now: every result is
+        // reused).
         rebuilt.set_validation(self.validation());
         rebuilt.evaluate_shared(&self.doc);
         self.model = rebuilt;
         self.refresh();
-        if differs.is_empty() {
-            return Vec::new();
-        }
-        match recheck.saved.as_deref() {
-            Some(saved) => keep_saved_model(self, saved),
-            None => differs
-                .into_iter()
-                .map(|(body, feature, why)| {
-                    let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
-                    format!(
-                        "{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt"
-                    )
-                })
-                .collect(),
-        }
+        differs
+            .into_iter()
+            .map(|(body, feature, why)| {
+                let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
+                format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
+            })
+            .collect()
     }
 }
 
