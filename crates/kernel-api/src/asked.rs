@@ -326,12 +326,15 @@ mod tests {
         counted(op, "probe", Outcome::Declined);
         counted(op, "alt", Outcome::Failed);
         counted(op, "alt", Outcome::NotHeld);
+        counted(op, "alt", Outcome::Imported);
+        import_took(op, "alt", std::time::Duration::from_micros(3));
+        import_took(op, "alt", std::time::Duration::from_micros(4));
         let got: Vec<_> = counts().into_iter().filter(|((o, _), _)| o == op).collect();
         assert_eq!(
             got,
             [
-                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, not_held: 1 }),
-                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, not_held: 0 })
+                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, not_held: 1, imported: 1, import_nanos: 7000 }),
+                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, not_held: 0, imported: 0, import_nanos: 0 })
             ]
         );
     }

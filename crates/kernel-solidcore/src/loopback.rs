@@ -1281,9 +1281,9 @@ mod tests {
             [crate::fillet(&solid, &edge, 2.0).unwrap(), crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid, &top, 1.0).unwrap()];
         let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             let first = crate::fillet(&solid, &edge, 2.0).unwrap();
-            let kept = solid.imports.get(NAME, &solid.record).and_then(Result::ok).flatten().expect("imported");
+            let kept = crate::held::imports::get(NAME, &solid.record).and_then(Result::ok).flatten().expect("imported");
             let rest = [crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid.clone(), &top, 1.0).unwrap()];
-            let again = solid.imports.get(NAME, &solid.record).and_then(Result::ok).flatten().expect("kept");
+            let again = crate::held::imports::get(NAME, &solid.record).and_then(Result::ok).flatten().expect("kept");
             assert!(Arc::ptr_eq(&kept, &again), "one import serves every operation on the body and its clones");
             [first, rest[0].clone(), rest[1].clone()]
         });
@@ -1292,9 +1292,9 @@ mod tests {
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered through the import");
         }
-        // A copy whose record was replaced shares the kept imports but finds none for its record.
+        // A copy whose record was replaced (an equal record, but another one) finds none kept.
         let other = Body { record: crate::body::RecordCell::Ready(Arc::new(solid.record().clone())), ..solid.clone() };
-        assert!(Arc::ptr_eq(&other.imports, &solid.imports) && other.imports.get(NAME, &other.record).is_none());
+        assert!(crate::held::imports::get(NAME, &other.record).is_none());
     }
 
     /// An import is taken only when it maps the record one to one: one id per face and edge, none

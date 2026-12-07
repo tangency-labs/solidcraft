@@ -154,7 +154,7 @@ pub(crate) fn holds_all<'a>(bodies: &[&'a crate::body::Body], what: &str) -> Opt
 /// `body` (solidcore's) as `kernel` holds it once imported from its record
 /// ([`solidcraft_kernel_api::HeldKernel::import`]): imported the first time an operation `what`
 /// sends it there, counted ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed, and
-/// kept with the body ([`crate::held::Imports`]), so each body is imported into each kernel once.
+/// kept with the body's record ([`crate::held::imports`]), so each body is imported into each kernel once.
 /// `Ok(None)` when the kernel imports nothing (or the body has no faces: a mesh); an error when
 /// the import failed, panicked or maps the record's faces and edges other than one to one
 /// ([`crate::held::Exchanged::of`]).
@@ -163,7 +163,7 @@ fn import(body: &crate::body::Body, kernel: &dyn HeldKernel, what: &str) -> Resu
         return Ok(None);
     }
     let name = kernel.backend().0;
-    if let Some(kept) = body.imports.get(name, &body.record) {
+    if let Some(kept) = crate::held::imports::get(name, &body.record) {
         return kept;
     }
     let started = std::time::Instant::now();
@@ -185,7 +185,7 @@ fn import(body: &crate::body::Body, kernel: &dyn HeldKernel, what: &str) -> Resu
             Err(e.to_string())
         }
     };
-    body.imports.keep(kernel.backend().0, &body.record, made.clone());
+    crate::held::imports::keep(kernel.backend().0, &body.record, made.clone());
     made
 }
 

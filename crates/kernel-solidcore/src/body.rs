@@ -160,16 +160,6 @@ impl LazyMove {
 }
 
 impl RecordCell {
-    /// Whether `other` is this very record cell (a clone of it), not merely an equal record.
-    pub(crate) fn same(&self, other: &RecordCell) -> bool {
-        match (self, other) {
-            (RecordCell::Ready(a), RecordCell::Ready(b)) => std::sync::Arc::ptr_eq(a, b),
-            (RecordCell::Moved(a), RecordCell::Moved(b)) => std::sync::Arc::ptr_eq(a, b),
-            (RecordCell::Held(a), RecordCell::Held(b)) => std::sync::Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
     /// The record as an `Arc` (moved first, when it is moved lazily; exported first, and the
     /// read counted where it was asked, when another kernel holds the body).
     #[track_caller]
@@ -363,10 +353,6 @@ pub struct Body {
     /// again with it. Anything else that makes a body leaves it out, and so does every new
     /// history: the rounds are over the body its history is over.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
-    /// The bodies this body's record was imported as into kernels the route asked for an
-    /// operation on it ([`crate::held::Imports`]): once per kernel, shared by clones, each
-    /// answering only for the record it was made of.
-    pub(crate) imports: std::sync::Arc<crate::held::Imports>,
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
@@ -1216,7 +1202,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            imports: std::sync::Arc::default(),
         }
     }
 
@@ -1361,7 +1346,7 @@ impl Body {
             // A solidcore body imported into the one kernel asked for an operation on it: that
             // kernel's ids of its record's faces (none when no kernel, or two, imported it).
             RecordCell::Ready(_) | RecordCell::Moved(_) => {
-                return self.imports.only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
+                return crate::held::imports::only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
             }
         };
         faces.iter().map(|&f| numbering.face_id(f)).collect()
@@ -2781,7 +2766,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            imports: std::sync::Arc::default(),
         })
     }
 
@@ -2828,7 +2812,6 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
-            imports: std::sync::Arc::default(),
         })
     }
 

@@ -151,43 +151,88 @@ impl Exchanged {
     }
 }
 
-/// The bodies a body was imported as, by kernel ([`Exchanged`]), shared by its clones: a body is
-/// imported into a kernel once, whatever number of operations then ask that kernel for it. Each
-/// is kept with the record it was made of, and answers only for that record (a copy whose record
-/// was replaced shares this and imports its own). `None` where the kernel imports nothing; an
-/// error where it failed, kept too so it is not asked again.
-#[derive(Debug, Default)]
-pub(crate) struct Imports(Mutex<Vec<(&'static str, crate::body::RecordCell, Imported)>>);
+/// The bodies solidcore's records were imported as ([`Exchanged`]), by record and kernel: a body
+/// (with every clone of it, which shares its record) is imported into a kernel once, whatever
+/// number of operations then ask that kernel for it. Kept by the record's identity, never its
+/// contents, and only while the record lives: a body whose record was replaced imports its own.
+/// Builds that register no kernel never come here.
+pub(crate) mod imports {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-/// What one kernel made of one record ([`Imports`]).
-pub(crate) type Imported = Result<Option<Arc<Exchanged>>, String>;
+    use super::Exchanged;
+    use crate::body::{LazyMove, RecordCell};
 
-/// How many imports [`Imports`] keeps for the records of one body and its copies (the oldest goes
-/// first): one per kernel on a route is the usual case.
-const KEPT_IMPORTS: usize = 4;
+    /// What one kernel made of one record: `None` where it imports nothing; an error where it
+    /// failed, kept too so it is not asked again.
+    pub(crate) type Imported = Result<Option<Arc<Exchanged>>, String>;
 
-impl Imports {
-    /// What `kernel` made of `record` before, if it was asked.
-    pub(crate) fn get(&self, kernel: &str, record: &crate::body::RecordCell) -> Option<Imported> {
-        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.iter().find(|(k, r, _)| *k == kernel && r.same(record)).map(|(_, _, got)| got.clone())
+    /// A record, held weakly so the store keeps nothing alive.
+    enum Record {
+        Ready(Weak<solidcore_record::brep::Brep>),
+        Moved(Weak<LazyMove>),
     }
 
-    /// Keeps what `kernel` made of `record`.
-    pub(crate) fn keep(&self, kernel: &'static str, record: &crate::body::RecordCell, got: Imported) {
-        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.retain(|(k, r, _)| !(*k == kernel && r.same(record)));
-        if kept.len() >= KEPT_IMPORTS {
-            kept.remove(0);
+    impl Record {
+        fn of(record: &RecordCell) -> Option<(usize, Record)> {
+            match record {
+                RecordCell::Ready(r) => Some((Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r)))),
+                RecordCell::Moved(m) => Some((Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m)))),
+                RecordCell::Held(_) => None,
+            }
         }
-        kept.push((kernel, record.clone(), got));
+
+        /// Whether this is `record` (alive, and the very same one).
+        fn is(&self, record: &RecordCell) -> bool {
+            match (self, record) {
+                (Record::Ready(w), RecordCell::Ready(r)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r)),
+                (Record::Moved(w), RecordCell::Moved(m)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, m)),
+                _ => false,
+            }
+        }
+
+        fn alive(&self) -> bool {
+            match self {
+                Record::Ready(w) => w.strong_count() > 0,
+                Record::Moved(w) => w.strong_count() > 0,
+            }
+        }
+    }
+
+    type Store = HashMap<usize, Vec<(Record, &'static str, Imported)>>;
+
+    static KEPT: Mutex<Option<Store>> = Mutex::new(None);
+
+    /// What `kernel` made of `record` before, if it was asked.
+    pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
+        let (at, _) = Record::of(record)?;
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).map(|(_, _, got)| got.clone())
+    }
+
+    /// Keeps what `kernel` made of `record`, dropping what was kept for records gone since.
+    pub(crate) fn keep(kernel: &'static str, record: &RecordCell, got: Imported) {
+        let Some((at, weak)) = Record::of(record) else { return };
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = kept.get_or_insert_with(HashMap::new);
+        // Each time the store doubles, forget the records that are gone.
+        if store.len().is_power_of_two() {
+            store.retain(|_, v| {
+                v.retain(|(r, _, _)| r.alive());
+                !v.is_empty()
+            });
+        }
+        let here = store.entry(at).or_default();
+        here.retain(|(r, k, _)| r.alive() && !(*k == kernel && r.is(record)));
+        here.push((weak, kernel, got));
     }
 
     /// The one body `record` was imported as, when one kernel imported it; `None` when none did,
-    /// or several did (then the operation names the kernel: [`Imports::get`]).
-    pub(crate) fn only(&self, record: &crate::body::RecordCell) -> Option<Arc<Exchanged>> {
-        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut made = kept.iter().filter(|(_, r, _)| r.same(record)).filter_map(|(_, _, got)| got.as_ref().ok().cloned().flatten());
+    /// or several did (then an operation names its kernel: [`get`]).
+    pub(crate) fn only(record: &RecordCell) -> Option<Arc<Exchanged>> {
+        let (at, _) = Record::of(record)?;
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut made = kept.as_ref()?.get(&at)?.iter().filter(|(r, _, _)| r.is(record)).filter_map(|(_, _, got)| got.as_ref().ok().cloned().flatten());
         let one = made.next()?;
         made.next().is_none().then_some(one)
     }
