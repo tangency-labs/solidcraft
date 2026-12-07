@@ -762,7 +762,9 @@ impl BezierPatches {
                 ));
             }
         }
+        // (the room is only asked for once: a failed reservation leaves the pushes to grow it)
         let mut pieces = Vec::new();
+        let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
             let (pu, pv) = patch.degrees();
             let (uk, vk) = (patch.u_knots(), patch.v_knots());
@@ -790,6 +792,10 @@ impl BezierPatches {
                 b1 = (b1 + 8.0 * f64::EPSILON).min(1.0);
             }
             let mut c = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            let count = patch.rows().map(<[_]>::len).sum();
+            for v in &mut c {
+                let _ = v.try_reserve_exact(count);
+            }
             let mut err = 0.0_f64;
             let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
             for prow in patch.rows() {
