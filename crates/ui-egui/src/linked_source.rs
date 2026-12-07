@@ -614,8 +614,12 @@ mod tests {
     }
 
     fn answer(app: &mut SolveApp, path: Option<String>) {
-        app.services.pick_open = Some(Box::new(move |extensions| {
-            assert_eq!(extensions, &["sc", "scprt", "scasm", "solidcraft", "json"], "a design of any release, or a plain JSON design");
+        app.services.pick_open = Some(Box::new(move |groups| {
+            assert_eq!(
+                crate::OpenFilter::every(groups),
+                ["sc", "scprt", "scasm", "solidcraft", "json"],
+                "a design of any release, or a plain JSON design"
+            );
             let result = path.clone();
             Box::pin(async move { result })
         }));

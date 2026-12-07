@@ -12,6 +12,9 @@
 //! runs once, on OK, and an error it finds shows then, the dialog staying open. A Join the
 //! window's operation check evaluated ahead ([`crate::op_auto`]) shows as the joined body once
 //! that is done, taken from that evaluation (no second boolean), and OK takes it too (T-4536).
+//! Until then, and again while the Join of inputs since changed runs, the tool shows. The joined
+//! body is drawn lit where the view lights the body it stands in for (a Target Body), so the two
+//! pictures look alike and the body doesn't flash at every change of the inputs.
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
@@ -24,8 +27,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::progress::Progress;
@@ -175,6 +178,9 @@ pub struct Built {
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     /// Current mesh faces for those source-rim pairs.
     pub flange_faces: Vec<FlangeCornerFaces>,
+    /// The plate bodies an Endplate Connector's report names, with their preview meshes: hovering
+    /// a Member Ends row lights its end's plate.
+    pub plates: Vec<(String, Arc<Mesh>)>,
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
@@ -191,6 +197,17 @@ pub struct Built {
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
+    /// The model the preview evaluated, with the commands it ran and the design's revision: OK
+    /// takes its build of a round or chamfer and only checks it (#27101).
+    pub evaluated: Option<Evaluation>,
+}
+
+/// A preview's evaluation ([`Built::evaluated`]).
+#[derive(Clone, Debug)]
+pub struct Evaluation {
+    pub cmds: Vec<(String, Value)>,
+    pub revision: u64,
+    pub model: solidcraft_engine::Evaluated,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -250,10 +267,13 @@ pub struct JointInteraction {
 #[derive(Default)]
 struct PreviewWork {
     progress: Arc<Progress>,
+    /// The design's revision the commands run on ([`Evaluation::revision`]).
+    revision: u64,
     fallback: Option<Vec<(String, Value)>>,
     /// The commands are a Join the window's check already evaluated: their whole result, not
-    /// only the tool, taken from that evaluation ([`joined_ahead`]).
-    joined: bool,
+    /// only the tool, taken from that evaluation ([`joined_ahead`]), with the bodies the view
+    /// lights (picked, or the window's Target Bodies), whose stand-ins are drawn lit as well.
+    joined: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -343,6 +363,8 @@ pub struct PreviewState {
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     pub flange_faces: Vec<FlangeCornerFaces>,
     pub hovered_corner: Option<usize>,
+    /// The plates of an Endplate Connector's preview (see [`Built::plates`]).
+    pub plates: Vec<(String, Arc<Mesh>)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -368,6 +390,9 @@ pub struct PreviewState {
     /// The design's public revision (`document.revision`) the preview was computed against: a
     /// pose of another revision is not the pose of this design.
     base_revision: Option<u64>,
+    /// The model the shown preview evaluated ([`Built::evaluated`]): OK offers it to its own
+    /// evaluation ([`PreviewState::evaluated_for`]).
+    evaluated: Option<Evaluation>,
 }
 
 impl PreviewState {
@@ -389,6 +414,11 @@ impl PreviewState {
     }
 
     /// Bodies the model scene should hide for the preview (empty while rolled back).
+    /// The model the shown preview evaluated for exactly `cmds` on the design of `revision`.
+    pub(crate) fn evaluated_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&solidcraft_engine::Evaluated> {
+        self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -398,6 +428,14 @@ impl PreviewState {
             return None;
         }
         self.flange_faces.get(self.hovered_corner?)
+    }
+
+    /// The preview mesh of the plate body `name`, while the preview shows without an error.
+    pub(crate) fn plate(&self, name: &str) -> Option<&Arc<Mesh>> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.plates.iter().find(|(n, _)| n == name).map(|(_, m)| m)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -468,6 +506,7 @@ impl PreviewState {
         self.flange_corners.clear();
         self.flange_faces.clear();
         self.hovered_corner = None;
+        self.plates.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -508,6 +547,7 @@ impl PreviewState {
         self.pose = None;
         self.source = None;
         self.base_revision = None;
+        self.evaluated = None;
         self.hide_scene();
     }
 
@@ -578,6 +618,7 @@ impl PreviewState {
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
+                self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
                 self.routes = b.routes;
                 self.sketches = b.sketches;
@@ -601,6 +642,7 @@ impl PreviewState {
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
+                self.plates = b.plates;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -628,6 +670,7 @@ impl PreviewState {
             // The current inputs make no feature: the last good geometry would contradict
             // them (a 1 mm extrusion still drawn at 0 mm), so nothing is drawn.
             Err(e) => {
+                self.evaluated = None;
                 if !self.retain_joint_pose || self.interaction.is_none() {
                     self.hide_scene();
                 }
@@ -1001,10 +1044,15 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         (key, crate::move_preview::layered(app)).hash(&mut h);
         key = h.finish();
     }
-    // The joined result and the tool alone are different pictures of the same commands.
-    if joined.is_some() {
+    // The joined result and the tool alone are different pictures of the same commands. The
+    // joined body stands in for bodies the view may light (a target picked by hand, or taken
+    // from the face the sketch is on): it is drawn lit as they are, so the picture doesn't flash
+    // between the lit body (with the tool, while the Join of new inputs runs) and an unlit
+    // stand-in at every change of the inputs (#26551 in 0.56).
+    let lit = joined.as_ref().map(|_| lit_bodies(app));
+    if let Some(lit) = &lit {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (key, "joined").hash(&mut h);
+        (key, "joined", lit).hash(&mut h);
         key = h.finish();
     }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
@@ -1058,7 +1106,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((_, evaluated)) = &joined {
             scratch.prime(evaluated);
         }
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: joined.is_some(), ..PreviewWork::default() });
+        let revision = app.session.revision;
+        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { revision, fallback, joined: lit, ..PreviewWork::default() });
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     app.preview.busy = app.preview.running.is_some() || waiting;
@@ -1130,7 +1179,7 @@ fn insert_preview_bounds(app: &mut SolveApp) {
             (mx + w / 2.0 - ax, my + h / 2.0 - ay),
             (mx - w / 2.0 - ax, my + h / 2.0 - ay),
         ] {
-            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(solidcore_record::Vec2::new(x, y), p)));
+            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(cad_values::Vec2::new(x, y), p)));
         }
         b
     };
@@ -1151,6 +1200,20 @@ fn joined_ahead(app: &SolveApp, cmds: &[(String, Value)]) -> Option<(Vec<(String
     Some((ok, evaluated))
 }
 
+/// The bodies the view lights as wholes (picked, or an input of the open window such as Target
+/// Bodies), in their order.
+fn lit_bodies(app: &SolveApp) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in app.highlighted() {
+        if let solidcraft_engine::Sel::Body { name } = item
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
 /// run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
@@ -1164,15 +1227,17 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, fallback, joined } = work;
+    let PreviewWork { progress, revision, fallback, joined } = work;
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
         let job = scratch.stop_token().within(|| {
-            solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()))
+            solidcraft_engine::doc::progress::watch(watched, || {
+                compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
+            })
         });
-        let _ = tx.send(job);
+        let _ = tx.send(with_revision(job, revision));
     });
     match spawned {
         Ok(_) => {
@@ -1187,8 +1252,18 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, fallback, joined } = work;
-    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()));
+    let PreviewWork { progress: _progress, revision, fallback, joined } = work;
+    pv.apply(key, with_revision(compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()), revision));
+}
+
+/// `job` with the revision its evaluation ran on ([`Evaluation::revision`]).
+fn with_revision(job: Job, revision: u64) -> Job {
+    job.map(|mut b| {
+        if let Some(e) = b.evaluated.as_mut() {
+            e.revision = revision;
+        }
+        b
+    })
 }
 
 fn compute_candidate(
@@ -1196,13 +1271,13 @@ fn compute_candidate(
     cmds: &[(String, Value)],
     colors: Colors,
     tool: bool,
-    joined: bool,
+    joined: Option<&[String]>,
     fallback: Option<&[(String, Value)]>,
 ) -> Job {
     let result = if tool {
         compute_tool(scratch, cmds, colors)
-    } else if joined {
-        compute_whole(scratch, cmds, colors)
+    } else if let Some(lit) = joined {
+        compute_whole(scratch, cmds, colors, lit)
     } else {
         compute(scratch, cmds, colors)
     };
@@ -1232,6 +1307,17 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
+/// Whether a pattern places components again: its copies are placements, which only the placed
+/// world shows (#22942).
+fn places_components(command: &str, params: &Value) -> bool {
+    let (command, params) = match command {
+        "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
+        _ => (command, params),
+    };
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
+        && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1257,7 +1343,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
         ) || matches!(
             if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
             Some("construct.plane.along_path" | "solid.transform_face")
-        )
+        ) || places_components(command, params)
     }) {
         let preview = s.preview_visible_world(cmds).map_err(|error| error.to_string())?;
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1280,16 +1366,18 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.error = s.preview(cmds).err().map(|e| e.to_string());
             Ok(b)
         }
-        None => compute_whole(s, cmds, colors),
+        None => compute_whole(s, cmds, colors, &[]),
     }
 }
 
 /// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
-/// not only its tool).
-fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
-    let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
-        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
-        None => s.preview(cmds),
+/// not only its tool). A body the view lights (`lit`) is drawn lit where it is drawn changed, as
+/// the view draws it unchanged.
+fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
+    // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
+    let (p, evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
+        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)).map(|p| (p, None)),
+        None => s.preview_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
     }
     .map_err(|e| e.to_string())?;
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
@@ -1301,7 +1389,10 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    let mut looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
+        looks.insert(name.clone(), colors.selected);
+    }
     let kept = kept_template(cmds);
     let mut b = guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -1333,7 +1424,19 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
         }
     }
     b.report = report(cmds, &p.replies);
+    b.evaluated = evaluated;
+    b.plates = plates(&p.after, b.report.as_ref());
     Ok(b)
+}
+
+/// The bodies a report's `ends` name (an Endplate Connector's plates), with their meshes in
+/// `after`.
+fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)> {
+    let ends = report.and_then(|r| r.get("ends")).and_then(Value::as_array).into_iter().flatten();
+    ends.flat_map(|e| [e.get("body"), e.get("face_body")])
+        .filter_map(|name| after.body(name?.as_str()?))
+        .map(|b| (b.name.clone(), b.mesh()))
+        .collect()
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
@@ -1519,12 +1622,14 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -1606,12 +1711,14 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -1776,6 +1883,8 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
         .collect()
 }
 
+/// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
+/// make, or of the body colour for one they change.
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -1881,10 +1990,10 @@ fn build_scene(
         }
         let kept = if picked.is_some() {
             selected
-        } else if old.is_some() {
-            body_color
         } else if let Some(look) = looks.get(&a.name) {
             sc.color(*look)
+        } else if old.is_some() {
+            body_color
         } else {
             new_body
         };
@@ -2025,12 +2134,14 @@ fn build_scene(
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
+        plates: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -2276,7 +2387,7 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
-    let placed: Option<Box<dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>> =
+    let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
     for index in &preview.curves {
         crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
@@ -2551,12 +2662,14 @@ mod tests {
             placed: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             report: None,
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
             centrelines: Vec::new(),
             routes: None,
+            evaluated: None,
         }
     }
 

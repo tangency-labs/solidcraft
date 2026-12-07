@@ -1,12 +1,12 @@
 //! Stable configuration style targets. Display indices and placement names are never saved.
 use super::Column;
 use crate::{DocError, Document, FeatureKind, ModelState, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
-pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidcraft_kernel::api::record::Plane>>) -> bool {
+pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<cad_values::Plane>>) -> bool {
     let mut planes = planes.into_iter();
     let Some(Some(first)) = planes.next() else { return false };
     first.origin.is_finite() && first.x.is_finite() && first.y.is_finite() && planes.all(|plane| plane == Some(first))
@@ -464,11 +464,15 @@ impl Document {
     /// Maintain columns and row cell alignment when component definitions are deleted.
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
-        let mut mask = keep.iter();
-        self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
-        for row in &mut self.configs.rows {
+        // Rows another snapshot shares are copied only when a column actually goes.
+        if keep.contains(&false) {
             let mut mask = keep.iter();
-            row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
+            for row in &mut self.configs.rows {
+                let row = std::sync::Arc::make_mut(row);
+                let mut mask = keep.iter();
+                row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            }
         }
         self.appearances.components.retain(|id, _| !ids.contains(id));
     }

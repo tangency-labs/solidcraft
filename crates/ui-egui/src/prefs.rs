@@ -5,10 +5,10 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
@@ -220,6 +220,7 @@ impl NavKeys {
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
+    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     fn held(self, m: Modifiers) -> bool {
@@ -282,12 +283,17 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
         label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, right drag orbits",
+        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Middle, NavKeys::SHIFT, Orbit),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
         chord_release: None,
         middle_click_centres: false,
@@ -2510,6 +2516,12 @@ pub fn apply_new_design(app: &mut SolveApp) {
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
+/// Apply new-design defaults (personal materials and preferred units) directly to `session`.
+pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Session, materials: &[solidcraft_engine::doc::UserMaterial], p: &Prefs) {
+    SolveApp::seed_personal_materials_on(materials, session);
+    apply_new_design_units_on(session, &p.default_units);
+}
+
 /// What `drawing.create` run from the app starts from when it names no template: the preferred
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
@@ -2542,12 +2554,17 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
 
 /// Explicit units for a new-design tile; the user's default preference stays unchanged.
 pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
-    if app.session.doc.features.is_empty() && app.session.doc.units != units {
-        let saved = !app.session.is_dirty();
-        if app.session.execute("document.units", &json!({ "units": units })).is_ok() {
-            app.session.undo.pop();
+    apply_new_design_units_on(&mut app.session, units);
+}
+
+/// Apply preferred units to an untouched `session` without creating an undo step.
+pub(crate) fn apply_new_design_units_on(session: &mut solidcraft_engine::Session, units: &str) {
+    if session.doc.features.is_empty() && session.doc.units != units {
+        let saved = !session.is_dirty();
+        if session.execute("document.units", &json!({ "units": units })).is_ok() {
+            session.undo.pop();
             if saved {
-                app.session.mark_saved();
+                session.mark_saved();
             }
         }
     }
@@ -3376,8 +3393,10 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
-    // A measured device lists all its keys from the start, also those without a job yet.
-    numbers.extend(crate::space_mouse::known_buttons(&device));
+    // A measured device lists all its keys from the start, also those without a job yet, in
+    // printed order; any other button follows by number.
+    let known = crate::space_mouse::known_buttons(&device);
+    numbers.extend(known.iter().copied());
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3385,6 +3404,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
+    let numbers: Vec<u8> = known.iter().copied().chain(numbers.into_iter().filter(|number| !known.contains(number))).collect();
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
@@ -4633,6 +4653,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
+    }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
@@ -7276,6 +7299,12 @@ mod tests {
         for key in ["V1", "V3", "1", "12"] {
             assert!(h.widget(key).is_some(), "smed: the row {key}");
         }
+        // In printed order, not by number: 11 and 12 (77, 78) right after 10, before Esc (23).
+        // The lowest widget with that text: the Buttons table ends the page, and a "1" or "11" can
+        // also be a value further up.
+        let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
+        let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
+        assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
         assert!(h.widget("Create Sketch").is_some(), "key 1's command");
         let h = space_mouse_buttons_page("hid 046d:c62b", None);
         assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
@@ -14195,6 +14224,24 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
+        // #26242
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": "fusion"})).unwrap();
+        let none = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { shift: true, ctrl: true, command: true, ..Default::default() };
+        let cmd_shift = Modifiers { shift: true, command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl_shift), Some(NavMode::Zoom));
+        assert_eq!(nav_mode(&app, NavButton::Middle, cmd_shift), Some(NavMode::Zoom), "Cmd on macOS");
+        assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, shift), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+    }
+
+    #[test]
     fn presets_map_the_mouse_and_prefs_round_trip() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let shift = Modifiers { shift: true, ..Default::default() };
@@ -14303,7 +14350,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
@@ -14891,9 +14938,9 @@ mod tests {
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = solidcore_record::Vec3::new(5.0, -3.0, 2.0);
+        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(solidcore_record::Vec3::new(5.0, -3.0, 2.0)));
+        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.
@@ -16353,7 +16400,8 @@ mod settings_search_tests {
         let search = crate::scenario::handle_at("prefs:search").expect("search field");
         let hit = h.widget("Reverse zoom direction").expect("zoom row");
         let gap = hit[1] - f64::from(search.y);
-        assert!(gap < 520.0, "search results leave a {gap:.0}px gap under the field");
+        // The mouse-mapping legend's zoom rows come first: the wheel and Fusion's Ctrl+Shift+middle drag.
+        assert!(gap < 560.0, "search results leave a {gap:.0}px gap under the field");
         assert!(h.widget("Translation X").is_none(), "unmatched pages do not stack on the result");
         h.app.prefs_window.shell.filter = "extrude".into();
         h.frames(20);

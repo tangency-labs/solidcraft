@@ -2,8 +2,8 @@
 //! the cable may round past. The engine resolves them against the assembly's placements and
 //! checks them along a motion; this crate holds only what a design saves.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::Document;
 
@@ -31,6 +31,17 @@ pub struct RouteAnchor {
     /// through it. Only a corner between two anchors can be true; the ends never are.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub round: bool,
+    /// The direction the cable must have at this anchor, travelling from the route's first
+    /// anchor towards its last (a clip's or gland's axis), in the component's own frame: it
+    /// turns with the part. Unit length. `None`: the cable takes whatever direction bends it
+    /// least. Read only where the route holds lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Vec3>,
+    /// Whether the cable slides through this anchor (a ring or guide), so length can move
+    /// between the spans on either side, instead of being tied there. Only a corner between two
+    /// spans can slide. Read only where the route holds lengths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slides: bool,
     /// The linked sources the anchor was made against: for every link that keeps a
     /// component the occurrence path places, the link's component and the source
     /// fingerprint as the document last read it. A link gone, a fingerprint changed, or a
@@ -58,12 +69,20 @@ pub struct RouteSource {
     /// native import's digest is cached, and the payload does not move with the host's joints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records_sha256: Option<String>,
+    /// The linked source is a STEP file linked directly, whose payload the Import feature
+    /// keeps as its text: the source file is the payload, so the fingerprint above pins both
+    /// and no separate payload digest exists. False for every other source, whose exact
+    /// payload `records_sha256` must pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_is_file: bool,
 }
 
 impl RouteSource {
-    /// The identity can be checked without relying on an unknown source or payload.
+    /// The identity can be checked without relying on an unknown source or payload: the
+    /// fingerprint plus the pinned payload, or — for a directly linked STEP file — the
+    /// fingerprint alone, because the file is the payload.
     pub fn is_known(&self) -> bool {
-        self.fingerprint.as_ref().is_some_and(|f| !f.is_empty()) && self.records_sha256.is_some()
+        self.fingerprint.as_ref().is_some_and(|f| !f.is_empty()) && (self.records_sha256.is_some() || self.payload_is_file)
     }
 }
 
@@ -78,6 +97,12 @@ pub struct CableRoute {
     /// The cable's outside diameter, in mm. `None`: not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od: Option<f64>,
+    /// The cable's length on each span, in mm, one a span in order: what a cable cut to length
+    /// and tied at the anchors holds as the parts move (across a sliding anchor, only the sum
+    /// of its two spans is held). `None`: the route is a path, not a cable of a set length, and
+    /// no shape is solved for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lengths: Option<Vec<f64>>,
 }
 
 impl Document {
@@ -104,9 +129,13 @@ impl Document {
                 continue;
             }
             let Some(source) = self.links.get(&link) else { continue };
-            let records_sha256 = self.feature(source.feature).and_then(|feature| match &feature.kind {
-                crate::FeatureKind::Import { records: Some(records), .. } => records.digest().ok().map(|digest| digest.sha256.clone()),
-                _ => None,
+            // The exact payload the link last read: the native import's records, or — for a
+            // directly linked STEP file, which the Import feature keeps as its text — the
+            // source file itself, which the fingerprint already pins.
+            let (records_sha256, payload_is_file) = self.feature(source.feature).map_or((None, false), |feature| match &feature.kind {
+                crate::FeatureKind::Import { records: Some(records), .. } => (records.digest().ok().map(|digest| digest.sha256.clone()), false),
+                crate::FeatureKind::Import { records: None, step, .. } if !step.is_empty() && source.step_names.is_some() => (None, true),
+                _ => (None, false),
             });
             out.push(RouteSource {
                 link,
@@ -114,8 +143,24 @@ impl Document {
                 configuration: source.configuration,
                 configuration_identity: source.configuration_identity,
                 records_sha256,
+                payload_is_file,
             });
         }
         out
+    }
+
+    /// Whether `self` and `other` differ only in the saved cable routes and the shared id
+    /// counter: a route-only edit, or a net-zero one (a route created and deleted again
+    /// leaves the routes as they were and only the counter moved). Motion playback keeps
+    /// its pre-study baseline across such an edit (with the edit carried in); any other
+    /// difference still discards it.
+    pub fn differs_only_in_routes(&self, other: &Document) -> bool {
+        if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
+            return false; // Nothing differs: the pointer check in the caller covers this.
+        }
+        let mut normalized = other.clone();
+        normalized.cable_routes.clone_from(&self.cable_routes);
+        normalized.next_id = self.next_id;
+        normalized == *self
     }
 }

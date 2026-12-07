@@ -11,8 +11,8 @@
 //! Control point splines take no new points yet: their knots are uniform, so one more control
 //! point re-spreads every span and the whole curve moves, wherever the point goes.
 
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch, SketchError};
 
@@ -165,10 +165,10 @@ impl Sketch {
         if curve.link.is_some() {
             return Err(SketchError::Invalid("a projected spline follows its source; its points can't be removed".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.output == curve.id) {
+        if self.is_freeform_offset_output(&curve.id) {
             return Err(SketchError::Invalid("an offset spline follows its source; break the offset association first".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.source == curve.id) {
+        if self.is_linked_freeform_offset_source(&curve.id) {
             return Err(SketchError::Invalid(
                 "not supported yet: removing a point from a spline that has an offset; break the offset association first".into(),
             ));
@@ -257,6 +257,7 @@ impl Sketch {
         let id = curve.id.as_str();
         // An offset's side is taken along its sources' directions.
         let offset = self.freeform_offsets.iter().any(|o| o.source == id || o.output == id)
+            || self.freeform_chain_offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.outputs.iter().any(|out| out == id))
             || self.offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.owns_output(id));
         if offset {
             return Err(SketchError::Invalid("the spline is part of an offset; break the offset association first".into()));
@@ -306,10 +307,10 @@ impl Sketch {
         if curve.link.is_some() {
             return Err(SketchError::Invalid("a projected spline follows its source; it takes no points of its own".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.output == curve.id) {
+        if self.is_freeform_offset_output(&curve.id) {
             return Err(SketchError::Invalid("an offset spline follows its source; break the offset association first".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.source == curve.id) {
+        if self.is_linked_freeform_offset_source(&curve.id) {
             return Err(SketchError::Invalid(
                 "not supported yet: adding a point to a spline that has an offset; break the offset association first".into(),
             ));

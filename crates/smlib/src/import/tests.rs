@@ -179,7 +179,7 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
 
 #[test]
 fn revolutions_become_the_same_surface_as_a_rational_spline() {
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
     // A quarter-circle profile (rational) away from the axis, so the surface is a torus piece.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
@@ -244,7 +244,7 @@ fn arcs_past_a_turn_come_a_turn_back() {
 fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     let ring = |major: f64| {
         let frame = solidcore_record::brep::Frame { origin: [major, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
-        let (profile, _) = solidcraft_geom::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [-1.0, 1.0]).unwrap();
+        let (profile, _) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [-1.0, 1.0]).unwrap();
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let surface =
             Surface::PlacedRevolution { profile: Box::new(profile), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix: identity, forward: false };
@@ -264,6 +264,46 @@ fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     assert!(matches!(ring(1.5), Surface::Torus { .. }));
     for major in [1.0, 1.0 + 4.0 * f64::EPSILON, 0.5] {
         assert!(matches!(ring(major), Surface::PlacedRevolution { .. }), "major {major}");
+    }
+}
+
+/// A ring torus read from a revolved circle takes a tube range SMLib's torus takes: both ends
+/// within one turn either way ([-360°, 360°], `create_circle_segment`), over the tube's own span.
+/// A tube from the outer equator up (a round's quarter, [0, π/2]) starts a rounding error below 0
+/// and went to [360°, 450°]; one across the equator went to [331°, 389°]. Both were refused
+/// ("end angle outside [-360, 360]"), as a part turned by 180° was (tangency-labs/solidcore#3507).
+#[test]
+fn a_ring_torus_from_a_revolution_keeps_its_tube_within_one_turn() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (c, s) = (PI.cos(), PI.sin());
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // 180° about x, as a move builds it (sin π is 1.2e-16, not 0).
+    let half_turn = [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [5.0, 7.0, -3.0, 1.0]];
+    for (t0, t1) in [(0.0, FRAC_PI_2), (-0.5, 0.5), (-FRAC_PI_2, 0.0), (FRAC_PI_2, PI), (-PI, -FRAC_PI_2), (0.2, 1.3), (3.0, 3.5)] {
+        let frame = solidcore_record::brep::Frame { origin: [3.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
+        let (profile, interval) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [t0, t1]).unwrap();
+        for matrix in [identity, half_turn] {
+            let surface =
+                Surface::PlacedRevolution { profile: Box::new(profile.clone()), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix, forward: false };
+            let face = Face { surface, nurbs: None, domain: [[0.0, 1.0], interval], loops: Vec::new() };
+            let record = Record {
+                version: b::VERSION,
+                tolerance: 1e-6,
+                regions: Vec::new(),
+                shells: Vec::new(),
+                faces: vec![face],
+                edges: Vec::new(),
+                vertices: Vec::new(),
+            };
+            let made = analytic::analytic(&record).unwrap();
+            let face = &made.faces[0];
+            assert!(matches!(face.surface, Surface::Torus { .. }), "tube [{t0}, {t1}]");
+            let [v0, v1] = face.domain[1];
+            // In SMLib's degrees, which snap to ±360° within 1e-9° (`snap_angular_boundary_deg`).
+            let (d0, d1) = (v0.to_degrees(), v1.to_degrees());
+            assert!(d0 >= -360.0 - 1e-9 && d1 <= 360.0 + 1e-9, "tube [{t0}, {t1}]: v [{d0}°, {d1}°] past one turn");
+            assert!(((v1 - v0) - (t1 - t0)).abs() <= 1e-12, "tube [{t0}, {t1}]: v [{v0}, {v1}]");
+        }
     }
 }
 

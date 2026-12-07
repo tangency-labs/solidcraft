@@ -406,14 +406,18 @@ impl Agent {
 
     /// The selection block for a reply, `None` when nothing is selected or the backend cannot say
     /// (no app listening, an app from before `document.selection`).
-    fn selection(&mut self, tool: &str, result: &Value) -> Option<String> {
+    fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> Option<String> {
         // `running` and `pending` ask how an earlier request is getting on: they never wait for
         // another question to the app. Neither does a reply that says a request is still running,
         // or one that never reached the app.
-        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) {
+        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
             return None;
         }
-        let reply = self.backend.call("document.selection", json!({})).ok()?;
+        let params = match document {
+            Some(doc) if crate::tools::is_document_targeted_tool(tool) => json!({"document": doc}),
+            _ => json!({}),
+        };
+        let reply = self.backend.call("document.selection", params).ok()?;
         reply["selection"].as_str().map(str::to_owned)
     }
 
@@ -518,7 +522,7 @@ impl Tools for Agent {
         }
         // What the user has selected goes with every reply, so "this" and "these" mean something.
         if !ctx.is_cancelled()
-            && let Some(block) = self.selection(name, &result)
+            && let Some(block) = self.selection(name, &result, args.get("document").filter(|v| !v.is_null()))
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
         {
             content.push(json!({"type": "text", "text": block}));

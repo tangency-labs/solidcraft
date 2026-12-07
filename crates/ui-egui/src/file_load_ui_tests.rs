@@ -306,8 +306,15 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
-        // OK in its options panel inserts it.
-        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        // OK in its options panel inserts it, clicked frame by frame as the overlay's Cancel is
+        // below. A control call's click settles, and settling waits up to 120 s for a file load
+        // to end: the held load ends only on Cancel, so that click took 120 s (#25666).
+        let at = crate::scenario::handle_at("dialog:ok").expect("the options panel's OK");
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for event in [Event::PointerMoved(at), button(true), button(false)] {
+            h.frame_with(vec![event]);
+        }
+        h.frames(2);
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
@@ -1094,7 +1101,7 @@ fn an_opened_design_comes_up_at_the_home_view() {
     // The view the design before it was left at: straight down, zoomed right in.
     w.app.cam.set_view(StandardView::Top);
     w.app.cam.distance = 12.0;
-    w.app.cam.target = solidcore_record::Vec3::new(50.0, -70.0, 3.0);
+    w.app.cam.target = cad_values::Vec3::new(50.0, -70.0, 3.0);
     // Opened from the Home screen, which covers the viewport while the design goes in: the
     // viewport is not drawn, so the layout a fit would be framed into is the one left over from
     // what was there before, which cannot frame anything.

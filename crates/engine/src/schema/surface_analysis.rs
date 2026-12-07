@@ -270,7 +270,7 @@ pub struct BodyPlace {
 #[derive(Serialize, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
-    /// Points measured: the positions of the body's display mesh.
+    /// Points measured: positions of the body's display mesh, spread over every face.
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,
@@ -278,6 +278,10 @@ pub struct BodyThickness {
     /// many points).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// Why some points were not measured, when it is not for want of a normal or a hit: the
+    /// analysis's work for the body was spent (a large or blended body), or it was stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_measured: Option<String>,
     /// The thinnest of the points measured.
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
@@ -299,6 +303,11 @@ pub struct ThicknessResult {
     /// (the viewport still shades them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// In the desktop app, the shown bodies still being measured beside the window, by name: not
+    /// in `bodies` or `thinnest` yet. The view colours each as it is done; run the command again
+    /// for their numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measuring: Vec<String>,
     /// The thinnest place of all the bodies measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinnest: Option<BodyPlace>,
