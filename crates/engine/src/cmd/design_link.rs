@@ -109,7 +109,44 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
 /// for a missing file, or on the web, which has no such links).
 pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(file).ok()
+    let real = std::fs::canonicalize(file).ok()?;
+    // Windows answers in the verbatim form, which never compares equal to the design's folder or
+    // a typed path (#25574). Paths on other systems never start with its prefix.
+    Some(real.to_str().and_then(ordinary_windows_path).map_or(real, PathBuf::from))
+}
+
+/// A Windows verbatim path (`\\?\C:\...`, `\\?\UNC\server\share\...`) in its ordinary form (`C:\...`,
+/// `\\server\share\...`). `None`: not a verbatim drive or share path, or it holds a name only the
+/// verbatim form can spell (a trailing dot or space, a device name such as `CON`), which the ordinary
+/// form would read as another file.
+fn ordinary_windows_path(path: &str) -> Option<String> {
+    let (lead, rest) = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => (r"\\", share),
+        None => ("", path.strip_prefix(r"\\?\")?),
+    };
+    let mut names = rest.split('\\');
+    let root_ok = if lead.is_empty() {
+        names.next().is_some_and(|drive| matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())) && rest.len() > 2
+    } else {
+        names.next().zip(names.next()).is_some_and(|(server, share)| [server, share].into_iter().all(|n| !n.is_empty() && win32_name(n)))
+    };
+    (root_ok && names.filter(|name| !name.is_empty()).all(win32_name)).then(|| format!("{lead}{rest}"))
+}
+
+/// Whether a file or folder name means the same in an ordinary Windows path as in a verbatim one:
+/// no character the ordinary form reads as a separator or wildcard, no trailing dot or space, no
+/// device name.
+fn win32_name(name: &str) -> bool {
+    if name.contains(['/', ':', '*', '?', '"', '<', '>', '|']) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let numbered = |kind: &str| {
+        stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(kind))
+            && stem.get(3..).is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
+    };
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|d| stem.eq_ignore_ascii_case(d)) || numbered("COM") || numbered("LPT");
+    !name.ends_with(['.', ' ']) && !device
 }
 
 /// The file a stored link path names, for a design saved at `design`.
@@ -124,10 +161,15 @@ pub(super) fn resolve(design: Option<&str>, link: &str) -> PathBuf {
 
 /// Whether `file` is in the folder of the design saved at `design`, or below it, with directory
 /// aliases resolved as a link's path is kept ([`link_target`]). An unsaved design has no folder.
+/// The folder is taken as written and as it really is ([`real_file`]): on Windows only the second
+/// matches a real path when the design was opened by a short name (`RUNNER~1`), in other letter
+/// case or through a mapped drive.
 pub(super) fn inside_design_folder(design: Option<&str>, file: &Path) -> bool {
-    base_dir(design)
-        .and_then(|base| relative(&base, &link_target(file)))
-        .is_some_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, PathPart::Normal(_))))
+    let target = link_target(file);
+    let below = |base: &Path| {
+        relative(base, &target).is_some_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, PathPart::Normal(_))))
+    };
+    base_dir(design).is_some_and(|base| below(&base) || real_file(&base).is_some_and(|real| real != base && below(&real)))
 }
 
 /// One link's path, kept for a design saved at `from`, as a design saved at `to` keeps it: the
@@ -138,7 +180,13 @@ pub(super) fn rebase(link: &str, from: Option<&str>, to: &str) -> String {
 
 /// Every link path of `doc`, a design saved at `from`, made whole ([`map_paths`]).
 pub(super) fn located(doc: &mut Document, from: Option<&str>) {
-    let whole = mapped(doc, &|path: &str| absolute(&resolve(from, path)).to_string_lossy().into_owned());
+    let whole = mapped(doc, &|path: &str| {
+        let whole = absolute(&resolve(from, path));
+        // The Mac App Store build starts access through a bookmark of the file or a folder
+        // holding it (#26091); a no-op in every other build.
+        solidcraft_bookmarks::restore(&whole);
+        whole.to_string_lossy().into_owned()
+    });
     put(doc, whole);
     // A sketch text's font file is read against the design's folder too (#20502).
     let fonts = {
@@ -296,6 +344,16 @@ const MAX_LINK_PATH_BYTES: usize = 64 << 20;
 // A backstop on disk and decompression work, separate from how much link data we keep.
 const MAX_LINK_SCAN_BYTES: u64 = 2 << 30;
 
+#[derive(Clone, Copy)]
+struct WalkLimits {
+    max_edges: usize,
+    max_path_bytes: usize,
+    max_scan_bytes: u64,
+}
+
+const DEFAULT_WALK_LIMITS: WalkLimits =
+    WalkLimits { max_edges: MAX_LINK_EDGES, max_path_bytes: MAX_LINK_PATH_BYTES, max_scan_bytes: MAX_LINK_SCAN_BYTES };
+
 /// A component link resolves relative paths from its file's folder. Two aliases of one
 /// file can therefore have different children if they are in different folders.
 type LinkLocation = (PathBuf, Option<PathBuf>);
@@ -304,7 +362,100 @@ type LinkLocation = (PathBuf, Option<PathBuf>);
 struct LinkFrame {
     file: PathBuf,
     location: LinkLocation,
-    children: std::vec::IntoIter<String>,
+    children: Arc<Vec<String>>,
+    next: usize,
+}
+
+enum CachedLinkRead {
+    Paths(Arc<Vec<String>>),
+    BudgetExceeded,
+    Unreadable,
+}
+
+enum CachedPathEntry {
+    Paths { children: Arc<Vec<String>>, charged: u64 },
+    Unreadable { charged: u64 },
+}
+
+type CachedPathsMap = std::collections::HashMap<PathBuf, CachedPathEntry>;
+
+/// Shared memoization cache across multiple [`check_component_cycles_cached`] calls for the same
+/// root design (e.g. Phase 2A of `update_links`).
+///
+/// Scoped to a single operation and dropped immediately afterwards so edits between commands never
+/// see stale state. Caches canonicalized `LinkLocation`s and parsed child link paths (along with
+/// exact scan-budget charges for both readable and unreadable files) while keeping graph traversal
+/// and limit accounting strictly per-walk so results are independent of worker order.
+#[derive(Default)]
+pub(super) struct CycleWalkCache {
+    locations: std::sync::Mutex<std::collections::HashMap<PathBuf, LinkLocation>>,
+    paths: std::sync::Mutex<CachedPathsMap>,
+    #[cfg(test)]
+    disk_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CycleWalkCache {
+    fn link_location(&self, file: &Path, root: Option<&str>) -> LinkLocation {
+        if let Ok(locations) = self.locations.lock()
+            && let Some(cached) = locations.get(file)
+        {
+            return cached.clone();
+        }
+        let computed = link_location(file, root);
+        if let Ok(mut locations) = self.locations.lock() {
+            locations.insert(file.to_path_buf(), computed.clone());
+        }
+        computed
+    }
+
+    fn read_link_paths(&self, identity: &Path, shown: &str, root: Option<&str>, scan_left: &mut u64) -> CachedLinkRead {
+        if let Ok(paths) = self.paths.lock()
+            && let Some(cached) = paths.get(identity)
+        {
+            return match cached {
+                CachedPathEntry::Paths { children, charged } => match scan_left.checked_sub(*charged) {
+                    Some(left) => {
+                        *scan_left = left;
+                        CachedLinkRead::Paths(Arc::clone(children))
+                    }
+                    None => CachedLinkRead::BudgetExceeded,
+                },
+                CachedPathEntry::Unreadable { charged } => match scan_left.checked_sub(*charged) {
+                    Some(left) => {
+                        *scan_left = left;
+                        CachedLinkRead::Unreadable
+                    }
+                    None => CachedLinkRead::BudgetExceeded,
+                },
+            };
+        }
+        #[cfg(test)]
+        self.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let before = *scan_left;
+        match solidcraft_io::read_design_link_paths_file(shown, root, scan_left) {
+            Ok(Some(children)) => {
+                let charged = before.saturating_sub(*scan_left);
+                let children = Arc::new(children);
+                if let Ok(mut paths) = self.paths.lock() {
+                    paths.insert(identity.to_path_buf(), CachedPathEntry::Paths { children: Arc::clone(&children), charged });
+                }
+                CachedLinkRead::Paths(children)
+            }
+            Ok(None) => CachedLinkRead::BudgetExceeded,
+            Err(_) => {
+                let charged = before.saturating_sub(*scan_left);
+                if let Ok(mut paths) = self.paths.lock() {
+                    paths.insert(identity.to_path_buf(), CachedPathEntry::Unreadable { charged });
+                }
+                CachedLinkRead::Unreadable
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn disk_reads(&self) -> usize {
+        self.disk_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
@@ -334,7 +485,13 @@ fn path_bytes(paths: &[String]) -> usize {
 /// A session with no file (`root` is `None`) cannot be on a loop either: nothing can link back to
 /// a design that has no file, so a loop below `source` is not closed by this link.
 pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
-    walk_component_cycles(root, source, paths, None, false)
+    walk_component_cycles(root, source, paths, None, false, None)
+}
+
+/// [`check_component_cycles`] sharing memoized file reads and canonicalized locations across
+/// sibling links in one operation (such as Phase 2A of `update_links`).
+pub(super) fn check_component_cycles_cached(root: Option<&str>, source: &Path, paths: Vec<String>, cache: &CycleWalkCache) -> crate::Result<bool> {
+    walk_component_cycles(root, source, paths, None, false, Some(cache))
 }
 
 /// Check the component paths as they will be stored at `path`. A move will also
@@ -344,7 +501,7 @@ pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, rem
         return Ok(true);
     }
     let removed = removed.map(|old| link_location(Path::new(old), Some(path)).0);
-    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false)
+    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false, None)
 }
 
 /// Walk only the component dependency graph. A missing or unavailable descendant cannot be read,
@@ -353,60 +510,93 @@ pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, rem
 ///
 /// `any_loop`: report a loop anywhere below `source` (the open warning); otherwise only one that
 /// leads back to the destination, the design being written or linked into.
-fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>, any_loop: bool) -> crate::Result<bool> {
+fn walk_component_cycles(
+    root: Option<&str>,
+    source: &Path,
+    paths: Vec<String>,
+    removed: Option<&Path>,
+    any_loop: bool,
+    cache: Option<&CycleWalkCache>,
+) -> crate::Result<bool> {
+    walk_component_cycles_with_limits(root, source, paths, removed, any_loop, cache, DEFAULT_WALK_LIMITS)
+}
+
+fn walk_component_cycles_with_limits(
+    root: Option<&str>,
+    source: &Path,
+    paths: Vec<String>,
+    removed: Option<&Path>,
+    any_loop: bool,
+    cache: Option<&CycleWalkCache>,
+    limits: WalkLimits,
+) -> crate::Result<bool> {
     let mut active = BTreeMap::new();
     let mut finished = BTreeSet::new();
     let mut stack = Vec::new();
     let file = link_target(source);
-    let location = link_location(source, root);
+    let resolve_location = |p: &Path| match cache {
+        Some(cache) => cache.link_location(p, root),
+        None => link_location(p, root),
+    };
+    let location = resolve_location(source);
     let mut destination = None;
     if let Some(root) = root {
         let base = link_target(Path::new(root));
         if file == base {
             destination = Some(location.0.clone());
         } else if solidcraft_io::vfs::check_design_path(root, Some(root)).is_ok() {
-            let base_location = link_location(Path::new(root), Some(root));
+            let base_location = resolve_location(Path::new(root));
             if base_location.0 == location.0 {
                 return Err(component_cycle_error([base, file]));
             }
             destination = Some(base_location.0.clone());
             active.insert(base_location.clone(), 0);
-            stack.push(LinkFrame { file: base, location: base_location, children: Vec::new().into_iter() });
+            stack.push(LinkFrame { file: base, location: base_location, children: Arc::new(Vec::new()), next: 0 });
         }
     }
     // When opening a design, source is the root itself. When inserting a link it is the child.
     let mut retained = path_bytes(&paths);
     active.insert(location.clone(), stack.len());
-    stack.push(LinkFrame { file, location, children: paths.into_iter() });
+    stack.push(LinkFrame { file, location, children: Arc::new(paths), next: 0 });
 
     let mut edges = 0;
-    let mut scan_left = MAX_LINK_SCAN_BYTES;
+    let mut scan_left = limits.max_scan_bytes;
     let mut complete = true;
-    while let Some(frame) = stack.last_mut() {
+    while !stack.is_empty() {
         if solidcraft_doc::progress::cancelled() {
             return Err(crate::EngineError::Cancelled("check component links".to_owned()));
         }
-        let Some(path) = frame.children.next() else {
-            if let Some(done) = stack.pop() {
-                active.remove(&done.location);
+        let file = {
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            if frame.next >= frame.children.len() {
+                if let Some(done) = stack.pop() {
+                    active.remove(&done.location);
+                }
+                continue;
             }
-            continue;
+            let next = frame.next;
+            frame.next += 1;
+            let Some(path) = frame.children.get(next) else {
+                continue;
+            };
+            edges += 1;
+            if edges > limits.max_edges || retained > limits.max_path_bytes {
+                complete = false;
+                break;
+            }
+            if solidcraft_io::vfs::design_path_refusal(path, root).is_some() {
+                continue;
+            }
+            let from = frame.file.to_string_lossy();
+            absolute(&resolve(Some(&from), path))
         };
-        edges += 1;
-        if edges > MAX_LINK_EDGES || retained > MAX_LINK_PATH_BYTES {
-            complete = false;
-            break;
-        }
-        let from = frame.file.to_string_lossy();
-        if solidcraft_io::vfs::design_path_refusal(&path, root).is_some() {
-            continue;
-        }
-        let file = absolute(&resolve(Some(&from), &path));
         let shown = file.to_string_lossy();
         if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
             continue;
         }
-        let location = link_location(&file, root);
+        let location = resolve_location(&file);
         // An alias of the destination refers to the design being edited, regardless of the
         // alias's folder. Elsewhere the folder still determines a file's outgoing links.
         let start = if destination.as_ref() == Some(&location.0) { Some(0) } else { active.get(&location).copied() };
@@ -417,16 +607,24 @@ fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, 
             // A loop that does not pass through the destination: not closed by this write.
             continue;
         }
-        if removed == Some(location.0.as_path()) || !finished.insert(location.clone()) || !solidcraft_io::is_design_path(&shown) {
+        if removed == Some(location.0.as_path()) || !solidcraft_io::is_design_path(&shown) || !finished.insert(location.clone()) {
             continue;
         }
-        match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
-            Ok(Some(children)) if !children.is_empty() => {
+        let read = match cache {
+            Some(cache) => cache.read_link_paths(&location.0, &shown, root, &mut scan_left),
+            None => match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
+                Ok(Some(children)) => CachedLinkRead::Paths(Arc::new(children)),
+                Ok(None) => CachedLinkRead::BudgetExceeded,
+                Err(_) => CachedLinkRead::Unreadable,
+            },
+        };
+        match read {
+            CachedLinkRead::Paths(children) if !children.is_empty() => {
                 retained = retained.saturating_add(path_bytes(&children));
                 active.insert(location.clone(), stack.len());
-                stack.push(LinkFrame { file, location, children: children.into_iter() });
+                stack.push(LinkFrame { file, location, children, next: 0 });
             }
-            Ok(None) => complete = false,
+            CachedLinkRead::BudgetExceeded => complete = false,
             _ => {}
         }
     }
@@ -442,7 +640,7 @@ pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String>
         return None;
     }
     let paths = doc.links.values().map(|link| link.path.clone()).collect();
-    match walk_component_cycles(Some(path), Path::new(path), paths, None, true) {
+    match walk_component_cycles(Some(path), Path::new(path), paths, None, true, None) {
         Err(error @ crate::EngineError::LinkCycle { .. }) => Some(format!("The design opened with its saved linked bodies. {error}")),
         Ok(false) => {
             let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
@@ -801,6 +999,216 @@ mod tests {
             std::os::unix::fs::symlink(&file, &alias).unwrap();
             assert!(same_file(&file, &alias));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' verbatim paths compare in their ordinary form, unless a name in them means another
+    /// file there (#25574).
+    #[test]
+    fn a_verbatim_windows_path_compares_in_its_ordinary_form() {
+        assert_eq!(ordinary_windows_path(r"\\?\C:\Users\a\board.kicad_pcb").as_deref(), Some(r"C:\Users\a\board.kicad_pcb"));
+        assert_eq!(ordinary_windows_path(r"\\?\d:\").as_deref(), Some(r"d:\"));
+        assert_eq!(ordinary_windows_path(r"\\?\UNC\server\share\x.sc").as_deref(), Some(r"\\server\share\x.sc"));
+        assert_eq!(ordinary_windows_path(r"\\?\UNC\server\share").as_deref(), Some(r"\\server\share"));
+        for kept in [
+            r"C:\Users\a.sc",
+            "/home/a/board.kicad_pcb",
+            r"\\server\share\x.sc",
+            r"\\?\C:",
+            r"\\?\Volume{0b1c}\a.sc",
+            r"\\?\UNC\server",
+            r"\\?\C:\dir.\a.sc",
+            r"\\?\C:\dir \a.sc",
+            r"\\?\C:\con\a.sc",
+            r"\\?\C:\dir\nul.txt",
+            r"\\?\C:\dir\COM1",
+            r"\\?\C:\dir\lpt²",
+            r"\\?\UNC\server\share\aux .sc",
+            r"\\?\C:\a\..\b.sc",
+            r"\\?\C:\a\.\b.sc",
+            r"\\?\C:\a\b.sc.",
+            r"\\?\C:\a\b.sc ",
+            r"\\?\C:\a/b.sc",
+            r"\\?\UNC\.\pipe\x",
+            r"\\?\UNC\?\C:\x",
+        ] {
+            assert_eq!(ordinary_windows_path(kept), None, "{kept}");
+        }
+        assert_eq!(ordinary_windows_path(r"\\?\C:\dir\console.sc").as_deref(), Some(r"C:\dir\console.sc"));
+        assert_eq!(ordinary_windows_path(r"\\?\C:\dir\COM10").as_deref(), Some(r"C:\dir\COM10"));
+    }
+
+    fn write_links_design(path: &Path, links: &[&str]) {
+        let mut doc = Document::new("Node");
+        for (idx, link) in links.iter().enumerate() {
+            doc.links.insert(idx as u64 + 1, DesignLink { path: (*link).to_string(), ..Default::default() });
+        }
+        std::fs::write(path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_design_alias_does_not_skip_cycle_check_on_real_design() {
+        let dir = folder("non-design-alias-cycle").canonicalize().unwrap();
+        let root = dir.join("asm.sc");
+        let part = dir.join("part.sc");
+        let alias = dir.join("part.step");
+        let sub_a = dir.join("sub_a.sc");
+        let sub_b = dir.join("sub_b.sc");
+        let sub_both = dir.join("sub_both.sc");
+
+        write_links_design(&root, &["sub_a.sc", "sub_b.sc"]);
+        write_links_design(&part, &["asm.sc"]);
+        std::os::unix::fs::symlink(&part, &alias).unwrap();
+        write_links_design(&sub_a, &["part.step"]);
+        write_links_design(&sub_b, &["part.sc"]);
+        write_links_design(&sub_both, &["part.step", "part.sc"]);
+
+        let root_str = root.to_string_lossy().into_owned();
+        // Same-walk: visiting non-design alias `part.step` before `part.sc` must not suppress the cycle.
+        assert!(matches!(
+            check_component_cycles(Some(&root_str), &sub_both, vec!["part.step".into(), "part.sc".into()]),
+            Err(crate::EngineError::LinkCycle { .. })
+        ));
+        let single_cache = CycleWalkCache::default();
+        assert!(matches!(
+            check_component_cycles_cached(Some(&root_str), &sub_both, vec!["part.step".into(), "part.sc".into()], &single_cache),
+            Err(crate::EngineError::LinkCycle { .. })
+        ));
+
+        // Cross-walk: a sibling walk touching only `part.step` must not poison `part.sc` for `sub_b`.
+        let shared = CycleWalkCache::default();
+        assert!(check_component_cycles_cached(Some(&root_str), &sub_a, vec!["part.step".into()], &shared).unwrap());
+        let expected = check_component_cycles(Some(&root_str), &sub_b, vec!["part.sc".into()]).unwrap_err();
+        let actual = check_component_cycles_cached(Some(&root_str), &sub_b, vec!["part.sc".into()], &shared).unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_walk_cache_limits_are_independent_of_walk_order() {
+        let dir = folder("cycle-cache-order");
+        let root = dir.join("root.sc");
+        let extra = dir.join("extra.sc");
+        let mid = dir.join("mid.sc");
+        let leaf0 = dir.join("leaf_0.sc");
+        let leaf1 = dir.join("leaf_1.sc");
+        let leaf2 = dir.join("leaf_2.sc");
+        let sub_a = dir.join("sub_a.sc");
+        let sub_b = dir.join("sub_b.sc");
+
+        write_links_design(&extra, &[]);
+        write_links_design(&leaf0, &[]);
+        write_links_design(&leaf1, &[]);
+        write_links_design(&leaf2, &[]);
+        write_links_design(&mid, &["leaf_0.sc", "leaf_1.sc", "leaf_2.sc"]);
+        write_links_design(&sub_a, &["mid.sc"]);
+        write_links_design(&sub_b, &["extra.sc", "mid.sc"]);
+        write_links_design(&root, &["sub_a.sc", "sub_b.sc"]);
+
+        let root_str = root.to_string_lossy().into_owned();
+        // `sub_a -> mid -> (3 leaves)` visits 4 edges (within limit), whereas
+        // `sub_b -> (extra, mid -> 3 leaves)` visits 5 edges (exceeds limit).
+        let limits = WalkLimits { max_edges: 4, max_path_bytes: MAX_LINK_PATH_BYTES, max_scan_bytes: MAX_LINK_SCAN_BYTES };
+        let expected_a = walk_component_cycles_with_limits(Some(&root_str), &sub_a, vec!["mid.sc".into()], None, false, None, limits).unwrap();
+        let expected_b =
+            walk_component_cycles_with_limits(Some(&root_str), &sub_b, vec!["extra.sc".into(), "mid.sc".into()], None, false, None, limits).unwrap();
+        assert!(expected_a);
+        assert!(!expected_b);
+
+        // Order 1: `sub_a` first, then `sub_b`.
+        let cache_ab = CycleWalkCache::default();
+        let a1 = walk_component_cycles_with_limits(Some(&root_str), &sub_a, vec!["mid.sc".into()], None, false, Some(&cache_ab), limits).unwrap();
+        let b1 = walk_component_cycles_with_limits(
+            Some(&root_str),
+            &sub_b,
+            vec!["extra.sc".into(), "mid.sc".into()],
+            None,
+            false,
+            Some(&cache_ab),
+            limits,
+        )
+        .unwrap();
+        assert_eq!((a1, b1), (expected_a, expected_b));
+        assert!(cache_ab.disk_reads() <= 5, "shared files should be read once, got {}", cache_ab.disk_reads());
+
+        // Order 2: `sub_b` first, then `sub_a`.
+        let cache_ba = CycleWalkCache::default();
+        let b2 = walk_component_cycles_with_limits(
+            Some(&root_str),
+            &sub_b,
+            vec!["extra.sc".into(), "mid.sc".into()],
+            None,
+            false,
+            Some(&cache_ba),
+            limits,
+        )
+        .unwrap();
+        let a2 = walk_component_cycles_with_limits(Some(&root_str), &sub_a, vec!["mid.sc".into()], None, false, Some(&cache_ba), limits).unwrap();
+        assert_eq!((a2, b2), (expected_a, expected_b));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_walk_cache_charges_unreadable_file_scan_bytes_on_cache_hit() {
+        let dir = folder("cycle-cache-unreadable-budget");
+        let root = dir.join("root.sc");
+        let bad = dir.join("bad.sc");
+        let good = dir.join("good.sc");
+        let sub_a = dir.join("sub_a.sc");
+        let sub_b = dir.join("sub_b.sc");
+        let sub_c = dir.join("sub_c.sc");
+
+        // Plain-text corrupt `.sc` file of 256 bytes: `read_design_link_paths_file` charges all
+        // 256 bytes to `scan_left` before JSON parsing fails.
+        let mut corrupt = b"{not valid json".to_vec();
+        corrupt.resize(256, b' ');
+        std::fs::write(&bad, &corrupt).unwrap();
+        std::fs::write(&good, br#"{"links":{}}"#).unwrap();
+        write_links_design(&sub_a, &["bad.sc"]);
+        write_links_design(&sub_b, &["bad.sc"]);
+        write_links_design(&sub_c, &["bad.sc", "good.sc"]);
+        write_links_design(&root, &["sub_a.sc", "sub_b.sc", "sub_c.sc"]);
+
+        let root_str = root.to_string_lossy().into_owned();
+        let cache = CycleWalkCache::default();
+
+        // Warm `bad.sc` as cached `Unreadable { charged: 256 }`.
+        let ample = WalkLimits { max_edges: MAX_LINK_EDGES, max_path_bytes: MAX_LINK_PATH_BYTES, max_scan_bytes: 300 };
+        let expected_a = walk_component_cycles_with_limits(Some(&root_str), &sub_a, vec!["bad.sc".into()], None, false, None, ample).unwrap();
+        let cached_a = walk_component_cycles_with_limits(Some(&root_str), &sub_a, vec!["bad.sc".into()], None, false, Some(&cache), ample).unwrap();
+        assert!(expected_a);
+        assert_eq!(cached_a, expected_a);
+        assert_eq!(cache.disk_reads(), 1);
+
+        // Cache hit with budget smaller than 256 must report `BudgetExceeded` (`Ok(false)`).
+        let tight = WalkLimits { max_edges: MAX_LINK_EDGES, max_path_bytes: MAX_LINK_PATH_BYTES, max_scan_bytes: 100 };
+        let expected_b = walk_component_cycles_with_limits(Some(&root_str), &sub_b, vec!["bad.sc".into()], None, false, None, tight).unwrap();
+        let cached_b = walk_component_cycles_with_limits(Some(&root_str), &sub_b, vec!["bad.sc".into()], None, false, Some(&cache), tight).unwrap();
+        assert!(!expected_b);
+        assert_eq!(cached_b, expected_b);
+        assert_eq!(cache.disk_reads(), 1, "cached unreadable file should not re-read disk");
+
+        // Cache hit must subtract 256 bytes so a subsequent readable file exceeds the remaining 5 bytes.
+        let just_short = WalkLimits { max_edges: MAX_LINK_EDGES, max_path_bytes: MAX_LINK_PATH_BYTES, max_scan_bytes: 256 + 5 };
+        let expected_c =
+            walk_component_cycles_with_limits(Some(&root_str), &sub_c, vec!["bad.sc".into(), "good.sc".into()], None, false, None, just_short)
+                .unwrap();
+        let cached_c = walk_component_cycles_with_limits(
+            Some(&root_str),
+            &sub_c,
+            vec!["bad.sc".into(), "good.sc".into()],
+            None,
+            false,
+            Some(&cache),
+            just_short,
+        )
+        .unwrap();
+        assert!(!expected_c);
+        assert_eq!(cached_c, expected_c);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

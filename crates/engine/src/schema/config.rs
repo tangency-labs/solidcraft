@@ -201,6 +201,22 @@ pub struct ConfigRowEditParams {
     #[serde(default, deserialize_with = "rule_index", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64", range(min = 0))]
     pub index: Option<u64>,
+    /// What the edit replies with: `full`, the whole table as `config.table` gives it, or
+    /// `short`, an acknowledgment of the one row whose size doesn't grow with the table (for a
+    /// script that adds many rows). Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
+/// How `config.row` replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RowReplyKind {
+    /// The whole table, as `config.table` gives it.
+    #[default]
+    Full,
+    /// An acknowledgment of the row edited.
+    Short,
 }
 
 /// Add, replace, delete or move the configuration table's rules, which drive parameters and
@@ -612,6 +628,7 @@ fn rule_value_schema() -> Value {
             "id": {"description": "The rule's id: 1 to 64 characters, not only spaces. A rule with an id the table has replaces it.", "type": "string", "minLength": 1, "maxLength": 64},
             "name": {"description": "A name to show: 1 to 128 characters, not only spaces.", "type": "string", "minLength": 1, "maxLength": 128},
             "enabled": {"description": "Whether the rule runs. Default: true.", "type": "boolean"},
+            "enforce_on_edit": {"description": "Also hold a parameter_range or allow_parameter_values restriction when a parameter is changed by an ordinary edit (parameters.change), refusing the edit and naming the rule. Default: false (checked at activation and preview only). Generators set it on the limits they declare.", "type": "boolean"},
             "length_unit": {"description": "The unit of plain numbers in the rule's length expressions. Default: the replaced rule's, or the design's unit.", "enum": ["mm", "cm", "m", "in", "ft"]},
             "condition": {
                 "description": "When the rule applies, by `type`: `always`; `all` or `any` of `conditions` (1 to 64); `not` (`condition`); `parameter`, a parameter compared (`operator`) with an `expression`; or `suppression`, whether a feature (`feature`, by id) is suppressed (`value`). At most 64 conditions, 8 deep.",
@@ -719,6 +736,30 @@ pub struct ConfigTableRow {
     pub name: String,
     /// Its cell for each column, by column key.
     pub values: BTreeMap<String, String>,
+}
+
+/// What `config.row` returns: the whole table, or with `reply: short` an acknowledgment of the row.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigRowOutput {
+    /// The whole table (the default).
+    Table(ConfigTableReply),
+    /// `reply: short`: the row edited.
+    Short(ConfigRowReply),
+}
+
+/// Compact acknowledgment of a configuration row edit (`reply: short`). Use config.table for cells.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowReply {
+    pub id: u64,
+    pub name: String,
+    /// Zero-based position after the edit; null for deletion.
+    pub index: Option<usize>,
+    pub deleted: bool,
+    pub row_count: usize,
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `config.table` and `config.rules` return.

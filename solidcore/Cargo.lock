@@ -36,6 +36,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-nurbs",
+ "cad-values",
+]
+
+[[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -198,7 +218,6 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "solidcore-ssi-core",
  "solidcore-step-export",
 ]
 
@@ -457,11 +476,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
  "serde",
  "serde_json",
+ "solidcore-failure",
  "spade",
  "thiserror",
 ]
@@ -480,6 +506,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "flate2",
  "serde",
  "serde_json",
@@ -501,14 +528,6 @@ dependencies = [
 
 [[package]]
 name = "solidcore-ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-ssi-core",
-]
-
-[[package]]
-name = "solidcore-ssi-core"
 version = "0.1.0"
 dependencies = [
  "solidcore",
@@ -543,6 +562,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "flate2",
  "rayon",
  "serde",
@@ -619,6 +639,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

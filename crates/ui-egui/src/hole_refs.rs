@@ -16,9 +16,9 @@
 //! ([`solidcraft_engine::doc::hole_reference::circle_frame`]). Typing an offset moves the hole;
 //! moving the hole measures the offsets again. OK sends it as `{circle, offset}`.
 
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::HoleReference;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, on_reference_face, reference_frame};
@@ -132,27 +132,35 @@ pub(crate) fn inputs() -> [SelInput; 2] {
     REFERENCES.map(|label| SelInput::new(label, EDGES, false).tip("dialog.reference_edge_tip"))
 }
 
-/// The Cylinder window's inputs: where it stands (a face, or a vertex), then the reference edges.
-pub(crate) fn cylinder_inputs() -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Face", PLANAR_FACES | FACES | VERTICES, false).tip("dialog.cylinder_face_tip")];
+/// The Cylinder (or Cone, #24230) window's inputs: where it stands (a face, or a vertex), then the
+/// reference edges.
+pub(crate) fn cylinder_inputs(cmd: &str) -> Vec<SelInput> {
+    let tip = if cmd == "solid.cone" { "dialog.cone_face_tip" } else { "dialog.cylinder_face_tip" };
+    let mut v = vec![SelInput::new("Face", PLANAR_FACES | FACES | VERTICES, false).tip(tip)];
     v.extend(inputs());
     v
 }
 
-/// Does `d` take reference edges: a Single hole's dialog, or a Cylinder's?
+/// Is `cmd` a primitive that stands on a face by reference edges: the Cylinder (#6380) or the Cone
+/// (#24230)?
+pub(crate) fn stands(cmd: &str) -> bool {
+    matches!(cmd, "solid.cylinder" | "solid.cone")
+}
+
+/// Does `d` take reference edges: a Single hole's dialog, or a Cylinder's or a Cone's?
 pub(crate) fn takes(d: &Dialog) -> bool {
     match &d.kind {
         Kind::Hole { opts, .. } => !opts.multiple,
-        Kind::Primitive { cmd, .. } => *cmd == "solid.cylinder",
+        Kind::Primitive { cmd, .. } => stands(cmd),
         _ => false,
     }
 }
 
-/// A Cylinder stands where its Face input is picked: on a planar face, along its normal (as it
-/// stood when it is the place it already has); nowhere picked, at the origin.
+/// A Cylinder (or Cone) stands where its Face input is picked: on a planar face, along its normal
+/// (as it stood when it is the place it already has); nowhere picked, at the origin.
 fn cylinder_place(s: &Session, d: &mut Dialog) {
     let picked = d.inputs.first().and_then(|i| i.items.first()).cloned();
-    let Kind::Primitive { cmd: "solid.cylinder", at, .. } = &mut d.kind else { return };
+    let Kind::Primitive { cmd: "solid.cylinder" | "solid.cone", at, .. } = &mut d.kind else { return };
     let to = match picked {
         Some(Sel::Face { body, index, point }) => Some((point, crate::dialogs::planar_face(s, &body, index).map(|(_, n)| n))),
         Some(Sel::Vertex { point, .. }) => Some((point, None)),
@@ -275,6 +283,11 @@ pub(crate) fn circle(s: &Session, d: &mut Dialog) -> Option<CircleFrame> {
         refs.circled = Some(Circled { revision: s.revision, place: at, edge, frame: found.clone() });
     }
     found
+}
+
+/// Is the input at `index` Reference 2 while Reference 1 is a circle, so hidden and skipped?
+pub(crate) fn hidden_input(d: &Dialog, index: usize) -> bool {
+    takes(d) && d.inputs.get(index).is_some_and(|i| i.label == REFERENCES[1]) && circled(d)
 }
 
 /// Whether Reference 1 was a circle when the dialog last checked (see [`circle`], which `sync`
@@ -501,7 +514,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
 
 /// The Single hole's (or the Cylinder's) selection rows, each reference edge with its distance on
 /// the row below it once it is picked. Whether Enter was pressed in a distance.
-pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: crate::prefs::OriginPlaneNames, decimals: u8) -> bool {
+pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody, s: &Session, decimals: u8) -> bool {
     let mut enter = false;
     let on_circle = circle(s, d).is_some();
     for i in 0..d.inputs.len() {
@@ -509,14 +522,15 @@ pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: 
         if on_circle && d.inputs.get(i).is_some_and(|inp| inp.label == REFERENCES[1]) {
             continue;
         }
-        crate::dialogs::input_rows_range(d, ui, s, names, i..i + 1);
+        crate::dialogs::tool_body::picks_range(host, d, s, i..i + 1, crate::dialogs::tool_body::PickLayout::Inline);
         let Some(k) = d.inputs.get(i).filter(|inp| !inp.items.is_empty()).and_then(|inp| REFERENCES.iter().position(|l| *l == inp.label)) else {
             continue;
         };
         if on_circle {
             if let Some(refs) = refs_mut(d) {
                 for (k, label) in OFFSETS.iter().enumerate() {
-                    enter |= crate::ui_kit::expr_row(ui, label, &mut refs.offset[k]);
+                    enter |= host.show([crate::tool_form::Field::expr(label, label, &mut refs.offset[k], "")
+                        .with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
                     // The field no longer shows the saved or measured value: the user now owns
                     // what drives it, also when it is typed back to the rounded form.
                     if refs.offset_shown[k].as_deref().is_some_and(|shown| shown != refs.offset[k].as_str()) {
@@ -527,11 +541,12 @@ pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: 
             }
             continue;
         }
-        let mut keyboard = None;
+        let mut focus = false;
         if let Some(refs) = refs_mut(d)
             && let (Some(label), Some(value)) = (DISTANCES.get(k), refs.distance.get_mut(k))
         {
-            enter |= crate::ui_kit::expr_row(ui, label, value);
+            enter |=
+                host.show([crate::tool_form::Field::expr(label, label, value, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
             // The field no longer shows the measured value: the user now owns what drives it.
             if refs.shown[k].as_deref().is_some_and(|shown| shown != value.as_str()) {
                 refs.exact[k] = None;
@@ -539,13 +554,13 @@ pub(crate) fn input_rows(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: 
             }
             // Without value boxes in the view (#9479), a newly picked edge's distance takes the
             // keyboard here, as its box would.
-            if refs.focus == Some(k) && !crate::canvas::boxes_shown(ui.ctx()) {
-                refs.focus = None;
-                keyboard = crate::ui_kit::last_value_field(ui.ctx());
-            }
+            focus = refs.focus == Some(k);
         }
-        if let Some(id) = keyboard {
-            d.give_keyboard(id);
+        if focus
+            && host.focus_last_value_if_no_canvas_boxes(d)
+            && let Some(refs) = refs_mut(d)
+        {
+            refs.focus = None;
         }
     }
     sync(s, d, decimals);
