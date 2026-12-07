@@ -709,7 +709,10 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     if let Some(made) = held_one(b, OpKind::Shell, |k, h| k.shell(h, open, thickness)) {
-        return made;
+        // What solidcore's shell keeps on its result beside the shape (`polyhedron::shell`),
+        // read from the body and the result's faces: the lines its faces were split along on
+        // purpose, and the outer and inner shell roles of its planar walls.
+        return made.and_then(|s| s.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Shell, &[b], |k, f| match f {
