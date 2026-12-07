@@ -4940,7 +4940,16 @@ mod tests {
                 (placement.y_axis(), -placement.x_axis())
             };
             let mut cylinder = Cone::new_cylinder_bounded(
-                placement.origin(), x, y, radius, 0.0, span, height, false, false, false,
+                placement.origin(),
+                x,
+                y,
+                radius,
+                0.0,
+                span,
+                height,
+                false,
+                false,
+                false,
             );
             cylinder.make_nurb(&k).unwrap();
             let drafted = cylinder.lean_cylinder(&k, slope, 0.0).unwrap();
