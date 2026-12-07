@@ -116,7 +116,11 @@ fn card_properties(card: &ValidatedCard) -> Vec<MaterialProperty> {
                     | PropertyData::HeatDeflection { .. }
                     | PropertyData::FlexuralStrength { .. }
                     | PropertyData::FlexuralModulus { .. }
-                    | PropertyData::TensileModulus { .. } => Property::Other,
+                    | PropertyData::TensileModulus { .. }
+                    | PropertyData::CompressiveYieldStrength { .. }
+                    | PropertyData::BearingUltimateStrength { .. }
+                    | PropertyData::BearingYieldStrength { .. }
+                    | PropertyData::CompressionModulus { .. } => Property::Other,
                 }
             };
             let c = &p.conditions;

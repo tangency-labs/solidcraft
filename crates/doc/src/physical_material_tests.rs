@@ -303,7 +303,96 @@ fn the_version_is_the_lowest_that_holds_the_card() {
     assert_eq!(validate_card(&plain).unwrap().schema_version, 1);
     assert_eq!(admit_card(&plain).unwrap().needed_version(), 1);
     assert!(refusal(&with(&plain, "schema_version", json!(2))).contains("fits schema_version 1"));
-    assert!(refusal(&with(&plain, "schema_version", json!(0))).contains("expected 1 or 2"));
+    assert!(refusal(&with(&plain, "schema_version", json!(0))).contains("expected 1, 2 or 3"));
+}
+
+/// Schema 3 holds the design values of wrought metal: grain directions across the rolling
+/// direction, compressive yield, bearing strength at an edge distance, compression modulus, and
+/// the product form and thickness range a value holds for (#27576).
+#[test]
+fn schema_3_holds_aerospace_design_values() {
+    let fcy = json!({"kind":"compressive_yield_strength","pa":2.4e8});
+    let bearing = |kind: &str, e_d: f64| json!({"kind":kind,"pa":4.6e8,"edge_distance_ratio":e_d});
+    let mut form = property(tensile(), None, None);
+    form["conditions"] = json!({"product_form":"sheet"});
+    let mut thin = property(tensile(), None, None);
+    thin["conditions"] = json!({"thickness_max_m":0.0063});
+    let uses: Vec<(Value, &str)> = vec![
+        (property(fcy.clone(), None, None), "compressive_yield_strength"),
+        (property(bearing("bearing_ultimate_strength", 1.5), None, None), "bearing_ultimate_strength"),
+        (property(bearing("bearing_yield_strength", 2.), None, None), "bearing_yield_strength"),
+        (property(json!({"kind":"compression_modulus","pa":7e10}), None, None), "compression_modulus"),
+        (property(tensile(), Some("long_transverse"), None), "a grain direction"),
+        (property(tensile(), Some("short_transverse"), None), "a grain direction"),
+        (form, "a product form"),
+        (thin, "a thickness range"),
+    ];
+    for (p, what) in uses {
+        // Schemas 1 and 2 refuse each, naming it and schema 3; schema 3 holds it and round-trips.
+        for older in [1, 2] {
+            let message = refusal(&card_of(older, vec![p.clone()]));
+            assert!(message.contains(what) && message.contains("schema_version 3"), "{older}: {message}");
+        }
+        let v3 = card_of(3, vec![p]);
+        assert_eq!(validate_card(&v3).unwrap().schema_version, 3, "{what}");
+        let parsed = admit_card(&v3).unwrap();
+        assert_eq!(parsed.needed_version(), 3, "{what}");
+        assert_eq!(admit_card(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed, "{what} round-trips");
+    }
+    // Schema 3 holds only what schema 2 can't: a schema 2 card stays schema 2.
+    let v2 = card_of(3, vec![property(tensile(), Some("longitudinal"), Some("a_basis"))]);
+    assert!(refusal(&v2).contains("fits schema_version 2"), "{}", refusal(&v2));
+    assert!(refusal(&card_of(4, vec![property(fcy.clone(), None, None)])).contains("expected 1, 2 or 3"));
+
+    // A bearing value repeats by its edge distance; each strength repeats by grain direction and basis.
+    let ok = |properties: Vec<Value>| validate_card(&card_of(3, properties)).map(|_| ()).map_err(|e| e.to_string());
+    let labels =
+        |properties: Vec<Value>| -> Vec<String> { admit_card(&card_of(3, properties)).unwrap().properties.iter().map(Property::label).collect() };
+    let bru = vec![
+        property(bearing("bearing_ultimate_strength", 1.5), None, Some("a_basis")),
+        property(bearing("bearing_ultimate_strength", 2.), None, Some("a_basis")),
+        property(bearing("bearing_ultimate_strength", 2.), None, Some("b_basis")),
+    ];
+    assert_eq!(ok(bru.clone()), Ok(()));
+    assert_eq!(
+        labels(bru),
+        ["bearing_ultimate_strength:e_d_1.5:a_basis", "bearing_ultimate_strength:e_d_2:a_basis", "bearing_ultimate_strength:e_d_2:b_basis"]
+    );
+    let twice = ok(vec![property(bearing("bearing_yield_strength", 1.5), None, None), property(bearing("bearing_yield_strength", 1.5), None, None)]);
+    assert!(twice.unwrap_err().contains("edge distance"));
+    let grain = vec![
+        property(fcy.clone(), Some("longitudinal"), Some("b_basis")),
+        property(fcy.clone(), Some("long_transverse"), Some("b_basis")),
+        property(fcy, Some("short_transverse"), Some("b_basis")),
+    ];
+    assert_eq!(
+        labels(grain.clone()),
+        [
+            "compressive_yield_strength:longitudinal:b_basis",
+            "compressive_yield_strength:long_transverse:b_basis",
+            "compressive_yield_strength:short_transverse:b_basis"
+        ]
+    );
+    assert_eq!(ok(grain), Ok(()));
+
+    // Bounds: a positive edge distance ratio up to 100, and thicknesses from above 0 to 10 m, the least first.
+    for (e_d, valid) in [(0., false), (1.5, true), (100., true), (101., false)] {
+        assert_eq!(ok(vec![property(bearing("bearing_yield_strength", e_d), None, None)]).is_ok(), valid, "e/D {e_d}");
+    }
+    let range = |min: Value, max: Value| {
+        let mut p = property(tensile(), None, None);
+        p["conditions"] = json!({"product_form":"plate","thickness_min_m":min,"thickness_max_m":max});
+        ok(vec![p])
+    };
+    assert_eq!(range(json!(0.00025), json!(0.0063)), Ok(()));
+    assert_eq!(range(json!(0.0063), json!(0.0063)), Ok(()));
+    assert!(range(json!(0.0063), json!(0.00025)).unwrap_err().contains("thickness_min_m is above thickness_max_m"));
+    for (min, max) in [(json!(0.), json!(0.001)), (json!(-0.001), json!(0.001)), (json!(0.001), json!(10.5)), (json!(null), json!(0.))] {
+        assert!(range(min.clone(), max.clone()).is_err(), "{min} to {max}");
+    }
+    let mut unknown = property(tensile(), None, None);
+    unknown["conditions"] = json!({"product_form":"foam"});
+    assert!(ok(vec![unknown]).unwrap_err().contains("unknown variant"), "a later build's form reads as newer");
 }
 
 fn with(value: &Value, field: &str, x: Value) -> Value {

@@ -637,6 +637,11 @@ const CURATED_IDS: &[&str] = &[
     "material-fkm-75-shore-a",
     "material-hdpe",
     "material-mdf",
+    "material-mil-hdbk-5j-2024-t3-sheet",
+    "material-mil-hdbk-5j-6061-t6-sheet",
+    "material-mil-hdbk-5j-7075-t6-sheet",
+    "material-mil-hdbk-5j-aisi-4130-sheet",
+    "material-mil-hdbk-5j-ti-6al-4v-annealed-sheet",
     "material-nbr-70-shore-a",
     "material-nr-60-shore-a",
     "material-pa11-cf-printed",
@@ -805,7 +810,8 @@ fn every_curated_card_is_complete_and_cites_a_usable_public_source() {
     let library = built_in_library();
     for (id, material, card) in curated_cards(&library) {
         let validation = card.validate().unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert_eq!(card.schema_version, 2, "{id}");
+        // Schema 2, or the newer schema a card needs, such as 3 for the handbook design values (#27576).
+        assert_eq!(card.schema_version, card.needed_version().max(2), "{id}");
         for property in &card.properties {
             let label = property.label();
             // A temperature only where the page prints one: the card reports a missing one
@@ -924,6 +930,88 @@ fn values_printed_in_us_units_convert_back_to_the_printed_number() {
         let back = value / factor;
         assert!((back - printed).abs() <= 1e-12 * printed, "{id}: {back} is not the printed {printed}");
     }
+}
+
+/// The MIL-HDBK-5J cards (#27576) keep the handbook's own rules. Each value cites its table and
+/// page, holds for one product form and thickness range, and converts back to the number the table
+/// prints. Within a card, an A-basis value is at most the B-basis value of the same row, a yield
+/// value is at most its ultimate, and the values the handbook prints are pinned at a few places.
+#[test]
+fn the_mil_hdbk_5j_cards_keep_the_handbooks_rules() {
+    use solidcraft_doc::physical_material::{Basis, Elasticity, ProductForm, PropertyData};
+    /// Pa per ksi and kg/m³ per lb/in³, both exact by definition.
+    const KSI: f64 = 1000.0 * 0.453_592_37 * 9.806_65 / (0.0254 * 0.0254);
+    const LB_IN3: f64 = 0.453_592_37 / (0.0254 * 0.0254 * 0.0254);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+    let library = built_in_library();
+    let cards: Vec<_> = curated_cards(&library).into_iter().filter(|(id, ..)| id.starts_with("material-mil-hdbk-5j-")).collect();
+    assert_eq!(cards.len(), 5);
+    // (kind, direction, edge distance, basis) -> value in ksi
+    let ksi = |card: &solidcraft_doc::physical_material::MaterialCard, kind: &str, label: &str| -> Option<f64> {
+        card.properties.iter().find(|p| p.data.kind() == kind && p.label() == label).and_then(|p| match p.data {
+            PropertyData::TensileStrength { pa }
+            | PropertyData::YieldStrength { pa }
+            | PropertyData::CompressiveYieldStrength { pa }
+            | PropertyData::ShearStrength { pa }
+            | PropertyData::BearingUltimateStrength { pa, .. }
+            | PropertyData::BearingYieldStrength { pa, .. } => Some(pa / KSI),
+            _ => None,
+        })
+    };
+    for (id, _, card) in &cards {
+        assert_eq!(card.schema_version, 3, "{id}");
+        assert!(
+            card.sources.len() == 1 && card.sources[0].id == "MIL-HDBK-5J" && card.sources[0].license.as_deref() == Some(US_FEDERAL_WORK),
+            "{id}"
+        );
+        assert!(card.designation.ends_with("(MIL-HDBK-5J)"), "{id}");
+        for p in &card.properties {
+            let label = p.label();
+            let c = &p.conditions;
+            let state = c.state.as_deref().unwrap_or_default();
+            assert!(state.starts_with("Table ") && state.contains(", page "), "{id}: {label} cites no table and page: {state}");
+            assert_eq!(c.product_form, Some(ProductForm::Sheet), "{id}: {label}");
+            assert!(c.thickness_max_m.is_some(), "{id}: {label} has no thickness range");
+            // Every strength the handbook prints is a whole number of ksi.
+            if let Some(value) = ksi(card, p.data.kind(), &label) {
+                assert!(close(value, value.round()) && value.round() > 0.0, "{id}: {label} is {value} ksi");
+            }
+        }
+        for p in card.properties.iter().filter(|p| p.basis == Some(Basis::ABasis)) {
+            let a = p.label();
+            let b = a.replace(":a_basis", ":b_basis");
+            if let (Some(a_value), Some(b_value)) = (ksi(card, p.data.kind(), &a), ksi(card, p.data.kind(), &b)) {
+                assert!(a_value <= b_value, "{id}: {a} {a_value} is above {b} {b_value}");
+            }
+        }
+        for (yield_kind, ultimate_kind) in [("yield_strength", "tensile_strength"), ("bearing_yield_strength", "bearing_ultimate_strength")] {
+            for p in card.properties.iter().filter(|p| p.data.kind() == yield_kind) {
+                let y = p.label();
+                let u = y.replacen(yield_kind, ultimate_kind, 1);
+                let (y_value, u_value) = (ksi(card, yield_kind, &y).unwrap(), ksi(card, ultimate_kind, &u).unwrap_or(f64::INFINITY));
+                assert!(y_value <= u_value, "{id}: {y} {y_value} is above {u} {u_value}");
+            }
+        }
+    }
+    let card = |id: &str| cards.iter().find(|(found, ..)| *found == id).map(|(.., card)| *card).unwrap_or_else(|| panic!("{id} is missing"));
+    // Printed values, read from the tables: Table 3.6.2.0(b1), 5.4.1.0(b) and 2.3.1.0(c1).
+    let al = card("material-mil-hdbk-5j-6061-t6-sheet");
+    assert_eq!(ksi(al, "tensile_strength", "tensile_strength:long_transverse:a_basis").map(f64::round), Some(42.0));
+    assert_eq!(ksi(al, "compressive_yield_strength", "compressive_yield_strength:longitudinal:b_basis").map(f64::round), Some(37.0));
+    assert_eq!(ksi(al, "bearing_ultimate_strength", "bearing_ultimate_strength:e_d_2:b_basis").map(f64::round), Some(90.0));
+    let ti = card("material-mil-hdbk-5j-ti-6al-4v-annealed-sheet");
+    let e = ti.properties.iter().find_map(|p| match &p.data {
+        PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => Some((*young_modulus_pa, *poisson_ratio)),
+        _ => None,
+    });
+    assert!(e.is_some_and(|(e, nu)| close(e, 16.0e3 * KSI) && nu == 0.31), "{e:?}");
+    // The elongation holds for the thinner sheet only: the handbook gives 10 % from 0.063 in.
+    let elongation = ti.properties.iter().find(|p| matches!(p.data, PropertyData::ElongationBreak { .. })).unwrap();
+    assert!(close(elongation.conditions.thickness_max_m.unwrap(), 0.062 * 0.0254));
+    let steel = card("material-mil-hdbk-5j-aisi-4130-sheet");
+    let density = steel.properties.iter().find_map(|p| if let PropertyData::Density { kg_m3 } = p.data { Some(kg_m3) } else { None });
+    assert!(density.is_some_and(|d| close(d, 0.283 * LB_IN3)), "{density:?}");
+    assert_eq!(ksi(steel, "tensile_strength", "tensile_strength:minimum").map(f64::round), Some(95.0));
 }
 
 /// A card quotes its source only in short passages, such as a label or a column heading. Anything

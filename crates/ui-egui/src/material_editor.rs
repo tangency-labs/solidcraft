@@ -312,11 +312,15 @@ impl PropertyDraft {
             PropertyData::ThermalConductivity { w_m_k, axes } => (w_m_k.to_vec(), false, *axes),
             PropertyData::ThermalExpansion { per_k, axes } => (per_k.to_vec(), false, *axes),
             PropertyData::SpecificHeat { j_kg_k } => (vec![*j_kg_k], false, MaterialAxes::Material123),
-            // Schema 2 kinds: a card with one is kept whole (`CardDraft::kept`), never drafted.
+            // Schema 2 and 3 kinds: a card with one is kept whole (`CardDraft::kept`), never drafted.
             PropertyData::ProofStress { pa }
             | PropertyData::FlexuralStrength { pa }
             | PropertyData::FlexuralModulus { pa }
-            | PropertyData::TensileModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
+            | PropertyData::TensileModulus { pa }
+            | PropertyData::CompressiveYieldStrength { pa }
+            | PropertyData::BearingUltimateStrength { pa, .. }
+            | PropertyData::BearingYieldStrength { pa, .. }
+            | PropertyData::CompressionModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
             PropertyData::ElongationBreak { ratio: value } | PropertyData::Hardness { value, .. } | PropertyData::HeatDeflection { k: value, .. } => {
                 (vec![*value], false, MaterialAxes::Material123)
             }
@@ -374,6 +378,9 @@ impl PropertyDraft {
                 state: self.conditions.get(3).filter(|s| !s.is_empty()).cloned(),
                 direction: None,
                 method: None,
+                product_form: None,
+                thickness_min_m: None,
+                thickness_max_m: None,
             },
             basis: None,
         })
