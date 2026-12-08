@@ -2,7 +2,7 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
+use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource, Shape};
 
 use crate::Session;
 
@@ -6728,6 +6728,36 @@ fn a_tangent_arc_can_end_on_an_existing_point() {
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": "nowhere"})).is_err());
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": format!("{down}.end")})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A tangent arc from an arc's end carries on the way that arc ran there (the Line tool's drag
+/// chains arcs this way). A line (0,0)-(10,0), the quarter turn about (10,10) to (20,10), which
+/// arrives running +Y; from there to (30,20) the arc leaves running +Y and bends right: the
+/// quarter turn about (30,10). Both centres lie on the line through the joint square to +Y, on
+/// either side of it, and each arc is tangent to the curve before it.
+#[test]
+fn a_tangent_arc_from_an_arcs_end_carries_on_the_way_the_arc_ran() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let first = ids(&run(&mut s, "sketch.arc.tangent", json!({"start": format!("{line}.end"), "curve": line, "end": [20, 10]}))["curves"])[0].clone();
+    let second =
+        ids(&run(&mut s, "sketch.arc.tangent", json!({"start": format!("{first}.end"), "curve": first, "end": [30, 20]}))["curves"])[0].clone();
+    let sk = sketch(&s);
+    let (i1, i2) = (sk.curve_index(&first).unwrap(), sk.curve_index(&second).unwrap());
+    assert!(sk.center(i1).unwrap().dist(Vec2::new(10.0, 10.0)) < 1e-6, "{:?}", sk.center(i1));
+    assert!(sk.center(i2).unwrap().dist(Vec2::new(30.0, 10.0)) < 1e-6, "{:?}", sk.center(i2));
+    assert!(close(sk.radius(i2).unwrap(), 10.0));
+    // As drawn, it starts on the first arc's own end. (Looked up by the stored ends: drawn clockwise,
+    // the arc stores its ends the other way round and its new point carries the stored start's name.)
+    let CurveKind::Arc { a, b, .. } = sk.curves[i2].kind else { panic!("not an arc") };
+    let drawn_start = if sk.curves[i2].reversed { b } else { a };
+    assert_eq!(Some(drawn_start), sk.resolve_point(&format!("{first}.end")), "on the first arc's own end");
+    let li = sk.curve_index(&line).unwrap();
+    let tangent = |a: usize, b: usize| sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Tangent { a: x, b: y } if (x, y) == (a, b)));
+    assert!(tangent(li, i1) && tangent(i1, i2), "{:?}", sk.constraints);
+    // The second is a quarter turn, not the three quarters an arc leaving running -Y would be.
+    let Some(Shape::Round { sweep, .. }) = sk.shape(i2) else { panic!("not an arc") };
+    assert!(close(sweep.abs(), std::f64::consts::FRAC_PI_2), "sweep {sweep}");
 }
 
 /// Where a circle of radius `r1` at the origin meets a circle of radius `r2` at `(-d, 0)`,

@@ -681,6 +681,10 @@ impl<'s> Browser<'s> {
         }
         if keyboard {
             state.keys = done.keys;
+            // A search draws only its matches and the rows above them: the keys move over those.
+            if searching && let Some(shown) = &state.shown {
+                state.keys.retain(|row| shown.contains(&row.id));
+            }
         }
         if done.clicked_row {
             state.focused = true;
@@ -1256,6 +1260,8 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
             state.scroll_to = Some(id);
             out.push(Event::Select { id, how: How::Only });
         }
+        // Enter and F2 in the same frame act on the row just moved to.
+        let row = to.and_then(|id| state.keys.iter().find(|r| r.id == id).cloned()).unwrap_or(row);
         if take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
         }
