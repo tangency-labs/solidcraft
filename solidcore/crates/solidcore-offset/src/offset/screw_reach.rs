@@ -14,6 +14,7 @@ use crate::surface::procedural_sweep::section_order::{
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{Brep, FaceId};
+use solidcore_kernel::blend::fillet_section::interval::box3::{boxed, dot, norm, subtract};
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,25 +30,6 @@ pub(super) fn refuses_move(error: &SolidError) -> bool {
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input("offset::screw_reach", reason)
-}
-
-type Box3 = [Ivl; 3];
-fn boxed(v: Vec3) -> Box3 {
-    [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]
-}
-fn subtract(a: Box3, b: Box3) -> Box3 {
-    let [x, y, z] = a;
-    let [u, v, w] = b;
-    [x - u, y - v, z - w]
-}
-fn dot(a: Box3, b: Box3) -> Ivl {
-    let [x, y, z] = a;
-    let [u, v, w] = b;
-    x * u + y * v + z * w
-}
-fn norm(a: Box3) -> Ivl {
-    let [x, y, z] = a.map(|v| Ivl::from(v.mag()));
-    (x * x + y * y + z * z).sqrt()
 }
 
 /// How far a periodic thread operation extends each face's surface
@@ -89,7 +71,17 @@ pub(crate) fn prepare_offset(
     distance: f64,
     ordinary_offset: impl Fn(FaceId) -> Result<Surface>,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
-    if selected.is_empty() {
+    // An ordinary offset on a threaded body has no screw definition to move.
+    // Only inspect the rest of the body once a selected face has such a definition.
+    let mut has_selected_sweep = false;
+    for &id in selected {
+        let surface = body.face(id)?.surface.as_ref();
+        if surface.and_then(Surface::kept_sweep).is_some() {
+            has_selected_sweep = true;
+            break;
+        }
+    }
+    if !has_selected_sweep {
         return Ok(None);
     }
     let all = crate::topology::brep::p1::faces(body, None)?;
@@ -273,8 +265,8 @@ pub fn thread_extension_reach(
             let f = axis.cross(e);
             [first, second].into_iter().all(|wall| {
                 wall.2 .0.into_iter().all(|p| {
-                    let q = subtract(boxed(p), boxed(origin));
-                    dot(q, boxed(e)).lo > 0.0
+                    let q = subtract(boxed(p.to_array()), boxed(origin.to_array()));
+                    dot(q, boxed(e.to_array())).lo > 0.0
                         && [p.x, p.y, p.z]
                             .into_iter()
                             .zip([origin.x, origin.y, origin.z])
@@ -408,8 +400,14 @@ pub fn thread_extension_reach(
         Ok(Flank {
             section: ScrewOffsetSection::new(a, b, motion, d1)?,
             radius: Affine {
-                origin: dot(subtract(boxed(a), boxed(origin)), boxed(radial)),
-                rate: dot(subtract(boxed(b), boxed(a)), boxed(radial)),
+                origin: dot(
+                    subtract(boxed(a.to_array()), boxed(origin.to_array())),
+                    boxed(radial.to_array()),
+                ),
+                rate: dot(
+                    subtract(boxed(b.to_array()), boxed(a.to_array())),
+                    boxed(radial.to_array()),
+                ),
             },
             distance: Affine {
                 origin: Ivl::from(d0),
@@ -519,7 +517,7 @@ pub fn thread_extension_reach(
         };
         let position = plane.position();
         let along = |over: f64, axis: Vec3, scale: f64| {
-            (Ivl::from(over) * norm(boxed(axis)) * Ivl::from(scale.abs())).hi
+            (Ivl::from(over) * norm(boxed(axis.to_array())) * Ivl::from(scale.abs())).hi
         };
         let need = along(
             over(u, domain.u_min(), domain.u_max()),
@@ -579,10 +577,15 @@ pub fn thread_extension_reach(
             .hi
             .max((Ivl::from(required.hi) - Ivl::from(old.hi)).hi)
             .max(0.0);
-        reach = reach.max((norm(subtract(boxed(pb), boxed(pa))) * Ivl::from(extra)).hi);
+        reach = reach.max(
+            (norm(subtract(boxed(pb.to_array()), boxed(pa.to_array()))) * Ivl::from(extra)).hi,
+        );
         let source = required.hull(old);
         let point = flank.section.point_enclosure(source)?;
-        let height = dot(subtract(point, boxed(origin)), boxed(axis));
+        let height = dot(
+            subtract(point, boxed(origin.to_array())),
+            boxed(axis.to_array()),
+        );
         let angles = (caps - height) / rise;
         let [start, end] = family.turns;
         let extra = (Ivl::from(start) - Ivl::from(angles.lo))

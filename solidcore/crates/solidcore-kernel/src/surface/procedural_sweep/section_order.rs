@@ -13,6 +13,7 @@
 //! family subdivision uses at most 4096 cells and depth 32, without recursion.
 
 use super::screw_offset::ScrewOffsetSection;
+use crate::blend::fillet_section::interval::box3::{boxed, cross, dot, norm, subtract};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
 use crate::kernel::CancelToken;
@@ -773,30 +774,6 @@ impl Band {
     }
 }
 
-type Box3 = [Ivl; 3];
-fn boxed(v: Vec3) -> Box3 {
-    [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]
-}
-fn subtract(a: Box3, b: Box3) -> Box3 {
-    let [x, y, z] = a;
-    let [u, v, w] = b;
-    [x - u, y - v, z - w]
-}
-fn dot(a: Box3, b: Box3) -> Ivl {
-    let [x, y, z] = a;
-    let [u, v, w] = b;
-    x * u + y * v + z * w
-}
-fn cross(a: Box3, b: Box3) -> Box3 {
-    let [x, y, z] = a;
-    let [u, v, w] = b;
-    [y * w - z * v, z * u - x * w, x * v - y * u]
-}
-fn norm(a: Box3) -> Ivl {
-    let [x, y, z] = a.map(|v| Ivl::from(v.mag()));
-    (x * x + y * y + z * z).sqrt()
-}
-
 /// Axial motion of a helix/plane endpoint. Unlike an interior fixed-azimuth
 /// point, the endpoint also changes azimuth to stay on the tilted plane.
 ///
@@ -811,9 +788,12 @@ pub fn cap_axial_motion(
     radius_rate: Ivl,
     radius_by_angle: f64,
 ) -> Result<f64> {
-    let normal = cross(boxed(plane.x_axis()), boxed(plane.y_axis()));
-    let axial = dot(normal, boxed(axis));
-    let transverse = norm(cross(normal, boxed(axis)));
+    let normal = cross(
+        boxed(plane.x_axis().to_array()),
+        boxed(plane.y_axis().to_array()),
+    );
+    let axial = dot(normal, boxed(axis.to_array()));
+    let transverse = norm(cross(normal, boxed(axis.to_array())));
     // Differentiate n·(rho*e(phi)+axis*(G(rho, lambda)+h*phi)-p)=0.
     // At a fixed azimuth, root.height_rate includes the radial motion.
     // The angular derivative adds G_rho*rho_phi and rho_phi*e(phi),
@@ -851,16 +831,25 @@ pub fn cap_slab(
     rise: Ivl,
     radius_max: f64,
 ) -> Result<Ivl> {
-    let n = cross(boxed(placement.x_axis()), boxed(placement.y_axis()));
-    let axial = dot(n, boxed(axis));
-    let normal_perp = cross(n, boxed(axis));
+    let n = cross(
+        boxed(placement.x_axis().to_array()),
+        boxed(placement.y_axis().to_array()),
+    );
+    let axial = dot(n, boxed(axis.to_array()));
+    let normal_perp = cross(n, boxed(axis.to_array()));
     let amplitude = norm(normal_perp) * Ivl::from(radius_max);
     if axial.mig() <= 0.0 || (Ivl::from(rise.mig()) * Ivl::from(axial.mig())).lo <= amplitude.hi {
         return Err(bad(
             "thread endcap is not proved transverse to every screw orbit",
         ));
     }
-    let c = dot(n, subtract(boxed(placement.origin()), boxed(origin)));
+    let c = dot(
+        n,
+        subtract(
+            boxed(placement.origin().to_array()),
+            boxed(origin.to_array()),
+        ),
+    );
     Ok((c + Ivl::new(-amplitude.hi, amplitude.hi)) / axial)
 }
 
@@ -894,8 +883,8 @@ pub fn thread_cap_corner(
             let f = axis.cross(e);
             axis.dot(e) == 0.0
                 && [start, end].into_iter().all(|p| {
-                    let relative = subtract(boxed(p), boxed(origin));
-                    dot(relative, boxed(e)).lo > 0.0
+                    let relative = subtract(boxed(p.to_array()), boxed(origin.to_array()));
+                    dot(relative, boxed(e.to_array())).lo > 0.0
                         && [p.x, p.y, p.z]
                             .into_iter()
                             .zip([origin.x, origin.y, origin.z])
@@ -924,8 +913,14 @@ pub fn thread_cap_corner(
     let flank = Flank {
         section: source.section(motion)?,
         radius: Affine {
-            origin: dot(subtract(boxed(start), boxed(origin)), boxed(radial)),
-            rate: dot(subtract(boxed(end), boxed(start)), boxed(radial)),
+            origin: dot(
+                subtract(boxed(start.to_array()), boxed(origin.to_array())),
+                boxed(radial.to_array()),
+            ),
+            rate: dot(
+                subtract(boxed(end.to_array()), boxed(start.to_array())),
+                boxed(radial.to_array()),
+            ),
         },
         distance: fixed(Ivl::from(source.distance)),
         radial,
@@ -958,12 +953,12 @@ pub fn thread_cap_corner(
         return Ok(None);
     }
     let (sin, cos) = sin_cos_certified(angle);
-    let mut bounds = boxed(origin);
+    let mut bounds = boxed(origin.to_array());
     for (((coordinate, k), e), f) in bounds
         .iter_mut()
-        .zip(boxed(axis))
-        .zip(boxed(radial))
-        .zip(boxed(axis.cross(radial)))
+        .zip(boxed(axis.to_array()))
+        .zip(boxed(radial.to_array()))
+        .zip(boxed(axis.cross(radial).to_array()))
     {
         *coordinate = *coordinate + k * height + radius * (e * cos + f * sin);
     }
@@ -988,10 +983,13 @@ pub fn plane_clears_thread(
     radius: f64,
     tolerance: f64,
 ) -> bool {
-    let n = cross(boxed(p.x_axis()), boxed(p.y_axis()));
-    let centre = dot(n, subtract(boxed(origin), boxed(p.origin())));
-    let axial = dot(n, boxed(axis)) * height;
-    let transverse = (norm(cross(n, boxed(axis))) * Ivl::from(radius)).hi;
+    let n = cross(boxed(p.x_axis().to_array()), boxed(p.y_axis().to_array()));
+    let centre = dot(
+        n,
+        subtract(boxed(origin.to_array()), boxed(p.origin().to_array())),
+    );
+    let axial = dot(n, boxed(axis.to_array())) * height;
+    let transverse = (norm(cross(n, boxed(axis.to_array()))) * Ivl::from(radius)).hi;
     let signed = centre + axial + Ivl::new(-transverse, transverse);
     let margin = (norm(n) * Ivl::from(tolerance)).hi;
     signed.lo.is_finite()
@@ -1022,11 +1020,11 @@ pub fn cap_disk_parameters(
             Ivl::from(k) * height
         }
     });
-    let [x, y, z] = boxed(origin);
+    let [x, y, z] = boxed(origin.to_array());
     let [a, b, c] = disk;
-    let q = subtract([x + a, y + b, z + c], boxed(placement.origin()));
-    let x = boxed(placement.x_axis());
-    let y = boxed(placement.y_axis());
+    let q = subtract([x + a, y + b, z + c], boxed(placement.origin().to_array()));
+    let x = boxed(placement.x_axis().to_array());
+    let y = boxed(placement.y_axis().to_array());
     let xx = dot(x, x);
     let xy = dot(x, y);
     let yy = dot(y, y);
@@ -1101,7 +1099,7 @@ pub fn parallel_cylinder_band(
         displacement(centre.y, origin.y, axis.y),
         displacement(centre.z, origin.z, axis.z),
     ];
-    let circle = Ivl::from(frame.radius) * norm(boxed(x));
+    let circle = Ivl::from(frame.radius) * norm(boxed(x.to_array()));
     if circle.lo <= 0.0 || !circle.hi.is_finite() {
         return Err(bad("parallel circle radius is not finite and positive"));
     }

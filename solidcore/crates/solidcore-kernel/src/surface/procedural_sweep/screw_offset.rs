@@ -20,6 +20,9 @@
 use std::f64::consts::TAU;
 
 use super::ScrewMotion;
+use crate::blend::fillet_section::interval::box3::{
+    add, boxed, cross, dot, norm, norm_squared, scale, subtract, Box3,
+};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
 use crate::math::{det, Point2, Point3, Vec3};
@@ -28,7 +31,6 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 const OP: &str = "surface::procedural_sweep::screw_offset";
 const MAX_LEAVES: usize = 16_384;
 const MAX_DEPTH: u32 = 48;
-type Box3 = [Ivl; 3];
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -48,50 +50,6 @@ fn profile_width([lo, hi]: [f64; 2]) -> Result<f64> {
     Ok(width)
 }
 
-fn boxed(v: Vec3) -> Box3 {
-    [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]
-}
-
-fn add(a: Box3, b: Box3) -> Box3 {
-    let [ax, ay, az] = a;
-    let [bx, by, bz] = b;
-    [ax + bx, ay + by, az + bz]
-}
-
-fn sub(a: Box3, b: Box3) -> Box3 {
-    let [ax, ay, az] = a;
-    let [bx, by, bz] = b;
-    [ax - bx, ay - by, az - bz]
-}
-
-fn scale(a: Box3, b: Ivl) -> Box3 {
-    a.map(|v| v * b)
-}
-
-fn cross(a: Box3, b: Box3) -> Box3 {
-    let [ax, ay, az] = a;
-    let [bx, by, bz] = b;
-    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
-}
-
-fn square(a: Ivl) -> Ivl {
-    let lower = Ivl::from(a.mig()) * Ivl::from(a.mig());
-    let upper = Ivl::from(a.mag()) * Ivl::from(a.mag());
-    Ivl::new(lower.lo.max(0.0), upper.hi)
-}
-
-fn norm_squared(a: Box3) -> Ivl {
-    let [x, y, z] = a.map(square);
-    let sum = x + y + z;
-    Ivl::new(sum.lo.max(0.0), sum.hi)
-}
-
-fn dot(a: Box3, b: Box3) -> Ivl {
-    let [ax, ay, az] = a;
-    let [bx, by, bz] = b;
-    ax * bx + ay * by + az * bz
-}
-
 /// Monotonic endpoint enclosure using the parent's certified alternating series.
 /// Two half-angle reductions put every argument in `[0, 2]` below `1/2`.
 fn atan_positive(value: f64) -> Ivl {
@@ -105,7 +63,7 @@ fn atan_positive(value: f64) -> Ivl {
         Ivl::from(value)
     };
     for _ in 0..2 {
-        x = x / (Ivl::from(1.0) + (Ivl::from(1.0) + square(x)).sqrt());
+        x = x / (Ivl::from(1.0) + (Ivl::from(1.0) + x.square()).sqrt());
     }
     let result = Ivl::new(
         super::atan_point(x.lo.max(0.0)).lo,
@@ -226,12 +184,12 @@ impl ScrewOffsetSection {
             if law.offsets().iter().any(|&value| value != first) {
                 return Err(bad("a varying radial law has no invariant screw section"));
             }
-            scale(boxed(law.direction()), Ivl::from(first))
+            scale(boxed(law.direction().to_array()), Ivl::from(first))
         } else {
-            boxed(Vec3::ZERO)
+            boxed(Vec3::ZERO.to_array())
         };
-        let start_box = add(boxed(start), shift);
-        let tangent_box = sub(boxed(end), boxed(start));
+        let start_box = add(boxed(start.to_array()), shift);
+        let tangent_box = subtract(boxed(end.to_array()), boxed(start.to_array()));
         let [sx, sy, sz] = start_box;
         let start = Vec3::new(sx.mid(), sy.mid(), sz.mid());
         let [tx, ty, tz] = tangent_box;
@@ -240,9 +198,9 @@ impl ScrewOffsetSection {
         let origin = motion.origin();
         let rise = motion.pitch() / TAU;
         let rise_box = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
-        let axis_box = boxed(axis);
+        let axis_box = boxed(axis.to_array());
         let velocity_box = add(
-            cross(axis_box, sub(start_box, boxed(origin))),
+            cross(axis_box, subtract(start_box, boxed(origin.to_array()))),
             scale(axis_box, rise_box),
         );
         let normal_start_box = cross(tangent_box, velocity_box);
@@ -400,25 +358,25 @@ impl ScrewOffsetSection {
         let (e, f, axis) = self.meridian_frame(radial)?;
         let parameter = Ivl::new(from, to);
         let v = self.normal_box(parameter);
-        let length = norm_squared(v).sqrt();
+        let length = norm(v);
         if !length.lo.is_finite() || length.lo <= 0.0 {
             return Ok(None);
         }
         let inverse = Ivl::from(1.0) / length;
         let normal = scale(v, inverse);
         let normal_derivative = scale(
-            sub(
+            subtract(
                 self.normal_rate_box,
                 scale(normal, dot(normal, self.normal_rate_box)),
             ),
             inverse,
         );
-        let point = sub(
+        let point = subtract(
             add(
                 add(self.start_box, scale(self.tangent_box, parameter)),
                 scale(normal, distance),
             ),
-            boxed(self.origin),
+            boxed(self.origin.to_array()),
         );
         let tangent = add(self.tangent_box, scale(normal_derivative, distance));
         let x = dot(point, e);
@@ -428,7 +386,7 @@ impl ScrewOffsetSection {
         }
         let dx = dot(tangent, e);
         let dy = dot(tangent, f);
-        let radius_squared = square(x) + square(y);
+        let radius_squared = x.square() + y.square();
         let radius = radius_squared.sqrt();
         let phase = atan_interval(y / x);
         let phase_rate = (x * dy - y * dx) / radius_squared;
@@ -457,8 +415,8 @@ impl ScrewOffsetSection {
         let height_distance =
             dot(normal, axis) - self.rise_box * (x * ny - y * nx) / radius_squared;
         let velocity = add(
-            cross(boxed(self.axis), point),
-            scale(boxed(self.axis), self.rise_box),
+            cross(boxed(self.axis.to_array()), point),
+            scale(boxed(self.axis.to_array()), self.rise_box),
         );
         let oriented_area = dot(cross(tangent, velocity), v);
         let result = MeridianFamilyBounds {
@@ -486,15 +444,15 @@ impl ScrewOffsetSection {
     /// the stored axis. Enclose every projection/normalization operation before
     /// using its result as a coefficient in a phase or section certificate.
     fn meridian_frame(&self, radial: Vec3) -> Result<(Box3, Box3, Box3)> {
-        let k = boxed(self.axis);
-        let axis_length = norm_squared(k).sqrt();
+        let k = boxed(self.axis.to_array());
+        let axis_length = norm(k);
         if axis_length.lo <= 0.0 || !axis_length.hi.is_finite() {
             return Err(bad("a meridian frame needs a nonzero finite axis"));
         }
         let axis = scale(k, Ivl::from(1.0) / axis_length);
-        let radial = boxed(radial);
-        let reference = sub(radial, scale(axis, dot(radial, axis)));
-        let length = norm_squared(reference).sqrt();
+        let radial = boxed(radial.to_array());
+        let reference = subtract(radial, scale(axis, dot(radial, axis)));
+        let length = norm(reference);
         if length.lo <= 0.0 || !length.hi.is_finite() {
             return Err(bad("a meridian reference cannot be proved off the axis"));
         }
@@ -518,7 +476,7 @@ impl ScrewOffsetSection {
             return line;
         }
         let normal = self.normal_box(t);
-        let inverse_length = Ivl::from(1.0) / norm_squared(normal).sqrt();
+        let inverse_length = Ivl::from(1.0) / norm(normal);
         add(
             line,
             scale(normal, inverse_length * Ivl::from(self.distance)),
@@ -546,11 +504,11 @@ impl ScrewOffsetSection {
     /// value q+(1-q)cos(theta). Their positive lower bounds account for an axis
     /// which was normalised in floating point rather than being exactly unit.
     pub fn profile_speed_lower_bound(&self) -> f64 {
-        let q = norm_squared(boxed(self.axis));
+        let q = norm_squared(boxed(self.axis.to_array()));
         let perpendicular = Ivl::from(q.lo.min(1.0)).sqrt().lo;
         let axial = (Ivl::from(2.0) * q - Ivl::from(1.0)).lo.min(1.0);
         let rotation = perpendicular.min(axial).max(0.0);
-        (norm_squared(self.tangent_box).sqrt() * Ivl::from(rotation)).lo
+        (norm(self.tangent_box) * Ivl::from(rotation)).lo
     }
 
     /// Lower bound of angular speed for every turn of the supplied profile range.
@@ -567,14 +525,14 @@ impl ScrewOffsetSection {
                 "angular reach needs a finite ascending source interval",
             ));
         }
-        let k = boxed(self.axis);
+        let k = boxed(self.axis.to_array());
         let q = norm_squared(k);
         if !q.lo.is_finite() || q.lo <= 0.0 || !q.hi.is_finite() {
             return Err(bad("angular reach needs a nonzero finite screw axis"));
         }
-        let r = sub(self.point_box(parameter), boxed(self.origin));
+        let r = subtract(self.point_box(parameter), boxed(self.origin.to_array()));
         let axial_coordinate = dot(k, r) / q;
-        let radial = sub(r, scale(k, axial_coordinate));
+        let radial = subtract(r, scale(k, axial_coordinate));
         let defect = (q - Ivl::from(1.0)) * axial_coordinate;
         // Enclose the division that produced rise, including subnormal rounding.
         let rise = self.rise_box;
@@ -582,7 +540,7 @@ impl ScrewOffsetSection {
             .lo
             .max(0.0);
         let speed_squared =
-            norm_squared(radial) * Ivl::from(q.lo.min(1.0)) + q * square(Ivl::from(axial));
+            norm_squared(radial) * Ivl::from(q.lo.min(1.0)) + q * Ivl::from(axial).square();
         let speed = speed_squared.sqrt().lo;
         if !speed.is_finite() || speed <= 0.0 {
             return Err(bad("angular reach has no proved positive speed"));
@@ -626,7 +584,7 @@ impl ScrewOffsetSection {
             .into_iter()
             .zip(self.tangent_box)
             .zip(v)
-            .zip(boxed(self.origin))
+            .zip(boxed(self.origin.to_array()))
             .zip(e)
             .zip(f)
         {
@@ -662,14 +620,14 @@ impl ScrewOffsetSection {
             self.tangent_box
         } else {
             let v = self.normal_box(parameter);
-            let length = norm_squared(v).sqrt();
+            let length = norm(v);
             if !length.lo.is_finite() || length.lo <= 0.0 {
                 return Err(bad("pcurve range has no regular normal enclosure"));
             }
             let inverse = Ivl::from(1.0) / length;
             let normal = scale(v, inverse);
             let dn = scale(
-                sub(
+                subtract(
                     self.normal_rate_box,
                     scale(normal, dot(normal, self.normal_rate_box)),
                 ),
@@ -677,13 +635,13 @@ impl ScrewOffsetSection {
             );
             add(self.tangent_box, scale(dn, Ivl::from(self.distance)))
         };
-        let k = boxed(self.axis);
+        let k = boxed(self.axis.to_array());
         let q = norm_squared(k);
         let rotation = Ivl::from(1.0) + q.sqrt() + Ivl::from(2.0) * q;
-        let profile = (rotation * norm_squared(tangent).sqrt()).hi;
-        let r = sub(self.point_box(parameter), boxed(self.origin));
+        let profile = (rotation * norm(tangent)).hi;
+        let r = subtract(self.point_box(parameter), boxed(self.origin.to_array()));
         let turn = (norm_squared(cross(k, r)).sqrt()
-            + norm_squared(sub(scale(k, dot(k, r)), r)).sqrt()
+            + norm_squared(subtract(scale(k, dot(k, r)), r)).sqrt()
             + Ivl::from(self.rise_box.mag()) * q.sqrt())
         .hi;
         if !profile.is_finite() || !turn.is_finite() {
@@ -710,20 +668,20 @@ impl ScrewOffsetSection {
         while let Some((from, to, depth)) = pending.pop() {
             let parameter = Ivl::new(from, to);
             let v = self.normal_box(parameter);
-            let length = norm_squared(v).sqrt();
+            let length = norm(v);
             let inverse = Ivl::from(1.0) / length;
             let n = scale(v, inverse);
             let dn = scale(
-                sub(self.normal_rate_box, scale(n, dot(n, self.normal_rate_box))),
+                subtract(self.normal_rate_box, scale(n, dot(n, self.normal_rate_box))),
                 inverse,
             );
             let tangent = add(self.tangent_box, scale(dn, Ivl::from(self.distance)));
             let velocity = add(
                 cross(
-                    boxed(self.axis),
-                    sub(self.point_box(parameter), boxed(self.origin)),
+                    boxed(self.axis.to_array()),
+                    subtract(self.point_box(parameter), boxed(self.origin.to_array())),
                 ),
-                scale(boxed(self.axis), self.rise_box),
+                scale(boxed(self.axis.to_array()), self.rise_box),
             );
             let area = dot(cross(tangent, velocity), v);
             if length.lo > 0.0 && area.lo > 0.0 && area.hi.is_finite() {
@@ -751,7 +709,7 @@ impl ScrewOffsetSection {
     }
 
     fn endpoint_error(&self, parameter: Ivl, point: Point3) -> f64 {
-        norm_squared(sub(self.point_box(parameter), boxed(point)))
+        norm_squared(subtract(self.point_box(parameter), boxed(point.to_array())))
             .sqrt()
             .hi
     }
@@ -772,7 +730,7 @@ impl ScrewOffsetSection {
         // The header's norm identity bounds the exact second derivative, not
         // sampled derivatives; all coefficient and denominator rounding is enclosed.
         let cross_length = norm_squared(cross(self.normal_start_box, self.normal_rate_box)).sqrt();
-        let rate_length = norm_squared(self.normal_rate_box).sqrt();
+        let rate_length = norm(self.normal_rate_box);
         let length_squared = Ivl::from(lower);
         let curvature =
             Ivl::from(2.0) * Ivl::from(self.distance.abs()) * cross_length * rate_length

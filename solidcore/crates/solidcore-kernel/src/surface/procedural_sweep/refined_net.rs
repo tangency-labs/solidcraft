@@ -7,6 +7,9 @@
 //! Allocation is bounded by the ordinary screw builder's station and control-net limits.
 
 use super::{atan_ivl, lift_error_bound, ProceduralSweep};
+use crate::blend::fillet_section::interval::box3::{
+    add, boxed, cross, dot, norm, scale, subtract, Box3,
+};
 use crate::blend::fillet_section::interval::{sin_cos_certified, tan_certified, Ivl};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -37,36 +40,6 @@ pub(super) fn subdivisions(d: &ProceduralSweep, max_spans: usize, budget: f64) -
         }
     }
     Err(bad("screw refinement exceeds its station budget"))
-}
-
-type VecI = [Ivl; 3];
-
-fn add(a: VecI, b: VecI) -> VecI {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub(a: VecI, b: VecI) -> VecI {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale(a: VecI, s: Ivl) -> VecI {
-    a.map(|c| c * s)
-}
-
-fn dot([a, b, c]: VecI, [x, y, z]: VecI) -> Ivl {
-    a * x + b * y + c * z
-}
-
-fn cross([a, b, c]: VecI, [x, y, z]: VecI) -> VecI {
-    [b * z - c * y, c * x - a * z, a * y - b * x]
-}
-
-fn norm(a: VecI) -> Ivl {
-    dot(a, a).sqrt()
-}
-
-fn vec(p: crate::math::Vec3) -> VecI {
-    [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)]
 }
 
 fn atan(x: Ivl) -> Ivl {
@@ -135,7 +108,7 @@ struct CoefficientError {
 }
 
 impl CoefficientError {
-    fn include(&mut self, h: VecI, w: Ivl, actual: CPoint) -> Result<()> {
+    fn include(&mut self, h: Box3, w: Ivl, actual: CPoint) -> Result<()> {
         if !w.is_finite()
             || w.lo <= 0.0
             || !actual.w.is_finite()
@@ -144,7 +117,7 @@ impl CoefficientError {
         {
             return Err(bad("invalid homogeneous screw coefficient"));
         }
-        let delta = sub(
+        let delta = subtract(
             h,
             [
                 Ivl::from(actual.x),
@@ -232,8 +205,8 @@ pub(super) fn build(
     {
         return Err(bad("refined screw control net exceeds its size budget"));
     }
-    let origin = vec(motion.origin());
-    let raw_axis = vec(motion.axis());
+    let origin = boxed(motion.origin().to_array());
+    let raw_axis = boxed(motion.axis().to_array());
     let axis_sq = dot(raw_axis, raw_axis);
     let length = axis_sq.sqrt();
     if !length.is_finite() || length.lo <= 0.0 {
@@ -298,9 +271,9 @@ pub(super) fn build(
         .map_err(|_| bad("cannot allocate refined screw control rows"))?;
     for p in profile.control_points {
         k.check_cancelled(OP)?;
-        let arm = sub(vec(p), origin);
+        let arm = subtract(boxed(p.to_array()), origin);
         let along = scale(axis, dot(axis, arm));
-        let radial = sub(arm, along);
+        let radial = subtract(arm, along);
         let tangent = cross(axis, radial);
         reach = reach.max(norm(arm).hi);
         let base = add(origin, along);

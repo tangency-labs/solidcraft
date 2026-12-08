@@ -4,8 +4,19 @@
 //! (`solidcore_kernel::eval::ray_tensor::Interval`, which re-exports this one), moved here
 //! unchanged so an application tests a ray against a mesh with the same arithmetic and no kernel.
 //! solidcore's tests pin it bit for bit, outward rounding included, to the code it came from.
+//!
+//! [`Ivl`] is the other certified interval: its arithmetic widens each end by twice the rounding
+//! error of the operation (`round_down` / `round_up`), and it is the one the kernel's proofs and
+//! an application's certified bounds compute with (solidcore's `blend::fillet_section::interval`
+//! re-exports it).
 
-use cad_nurbs::{next_down, next_up};
+pub use cad_nurbs::{next_down, next_up};
+pub use rounded::{
+    Ivl, UNIT, cmax, cmin, gamma, round_down, round_up, sin_cos_certified, tan_certified,
+};
+
+pub mod box3;
+mod rounded;
 
 /// An outward enclosure of a scalar quantity.
 #[derive(Clone, Copy, Debug, Default)]
@@ -259,6 +270,16 @@ pub fn ray_meets_triangle_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_box_length_encloses_a_component_crossing_zero() {
+        let vector = [Ivl::new(-4.0, 2.0), Ivl::from(3.0), Ivl::from(0.0)];
+        let squared = box3::norm_squared(vector);
+        assert!(squared.lo > 8.9 && squared.lo <= 9.0);
+        assert!(squared.hi >= 25.0 && squared.hi < 25.1);
+        let length = box3::norm(vector);
+        assert!(length.lo <= 3.0 && length.hi >= 5.0);
+    }
 
     #[test]
     fn triangle_bounds_keep_tiny_crossings_and_reject_parallel_misses() {

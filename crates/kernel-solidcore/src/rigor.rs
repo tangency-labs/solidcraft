@@ -267,9 +267,8 @@ impl crate::Body {
             }
         }
         crate::guard("prove unchecked faces", || {
-            let fresh =
-                solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
-            let proofs = fresh.prove_unchecked(Some(&asked)).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
+            let fresh = solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::smlib_error("SMLib", e))?;
+            let proofs = fresh.prove_unchecked(Some(&asked)).map_err(|e| crate::smlib_error("SMLib", e))?;
             Ok(Proved { faces: proofs.into_iter().map(|(f, p)| (f, certainty(p))).collect() })
         })
     }
