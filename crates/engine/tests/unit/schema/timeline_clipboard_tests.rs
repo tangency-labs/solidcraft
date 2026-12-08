@@ -393,7 +393,12 @@ fn add_and_export_replies_match_the_output_schema() {
     if std::env::var_os(RELATIVE_CHILD).is_none() {
         let here = temp_folder();
         let out = std::process::Command::new(std::env::current_exe().unwrap_or_else(|e| panic!("{e}")))
-            .args(["--exact", "schema::timeline_clipboard::tests::add_and_export_replies_match_the_output_schema", "--test-threads=1", "--nocapture"])
+            .args([
+                "--exact",
+                "unit::schema::timeline_clipboard::tests::add_and_export_replies_match_the_output_schema",
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .current_dir(here.path())
             .env(RELATIVE_CHILD, "1")
             .output()
