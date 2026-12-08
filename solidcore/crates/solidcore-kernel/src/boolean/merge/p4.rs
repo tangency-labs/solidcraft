@@ -3007,7 +3007,8 @@ fn editing_stages(
     }
     // Not upstream (#23570): a loop left open across a cut is refused (`open_loop_evidence`), at
     // the end, where the merge would otherwise accept its result: the named refusals that come
-    // later in the merge (WR-619's leak) and ops' refutation of an empty result keep priority.
+    // later in the merge (WR-619's leak) keep priority, and a proved witness on a deleted face
+    // refutes an empty result here too instead of returning an empty B-rep as success (#28719).
     // Passes that never settled leave the common edges unsure, and give no evidence.
     let open_loop = if state.intersection_loop_closed || !settled {
         None
@@ -3127,8 +3128,7 @@ fn editing_stages(
             );
         }
     }
-    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
-    if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
+    if let Some(conflict) = open_loop {
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
@@ -3486,6 +3486,13 @@ fn manifold_boolean_translated(
                 // Not upstream (#16640): the faces of no area between edges that coincide
                 // to within tolerance go too.
                 crate::topology::brep::p3::collapse_zero_area_two_edge_faces(
+                    &mut *kernels.primary,
+                    a,
+                    &mut env,
+                )?;
+                // Not upstream (#28719): also collapse any remaining two-edge sliver whose
+                // two edges are certified coincident within the larger edge tolerance.
+                crate::topology::brep::p3::collapse_proved_coincident_two_edge_faces(
                     &mut *kernels.primary,
                     a,
                     &mut env,
