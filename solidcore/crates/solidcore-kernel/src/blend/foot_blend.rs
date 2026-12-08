@@ -2239,6 +2239,87 @@ impl FootBlend {
         self.toes_held(k, targets, legs, within, ends, excused, true)
     }
 
+    /// Which toes' strips lie over a hole of their face (#24180 W19 item 2): for each support, the
+    /// strip from the root to its toe at `legs` over the weld's spans `within` (none: the whole
+    /// joint), proved against the rims of its face's [`hole_loops`] only, as
+    /// [`FootBlend::toes_on_bodies`] proves it against the rest. `true` where a hole's rim lies in
+    /// it, or the proof does not finish (so the weld tells of a hole it may be built over). A hole
+    /// that cuts the joint is a gap, not a hole under the toe, and is never reported: a joint
+    /// stops at it only where the face holds a step beside the root ([`FootBlend::of_faces`]),
+    /// where its rim meets the strip within the margin at the joint's end, which the proof
+    /// clears. Each support's face on its own body, as [`FootBlend::of_faces`] makes them; both
+    /// bodies are only read.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_bodies`]' checks of the legs and spans; those of the copies,
+    /// the topology and the proof.
+    pub fn strips_over_holes(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        let [first, second] = targets;
+        let mut first = first.clone_standing_for_self()?;
+        let mut second = second.clone_standing_for_self()?;
+        self.over_holes(k, Toes::Two([&mut first, &mut second]), legs, within)
+    }
+
+    /// [`FootBlend::strips_over_holes`] with both supports' faces on one body, as
+    /// [`FootBlend::of_edge`] makes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`FootBlend::strips_over_holes`].
+    pub fn strips_over_holes_on(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        let mut target = target.clone_standing_for_self()?;
+        self.over_holes(k, Toes::One(&mut target), legs, within)
+    }
+
+    /// [`FootBlend::strips_over_holes`] on `targets`.
+    fn over_holes(
+        &self,
+        k: &Kernel,
+        mut targets: Toes<'_>,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        check_legs(legs)?;
+        self.check_stations(within)?;
+        let mut over = [false; 2];
+        for (i, side) in self.sides.iter().enumerate() {
+            let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
+                continue;
+            };
+            let asked = hole_loops(k, target, face)?;
+            if asked.is_empty() {
+                continue;
+            }
+            let proved = self.strip_off_faces(
+                k,
+                i,
+                target,
+                face,
+                &[],
+                legs,
+                within,
+                &Rims::HolesOnly(asked),
+            )?;
+            if let Some(slot) = over.get_mut(i) {
+                *slot = !matches!(proved, Strip::Held);
+            }
+        }
+        Ok(over)
+    }
+
     /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
     /// the toes `excused` holds counting as on their faces
     /// ([`FootBlend::toes_on_faces_except`]), and with the strips proved where `prove`
@@ -2880,7 +2961,6 @@ enum Rims {
     /// toe (#24180 W19 item 2).
     NotHoles,
     /// These holes only: whether a toe's strip lies over one ([`FootBlend::strips_over_holes`]).
-    #[allow(dead_code)]
     HolesOnly(Vec<LoopId>),
 }
 
