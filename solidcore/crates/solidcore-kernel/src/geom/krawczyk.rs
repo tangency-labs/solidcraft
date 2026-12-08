@@ -268,11 +268,7 @@ pub fn contraction_in<T: KNumber, const N: usize>(
 /// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
 /// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
 /// operation is rounded up.
-pub fn radii_in<const N: usize>(
-    b_mag: &[f64; N],
-    gap: f64,
-    scales: Option<&[f64; N]>,
-) -> [f64; N] {
+pub fn radii_in<const N: usize>(b_mag: &[f64; N], gap: f64, scales: Option<&[f64; N]>) -> [f64; N] {
     match scales {
         None => {
             let mut rho = 0.0_f64;
