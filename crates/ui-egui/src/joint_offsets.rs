@@ -18,6 +18,7 @@ use serde_json::json;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
+use crate::ui_kit::{Container, Surface};
 use crate::viewport::Proj;
 
 /// How near the pointer must be to a handle or a value to take it (screen points).
@@ -458,8 +459,9 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, joint: u64) {
     }
     let mut apply = false;
     let mut close = false;
-    egui::Area::new(egui::Id::unique("joint_offset_edit")).fixed_pos(edit.at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+    let area = Container::new(ui.ctx(), Surface::Canvas).area(egui::Id::unique("joint_offset_edit"));
+    area.fixed_pos(edit.at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+        Container::popup_frame(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(edit.axis.letter());
                 let r = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(110.0).id(egui::Id::unique("joint_offset_edit_text")));
