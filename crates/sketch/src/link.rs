@@ -1593,7 +1593,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[]).map(|(update, _)| update)
+        self.update_link_read(id, geom, false, &[], false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -1633,6 +1633,18 @@ impl Sketch {
     /// index): the pieces a saved link holds one edge in, given back cut where it held them,
     /// share that edge's name, which alone cannot tell them apart.
     pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, pieces, false)
+    }
+
+    /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
+    /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
+    /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
+    pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, &[], true)
+    }
+
+    /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
+    fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -1682,7 +1694,7 @@ impl Sketch {
                 }
             }
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities)?;
+        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -1697,13 +1709,15 @@ impl Sketch {
     /// [`Sketch::update_link`], and for each curve of the link after it (in [`Sketch::link_curves`]
     /// order), the piece of `geom` it stands for, where that is known (the link's curves are
     /// `geom` one for one). `in_name_order`: `geom` was put in the order of the link's curves by
-    /// their edges' names ([`Sketch::update_link_named`]).
+    /// their edges' names ([`Sketch::update_link_named`]). `picked`: `geom` is a new source picked
+    /// on purpose, so a boundary that can't be matched is rebuilt, not refused ([`Sketch::relink`]).
     fn update_link_read(
         &mut self,
         id: &str,
         geom: &[LinkGeom],
         in_name_order: bool,
         identities: &[(usize, usize)],
+        picked: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
             return Err(SketchError::Unknown(id.into()));
@@ -1966,7 +1980,8 @@ impl Sketch {
                 && !flat(cur, &old)
                 && !flat(&lay.curves, &lay.pts);
             let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, in_name_order && one_for_one)).flatten();
-            if loop_roles_required && loop_roles.is_none() {
+            let ambiguous = loop_roles_required && loop_roles.is_none();
+            if ambiguous && !picked {
                 self.set_link_lost(id, true);
                 return Err(SketchError::Invalid(
                     "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
@@ -1985,7 +2000,7 @@ impl Sketch {
                 });
             if named_order_agrees {
                 same_order_agrees = true;
-            } else {
+            } else if !ambiguous {
                 let (a, b) = match &loop_roles {
                     Some(roles) => (roles.old_normal.clone(), roles.fresh_normal.clone()),
                     None => (normalized(&old), normalized(&lay.pts)),
@@ -2146,13 +2161,15 @@ impl Sketch {
         // Equal topology alone does not identify a face boundary: an outer rim and a
         // hole can have identical point graphs. Never move saved curve ids between them
         // when the geometric match is ambiguous; the document reports a lost link.
-        if same && !same_order_agrees && self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty()) {
+        // A source picked on purpose is rebuilt below instead.
+        let unmatched = same && !same_order_agrees && self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty());
+        if unmatched && !picked {
             self.set_link_lost(id, true);
             return Err(SketchError::Invalid(
                 "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
             ));
         }
-        if same {
+        if same && !unmatched {
             for (k, pi) in points.iter().enumerate() {
                 let p = order.get(k).and_then(|li| lay.pts.get(*li)).copied();
                 if let (Some(p), Some(sp)) = (p, self.points.get_mut(*pi)) {
