@@ -406,6 +406,67 @@ fn a_hole_under_the_strip_is_built_over() {
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
+/// Which toe lies over a hole (#24180 W19 item 2): the hole under the strip of the test above is
+/// under the base's toe (the second side), not the web's; a whole tee has none, so the bead built
+/// there tells of no hole.
+#[test]
+fn the_hole_under_the_strip_is_found_on_its_side() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let whole = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    assert_eq!(
+        whole
+            .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap(),
+        [false, false]
+    );
+    let hole = block(&mut k, [40.0, 41.0, -1.0], [4.0, 8.0, 12.0]);
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let before = state(&k, &web, &base);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    assert_eq!(
+        blend
+            .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap(),
+        [false, true]
+    );
+    assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// A round hole through the base on the joint (radius 5 about x = 45, y = 50) cuts it: the web's
+/// foot lies on the base from y = 0 to 45 and from 55 to 100, two stretches. A hole that cuts the
+/// joint is a gap, not a hole under the toe (one hole, one notice: AlexanderMech, #29090): each
+/// stretch's bead is built, and no toe is told to lie over a hole. (A hole cutting the joint line
+/// at a slant gives no stretch at all, as before: `of_faces` reads no step beside the root at the
+/// cut, so such a weld is refused before any toe is asked.)
+#[test]
+fn a_hole_cutting_the_joint_is_a_gap_not_a_hole_under_the_toe() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let hole = create_cylinder(&mut k, Point3::new(45.0, 50.0, -1.0), 5.0, 12.0).unwrap();
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let found = joints_found_between(&k, &web, side, &base, top).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    for joint in &found {
+        let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint.curve).unwrap();
+        blend
+            .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap();
+        assert_eq!(
+            blend
+                .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+                .unwrap(),
+            [false, false]
+        );
+    }
+}
+
 /// A hole through the base (x from 38 to 44, y from 44 to 56) that a station's toe, at x = 39,
 /// lands in: the toe is over the hole, on the face once its holes are ignored, and the bead is
 /// built over it.
