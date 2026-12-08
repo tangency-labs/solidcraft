@@ -548,6 +548,11 @@ impl Failures {
         Failures(listed.ok().filter(|d| d["timeline"].is_array()).map(|d| features_of(&d)))
     }
 
+    /// Whether the timeline could be read.
+    pub(crate) fn is_read(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// The features that fail in `after` and did not fail here, or were not here (`new_feature`):
     /// `[{id, name, type, error, new_feature}]`.
     pub(crate) fn newly_failing(&self, after: &Failures) -> Vec<Value> {
