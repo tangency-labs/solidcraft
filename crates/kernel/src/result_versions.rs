@@ -193,7 +193,7 @@ mod tests {
         mark(OpKind::Query);
         let used = take_used();
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
-        assert_eq!(tag(used), vec![("boolean", 1), ("blend", 1)]);
+        assert_eq!(tag(used), vec![("boolean", version(Family::Boolean)), ("blend", version(Family::Blend))]);
         assert!(take_used().is_empty());
     }
 
