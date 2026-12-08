@@ -86,6 +86,8 @@ pub(crate) fn hostile_values() -> Vec<Value> {
 /// Shared W23 assembly fixture (#11773): run the same command script for BOM,
 /// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
 /// returned by that step, so all four suites use one set of names and results.
+/// `cfg(test)`, so the package-includes check passes over it: the fixture is outside the crate.
+#[cfg(test)]
 pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
     let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
     let mut session = Session::default();
