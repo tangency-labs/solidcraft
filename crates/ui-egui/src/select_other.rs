@@ -341,22 +341,39 @@ pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
 }
 
 /// No lift follows a lost contact. A new touch must be able to own the next chip.
-pub(crate) fn cancel_area_chip_touch(app: &mut SolveApp) {
+pub(crate) fn cancel_area_chip_touch(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, true);
     app.viewport.select_other.chip_touch = None;
 }
 
 /// Reserve a contact that starts on a chip before Pencil mode or camera navigation sees it.
 /// Only a lift on the same chip counts; a slide or cancellation leaves the filter alone.
 pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, false);
+}
+
+fn area_chip_input_for_frame(app: &mut SolveApp, raw: &mut egui::RawInput, lost: bool) {
     if !app.viewport.select_other.area_chips && app.viewport.select_other.chip_touch.is_none() {
         return;
     }
     let mut picked = None;
-    let mut pointer_rects = Vec::new();
+    let mut pointer_positions = Vec::new();
     let time = raw.time;
+    let mut lost_contacts: Vec<_> = app.viewport.select_other.chip_touch.iter().map(|(device, id, _, _)| (*device, *id)).collect();
     raw.events.retain(|event| {
         let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return true };
         let s = &mut app.viewport.select_other;
+        if lost {
+            let contact = (*device_id, *id);
+            if *phase == egui::TouchPhase::Start && s.area_chips && s.chip_rects.iter().any(|(_, r)| r.contains(*pos)) {
+                lost_contacts.push(contact);
+            }
+            if lost_contacts.contains(&contact) {
+                pointer_positions.push(*pos);
+                return false;
+            }
+            return true;
+        }
         if *phase == egui::TouchPhase::Start
             && s.area_chips
             && s.chip_touch.is_none()
@@ -385,7 +402,7 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
             1.0,
             egui::InputOptions { max_click_dist: TOUCH_HOLD_SLOP, ..Default::default() },
         );
-        pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
+        pointer_positions.push(*pos);
         if *phase == egui::TouchPhase::End
             && s.area_chips
             && let Some(filter) = *filter
@@ -403,8 +420,10 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
     // Some backends also promote the second contact to pointer events. Keep the first
     // contact's motion and release, which are outside these chip contact positions.
     raw.events.retain(|e| match e {
-        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => !pointer_rects.iter().any(|r| r.contains(*pos)),
-        egui::Event::PointerGone => pointer_rects.is_empty(),
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+            !pointer_positions.iter().any(|at| Rect::from_center_size(*at, vec2(2.0, 2.0)).contains(*pos))
+        }
+        egui::Event::PointerGone => pointer_positions.is_empty(),
         _ => true,
     });
     if let Some(filter) = picked {

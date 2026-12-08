@@ -2094,3 +2094,38 @@ fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
     assert!(!crate::pen_wheel::is_open(&h.app), "a synthetic right-click cannot open a second owner");
     assert!(h.app.viewport.context_menu.is_none());
 }
+
+#[test]
+fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
+    for hook in 0..3 {
+        for end in [false, true] {
+            let (mut h, _) = two_lines();
+            let at = egui::pos2(100.0, 100.0);
+            let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+            let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None };
+            h.app.viewport.select_other.area_chips = true;
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+            let mut held = egui::RawInput { events: vec![touch(1, egui::TouchPhase::Start)], ..Default::default() };
+            super::area_chip_input(&mut h.app, &mut held);
+            let mut raw = egui::RawInput { events: vec![touch(1, egui::TouchPhase::End), touch(2, egui::TouchPhase::Start)], ..Default::default() };
+            if end {
+                raw.events.push(touch(2, egui::TouchPhase::End));
+            }
+            match hook {
+                0 => h.app.raw_input_hook_with_input(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                1 => h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                _ => h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, crate::pencil::PlatformTaps { lost: true, ..Default::default() }),
+            }
+            assert!(h.app.viewport.select_other.chip_touch.is_none(), "lost-frame Start must not keep the chip reserved");
+            assert!(h.app.ui.pick_off.is_empty(), "lost-frame Start/End must not apply a filter");
+            assert!(
+                !raw.events.iter().any(|event| matches!(event, egui::Event::Touch { id: egui::TouchId(2), .. })),
+                "nested hooks must not see lost chip events"
+            );
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Bodies, rect)];
+            raw.events = vec![touch(3, egui::TouchPhase::Start), touch(3, egui::TouchPhase::End)];
+            super::area_chip_input(&mut h.app, &mut raw);
+            assert!(crate::selection_mode::picks(&h.app).whole(), "the next contact can choose a filter");
+        }
+    }
+}
