@@ -6870,6 +6870,7 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
+ "solidcraft-math",
  "solidcraft-profile",
  "solidcraft-smlib",
  "spade",

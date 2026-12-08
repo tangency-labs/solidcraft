@@ -35,7 +35,9 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod assembly;
 pub mod body_values;
+pub mod brep_values;
 pub mod continuity;
 pub mod curves;
 pub mod developables;
@@ -50,6 +52,7 @@ pub mod fit;
 pub mod foot_blend;
 pub mod hatch;
 pub mod held;
+pub mod history;
 pub mod lines;
 pub mod modelling;
 pub mod nets;
@@ -196,6 +199,8 @@ pub enum OpKind {
     Profiles,
     /// A face's control net read for a client to show ([`ControlNets`]).
     ControlNets,
+    /// A body built face by face from a record taken apart ([`assembly`]).
+    Assemble,
 }
 
 impl OpKind {
@@ -235,6 +240,7 @@ impl OpKind {
         OpKind::Runtime,
         OpKind::Profiles,
         OpKind::ControlNets,
+        OpKind::Assemble,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -274,6 +280,7 @@ impl OpKind {
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
+            OpKind::Assemble => "assemble",
         }
     }
 
