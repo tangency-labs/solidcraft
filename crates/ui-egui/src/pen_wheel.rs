@@ -75,7 +75,8 @@ pub(crate) fn categories(list: &[Item]) -> Vec<Item> {
                 category.label = label;
             }
             category.children = std::mem::take(group);
-            category.enabled = category.children.iter().any(|item| item.enabled);
+            // A category only navigates, so it opens even when every command in it is disabled.
+            category.enabled = true;
             result.push(category);
         }
     };
@@ -330,7 +331,8 @@ mod tests {
         assert_eq!(groups[0].children, list[..2]);
         assert!(!groups[0].children[1].enabled);
         assert_eq!(groups[1], list[3]);
-        assert!(!groups[2].enabled);
+        assert!(groups[2].enabled);
+        assert!(!groups[2].children[0].enabled);
     }
 
     #[test]
