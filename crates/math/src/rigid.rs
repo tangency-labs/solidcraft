@@ -48,12 +48,11 @@ impl Rigid2 {
         Rigid2 { cos: 1.0, sin: 0.0, shift: by }
     }
 
-    /// The turn that takes the x axis to the direction of `dir`, then the shift `shift`. `None`
-    /// when `dir` has no length.
+    /// The turn that takes the x axis to the unit direction `dir`, then the shift `shift`. `dir`
+    /// must have length one: its parts become the turn's cosine and sine as they are.
     #[must_use]
-    pub fn along(dir: Vec2, shift: Vec2) -> Option<Rigid2> {
-        let d = dir.normalized()?;
-        Some(Rigid2 { cos: d.x, sin: d.y, shift })
+    pub fn along_unit(dir: Vec2, shift: Vec2) -> Rigid2 {
+        Rigid2 { cos: dir.x, sin: dir.y, shift }
     }
 
     /// This motion, then a shift by `by`.

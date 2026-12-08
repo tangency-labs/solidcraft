@@ -3971,7 +3971,8 @@ pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigi
             }
             let m = at.then(&back);
             let level = m.z.dist(Vec3::Z) <= IN_FLAT && m.shift.z.abs() <= IN_FLAT * reach();
-            let place = Rigid2::along(Vec2::new(m.x.x, m.x.y), Vec2::new(m.shift.x, m.shift.y))?;
+            let turn = Vec2::new(m.x.x, m.x.y).normalized()?;
+            let place = Rigid2::along_unit(turn, Vec2::new(m.shift.x, m.shift.y));
             level.then_some((i, place))
         })
         .collect()

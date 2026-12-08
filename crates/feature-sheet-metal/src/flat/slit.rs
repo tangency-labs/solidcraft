@@ -393,8 +393,7 @@ mod tests {
     fn a_tear_slit_is_as_the_application_cut_it() {
         // Off the axes: the same sums, in the order the application made them.
         let (ends, outline, _) = flange();
-        // 3/5 and 4/5 round to the same doubles as 0.6 and 0.8.
-        let place = Rigid2::along(Vec2::new(3.0, 4.0), Vec2::new(1.25, -3.5)).unwrap();
+        let place = Rigid2::along_unit(Vec2::new(0.6, 0.8), Vec2::new(1.25, -3.5));
         let (from, to, depth, at) = (Vec2::new(17.0, -9.0), Vec2::new(14.0, -5.0), 0.75, 30.0);
         let n = (to - from).normalized().unwrap();
         let reach = [Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0)].map(|v| place.point(v).dot(n)).into_iter().reduce(f64::max).unwrap();
