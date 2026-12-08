@@ -268,7 +268,7 @@ mod tests {
                 let targets: Vec<_> = ids
                     .iter()
                     .map(|&id| {
-                        let point = solidcraft_kernel::services::form_transform::numeric(
+                        let point = solidcraft_kernel::form_maths::numeric(
                             points[id],
                             center,
                             source_form.placement.axes,
