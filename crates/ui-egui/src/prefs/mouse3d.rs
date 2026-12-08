@@ -30,11 +30,15 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if let Some(device) = &device {
                             ui_kit::text(ui, device, ui_kit::Text::Inline);
                             ui_kit::settings_state_badge(ui, tr!(app, "ui.nav_bridge_connected"), ui_kit::SettingsBadgeTone::Success);
-                            ui_kit::settings_state_badge(
-                                ui,
-                                if saved { tr!(app, "ui.3d_mouse_calibrated") } else { tr!(app, "ui.3d_mouse_not_calibrated") },
-                                if saved { ui_kit::SettingsBadgeTone::Success } else { ui_kit::SettingsBadgeTone::Warning },
-                            );
+                            // A device app sends calibrated motion: no warning that it isn't calibrated here.
+                            let from_app = device.starts_with(crate::space_mouse::BRIDGE_DEVICE_PREFIX);
+                            if saved || !from_app {
+                                ui_kit::settings_state_badge(
+                                    ui,
+                                    if saved { tr!(app, "ui.3d_mouse_calibrated") } else { tr!(app, "ui.3d_mouse_not_calibrated") },
+                                    if saved { ui_kit::SettingsBadgeTone::Success } else { ui_kit::SettingsBadgeTone::Warning },
+                                );
+                            }
                         } else {
                             let status = app.tr_by_id(if denied {
                                 "ui.3d_mouse_denied_short"
