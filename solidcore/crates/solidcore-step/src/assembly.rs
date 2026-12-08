@@ -979,15 +979,17 @@ impl<'t> Assembly<'t> {
     fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
-        // made once for all the face's pcurves, over its natural box or, on a plane, the box of
-        // the pcurves. A surface the kernel does not take (or whose trims it builds itself)
-        // leaves every gap to the samples, as a proof the reader asks for elsewhere does
-        // (`measure_boundary_edges`); a cancelled read stops.
-        let domain = natural_box(surface).unwrap_or_else(|| pcurve_box(pcs));
-        let proving = match GapFace::new(surface, domain) {
-            Ok(face) => face,
-            Err(solidcore_ops::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
-            Err(_) => None,
+        // made once for all the face's pcurves, over its natural box or, on a plane, the box the
+        // record gives the face ([`face_domain`]: the pcurves' box with room round it). A box
+        // that only just holds the pcurves would leave a circle's corner points on its edge,
+        // where the kernel's structured bound on a plane does not take them as inside and the
+        // proof bisects the circle instead (#17740). A surface the kernel does not take (or
+        // whose trims it builds itself) leaves every gap to the samples, as a proof the reader
+        // asks for elsewhere does (`measure_boundary_edges`); a cancelled read stops.
+        let proving = match natural_box(surface).or_else(|| face_domain(surface, pcs).ok()).map(|domain| GapFace::new(surface, domain)) {
+            Some(Ok(face)) => face,
+            Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+            Some(Err(_)) | None => None,
         };
         for (l, pc) in edge_loops.iter().zip(pcs) {
             for (&(e, _), c) in l.iter().zip(pc) {
