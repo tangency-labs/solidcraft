@@ -2554,8 +2554,8 @@ impl Dialog {
         Some(faces)
     }
 
-    /// The other edges a Plane or Point Along Path runs along when its Tangent chain is on: the
-    /// rest of the picked edge's chain, as the plane walks it
+    /// The other edges or sketch curves a Plane or Point Along Path runs along when its Tangent
+    /// chain is on: the rest of the picked edge's or curve's chain, as the plane walks it
     /// ([`solidcraft_engine::doc::construct::along_path_chain`]), so the whole path lights up, not
     /// only the edge picked (#26900). They are never added to the input.
     fn path_chain_edges(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
@@ -2563,7 +2563,6 @@ impl Dialog {
             return None;
         }
         let pick = self.inputs.first()?.items.first()?;
-        let Sel::Edge { body, index, .. } = pick else { return None };
         if let Ok(cache) = self.path_chain.try_borrow()
             && let Some(kept) = cache.as_ref()
             && kept.revision == s.revision
@@ -2572,13 +2571,36 @@ impl Dialog {
             return Some(kept.edges.clone());
         }
         let state = crate::open_meshing::session_world(s);
-        let b = state.body(body)?;
-        let m = b.mesh();
-        let edges: std::sync::Arc<[Sel]> = solidcraft_engine::doc::construct::along_path_chain(b, *index)
-            .into_iter()
-            .filter(|i| i != index)
-            .filter_map(|i| m.edges.get(i).map(|e| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) }))
-            .collect();
+        let edges: std::sync::Arc<[Sel]> = match pick {
+            Sel::Edge { body, index, .. } => {
+                let b = state.body(body)?;
+                let m = b.mesh();
+                solidcraft_engine::doc::construct::along_path_chain(b, *index)
+                    .into_iter()
+                    .filter(|i| i != index)
+                    .filter_map(|i| m.edges.get(i).map(|e| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) }))
+                    .collect()
+            }
+            // A sketch curve's chain is the curves of its sketch that continue it: the sketch the
+            // pick names, the dialog's, or the one sketch holding the curve, as the command finds it.
+            Sel::SketchCurve { id, sketch } => {
+                let kept = match self.kind {
+                    Kind::PathPlane { sketch, .. } => sketch,
+                    _ => None,
+                };
+                let holding = || {
+                    let mut found = state.sketches.iter().filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some());
+                    found.next().filter(|_| found.next().is_none()).map(|ss| ss.feature)
+                };
+                let source = sketch.or(kept).or_else(holding)?;
+                solidcraft_engine::doc::construct::along_path_sketch_chain(&state, source, id)
+                    .into_iter()
+                    .filter(|other| other != id)
+                    .map(|other| Sel::SketchCurve { id: other, sketch: *sketch })
+                    .collect()
+            }
+            _ => return None,
+        };
         if let Ok(mut cache) = self.path_chain.try_borrow_mut() {
             *cache = Some(PathChain { revision: s.revision, pick: pick.clone(), edges: edges.clone() });
         }

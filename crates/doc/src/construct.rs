@@ -1306,6 +1306,34 @@ enum PathRun<'a> {
     /// Record curves read by length from the first's start: an intersection edge's drawn
     /// points, or sketch curves.
     Curves(Vec<(Curve, [f64; 2])>),
+    /// A sketch curve with Tangent chain on: it and the curves of its sketch that continue it
+    /// tangentially, in walking order, as a projected outline's curves are (#26900).
+    SketchChain(Vec<ChainCurve>),
+}
+
+/// One sketch curve of a [`PathRun::SketchChain`] as it is walked: its record curves, whether
+/// it runs against its own direction, and its exact length.
+struct ChainCurve {
+    curves: Vec<(Curve, [f64; 2])>,
+    reversed: bool,
+    length: f64,
+}
+
+/// A piece of a walked path, measured by its length.
+trait Piece {
+    fn length(&self) -> f64;
+}
+
+impl Piece for ChainEdge {
+    fn length(&self) -> f64 {
+        self.length
+    }
+}
+
+impl Piece for ChainCurve {
+    fn length(&self) -> f64 {
+        self.length
+    }
 }
 
 /// One edge of a path as it is walked: its index, whether it runs against its own direction,
@@ -1359,8 +1387,150 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
             };
             Ok(PathRun::Edges { b, pieces })
         }
-        GeoRef::SketchCurve { sketch, curve } => Ok(PathRun::Curves(sketch_curves(ctx.st, *sketch, curve)?)),
+        GeoRef::SketchCurve { sketch, curve } => {
+            if chain && let Some(pieces) = sketch_chain(ctx.st, *sketch, curve)? {
+                return Ok(PathRun::SketchChain(pieces.into_iter().map(|(_, piece)| piece).collect()));
+            }
+            Ok(PathRun::Curves(sketch_curves(ctx.st, *sketch, curve)?))
+        }
         _ => Err(bad("pick an edge or sketch curve as the path")),
+    }
+}
+
+/// Where a sketch curve starts and ends, with its direction of travel at each.
+struct CurveEnds {
+    start: (Vec3, Vec3),
+    end: (Vec3, Vec3),
+}
+
+/// The curves of sketch `sketch` that `curve` and the curves continuing it tangentially make,
+/// in walking order ([`sketch_chain_order`]), each with its id. `None` when the chain is `curve`
+/// alone. The other curves are those [`sketch_chain_ids`] names; one that cannot be read is left
+/// out. Only the curves the chain takes are measured.
+fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<(String, ChainCurve)>>> {
+    let mut ends = Vec::new();
+    let mut read = Vec::new();
+    let mut picked = None;
+    for id in sketch_chain_ids(st, sketch, curve)? {
+        let curves = match sketch_curves(st, sketch, &id) {
+            Ok(curves) => curves,
+            // The picked curve's own error is the path's; another curve that cannot be read is no
+            // part of the chain.
+            Err(e) if id == curve => return Err(e),
+            Err(_) => continue,
+        };
+        let start = kernel::datum::point_along_curves(&curves, 0.0);
+        let end = kernel::datum::point_along_curves(&curves, 1.0);
+        let (Ok(start), Ok(end)) = (start, end) else { continue };
+        if id == curve {
+            picked = Some(read.len());
+        }
+        ends.push(CurveEnds { start, end });
+        read.push(Some((id, curves)));
+    }
+    let Some(i) = picked else { return Ok(None) };
+    let Some(order) = sketch_chain_order(&ends, i)? else { return Ok(None) };
+    let mut pieces = Vec::with_capacity(order.len());
+    for (k, reversed) in order {
+        let (id, curves) = read.get_mut(k).and_then(Option::take).ok_or_else(|| bad("a curve of the chain is gone"))?;
+        let length: f64 = curves.iter().map(|(c, i)| kernel::route::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum();
+        if !(length.is_finite() && length >= 0.0) {
+            return Err(bad("a curve of the chain has no length"));
+        }
+        pieces.push((id, ChainCurve { curves, reversed, length }));
+    }
+    Ok(Some(pieces))
+}
+
+/// The ids of the curves of sketch `sketch` a chain from `curve` may take: the sketch's curves of
+/// `curve`'s line type (drawn or construction), infinite lines and centerlines left out, and
+/// with drawn ones its 3D curves; `curve` itself always. Refused when there is no such sketch.
+fn sketch_chain_ids(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<String>> {
+    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    let construction = ss.sketch.curves.iter().any(|c| c.id == curve && c.construction);
+    let mut ids: Vec<String> =
+        ss.sketch.curves.iter().filter(|c| !c.infinite && !c.centerline && c.construction == construction).map(|c| c.id.clone()).collect();
+    if !construction {
+        ids.extend(ss.sketch.wires.iter().map(|w| w.id.clone()));
+    }
+    if !ids.iter().any(|id| id == curve) {
+        ids.push(curve.to_string());
+    }
+    Ok(ids)
+}
+
+/// The order a chain of sketch curves is walked from curve `i` ([`chain_order`] for sketch
+/// curves): from the far end of the chain behind `i`, through `i` the way it runs, to the far
+/// end ahead, each curve with whether it runs against its own direction. Two curves continue each
+/// other where an end of one is an end of the other ([`point_tolerance`]) and they run on there
+/// within [`solidcraft_geom::TANGENT_CHAIN`], the angle Fillet's Tangent chain allows. A closed
+/// chain starts where `i` starts. `None` when no curve continues `i`; a chain that branches has no
+/// one way round and is refused.
+fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usize, bool)>>> {
+    let picked = curves.get(i).ok_or_else(|| bad("pick an edge or sketch curve as the path"))?;
+    let cos = solidcraft_geom::TANGENT_CHAIN.cos();
+    let branches = || {
+        bad(
+            "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
+        )
+    };
+    let mut taken = vec![false; curves.len()];
+    let mut take = |k: usize| taken.get_mut(k).is_some_and(|t| !std::mem::replace(t, true));
+    take(i);
+    // Walk on from a point, travelling in a direction, through the curves not yet taken: each
+    // entered at the end that meets the point, running on the way the walk goes. Each step takes
+    // a curve, so a walk ends within the sketch.
+    let mut walk = |mut at: Vec3, mut dir: Vec3| -> Result<Vec<(usize, bool)>> {
+        let mut out = Vec::new();
+        loop {
+            let near = |p: Vec3| p.dist(at) <= point_tolerance(at);
+            let next: Vec<(usize, bool, (Vec3, Vec3))> = curves
+                .iter()
+                .enumerate()
+                .filter_map(|(k, c)| {
+                    if near(c.start.0) && c.start.1.dot(dir) >= cos {
+                        Some((k, false, c.end))
+                    } else if near(c.end.0) && (c.end.1 * -1.0).dot(dir) >= cos {
+                        Some((k, true, (c.start.0, c.start.1 * -1.0)))
+                    } else {
+                        None
+                    }
+                })
+                .filter(|&(k, ..)| k != i && !out.iter().any(|&(o, _)| o == k))
+                .collect();
+            match next.as_slice() {
+                [] => return Ok(out),
+                [(k, reversed, on)] if take(*k) => {
+                    out.push((*k, *reversed));
+                    (at, dir) = *on;
+                }
+                // Back to a curve the other walk took (a closed chain's end) or two ways on.
+                [_] => return Ok(out),
+                _ => return Err(branches()),
+            }
+        }
+    };
+    // A closed chain's walk ahead takes it all and comes back to where `i` starts, so the walk
+    // behind meets only taken curves there; a tail leaving there too is a second way on.
+    let ahead = walk(picked.end.0, picked.end.1)?;
+    let behind = walk(picked.start.0, picked.start.1 * -1.0)?;
+    if ahead.is_empty() && behind.is_empty() {
+        return Ok(None);
+    }
+    let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(k, r)| (k, !r)).collect();
+    order.push((i, false));
+    order.extend(ahead);
+    Ok(Some(order))
+}
+
+/// The ids of the curves of sketch `sketch` that a Plane or Point Along Path with Tangent chain
+/// on runs along from its curve `curve`, as the saved plane or point walks them, or `curve` alone
+/// where nothing continues it or the chain cannot be walked. The dialog lights these up as the
+/// path, as [`along_path_chain`] does for an edge (#26900).
+pub fn along_path_sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Vec<String> {
+    match sketch_chain(st, sketch, curve) {
+        Ok(Some(pieces)) => pieces.into_iter().map(|(id, _)| id).collect(),
+        _ => vec![curve.to_string()],
     }
 }
 
@@ -1442,6 +1612,11 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
     let (b, pieces) = match path {
         PathRun::Curves(curves) => return kernel::datum::point_along_curves(curves, t).map_err(refused),
+        PathRun::SketchChain(pieces) => {
+            let (piece, local) = piece_at(pieces, t)?;
+            let (p, tangent) = kernel::datum::point_along_curves(&piece.curves, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
+            return Ok((p, if piece.reversed { tangent * -1.0 } else { tangent }));
+        }
         PathRun::Edges { b, pieces } => (b, pieces),
     };
     let read = |piece: &ChainEdge, local: f64| -> Result<(Vec3, Vec3)> {
@@ -1455,21 +1630,22 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
 /// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
 /// it is (0 to 1). One piece, or a `t` outside 0 to 1, is the first piece at `t` itself, which
 /// the edge refuses in the usual words.
-fn piece_at(pieces: &[ChainEdge], t: f64) -> Result<(&ChainEdge, f64)> {
+fn piece_at<P: Piece>(pieces: &[P], t: f64) -> Result<(&P, f64)> {
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(bad("pick an edge or sketch curve as the path")) };
     if pieces.len() == 1 || !(0.0..=1.0).contains(&t) {
         return Ok((first, t));
     }
-    let total: f64 = pieces.iter().map(|p| p.length).sum();
+    let total: f64 = pieces.iter().map(Piece::length).sum();
     if !(total.is_finite() && total > 0.0) {
         return Err(bad("the chain has no length"));
     }
     let mut left = t * total;
     for piece in pieces {
-        if left <= piece.length {
-            return Ok((piece, if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 }));
+        let length = piece.length();
+        if left <= length {
+            return Ok((piece, if length > 0.0 { (left / length).clamp(0.0, 1.0) } else { 0.0 }));
         }
-        left -= piece.length;
+        left -= length;
     }
     Ok((last, 1.0))
 }
@@ -1486,7 +1662,7 @@ fn lying_along(run: &PathRun, t: f64, p: Vec3, tangent: Vec3) -> Result<Plane> {
                 b.body.topology().edge_faces(piece.edge).into_iter().filter_map(|f| b.body.face_normal_at(f, p).ok().flatten()).collect()
             })
             .unwrap_or_default(),
-        PathRun::Curves(_) => Vec::new(),
+        PathRun::Curves(_) | PathRun::SketchChain(_) => Vec::new(),
     };
     // A position the path refuses has no direction to read and is left out; any other failure
     // (a cancel, the kernel's own error) is the plane's.
