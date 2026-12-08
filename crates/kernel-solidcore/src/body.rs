@@ -1,4 +1,3 @@
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
@@ -546,7 +545,49 @@ pub(crate) struct MeshMemo {
     /// Meshes are kept ([`Body::keeping_meshes`]).
     meshes: bool,
     /// Plans are kept ([`Body::keeping_plans`]).
-    pub(crate) plans: Option<Remembered<solidcraft_geom::tess::TessPlan>>,
+    pub(crate) plans: Option<Remembered<MadePlan>>,
+}
+
+/// A display plan a body made: solidcore-tess's plan, which the body evaluates, and the plain
+/// data handed out for it ([`Body::mesh_plan_shared`]), copied from it once when first asked
+/// for. [`Body::mesh_of`] given that data evaluates this plan, without copying it back.
+#[derive(Debug)]
+pub(crate) struct MadePlan {
+    plan: solidcore_tess::TessPlan,
+    data: std::sync::OnceLock<std::sync::Arc<solidcraft_kernel_api::TessPlan>>,
+}
+
+impl MadePlan {
+    fn new(plan: solidcore_tess::TessPlan) -> Self {
+        MadePlan { plan, data: std::sync::OnceLock::new() }
+    }
+
+    /// The plan as plain data, the same allocation every time.
+    fn data(&self) -> std::sync::Arc<solidcraft_kernel_api::TessPlan> {
+        self.data.get_or_init(|| std::sync::Arc::new(self.plan.to_data())).clone()
+    }
+
+    /// Whether `data` is the plain data this plan handed out.
+    fn handed_out(&self, data: &solidcraft_kernel_api::TessPlan) -> bool {
+        self.data.get().is_some_and(|d| std::ptr::eq(&**d, data))
+    }
+
+    /// [`MadePlan::data`] of a plan nothing else holds (not kept): moved into plain data,
+    /// not copied.
+    fn into_data(made: std::sync::Arc<Self>) -> std::sync::Arc<solidcraft_kernel_api::TessPlan> {
+        match std::sync::Arc::try_unwrap(made) {
+            Ok(MadePlan { plan, data }) => data.into_inner().unwrap_or_else(|| std::sync::Arc::new(plan.into_data())),
+            Err(kept) => kept.data(),
+        }
+    }
+}
+
+/// `plan` moved by the rotation and translation `m` (by columns, the translation in `m[3]`):
+/// solidcore-tess's [`solidcore_tess::TessPlan::transformed_data`], so a part placed many times
+/// is planned once. Only for proper rigid motions (a reflection would turn the triangles inside
+/// out; the caller checks).
+pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, m: &[[f64; 4]; 4]) -> solidcraft_kernel_api::TessPlan {
+    solidcore_tess::TessPlan::transformed_data(plan, m)
 }
 
 /// Meshes a [`MeshMemo`] keeps at most (the oldest goes first).
@@ -578,7 +619,7 @@ fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() ->
 pub(crate) struct SharedDisplay {
     pub(crate) original: Body,
     meshes: Remembered,
-    plans: Remembered<solidcraft_geom::tess::TessPlan>,
+    plans: Remembered<MadePlan>,
 }
 
 impl SharedDisplay {
@@ -635,64 +676,10 @@ pub fn placed_mesh(m: &Mesh, t: &[[f64; 4]; 4]) -> Option<Mesh> {
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 
-/// How a body looks beyond its colour, for export: its opacity and its faces' own colours.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Paint {
-    /// 1 = opaque.
-    pub opacity: f32,
-    pub faces: Vec<FacePaint>,
-    /// The body colour's name in the file it came from (a STEP `COLOUR_RGB` name), if it had one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The presentation layer the body is exported on (a STEP `PRESENTATION_LAYER_ASSIGNMENT`):
-    /// the browser folder it sits in, as a path (`Frame/Rails`), if it sits in one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer: Option<String>,
-}
-
-/// A face's own colour: the B-rep face index (`face_iter` order), sRGB as 0..1, opacity, and
-/// its name in the file it came from, if it had one.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FacePaint {
-    pub face: usize,
-    pub color: [f32; 3],
-    pub opacity: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-/// The most characters a colour name read from a file keeps (as a design look's name).
-pub const COLOUR_NAME_MAX: usize = 128;
-
-/// A colour name read from a file, made safe to show and keep: control characters dropped,
-/// surrounding space trimmed, at most [`COLOUR_NAME_MAX`] characters. `None` when nothing is left.
-pub fn colour_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let name: String = cleaned.trim().chars().take(COLOUR_NAME_MAX).collect();
-    let name = name.trim_end();
-    (!name.is_empty()).then(|| name.to_string())
-}
-
-/// A B-rep edge as seen by the rest of the application.
-#[derive(Clone, Debug, Serialize)]
-pub struct EdgeInfo {
-    pub index: usize,
-    /// Polyline approximation.
-    pub points: Vec<Vec3>,
-    /// Point halfway along the polyline (used to re-find the edge).
-    pub mid: Vec3,
-    pub length: f64,
-}
-
-/// A B-rep face.
-#[derive(Clone, Debug, Serialize)]
-pub struct FaceInfo {
-    pub index: usize,
-    pub area: f64,
-    pub centroid: Vec3,
-    /// Unit normal if the face is planar.
-    pub plane_normal: Option<Vec3>,
-}
+/// How a body looks beyond its colour, and its faces and edges as the application sees them:
+/// kernel-api's values, moved unchanged so a build with no kernel names them too.
+pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
+pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
@@ -768,7 +755,7 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()) {
+        if let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) {
             let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
@@ -978,16 +965,7 @@ pub struct RayPick {
     pub depth: f64,
 }
 
-/// Where a point lies against a body ([`Body::classify_point`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointClass {
-    /// In the body's material.
-    Inside,
-    /// Outside the material, or in a cavity.
-    Outside,
-    /// Within the body's tolerance of a face, an edge or a vertex.
-    OnBoundary,
-}
+pub use solidcraft_kernel_api::body_values::PointClass;
 
 /// SMLib's class of a point as the kernel's.
 fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
@@ -1272,12 +1250,18 @@ impl Body {
         }
     }
 
-    /// The ids its kernel gives faces `faces` (canonical indices) by, when another kernel holds
-    /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
-    /// body's faces.
-    pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
-        let RecordCell::Held(cell) = &self.record else { return None };
-        let numbering = cell.numbering()?;
+    /// The ids kernel `kernel` gives faces `faces` (canonical indices) by: when it holds the body
+    /// and gives a topology to find them by, or imported the body for an operation on it
+    /// ([`crate::held::imports`]); `None` otherwise, or for a face past the body's faces.
+    pub(crate) fn held_face_ids(&self, kernel: &str, faces: &[usize]) -> Option<Vec<u64>> {
+        let numbering = match &self.record {
+            RecordCell::Held(cell) if cell.body.backend().0 == kernel => cell.numbering()?,
+            // A body `kernel` imported for an operation on it (solidcore's, or another kernel's):
+            // that kernel's ids of its record's faces; none when it did not import it.
+            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) => {
+                return crate::held::imports::of(kernel, &self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
+            }
+        };
         faces.iter().map(|&f| numbering.face_id(f)).collect()
     }
 
@@ -1388,7 +1372,7 @@ impl Body {
         }
         let record = self.record.arc();
         let e = record.edges.get(edge)?;
-        let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
     }
 
@@ -1607,9 +1591,12 @@ impl Body {
     /// canonical indices through the walk of this body's topology and of each operand's
     /// ([`crate::topology::renumber_history`]). `operands`: the operation's operands, or `None`
     /// when every operand's ids are its record indices (a body solidcore made, or one the
-    /// loopback kernel holds). An error when the history does not hold together, or this body or
-    /// a held operand gives no topology to number its ids by. Not yet checked against the
-    /// operands ([`Body::with_history`] does that).
+    /// loopback kernel holds). An operand this body's kernel imported for the operation
+    /// ([`crate::held::imports`]) is numbered through the ids its import gave each face and edge
+    /// of the operand's record. An error when the history does not hold together, or this body or
+    /// a held operand gives no topology to number its ids by; an origin on an id the import did
+    /// not give is one too, never matched by guessing. Not yet checked against the operands
+    /// ([`Body::with_history`] does that).
     pub fn kernel_history(&self, operands: Option<&[&Body]>) -> Option<Result<crate::history::History>> {
         let RecordCell::Held(cell) = &self.record else { return None };
         let given = cell.body.history()?;
@@ -1617,13 +1604,25 @@ impl Body {
         Some((|| {
             let given = given.map_err(KernelError::from)?;
             let result = cell.numbering().ok_or_else(no_topology)?;
+            let kernel = cell.body.backend().0;
+            let bodies = operands.unwrap_or_default();
+            // What each operand was imported as, kept alive while its ids are read.
+            let imported: Vec<Option<std::sync::Arc<crate::held::Exchanged>>> = bodies
+                .iter()
+                .map(|b| match &b.record {
+                    RecordCell::Held(h) if h.body.backend().0 == kernel => None,
+                    _ => crate::held::imports::of(kernel, &b.record),
+                })
+                .collect();
             let numberings: Vec<Option<&crate::topology::Numbering>> = match operands {
                 None => vec![None; given.operands],
                 Some(bodies) => bodies
                     .iter()
-                    .map(|b| match &b.record {
-                        RecordCell::Held(h) => h.numbering().map(Some).ok_or_else(no_topology),
-                        RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(None),
+                    .zip(&imported)
+                    .map(|(b, imported)| match (imported, &b.record) {
+                        (Some(imported), _) => Ok(Some(&imported.numbering)),
+                        (None, RecordCell::Held(h)) => h.numbering().map(Some).ok_or_else(no_topology),
+                        (None, RecordCell::Ready(_) | RecordCell::Moved(_)) => Ok(None),
                     })
                     .collect::<Result<_>>()?,
             };
@@ -1670,7 +1669,7 @@ impl Body {
                 // the operation runs on solidcore, a fallback counted by where it was asked.
                 if let RecordCell::Held(cell) = &self.record {
                     let at = std::panic::Location::caller();
-                    crate::route::held_kernel::fell_back(&format!(
+                    crate::held_kernel::fell_back(&format!(
                         "a solidcore operation on a body of {} ({}:{})",
                         cell.body.backend(),
                         at.file(),
@@ -1685,6 +1684,14 @@ impl Body {
     /// Share this immutable record with a query that outlives the body handle.
     pub fn shared_record(&self) -> std::sync::Arc<Brep> {
         self.record.arc().clone()
+    }
+
+    /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, or of the check, in its words.
+    pub fn is_manifold_solid(&self) -> Result<bool> {
+        self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is
@@ -1912,7 +1919,7 @@ impl Body {
 
     /// [`Body::with_history`], given the operands' face and edge counts.
     pub(crate) fn with_history_counts(mut self, history: crate::history::History, operands: &[(usize, usize)]) -> Result<Self> {
-        history.check_counts((self.face_count(), self.edge_count()), operands)?;
+        history.check_counts((self.face_count(), self.edge_count()), operands).map_err(crate::history::history_failed)?;
         self.history = Some(std::sync::Arc::new(history));
         self.rounds = None;
         Ok(self)
@@ -1962,7 +1969,9 @@ impl Body {
             return Err(bad("an edge the body before them does not have, or a radius no fillet takes"));
         }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
-        history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
+        history
+            .check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])
+            .map_err(crate::history::history_failed)?;
         Ok(self.with_rounds(before, edges, turn))
     }
 
@@ -2068,6 +2077,14 @@ impl Body {
             return SketchPlane::NotFlat;
         };
         solidcore_record::Plane::from_normal(point, v3(normal.value)).map_or(SketchPlane::NotFlat, SketchPlane::Flat)
+    }
+
+    /// Whether this kernel answers exact queries of the body ([`crate::backend`]'s probes): it
+    /// holds an exact form of it, not a mesh and not a record it refused. A body another kernel
+    /// holds is answered through that kernel instead. The application asks this, never for the
+    /// form itself.
+    pub fn takes_exact_queries(&self) -> bool {
+        self.ops_body().is_some()
     }
 
     /// The record as solidcore-ops' body and the order of its entities, made on first use and
@@ -2511,7 +2528,7 @@ impl Body {
         if let RecordCell::Held(h) = &self.record {
             // Solidcore's operation on a body another kernel holds: a fallback, counted.
             let at = std::panic::Location::caller();
-            crate::route::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
+            crate::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
             let _ = h.record(at);
             if let Some(why) = h.failure() {
                 return Err(KernelError::Failed(format!("{what}: {why}")));
@@ -2551,7 +2568,7 @@ impl Body {
     }
 
     /// Why a held body's record could not be made, when it was made and failed.
-    fn record_failed(&self, what: &str) -> Result<()> {
+    pub(crate) fn record_failed(&self, what: &str) -> Result<()> {
         match &self.record {
             RecordCell::Held(h) => match h.failure() {
                 Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),
@@ -2768,23 +2785,7 @@ impl Body {
     /// The same body with opacity, face colours, colour names and layer for export (`None`, or
     /// opaque with no face colours, no name and no layer, clears them).
     pub fn with_paint(mut self, p: Option<Paint>) -> Body {
-        let clean = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 1.0 };
-        self.paint = p
-            .map(|mut p| {
-                p.opacity = clean(p.opacity);
-                p.name = p.name.as_deref().and_then(colour_name);
-                p.layer = p.layer.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
-                p.faces.retain(|f| f.color.iter().all(|x| x.is_finite()));
-                for f in &mut p.faces {
-                    f.color = f.color.map(|x| x.clamp(0.0, 1.0));
-                    f.opacity = clean(f.opacity);
-                    f.name = f.name.as_deref().and_then(colour_name);
-                }
-                p
-            })
-            // An opaque body colour's name is kept with it: the paint holds it, as it holds a layer.
-            .filter(|p| p.opacity < 1.0 || !p.faces.is_empty() || p.name.is_some() || p.layer.is_some())
-            .map(std::sync::Arc::new);
+        self.paint = p.and_then(Paint::cleaned).map(std::sync::Arc::new);
         self.regularization_protected |= self.paint().is_some_and(|paint| !paint.faces.is_empty());
         self
     }
@@ -2893,12 +2894,12 @@ impl Body {
             return Ok(b);
         }
         let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
-            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
         } else {
             let fast = self.unchecked_faces();
             let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
-                .map_err(|e| KernelError::smlib("SMLib bounds", e))?;
-            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+                .map_err(|e| crate::smlib_error("SMLib bounds", e))?;
+            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
         };
         let b = Aabb3 { min: v3(lo), max: v3(hi) };
         *src_slot = Some(b);
@@ -3064,12 +3065,12 @@ impl Body {
             match lazy.motion().transform_aabb(src_bb) {
                 Some(moved_bb) => moved_bb,
                 None => {
-                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
                     Aabb3 { min: v3(lo), max: v3(hi) }
                 }
             }
         } else {
-            let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+            let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
         };
         *slot = Some(b);
@@ -3127,7 +3128,8 @@ impl Body {
     /// hold, and the cache's budget binds near where its memory does (#19629). A lazily moved
     /// copy is counted by its source record, which it will match once made, and is not made for
     /// this. A body another kernel holds is counted by the topology its kernel gives
-    /// ([`Body::topology`]) alone, with no record made for it.
+    /// ([`Body::topology`]) and the bytes its kernel keeps for its geometry
+    /// ([`solidcraft_kernel_api::HeldBody::geometry_bytes`]), with no record made for it.
     pub fn retained_bytes(&self) -> usize {
         use crate::topology::BodyTopology;
         if let Some(m) = &self.mesh {
@@ -3142,7 +3144,7 @@ impl Body {
         let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
         match topology {
             BodyTopology::Record(record) => by_topology.saturating_add(record.heap_bytes()).saturating_add(std::mem::size_of::<Brep>()),
-            BodyTopology::Held(_) => by_topology,
+            BodyTopology::Held(_) => by_topology.saturating_add(self.held_body().and_then(|h| h.geometry_bytes()).unwrap_or(0)),
         }
     }
 
@@ -3173,13 +3175,13 @@ impl Body {
         }
         match self.memo().filter(|memo| memo.meshes) {
             Some(memo) => {
-                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?))?;
+                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?))?;
                 Ok(Mesh::clone(&kept))
             }
             // The meshes made lately are kept by record (`mesh_cache`): a feature asks for its
             // body's mesh at one tolerance several times, and the next feature for its result's.
-            None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?)),
-            None => self.mesh_of(&*self.mesh_plan_shared_untimed(t)?),
+            None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of_made(&*self.made_plan(t)?)),
+            None => self.mesh_of_made(&*self.made_plan(t)?),
         }
     }
 
@@ -3195,19 +3197,29 @@ impl Body {
     /// The plan [`Body::mesh`] evaluates: every face's triangulation in its own parameters, each
     /// edge sampled once so faces meet exactly. For an evaluator of its own (the GPU viewport);
     /// [`Body::mesh_of`] gives its mesh without planning again.
-    pub fn mesh_plan(&self, t: &MeshTolerance) -> Result<solidcraft_geom::tess::TessPlan> {
+    pub fn mesh_plan(&self, t: &MeshTolerance) -> Result<solidcraft_kernel_api::TessPlan> {
         self.mesh_plan_shared(t).map(std::sync::Arc::unwrap_or_clone)
     }
 
     /// [`Body::mesh_plan`], shared: a body keeping its display plan ([`Body::keeping_plans`])
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
-    pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_geom::tess::TessPlan>> {
-        self.mesh_plan_shared_untimed(t)
+    pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
+        self.made_plan(t).map(MadePlan::into_data)
     }
 
-    fn mesh_plan_shared_untimed(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_geom::tess::TessPlan>> {
-        let plan = || crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || self.mesh_plan_untimed(t));
+    /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
+    /// data once: for a plan made to be drawn at once (a finer refinement).
+    pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        let made = self.made_plan(t)?;
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
+    }
+
+    /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
+    /// ([`Body::keeping_plans`]) or a new one.
+    fn made_plan(&self, t: &MeshTolerance) -> Result<std::sync::Arc<MadePlan>> {
+        let plan = || crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || self.mesh_plan_untimed(t)).map(MadePlan::new);
         match self.memo().and_then(|memo| memo.plans.as_ref()) {
             // Only the display plan: other qualities' plans and the coarse check's are made for
             // their moment and not kept for the part's whole life.
@@ -3225,12 +3237,12 @@ impl Body {
             return Err(KernelError::Invalid("a mesh body has no native charts for display guides".into()));
         }
         let mut result =
-            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(KernelError::from))?;
+            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(crate::tess_error))?;
         result.mesh = self.flagged(result.mesh)?;
         Ok(result)
     }
 
-    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcraft_geom::tess::TessPlan> {
+    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
@@ -3244,10 +3256,10 @@ impl Body {
         if let Some((shared, m)) = self.display_of.as_deref()
             && crate::placement::Rigid::of_matrix(m).is_some()
         {
-            return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t))?.transformed(m));
+            return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(KernelError::from))?;
+        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
         // it is reported, never silent.
         for f in &stats.lenient {
@@ -3285,8 +3297,20 @@ impl Body {
 
     /// The mesh of `plan`, a plan [`Body::mesh_plan`] made of this body: what [`Body::mesh`]
     /// gives at the plan's tolerance.
-    pub fn mesh_of(&self, plan: &solidcraft_geom::tess::TessPlan) -> Result<Mesh> {
-        self.flagged(solidcraft_geom::tess::EvaluateMesh::evaluate_mesh(plan))
+    pub fn mesh_of(&self, plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        let kept = self.memo().and_then(|memo| memo.plans.as_ref()).and_then(|plans| {
+            let plans = plans.lock().ok()?;
+            plans.iter().find(|(_, made)| made.handed_out(plan)).map(|(_, made)| made.clone())
+        });
+        match kept {
+            Some(made) => self.mesh_of_made(&made),
+            None => self.flagged(solidcore_tess::TessPlan::evaluate_data(plan).0),
+        }
+    }
+
+    /// The mesh of a plan this body made.
+    fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
+        self.flagged(made.plan.evaluate().0)
     }
 
     /// The body meshed on the mesh path (solidcore-tess's `mesh`) to `spec`, with what it reported
@@ -3297,7 +3321,7 @@ impl Body {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
-            let (plan, stats) = guard("export mesh", || solidcore_tess::mesh(&self.record, spec, self.size(), None).map_err(KernelError::from))?;
+            let (plan, stats) = guard("export mesh", || solidcore_tess::mesh(&self.record, spec, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
@@ -3493,8 +3517,8 @@ impl Body {
         if let Some(n) = self.held_unmeshed(&display_tolerance(self.size())) {
             return n;
         }
-        if let Ok(plan) = self.mesh_plan_shared(&display_tolerance(self.size()))
-            && plan.faces_with_triangles(self.face_count()).iter().all(|h| *h)
+        if let Ok(made) = self.made_plan(&display_tolerance(self.size()))
+            && solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().all(|h| *h)
         {
             return 0;
         }
@@ -3510,8 +3534,8 @@ impl Body {
         if let Some(n) = self.held_unmeshed(&MeshTolerance::chord(coarse_tolerance(self.size()))) {
             return n;
         }
-        let Ok(plan) = self.mesh_plan(&MeshTolerance::chord(coarse_tolerance(self.size()))) else { return self.face_count() };
-        plan.faces_with_triangles(self.face_count()).iter().filter(|h| !**h).count()
+        let Ok(made) = self.made_plan(&MeshTolerance::chord(coarse_tolerance(self.size()))) else { return self.face_count() };
+        solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().filter(|h| !**h).count()
     }
 
     /// A mesh with its edges flagged for display (seams, tangent joins, protected creases).
@@ -3562,6 +3586,28 @@ impl Body {
     /// that read only the points (picking an edge, its ends), which run on every pick.
     pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
         self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// Each edge's two ends, in record order: the first and last points of its
+    /// [`Body::edge_polylines`] polyline, the curve at the ends of its interval, without sampling
+    /// the curve between them. `tol` is the polylines' chord, which only a mesh body's edges read;
+    /// a mesh edge without points is left out.
+    pub fn edge_ends(&self, tol: f64) -> Result<Vec<[Vec3; 2]>> {
+        if self.mesh.is_some() {
+            let ends = self.each_edge(tol, |_, _, points| Some([*points.first()?, *points.last()?]))?;
+            return Ok(ends.into_iter().flatten().collect());
+        }
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(topology) = cell.topology()
+        {
+            return (0..topology.edges.len())
+                .map(|index| {
+                    let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
+                    edge_end_points(&edge_of_exact(exact))
+                })
+                .collect();
+        }
+        self.record().edges.iter().map(edge_end_points).collect()
     }
 
     /// `make(index, edge, polyline)` for each edge in record order; `edge` is the B-rep edge the
@@ -3756,10 +3802,10 @@ impl Body {
         faces: &[usize],
         tol: f64,
     ) -> Option<Vec<solidcore_record::Seg2>> {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
+        use solidcore_ops::eval_curve::ExactCurve;
         const SAMPLES: u16 = 32;
         let e = record.edges.get(edge)?;
-        let curve = CurveEval::new(e.parameters()).ok()?;
+        let curve = ExactCurve::read(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let pts: Vec<Vec3> = (0..=SAMPLES).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / f64::from(SAMPLES))).collect::<Option<_>>()?;
         let n = plane.normal();
@@ -3915,7 +3961,7 @@ impl Body {
                 solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
             });
         }
-        let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| KernelError::smlib("SMLib point classification", e))?;
+        let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         Ok(point_class(class))
     }
 
@@ -4093,13 +4139,13 @@ impl Body {
     /// ([`solidcore_ops::Body::material_sides_at`]). Decided on exact B-rep classification and
     /// outward face normals (no display mesh); a mesh body's triangles are its exact shape and
     /// are probed via [`Self::classify_point`].
-    pub fn material_sides_at(&self, p: Vec3, normal: Vec3) -> Result<solidcore_ops::MaterialSides> {
+    pub fn material_sides_at(&self, p: Vec3, normal: Vec3) -> Result<crate::MaterialSides> {
         if !p.is_finite() || !normal.is_finite() {
-            return Ok(solidcore_ops::MaterialSides::default());
+            return Ok(crate::MaterialSides::default());
         }
         if self.is_mesh() {
             let Some(unit) = solidcore_ops::unit_direction([normal.x, normal.y, normal.z]) else {
-                return Ok(solidcore_ops::MaterialSides::default());
+                return Ok(crate::MaterialSides::default());
             };
             let step = (self.size() * 1e-5).max(self.record.tolerance * 4.0).max(1e-5);
             let in_dir = |s: f64| {
@@ -4107,13 +4153,13 @@ impl Body {
                     .map(|q| Vec3::new(q[0], q[1], q[2]))
                     .is_some_and(|q| matches!(self.classify_point(q), Ok(PointClass::Inside)))
             };
-            return Ok(solidcore_ops::MaterialSides { negative: in_dir(-step), positive: in_dir(step) });
+            return Ok(crate::MaterialSides { negative: in_dir(-step), positive: in_dir(step) });
         }
-        let Some(form) = self.ops_body() else { return Ok(solidcore_ops::MaterialSides::default()) };
+        let Some(form) = self.ops_body() else { return Ok(crate::MaterialSides::default()) };
         let (ops, order) = &*form;
         match ops.material_sides_at(order, [p.x, p.y, p.z], [normal.x, normal.y, normal.z]) {
-            Ok(sides) => Ok(sides),
-            Err(solidcore_ops::Error::Argument) => Ok(solidcore_ops::MaterialSides::default()),
+            Ok(sides) => Ok(crate::MaterialSides { negative: sides.negative, positive: sides.positive }),
+            Err(solidcore_ops::Error::Argument) => Ok(crate::MaterialSides::default()),
             Err(e) => Err(KernelError::Failed(format!("material sides: {e}"))),
         }
     }
@@ -4497,8 +4543,8 @@ impl Body {
             return points.iter().map(|&p| self.classify_point(p)).collect();
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let classes = self.smlib()?.classify_points(&at).map_err(|e| KernelError::smlib("SMLib point classification", e))?;
-        classes.into_iter().map(|c| c.map(point_class).map_err(|e| KernelError::smlib("SMLib point classification", e))).collect()
+        let classes = self.smlib()?.classify_points(&at).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
+        classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
     /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
@@ -4913,7 +4959,7 @@ pub struct EdgeCurve(EdgeCurveForm);
 #[derive(Debug)]
 enum EdgeCurveForm {
     /// The record's curve, evaluated here: edge `edge` of `record`.
-    Record { curve: solidcraft_kernel_services::brep::eval::CurveEval, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
+    Record { curve: solidcore_ops::eval_curve::ExactCurve, interval: [f64; 2], record: std::sync::Arc<Brep>, edge: usize },
     /// The curve the holding kernel gives.
     Held(Box<dyn solidcraft_kernel_api::HeldCurve>),
 }
@@ -5137,11 +5183,19 @@ fn crossed_segment_budget(edges: usize) -> usize {
     100_000usize.max(64usize.saturating_mul(edges))
 }
 
+/// The first and last points [`edge_points`] gives `e`: its curve at the ends of its interval.
+fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
+    let [t0, t1] = e.interval;
+    Ok([at(t0)?, at(t1)?])
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
-    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
     if let Curve::Line { .. } = e.curve {
@@ -5177,7 +5231,7 @@ fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {
-            if let Ok(e) = solidcraft_kernel_services::brep::eval::CurveEval::new(c) {
+            if let Ok(e) = solidcore_ops::eval_curve::ExactCurve::read(c) {
                 let [t0, t1] = interval;
                 for i in 0..=16 {
                     if let Some(p) = e.point(t0 + (t1 - t0) * f64::from(i) / 16.0) {

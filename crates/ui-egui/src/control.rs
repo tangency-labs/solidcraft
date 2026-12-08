@@ -1740,7 +1740,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
             {
                 return err(error);
             }
-            u.ribbon_context = app.ui.ribbon_context.clone();
+            u.keep_session_only(&app.ui);
             app.ui = u;
             if !same_visibility(&v, &app.session.visibility) {
                 crate::control_joint_drive::discard(app);
@@ -2067,12 +2067,12 @@ fn ui_menu(app: &mut SolveApp, menu: params::Menu) -> Outcome {
             crate::context_menu::close(app);
             ok(json!({"open": false}))
         }
-        params::Menu::Open { at, target } => {
+        params::Menu::Open { at, target, pen } => {
             // A right-click opens a menu only on something that is there.
             if let Err(e) = crate::context_menu::check_target(app, &target) {
                 return err(e);
             }
-            crate::context_menu::request_open(app, at.0, target);
+            crate::context_menu::request_open(app, at.0, target, pen);
             ok(json!({"pending": true}))
         }
         params::Menu::Describe => ok(crate::context_menu::describe(app)),
@@ -2089,7 +2089,7 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
         None => {}
     }
     ok(
-        json!({"diagnostics": crate::help::diagnostics(app), "version": crate::help::VERSION, "commit": crate::help::COMMIT, "built": crate::help::BUILD_DATE}),
+        json!({"diagnostics": crate::help::diagnostics(app), "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
     )
 }
 
@@ -2462,7 +2462,9 @@ fn dispatch_background(
                 return err(format!("{} `ui.help` with an item requires the design tab to be active", solidcraft_control::NOT_RUN));
             }
             let diagnostics = crate::help::diagnostics_for_session(bg.has_gpu, bg.help_gpu, bg.custom_titlebar, bg.policy, session);
-            ok(json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::COMMIT, "built": crate::help::BUILD_DATE}))
+            ok(
+                json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
+            )
         }),
         "document.inspect" => wrap(session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
