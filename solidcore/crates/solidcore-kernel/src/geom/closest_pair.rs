@@ -33,7 +33,9 @@ pub fn settle(
         let step = p2 - p;
         let mut far = 1.0;
         while far < 1e6 {
-            let Some(pc) = project_a(p2 + step * far) else { break };
+            let Some(pc) = project_a(p2 + step * far) else {
+                break;
+            };
             let Some(qc) = project_b(pc) else { break };
             if !(pc.distance(qc) < p2.distance(q2)) {
                 break;
@@ -72,8 +74,13 @@ mod tests {
         let (ball, socket) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1e-3, 0.0, 0.0));
         for gap in [0.0012, 0.002, 0.01] {
             let r = 5.0 + gap;
-            let (d, p, q) = settle(|x| onto_sphere(ball, 5.0, x), |x| onto_sphere(socket, r, x), Vec3::new(0.0, 5.0, 0.0), 10.0)
-                .expect("settles");
+            let (d, p, q) = settle(
+                |x| onto_sphere(ball, 5.0, x),
+                |x| onto_sphere(socket, r, x),
+                Vec3::new(0.0, 5.0, 0.0),
+                10.0,
+            )
+            .expect("settles");
             assert!((d - (gap - 1e-3)).abs() < 1e-9, "gap {gap}: {d}");
             assert!(p.x > 4.999 && q.x > 4.999, "gap {gap}: {p:?} {q:?}");
         }
