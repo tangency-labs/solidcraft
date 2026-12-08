@@ -148,13 +148,29 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
 /// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
 /// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
 /// [`crate::KernelError::Refused`]).
-///
-/// The adapter keeps the same ask for the operations whose choice it still makes (its `route/`
-/// and the operations that ask mid-way), until those move up here too.
 #[cfg(feature = "solidcore")]
 pub(crate) fn ask<T>(
     what: &str,
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    asked(what, ask, true)
+}
+
+/// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
+/// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
+/// the run's fallback policy: a miss is a cache miss, and the design replays.
+#[cfg(feature = "solidcore")]
+pub(crate) fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Option<Arc<dyn solidcraft_kernel_api::HeldBody>> {
+    let ask = |k: &dyn HeldKernel| if k.backend().0 == kernel { k.restore(stored) } else { None };
+    asked("restore a stored body", ask, false).and_then(crate::Result::ok)
+}
+
+/// [`ask`], refusing solidcore's answer under [`Fallback::Refuse`] only when `may_refuse`.
+#[cfg(feature = "solidcore")]
+fn asked<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+    may_refuse: bool,
 ) -> Option<crate::Result<T>> {
     use solidcraft_kernel_api::asked::{Outcome, counted};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
@@ -179,7 +195,39 @@ pub(crate) fn ask<T>(
             format!("failed ({e})")
         }
     };
-    (fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+}
+
+/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
+/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
+/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
+/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
+/// ([`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the run refuses
+/// solidcore's answer ([`Fallback::Refuse`], [`crate::KernelError::Refused`]), else `None`.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds_all(bodies: &[&crate::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?.backend();
+    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
+    let Some(other) = other else { return Some(Ok(kernel)) };
+    let of = match other {
+        Some(j) => format!("{j}'s"),
+        None => "solidcore's".to_owned(),
+    };
+    counted(what, kernel.0, Outcome::NotHeld);
+    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
+    (fallback() == Fallback::Refuse).then(|| {
+        Err(crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.0.to_owned(), why: format!("does not hold its operand (it is {of})") })
+    })
+}
+
+/// [`holds_all`] of one body, giving the body as the asked kernel holds it.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+    match holds_all(&[body], what)? {
+        Ok(_) => body.held_body().map(Ok),
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// Counts one fallback to solidcore; the first of each kind is logged.
