@@ -25844,7 +25844,9 @@ mod tests {
     fn construction_point_is_pickable_only_while_visible() {
         let mut s = solidcraft_engine::Session::default();
         let point = s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap()["feature"].clone();
-        s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap();
+        let axis_id =
+            s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap()["feature"]
+                .as_u64();
         let mut app = SolveApp::new(s, crate::Services::default());
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
         let pos = proj.to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap();
@@ -25857,11 +25859,11 @@ mod tests {
             assert!(pick_all(&app, &proj, pos).iter().any(is_point));
         }
         let axis_pos = proj.to_screen(Vec3::new(-20.0, 0.0, 20.0)).unwrap();
-        let axis = Hit::Axis { name: "Axis1".into(), feature: None };
+        let axis = Hit::Axis { name: "Axis1".into(), feature: axis_id };
         assert!(pick(&app, &proj, axis_pos).contains(&axis));
         assert_eq!(
             crate::selection::SelInput::new("Axis", crate::selection::AXES, false).accepts(&axis, None, |_, _| false),
-            Some(Sel::Axis { name: "Axis1".into(), feature: None })
+            Some(Sel::Axis { name: "Axis1".into(), feature: axis_id })
         );
         app.session.visibility.hidden_origin.extend(["Point1".into(), "Axis1".into()]);
         assert!(!pick(&app, &proj, axis_pos).contains(&axis));
