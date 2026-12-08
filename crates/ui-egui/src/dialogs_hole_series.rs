@@ -243,6 +243,7 @@ fn stage_rows(host: &mut impl ToolBody, key: &str, title: &str, s: &mut Stage, b
     let tap_hint = if s.thread.trim().is_empty() { "" } else { solidcraft_ui_text::tr_by_id("ui.hole_series.tap_drill") };
     let has_thread = !s.thread.trim().is_empty();
     let (enter, chosen) = {
+        let kind = s.kind;
         let mut fields = vec![
             Field::choice(&body_id, "ui.hole_series.body", &mut selected, &labels),
             Field::choice(
@@ -255,7 +256,7 @@ fn stage_rows(host: &mut impl ToolBody, key: &str, title: &str, s: &mut Stage, b
             Field::positive("depth", "ui.hole_series.depth", &mut s.depth, solidcraft_ui_text::tr_by_id("ui.hole_series.through"))
                 .with_help(solidcraft_ui_text::tr_by_id("ui.hole_series.depth_tip")),
         ];
-        match s.kind {
+        match kind {
             1 => fields.extend([
                 Field::positive("cb_diameter", "ui.hole_series.cb_diameter", &mut s.cb_diameter, ""),
                 Field::positive("cb_depth", "ui.hole_series.cb_depth", &mut s.cb_depth, ""),
