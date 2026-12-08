@@ -947,7 +947,7 @@ fn a_moved_group_leaves_out_a_piece_the_shift_makes_one_point() {
 fn a_moved_group_leaves_out_a_curve_of_any_kind_the_shift_makes_one_point() {
     let by = Vec2::new(150.0, 150.0);
     let (a, b) = (Vec2::new(10.0, -7.5), Vec2::new(10.0 + 1e-14, -7.5));
-    let mut controls = [a; solidcore_record::MAX_BEZIER_CTRL];
+    let mut controls = [a; cad_values::MAX_BEZIER_CTRL];
     controls[1] = b;
     let gone = [Seg2::Cubic { p0: a, p1: b, p2: a, p3: b }, Seg2::Conic { a, apex: b, b: a, w: 1.0 }, Seg2::Bezier { n: 4, p: controls }];
     let far = Seg2::Line { a, b: Vec2::new(99_990.0, -7.5) };
@@ -1229,6 +1229,24 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     run(&mut s, "drawing.update", json!({}));
     settled(&mut s, sheet);
     assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
+}
+
+/// A picked line says how far its view is turned on the sheet, as the line is drawn (#27445): a
+/// dimension's direction is read on the view's own axes, so a Dimension tool turns the line back.
+#[test]
+fn a_picked_line_says_its_views_turn() {
+    use crate::drawing_dimension_paper::Turn;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    for turn in [0.0, 30.0, 90.0] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": turn}}));
+        let hit = line_at(&mut s, sheet, centre, 50.0).unwrap().unwrap();
+        assert_eq!((hit.view, hit.turn), (front, Turn::of(turn)));
+        let Some(Seg2::Line { a, b }) = hit.path.first().copied() else { panic!("a straight edge: {:?}", hit.path) };
+        let run = hit.turn.back(b) - hit.turn.back(a);
+        assert!(run.x.abs() < 1e-9 || run.y.abs() < 1e-9, "turned {turn}: the box's edge is along the view's own axes: {run:?}");
+    }
 }
 
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
@@ -1639,7 +1657,7 @@ fn an_exploded_views_moves_draw_it_again_and_only_it() {
         run(s, "drawing.close", json!({}));
         let doc = s.doc_mut();
         let view = doc.assembly.exploded.first_mut().unwrap();
-        view.moves[0].1 = solidcore_record::Vec3::new(x, 0.0, 0.0);
+        view.moves[0].1 = cad_values::Vec3::new(x, 0.0, 0.0);
     };
     moves(&mut s, 60.0);
     run(&mut s, "drawing.open", drawing.clone());
@@ -2677,6 +2695,9 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let records = scene.groups.iter().map(Group::records).sum::<usize>() + fonts(&scene);
         assert_eq!((scene.groups.len(), records), (empty.groups.len() + 2, MAX_RECORDS));
         assert!(matches!(&states[1].status, Status::Failed(why) if why.contains("put it on another sheet")), "{:?}", states[1]);
+        // It says what the view needs and what the sheet holds, so it reads as the sheet being full.
+        let said = format!("its lines need 32 records and the sheet already holds {} of a paper scene's {MAX_RECORDS}:", MAX_RECORDS - 20);
+        assert!(matches!(&states[1].status, Status::Failed(why) if why.starts_with(&said)), "{:?}", states[1]);
     }
 }
 
@@ -3631,7 +3652,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
-        frame: Some(ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
         owners: None,
         why: None,
         chord_mm: None,
@@ -3785,7 +3806,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         border: sheet_of(&d, sheet).unwrap().border.map(|b| DrawingBorderProfile { zone_labels: false, ..b }),
         ..sheet_of(&d, sheet).unwrap().clone()
     };
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
         hatches: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
@@ -4199,7 +4220,7 @@ fn a_press_names_what_drew_the_line_on_each_placement() {
     let side = |s: &Session, x: f64| {
         let state = s.model.state();
         let body = state.body("Round").unwrap();
-        solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(x, 0.0, 10.0)).unwrap()
+        solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(x, 0.0, 10.0)).unwrap()
     };
     let (left, right) = (side(&s, -10.0), side(&s, 10.0));
     for (x, occurrence, face) in [(135.1, first, left), (164.9, second, right)] {
@@ -5243,7 +5264,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
     );
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(40.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(40.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let (mut s, sheet, [front, _]) = front_and_top_of(s);
     let added =
@@ -5635,7 +5656,7 @@ fn deferred_reopen_keeps_centre_annotations_with_their_view_until_update() {
     let (mut s, sheet, front, _, drawing) = holed();
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let mark =
         run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
@@ -5678,7 +5699,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let (mut s, sheet, front, _, _) = holed();
         let state = s.model.state();
         let mesh = state.body("Block").unwrap().mesh();
-        let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+        let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
         let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
         let mark = run(
             &mut s,
@@ -6436,8 +6457,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
         "solid.cylinder",
         json!({"radius": 6, "height": 52, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
     );
-    let mesh_solid =
-        solidcraft_kernel::box_solid(solidcore_record::Vec3::new(120.0, 0.0, 0.0), solidcore_record::Vec3::new(140.0, 20.0, 20.0)).unwrap();
+    let mesh_solid = solidcraft_kernel::box_solid(cad_values::Vec3::new(120.0, 0.0, 0.0), cad_values::Vec3::new(140.0, 20.0, 20.0)).unwrap();
     let mesh = mesh_solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
     let mut doc = (*s.doc).clone();
     doc.add_feature(
@@ -6500,12 +6520,7 @@ fn automatic_marks_omit_affected_view_on_excessive_edge_limits_while_drawing_una
         doc.add_occurrence(
             comp,
             0,
-            solidcraft_doc::rigid(
-                solidcore_record::Vec3::new(i as f64 * 20.0, 0.0, 0.0),
-                solidcore_record::Vec3::ZERO,
-                solidcore_record::Vec3::Z,
-                0.0,
-            ),
+            solidcraft_doc::rigid(cad_values::Vec3::new(i as f64 * 20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     }
@@ -6599,8 +6614,8 @@ fn automatic_mark_inspect_reads_the_model_now_while_a_held_sheet_keeps_its_accep
     // marks with no failure, though inspect already says why the model now has none.
     reopened_with(&mut s, &|s| {
         for i in 1..1025 {
-            let at = solidcore_record::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
-            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+            let at = cad_values::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
+            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
         }
     });
     let held = settled(&mut s, sheet);
@@ -6870,8 +6885,8 @@ fn a_held_view_keeps_its_accepted_marks_when_a_saved_rule_lands_on_an_exploded_v
     // The model moves on while the drawing is closed, and the file's view now draws Apart.
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let at = solidcore_record::Vec3::new(500.0, 0.0, 0.0);
-    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+    let at = cad_values::Vec3::new(500.0, 0.0, 0.0);
+    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     let record = d.views.iter_mut().find(|v| v.id == front).unwrap();
@@ -7453,7 +7468,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let (s, sheet, [front, _]) = front_and_top();
     let d = s.drawing("test").unwrap();
     let record = d.sheets.iter().find(|record| record.id == sheet).unwrap();
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
         group,
@@ -7565,6 +7580,10 @@ fn sheet_sketch_provider_caches_named_source_failures_and_recovers_without_globa
     assert_eq!(settled(&mut s, sheet).sketches[0].status, SketchStatus::Drawn);
     let mut no_source = (**s.drawing("test").unwrap()).clone();
     let sources = std::mem::take(&mut no_source.sources);
+    // A new drawing's sheet documents its design (#19009); with no source it documents nothing.
+    for page in &mut no_source.sheets {
+        Arc::make_mut(page).documents = None;
+    }
     no_source.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(no_source));
     let failed = settled(&mut s, sheet);
@@ -8986,7 +9005,7 @@ fn an_uncut_section_view_draws_no_picture() {
     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
-    let ends = vec![solidcore_record::Vec2::new(-60.0, 0.0), solidcore_record::Vec2::new(60.0, 0.0)];
+    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
     let view = View {
@@ -9500,6 +9519,52 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
     let (a, b) = (letters[0].origin, letters[1].origin);
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
+}
+
+/// A detail or section moved to a sheet of its own keeps its mark on the parent (#26730): the
+/// parent's sheet still draws the detail's outline and the section's cut, and the child's sheet
+/// keeps its label text alone, as ISO 128 puts a mark on the parent wherever the child's label sits.
+#[test]
+fn a_moved_detail_and_section_keep_their_mark_on_the_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let made = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}, "place": {"at": [300.0, 60.0]}}),
+    );
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let other = s.drawing("test").unwrap().sheets.iter().find(|x| x.id != sheet).unwrap().id;
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(detail), "sheet": "Other", "break_alignment": true}));
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(section), "sheet": "Other", "break_alignment": true}));
+    // The parent's sheet keeps both marks: the detail's closed outline and the section's arrows.
+    let scene = built(&s, sheet);
+    let marks = |scene: &SheetScene, view: u64, filled: bool| {
+        scene.scene.groups.iter().any(|g| {
+            g.object == view
+                && g.kind == ObjectKind::ViewLabel
+                && g.items.iter().any(|i| match i {
+                    Item::Stroke { closed: true, .. } => !filled,
+                    Item::Fill { .. } => filled,
+                    _ => false,
+                })
+        })
+    };
+    assert!(marks(&scene, detail, false), "the detail's mark stays on its parent's sheet");
+    assert!(marks(&scene, section, true), "the section's cut stays on its parent's sheet");
+    // The child's sheet keeps its label text and none of the marks: the parent isn't there to draw
+    // them on, and the letters read the child's label.
+    let on_other = built(&s, other);
+    assert!(!marks(&on_other, detail, false), "the detail's mark is not on the child's sheet");
+    assert!(!marks(&on_other, section, true), "the section's cut is not on the child's sheet");
+    let lettered = |view: u64| on_other.scene.groups.iter().any(|g| g.object == view && g.items.iter().any(|i| matches!(i, Item::Text(_))));
+    assert!(lettered(detail) && lettered(section), "each label text is on the child's sheet");
 }
 
 /// A section view's cutting line on its parent (#26788): the narrow chain line along its whole path,

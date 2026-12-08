@@ -21,10 +21,11 @@ mod tests {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 8.0, 4.0)).unwrap();
         let b = crate::ModelBody::new("Body1".into(), body, 0);
         let q = crate::display_quality::DisplayQuality::default();
-        let first = b.gpu_plan_at(q).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &b.display_plan_at(q).unwrap()));
-        assert!(std::sync::Arc::ptr_eq(&first, &b.gpu_plan_at(q).unwrap()));
-        assert!(std::sync::Arc::ptr_eq(&first, &b.clone().gpu_plan_at(q).unwrap()));
+        // The plan's address, whichever type it is read as.
+        let at = |p: &dyn solidcraft_kernel::api::DisplayPlan| std::ptr::from_ref(p).cast::<()>();
+        let first = b.display_plan_at(q).unwrap();
+        assert_eq!(at(&*b.gpu_plan_at(q).unwrap()), at(&*first));
+        assert_eq!(at(&*b.clone().gpu_plan_at(q).unwrap()), at(&*first));
         assert!(std::sync::Arc::ptr_eq(&first, &b.refined_display(q, 0).unwrap().0));
         assert_eq!(*first, super::gpu_plan(&b.display_plan_at(q).unwrap()));
     }

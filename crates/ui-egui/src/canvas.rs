@@ -23,7 +23,6 @@ use solidcraft_theme::Tokens;
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
-    let st = crate::open_meshing::session_world(&app.session);
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -35,6 +34,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
+    // over a drag's frames) would place the whole world again at every frame.
+    let st = crate::open_meshing::session_world(&app.session);
     // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
     // curve is a wire, not one of the sketch's own curves (#26629).
     if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
@@ -76,7 +78,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (plane.to_world(centre), Some(plane.normal()))
         }
         Sel::Face { body, index, point } => (*point, crate::dialogs::planar_face(&app.session, body, *index).map(|(_, n)| n)),
-        Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&b.mesh(), *index, *point))),
+        Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&edge_sides(&b.mesh(), *index, *point)?))),
         Sel::Vertex { point, .. } => (*point, None),
         Sel::SketchCurve { id, sketch } => {
             let ss = match sketch {
@@ -313,26 +315,57 @@ fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &cad_valu
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
-/// `p`.
+/// `p`, the first of equally near ones.
+///
+/// One pass over the triangles serves every face of the edge, and each triangle's distance is
+/// worked out once (#28115). Each face sees the same triangles in the same order as a scan of
+/// its own would, and keeps the one it has unless a later one is strictly nearer under
+/// `total_cmp`: that is `Iterator::min_by`'s rule, so ties, NaN and infinite distances pick
+/// the same triangle, and its distance is the same expression, so the same bits.
 fn edge_sides(m: &Mesh, index: usize, p: Vec3) -> Option<Vec<(Vec3, Vec3)>> {
     let faces = m.edge_faces.get(index)?;
-    faces
-        .iter()
-        .map(|f| {
-            m.triangles
-                .iter()
-                .zip(&m.tri_face)
-                .filter(|(_, tf)| *tf == f)
-                .filter_map(|(t, _)| m.tri(t))
-                .min_by(|a, b| ((a[0] + a[1] + a[2]) / 3.0).dist(p).total_cmp(&((b[0] + b[1] + b[2]) / 3.0).dist(p)))
-                .and_then(|[a, b, c]| Some(((b - a).cross(c - a).normalized()?, (a + b + c) / 3.0)))
+    if faces.is_empty() {
+        return Some(Vec::new());
+    }
+    // Per face of the edge, in its order: the nearest triangle so far and its distance.
+    let mut nearest: Vec<Option<(f64, [Vec3; 3])>> = vec![None; faces.len()];
+    for (t, tf) in m.triangles.iter().zip(&m.tri_face) {
+        #[cfg(test)]
+        EDGE_SIDE_TRIANGLES.with(|n| n.set(n.get() + 1));
+        // Only a skip: each face below still checks that the triangle is its own.
+        if !faces.contains(tf) {
+            continue;
+        }
+        let Some(corners) = m.tri(t) else { continue };
+        #[cfg(test)]
+        EDGE_SIDE_DISTANCES.with(|n| n.set(n.get() + 1));
+        let d = ((corners[0] + corners[1] + corners[2]) / 3.0).dist(p);
+        for (best, f) in nearest.iter_mut().zip(faces) {
+            if f == tf && best.is_none_or(|(near, _)| near.total_cmp(&d).is_gt()) {
+                *best = Some((d, corners));
+            }
+        }
+    }
+    nearest
+        .into_iter()
+        .map(|best| {
+            let (_, [a, b, c]) = best?;
+            Some(((b - a).cross(c - a).normalized()?, (a + b + c) / 3.0))
         })
         .collect()
 }
 
-/// The outward direction between the two faces at an edge: the mean of their normals.
-fn edge_bisector(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
-    edge_sides(m, index, p)?.iter().fold(Vec3::ZERO, |sum, (n, _)| sum + *n).normalized()
+#[cfg(test)]
+thread_local! {
+    // Triangles `edge_sides` looked at, and centroid distances it worked out, on this thread.
+    static EDGE_SIDE_TRIANGLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EDGE_SIDE_DISTANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The outward direction between the two faces at an edge ([`edge_sides`]): the mean of their
+/// normals.
+fn edge_bisector(sides: &[(Vec3, Vec3)]) -> Option<Vec3> {
+    sides.iter().fold(Vec3::ZERO, |sum, (n, _)| sum + *n).normalized()
 }
 
 /// The directions into the two faces at an edge, at `p`: square to the edge, one along each
@@ -354,9 +387,8 @@ fn edge_face_dirs(sides: &[(Vec3, Vec3)], at: Vec3) -> Option<(Vec3, Vec3)> {
 /// Whether the edge is an inside (concave) one: each face near it lies in front of the other's
 /// plane, where on an outside edge it lies behind. Only the offset across the edge counts, since
 /// each normal is square to the edge.
-fn edge_concave(m: &Mesh, index: usize, p: Vec3) -> Option<bool> {
-    let sides = edge_sides(m, index, p)?;
-    let [(n1, c1), (n2, c2)] = sides.as_slice() else { return None };
+fn edge_concave(sides: &[(Vec3, Vec3)], p: Vec3) -> Option<bool> {
+    let [(n1, c1), (n2, c2)] = sides else { return None };
     let s = (*c1 - p).dot(*n2) + (*c2 - p).dot(*n1);
     Some(s > 0.0)
 }
@@ -364,10 +396,11 @@ fn edge_concave(m: &Mesh, index: usize, p: Vec3) -> Option<bool> {
 /// The direction a fillet's radius or a chamfer's distance grows from an edge, along the bisector
 /// of its faces: into the body on an outside edge, where the blend takes material away, and out
 /// into the open corner on an inside edge, where it adds material (#1384). Dragging along it
-/// increases the value either way.
+/// increases the value either way. One look at the faces serves the bisector and its side.
 pub(crate) fn blend_grow_dir(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
-    let n = edge_bisector(m, index, p)?;
-    Some(if edge_concave(m, index, p).unwrap_or(false) { n } else { -n })
+    let sides = edge_sides(m, index, p)?;
+    let n = edge_bisector(&sides)?;
+    Some(if edge_concave(&sides, p).unwrap_or(false) { n } else { -n })
 }
 
 /// A reopened section or Offset Plane can keep a fixed plane without a selection item. Its
@@ -601,6 +634,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragging |= rotation.is_some_and(|(_, changed)| changed);
+        // The press on a handle queued giving the keyboard back to the field that had it before
+        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
+        // value instead, so a number typed straight after the drag edits that axis.
+        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+            d.restore_value_focus = false;
+        }
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -4389,6 +4428,89 @@ mod tests {
         assert!((main_box(&h).min - first.min - by).length() < 0.5, "and stays there");
     }
 
+    /// #25569: dragging a value box quickly over the navigation bar or view compass keeps the
+    /// bar idle and keeps buttons, compass tips, and tooltips quiet.
+    #[test]
+    fn dragging_a_value_box_over_the_navigation_bar_and_compass_keeps_them_idle() {
+        let t = Tokens::get();
+        let mut h = moving_body();
+        h.app.preferences.navigation_bar.idle = crate::ui_kit::NavigationIdle::Fade;
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+
+        let nav_outer = crate::scenario::rect_of("nav:outer").expect("navigation bar outer rect");
+        let surface_rect = nav_outer;
+        let display_rect = crate::scenario::rect_of("nav:slot:display").expect("Display button");
+        let axis_x = crate::scenario::handle_at("axis_view:x").expect("view compass X tip");
+
+        let nav_surface_alpha = |shapes: &[egui::epaint::ClippedShape]| -> u8 {
+            let mut alpha = 0;
+            for clipped in shapes {
+                crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.rect == surface_rect
+                        && r.fill.a() > 0
+                    {
+                        alpha = r.fill.a();
+                    }
+                });
+            }
+            alpha
+        };
+        let display_hovered_or_tipped = |shapes: &[egui::epaint::ClippedShape]| -> (bool, bool) {
+            let mut hover_fill = false;
+            let mut tip_text = false;
+            for clipped in shapes {
+                crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.rect == display_rect
+                        && r.fill == t.nav_hover
+                    {
+                        hover_fill = true;
+                    }
+                    if let egui::Shape::Text(text) = shape
+                        && text.galley.job.text == "Display"
+                    {
+                        tip_text = true;
+                    }
+                });
+            }
+            (hover_fill, tip_text)
+        };
+
+        let idle_alpha = nav_surface_alpha(&h.shapes);
+        assert!(idle_alpha > 0, "navigation bar surface should be painted at idle opacity");
+
+        // Grab the value box by its frame.
+        let first = main_box(&h);
+        let from = egui::pos2(first.left() + 4.0, first.center().y);
+        h.frame_with(crate::ui_kit::test_support::pointer(from, true));
+
+        // Jump straight onto the Display button and hold: the bar must not flash brighter and the
+        // button must not highlight or open its tip.
+        h.frame_with(vec![egui::Event::PointerMoved(display_rect.center())]);
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "fast jump onto nav bar must keep idle opacity");
+        assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        assert_eq!(h.output.cursor_icon, egui::CursorIcon::Grabbing);
+
+        for _ in 0..60 {
+            h.frame();
+            assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "holding drag over nav bar must stay idle");
+            assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        }
+
+        // Jump straight onto the view compass X tip: it must not highlight or wake the nav bar.
+        h.frame_with(vec![egui::Event::PointerMoved(axis_x)]);
+        assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(0.0), "compass tip must not highlight while dragging");
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "dragging over compass must keep nav bar idle");
+        assert_eq!(h.output.cursor_icon, egui::CursorIcon::Grabbing);
+
+        // Jump back to Display and release on the same frame before the box catches up.
+        h.frame_with(crate::ui_kit::test_support::pointer(display_rect.center(), false));
+        assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "release frame must not flash the nav bar");
+        assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
+        assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand);
+    }
+
     /// One frame in which `key` is pressed, with no frame of its own before or after it.
     fn press(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers) {
         h.frame_with(vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }]);
@@ -4757,3 +4879,7 @@ mod pattern_arrow_tests {
         assert!(behind_ink(blue).a() < blue.a());
     }
 }
+
+#[cfg(test)]
+#[path = "canvas_edge_sides_tests.rs"]
+mod edge_sides_tests;
