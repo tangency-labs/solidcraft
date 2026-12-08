@@ -1129,5 +1129,5 @@ fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> b
 }
 
 #[cfg(test)]
-#[path = "inside_tree_tests.rs"]
-mod inside_tree_tests;
+#[path = "mesh_tests.rs"]
+mod tests;

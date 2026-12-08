@@ -1,3 +1,5 @@
+//! Tests of `mesh.rs`.
+//!
 //! [`InsideTree`] against the plain scan it stands for (#28136): the same count of crossings on
 //! every ray and the same inside answer for every point, on random meshes and on the edge cases
 //! (corners, edges and faces hit exactly, degenerate and non-finite triangles, points that are not
@@ -281,7 +283,7 @@ fn the_tree_tests_far_fewer_triangles_than_the_scan() {
 }
 
 #[test]
-#[ignore = "bench: cargo test -p solidcraft-geom --lib mesh::inside_tree_tests::bench -- --ignored --nocapture"]
+#[ignore = "bench: cargo test -p solidcraft-geom --lib mesh::tests::bench -- --ignored --nocapture"]
 fn bench() {
     let (lo, hi) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 60.0, 20.0));
     let mut rng = Lcg(28136);
