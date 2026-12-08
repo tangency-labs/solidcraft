@@ -25,6 +25,7 @@
 "solidcore-develop" = 9
 "solidcore-blend" = 11
 "solidcore-offset" = 12
+"solidcore-forms" = 13
 "solidcore" = 14
 "solidcore-record" = 15
 "solidcore-convert" = 16
@@ -40,7 +41,7 @@
 
 [facade]
 crate = "solidcore"
-behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-develop"]
+behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-develop"]
 
 # [planned]: the crates still to be cut out of the uncut crate, and their layers.
 [planned]
