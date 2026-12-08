@@ -110,6 +110,7 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorner, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep};
+pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
