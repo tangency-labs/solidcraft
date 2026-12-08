@@ -23075,6 +23075,20 @@ mod tests {
         for &i in &boundaries {
             assert!(mesh.shaded_edge_visible(i), "boundary {i} at z {} r {} is drawn", mesh.edges[i][0].z, r(&mesh.edges[i][0]));
         }
+        // The thread's own joins stay as they were: root piece to root piece and crest piece to
+        // crest piece are cylinder with cylinder, still hidden.
+        let thread_joins = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                !line.is_empty()
+                    && line.iter().all(|p| p.z < 9. && ((r(p) - 10.).abs() < 1e-2 || (r(p) - 8.647).abs() < 1e-2))
+                    && mesh.smooth_edges[i]
+            })
+            .count();
+        assert!(thread_joins > 0, "the thread's cylinder-with-cylinder joins are smooth");
+        for i in (0..mesh.edges.len()).filter(|&i| mesh.smooth_edges[i] && mesh.edges[i].iter().all(|p| p.z < 9.)) {
+            assert!(!mesh.shaded_edge_visible(i), "smooth thread join {i} stays hidden");
+        }
         let (wall, front) = boundaries
             .iter()
             .filter(|&&i| (r(&mesh.edges[i][0]) - 10.).abs() < 1e-3)
