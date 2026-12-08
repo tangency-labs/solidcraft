@@ -2344,6 +2344,12 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(join)) => *join,
         Some(_) => return Err(bad(cmd, "`join_profile_arcs` must be a boolean")),
     };
+    // A Revolve asked to keep its arcs' pieces (as saved before arc joining) keeps its spans too.
+    let join_profile_curves = match p.get("join_profile_curves") {
+        None => join_profile_arcs,
+        Some(Value::Bool(join)) => *join,
+        Some(_) => return Err(bad(cmd, "`join_profile_curves` must be a boolean")),
+    };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
@@ -2376,6 +2382,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         convention,
         join_profile_arcs,
+        join_profile_curves,
         to: to.map(FacePick),
     };
     add_feature(s, &p, kind)
