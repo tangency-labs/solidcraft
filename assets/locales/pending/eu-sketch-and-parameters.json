@@ -143,6 +143,9 @@
     "sketch.dimension_orientation_auto": "Auto",
     "sketch.dimension_orientation_horizontal": "Horizontala",
     "sketch.dimension_orientation_tip": "Kotaren orientazioa kokatu aurretik: Auto aukerak kurtsoreari jarraitzen dio, edo blokeatu Lerrokatua, Horizontala edo Bertikala",
-    "sketch.dimension_orientation_vertical": "Bertikala"
+    "sketch.dimension_orientation_vertical": "Bertikala",
+    "ui.apply": "Aplikatu",
+    "ui.cancel": "Bertan behera utzi",
+    "ui.heading_ok": "Ados"
   }
 }
