@@ -3827,6 +3827,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
@@ -3913,6 +3914,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
+    }
+    if let FeatureKind::Extrude { thin: Some(thin), .. } = &old.kind
+        && cid == "solid.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
     }
     if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
         && cid == "solid.sweep"

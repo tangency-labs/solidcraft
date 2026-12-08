@@ -543,17 +543,22 @@ pub fn solve_surface_cache_of_face<O: Copy + PartialEq>(
     handle: Option<O>,
     map: impl Fn(EntityRef) -> Result<O>,
 ) -> Result<Option<SurfaceCache<O>>> {
-    read_surface_cache_of_face(k, b, f, owner, surface, true, |lease| {
-        lease
-            .trimmed
-            .then(|| map_solve_cache(lease.cache.base(), handle, map))
-            .transpose()
+    read_surface_cache_of_face(k, b, f, owner, surface, true, |cache| {
+        map_solve_cache(cache.base(), handle, map)
     })
 }
 
-/// Prepares the tree for a solve on the face's own surface, including the plain
-/// cache chosen by the factory when it could not make a trimmed cache.
-pub(crate) fn solve_face_tree<O: Copy + PartialEq>(
+/// The tree the trimmed cache of face `f`'s own surface keeps, bound to the face and
+/// handed out as a copy in a solve's handle space (`map`, with the solve's surface
+/// `handle`), when that tree is built and [`face_cache_tree`] would not build it again.
+/// `None` otherwise (no trimmed cache, or no usable tree yet): the caller builds its own.
+/// The lookup makes the kept cache when the surface has none, as
+/// [`owned_surface_cache`] does.
+///
+/// # Errors
+///
+/// Those of [`owned_surface_cache`], of the face binding and of `map`.
+pub(crate) fn kept_face_tree<O: Copy + PartialEq>(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -567,9 +572,20 @@ pub(crate) fn solve_face_tree<O: Copy + PartialEq>(
         return Ok(None);
     };
     let surface = surface.clone_for_evaluation()?;
-    read_surface_cache_of_face(k, b, f, owner, &surface, true, |lease| {
-        map_solve_cache(lease.cache.base(), Some(handle), map).map(Some)
-    })
+    let mut lease = owned_surface_cache(k, b, f, &surface)?;
+    if !lease.trimmed || tree_needs_build(lease.cache.base())? {
+        lease.release();
+        return Ok(None);
+    }
+    let read = (|| {
+        let tolerance = BrepCacheFace { b: &mut *b, f }.zone_tol_3d(k, EntityRef::Face(f))?;
+        lease
+            .cache
+            .bind_face(owner, EntityRef::Face(f), tolerance)?;
+        map_solve_cache(lease.cache.base(), Some(handle), map)
+    })();
+    lease.release();
+    read.map(Some)
 }
 
 fn map_solve_cache<O: Copy + PartialEq>(
@@ -612,18 +628,15 @@ pub fn surface_cache_state_of_face<O: Copy + PartialEq>(
     surface: &Surface,
     map: impl Fn(EntityRef) -> O,
 ) -> Result<Option<SurfaceCacheState<O>>> {
-    read_surface_cache_of_face(k, b, f, owner, surface, false, |lease| {
-        lease
-            .trimmed
-            .then(|| lease.cache.mapped_state(map))
-            .transpose()
+    read_surface_cache_of_face(k, b, f, owner, surface, false, |cache| {
+        cache.mapped_state(map)
     })
 }
 
 /// [`owned_surface_cache`] of face `f`'s `surface`, bound to the face, with its tree
 /// built when `get_tree` (else the face's missing UV trim curves made), read by `read`
-/// before the kept cache goes back to the surface. When the factory made a plain
-/// cache, `read` receives it as it is.
+/// before the kept cache goes back to the surface. `None` when no trimmed cache could be
+/// made.
 fn read_surface_cache_of_face<T>(
     k: &Kernel,
     b: &mut Brep,
@@ -631,11 +644,11 @@ fn read_surface_cache_of_face<T>(
     owner: crate::geom::object::ObjectRef,
     surface: &Surface,
     get_tree: bool,
-    read: impl FnOnce(&FaceSurfaceCache) -> Result<T>,
-) -> Result<T> {
+    read: impl FnOnce(&TrimSrfCache<EntityRef>) -> Result<T>,
+) -> Result<Option<T>> {
     let mut lease = owned_surface_cache(k, b, f, surface)?;
     if !lease.trimmed {
-        return read(&lease);
+        return Ok(None);
     }
     let built = (|| {
         let tolerance = BrepCacheFace { b: &mut *b, f }.zone_tol_3d(k, EntityRef::Face(f))?;
@@ -666,9 +679,9 @@ fn read_surface_cache_of_face<T>(
         lease.discard();
         return Err(error);
     }
-    let result = read(&lease);
+    let result = read(&lease.cache);
     lease.release();
-    result
+    result.map(Some)
 }
 
 fn surface_cache_of_face(
@@ -783,15 +796,19 @@ pub fn face_cache_tree(
     f: FaceId,
     cache: &mut TrimSrfCache<EntityRef>,
 ) -> Result<()> {
-    let base = cache.base();
-    if base.tree().is_none()
-        || (!base.have_t_surface_cache
-            && base.surface().face()?.is_some()
-            && base.face_containment_done != FaceContainment::UnderConstruction)
-    {
+    if tree_needs_build(cache.base())? {
         cache.build_tree_with_face(k, &mut BrepCacheFace { b, f })?;
     }
     Ok(())
+}
+
+/// Whether [`face_cache_tree`] builds the tree of `base`: it has none, or its surface
+/// belongs to a face whose boundary is not in the tree yet and no build is under way.
+fn tree_needs_build(base: &SurfaceCache<EntityRef>) -> Result<bool> {
+    Ok(base.tree().is_none()
+        || (!base.have_t_surface_cache
+            && base.surface().face()?.is_some()
+            && base.face_containment_done != FaceContainment::UnderConstruction))
 }
 
 // ---- co-ported topology access ----------------------------------------------------------
