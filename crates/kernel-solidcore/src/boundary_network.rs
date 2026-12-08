@@ -58,36 +58,11 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
     }
 }
 
-/// Where a curve of a boundary surface comes from.
-pub enum CurveSource<'a> {
-    /// Sketch segments on a plane, each starting where the one before it ends.
-    Sketch { plane: Plane, segs: Vec<Seg2> },
-    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
-    /// a side of the face, the curve the side is proved against is the lines between the points.
-    Points(Vec<Vec3>),
-    /// A 3D sketch curve as its path: followed smoothly through the path's points
-    /// ([`crate::point_path_points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
-    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
-    /// line), one proof a curve, not against each line between two of those points.
-    Path(&'a PointPath),
-    /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
-    /// user sees, every piece a seam cuts it into ([`edge_chain`]).
-    Edges { body: &'a Body, at: Vec<Vec3> },
-    /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
-    /// meet.
-    Point(Vec3),
-}
+/// Where a curve of a boundary surface comes from: kernel-api's, over this crate's body.
+pub type CurveSource<'a> = solidcraft_kernel_api::op_values::CurveSource<'a, Body>;
 
-/// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
-/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
-/// [`MIN_TANGENT_STRENGTH`] to [`MAX_TANGENT_STRENGTH`]).
-pub struct BoundaryCurve<'a> {
-    pub label: String,
-    pub source: CurveSource<'a>,
-    pub continuity: Continuity,
-    pub strength: f64,
-}
+/// A curve of a boundary surface: kernel-api's, over this crate's body.
+pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a, Body>;
 
 /// The face beside edge `e` of `r`, walked the way `forward` says: its surface and domain, and
 /// whether its loop runs the edge the way the chain does. Refused for an edge that is not an

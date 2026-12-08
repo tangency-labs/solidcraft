@@ -1800,3 +1800,17 @@ pub fn patch_edges_report(
 ) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges report")
 }
+
+/// Where a curve of a boundary surface comes from, over the stub build's body.
+pub type CurveSource<'a> = solidcraft_kernel_api::op_values::CurveSource<'a, Body>;
+
+/// A curve of a boundary surface, over the stub build's body.
+pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a, Body>;
+
+/// A surface through the curves `u` one way and `v` the other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Body> {
+    refused("boundary surface")
+}

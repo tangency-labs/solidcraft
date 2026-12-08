@@ -1000,3 +1000,34 @@ pub struct PatchReport {
     /// The farthest point from the surface.
     pub point_gap: f64,
 }
+
+/// Where a curve of a boundary surface comes from, `B` the kernel's body.
+pub enum CurveSource<'a, B> {
+    /// Sketch segments on a plane, each starting where the one before it ends.
+    Sketch { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
+    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
+    /// a side of the face, the curve the side is proved against is the lines between the points.
+    Points(Vec<Vec3>),
+    /// A 3D sketch curve as its path: followed smoothly through the path's points
+    /// (`point_path_points`), as [`CurveSource::Points`] is. Where it is a side of the face, the
+    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
+    /// line), one proof a curve, not against each line between two of those points.
+    Path(&'a crate::PointPath),
+    /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
+    /// user sees, every piece a seam cuts it into (`edge_chain`).
+    Edges { body: &'a B, at: Vec<Vec3> },
+    /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
+    /// meet.
+    Point(Vec3),
+}
+
+/// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
+/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
+/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
+/// `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
+pub struct BoundaryCurve<'a, B> {
+    pub label: String,
+    pub source: CurveSource<'a, B>,
+    pub continuity: crate::Continuity,
+    pub strength: f64,
+}
