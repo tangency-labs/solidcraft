@@ -4,7 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Mat, joints, mat_mul};
 use solidcraft_io::urdf::{CollisionGeom, Step, UrdfModel, UrdfOptions, UrdfPackage};
 
@@ -112,7 +113,7 @@ fn stl_volume(bytes: &[u8]) -> Option<f64> {
         for (k, p) in t.iter().enumerate() {
             let n = mesh.positions.len() as u32;
             tri[k] = *index.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                mesh.positions.push(solidcore_record::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                mesh.positions.push(cad_values::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
                 n
             });
         }
@@ -393,17 +394,19 @@ fn urdf_keeps_uncaptured_moves_when_the_joint_is_broken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A group the solver leaves where it is (grounded A elsewhere, C and D only joined to each
-/// other) keeps an uncaptured move of C: no joint puts C back.
+/// A group nothing fixed reaches (grounded A elsewhere, C and D only joined to each other) is
+/// placed by its own joint, so an uncaptured move of C is ignored as for any part the solver
+/// places: that joint puts C back, and the export says the move was not captured (#26373).
 #[test]
-fn urdf_keeps_uncaptured_moves_the_solver_does_not_undo() {
+fn urdf_ignores_uncaptured_moves_in_a_group_nothing_fixed_reaches() {
     let mut s = two_cubes();
     for (name, x) in [("C", 40), ("D", 60)] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
     }
-    // A and B are joined, so the solver walks from grounded A and never anchors C.
+    // A and B are joined, so the solver walks from grounded A; C and D are joined only to each
+    // other, so their own joint holds C and places D.
     joint(&mut s, "revolute", "Turn", Value::Null);
     run(&mut s, "joint.create", json!({"type": "revolute", "a": {"face": [45, 5, 10]}, "b": {"face": [65, 5, 0]}, "name": "Pair"}));
     let d = temp("pending-floating");
@@ -413,8 +416,8 @@ fn urdf_keeps_uncaptured_moves_the_solver_does_not_undo() {
     let c = occ(&s, "C");
     run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 30], "capture": false}));
     let r = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
-    assert_ne!(std::fs::read_to_string(&path).unwrap(), before, "C exports where it is shown");
-    assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap_or("").contains("not captured")), "{r}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "C exports where its joint puts it");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("not captured")), "{r}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -467,7 +470,7 @@ fn urdf_inertial_is_mass_weighted() {
     }
     assert!(i.inertia[0][1].abs() < 1e-15);
     // The centre of mass is the cube's centre, in the link frame.
-    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, solidcore_record::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
+    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, cad_values::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
 }
 
 #[test]
@@ -661,6 +664,7 @@ fn urdf_warns_when_placements_are_cut_off() {
             parent: if k == 1 { 0 } else { 999 + k },
             name: format!("C{k}:1"),
             transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
@@ -678,6 +682,7 @@ fn urdf_warns_when_placements_are_cut_off() {
             parent,
             name: name.into(),
             transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
@@ -839,7 +844,7 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -959,7 +964,17 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
     );
     let id = s.doc.assembly.joints.iter().find(|j| j.name == "Closing").map_or(0, |j| j.id);
     let j1 = s.doc.assembly.joints.iter().find(|j| j.name == "J1").map_or(0, |j| j.id);
-    s.doc_mut().assembly.links.push(joints::MotionLink { a: id, ia: 0, b: j1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a: id,
+        ia: 0,
+        b: j1,
+        ib: 0,
+        ratio: 2.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
     assert!(p.warnings.iter().any(|w| w.contains("J1") && w.contains("free")), "{:?}", p.warnings);
@@ -1139,6 +1154,28 @@ fn inertial_of(p: &UrdfPackage, link: &str) -> solidcraft_io::urdf::Inertial {
 }
 
 #[test]
+fn curved_body_mass_is_independent_of_export_quality() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 90, "body_name": "Shaft"}));
+    let state = s.doc.painted(&s.model.state());
+    let want = std::f64::consts::PI * 16.0 * 90.0 * s.doc.density("Shaft") * 1e-6;
+    let mut first = None;
+    for quality in [solidcraft_io::MeshQuality::Chord(1.0), solidcraft_io::MeshQuality::Fine] {
+        let p = solidcraft_io::urdf(&s.doc, &state, "shaft", &UrdfOptions { quality, ..Default::default() }).unwrap();
+        let actual = inertial_of(&p, "base_link");
+        assert!((actual.mass - want).abs() < want * 1e-6, "{actual:?}, {want}");
+        assert!((actual.com.z - 45.0).abs() < 1e-6, "{actual:?}");
+        if let Some(previous) = first {
+            let previous: solidcraft_io::urdf::Inertial = previous;
+            assert_eq!(actual.mass, previous.mass);
+            assert_eq!(actual.com, previous.com);
+            assert_eq!(actual.inertia, previous.inertia);
+        }
+        first = Some(actual);
+    }
+}
+
+#[test]
 fn a_mass_override_scales_inertia_and_keeps_the_centre() {
     let mut s = two_cubes();
     let before = inertial_of(&package(&s), "B");
@@ -1159,13 +1196,13 @@ fn a_full_override_replaces_all_three() {
     run(&mut s, "component.physical_override", json!({"component": "B", "mass": 3.0, "com": [21, 2, 3], "inertia": [1.0, 2.0, 3.0, 0.1, 0.2, 0.3]}));
     let i = inertial_of(&package(&s), "B");
     assert_eq!(i.mass, 3.0);
-    let off = i.com - solidcore_record::Vec3::new(21.0, 2.0, 3.0);
+    let off = i.com - cad_values::Vec3::new(21.0, 2.0, 3.0);
     assert!(off.dot(off) < 1e-18, "{:?}", i.com);
     assert_eq!(i.inertia, [[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]]);
 }
 
 /// A link's centre of mass (mm) and inertia, in world axes.
-fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record::Vec3, [[f64; 3]; 3]) {
+fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3, [[f64; 3]; 3]) {
     let i = inertial_of(p, link);
     let f = frame_of(p, s, link);
     let com = solidcraft_doc::apply_point(&f, i.com);
@@ -1185,7 +1222,7 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record
 
 fn assert_world_inertial(p: &UrdfPackage, s: &Session, link: &str, com: [f64; 3], diagonal: [f64; 3]) {
     let (c, i) = world_inertial(p, s, link);
-    let off = c - solidcore_record::Vec3::new(com[0], com[1], com[2]);
+    let off = c - cad_values::Vec3::new(com[0], com[1], com[2]);
     assert!(off.dot(off) < 1e-16, "{link}: centre {c:?}, expected {com:?}");
     for k in 0..3 {
         assert!((i[k][k] - diagonal[k]).abs() < 1e-9, "{link}: {i:?}, expected {diagonal:?}");
@@ -1530,6 +1567,53 @@ fn a_folder_prefix_creates_the_folder_and_the_meshes_are_in_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn urdf_export_refuses_a_file_only_grant_before_writing_any_files() {
+    let runtime = tempfile::tempdir().unwrap();
+    let grant = runtime.path().join("doc/test-grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let path = grant.join("robot.urdf");
+    let mut session = two_cubes();
+
+    let result = solidcraft_io::safe_write::with_test_document_portal_runtime_dir(runtime.path(), || {
+        session.execute("file.export", &json!({"path": path.to_string_lossy()}))
+    });
+    let files: Vec<_> = std::fs::read_dir(&grant).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(
+        matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == "file.export" && msg.contains("Save the URDF in Documents"))
+            && files.is_empty(),
+        "expected an export refusal and an empty folder, got {result:?} and {files:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn default_meshes_stay_in_relative_and_symlinked_export_folders() {
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = temp.path().join("relative");
+    let linked = temp.path().join("linked");
+    let physical = temp.path().join("physical");
+    std::fs::create_dir(&relative).unwrap();
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+
+    let mut session = two_cubes();
+    for (destination, folder) in [(relative.strip_prefix(&cwd).unwrap(), &relative), (linked.as_path(), &physical)] {
+        let path = destination.join("robot.urdf");
+        run(&mut session, "file.export", json!({"path": path.to_string_lossy()}));
+        let xml = std::fs::read_to_string(folder.join("robot.urdf")).unwrap();
+        assert!(xml.contains(r#"filename="robot-A.stl""#), "{xml}");
+        assert!(xml.contains(r#"filename="robot-B.stl""#), "{xml}");
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["robot-A.stl", "robot-B.stl", "robot.urdf"]);
+    }
+    assert!(!temp.path().join("robot-A.stl").exists());
+    assert!(!temp.path().join("robot-B.stl").exists());
+}
+
 #[test]
 fn a_nested_folder_prefix_without_a_trailing_slash_is_a_name_start_in_that_folder() {
     let (dir, _, xml) = export_with_prefix("prefix-name", "robot.urdf", "out/parts/v1_");
@@ -1647,6 +1731,63 @@ fn file_export_urdf_takes_the_mimic_choice() {
     run(&mut s, "file.export_urdf", json!({"path": path.to_string_lossy(), "mimic": false}));
     let xml = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(!xml.contains("<mimic"), "{xml}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Triangles in every binary STL file of `dir`, and the volume (mm³) they hold.
+fn stl_triangles_and_volume(dir: &std::path::Path) -> (u32, f64) {
+    let (mut count, mut volume) = (0, 0.0);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "stl") {
+            let bytes = std::fs::read(e.path()).unwrap_or_default();
+            count += bytes.get(80..84).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            volume += stl_volume(&bytes).unwrap_or(f64::NAN) * 1e9;
+        }
+    }
+    (count, volume)
+}
+
+/// A screw for a simulator (#20393): a Ø3 × 14 mm shank under a Ø5.5 × 1.65 mm head. The
+/// standard meshes follow it to 1/5000 of its size, a few thousand triangles more than a
+/// simulator needs; `chord` gives every link mesh one tolerance in mm, and `quality` is taken too.
+#[test]
+fn file_export_urdf_takes_the_mesh_chord() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 14, "body_name": "Screw"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5.5, "height": 1.65, "base": [0, 0, 14], "operation": "join", "targets": ["Screw"]}));
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let exact = std::f64::consts::PI * (1.5f64.powi(2) * 14.0 + 2.75f64.powi(2) * 1.65);
+    let export = |s: &mut Session, tag: &str, extra: Value| {
+        let dir = temp(tag);
+        let mut p = json!({"path": dir.join("screw.urdf").to_string_lossy()});
+        if let (Some(p), Value::Object(extra)) = (p.as_object_mut(), extra) {
+            p.extend(extra);
+        }
+        run(s, "file.export_urdf", p);
+        let out = stl_triangles_and_volume(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    };
+    let (standard, standard_volume) = export(&mut s, "chord-standard", json!({}));
+    let (coarse, coarse_volume) = export(&mut s, "chord-coarse", json!({"chord": 0.05}));
+    let (fine, _) = export(&mut s, "chord-fine", json!({"quality": "fine"}));
+    eprintln!("screw link meshes: standard {standard}, fine {fine}, chord 0.05 {coarse} triangles");
+    assert!(coarse > 0 && coarse * 10 < standard, "chord 0.05: {coarse} triangles, standard {standard}");
+    assert!(fine > standard, "fine: {fine} triangles, standard {standard}");
+    // Facets stand at most 0.05 mm inside the round faces: the volume lost is under that much
+    // all over the area of the round faces (and the head's ring).
+    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.powi(2) - 1.5f64.powi(2));
+    for (what, v) in [("standard", standard_volume), ("chord 0.05", coarse_volume)] {
+        assert!(v <= exact * (1.0 + 1e-6) && v > exact - 0.05 * round, "{what}: {v} mm³, exact {exact}");
+    }
+    let dir = temp("chord-refused");
+    for p in [json!({"chord": 0.0005}), json!({"chord": 0.05, "quality": "fine"})] {
+        let mut p = p;
+        p["path"] = json!(dir.join("screw.urdf").to_string_lossy());
+        let e = s.execute("file.export_urdf", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("chord"), "{p}: {e}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

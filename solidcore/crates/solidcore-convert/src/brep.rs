@@ -33,7 +33,10 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_surface::face_surface;
-use solidcore::surface::procedural_blend::convert::adopt_definitions;
+use solidcore::surface::procedural_blend::convert::{
+    adopt_definitions, adopt_unchecked_definitions,
+};
+use solidcore::surface::procedural_sweep::record::adopt_sweeps;
 use solidcore::topology::brep::enclosing::put_enclosing_shells_first;
 use solidcore::topology::brep::p10::{
     heal_made, make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
@@ -214,6 +217,39 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
     to_kernel_with_bare_uses(k, record, trusted, &[])
 }
 
+/// Like [`to_kernel`], keeping each region's shell order as `record` lists it without running
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] ray-cast containment
+/// tests.
+///
+/// The record's regions are taken to list their enclosing shell first, as the record defines it
+/// (`Region::shells[0]`) and as [`to_record`] writes it. A record whose first shell does not
+/// geometrically enclose the others gives a body that fails `AssertValid` test 12, so a caller
+/// that checks validity, casts rays, or passes the body on without knowing the shell order should
+/// use [`to_kernel`]. For an untrusted record (`trusted == false`), the healer may still change
+/// the body.
+///
+/// # Errors
+///
+/// As [`to_kernel`], except containment-test errors from
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] (such as
+/// `MAX_CONTAINMENT_TESTS` or ray-classification failures) are not produced.
+pub fn to_kernel_enclosing_first(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], &[], false)?)
+}
+
+fn ordered((b, order): (Brep, Option<Order>)) -> R<(Brep, Order)> {
+    match order {
+        Some(order) => Ok((b, order)),
+        None => Err(Unsupported::NotYet(
+            "the healer changed the record's topology, so its record order is not known",
+        )),
+    }
+}
+
 /// The record built as the kernel's body, as [`to_kernel`], without its record order: an
 /// untrusted record whose topology the healer changed is its healed body.
 ///
@@ -221,7 +257,24 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
 ///
 /// As [`to_kernel`], except for the healer's changes.
 pub fn to_kernel_body(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<Brep> {
-    build(k, record, trusted, &[]).map(|(b, _)| b)
+    build(k, record, trusted, &[], &[], true).map(|(b, _)| b)
+}
+
+/// [`to_kernel`] of a record whose blend faces `unchecked` (record face indices, sorted) were
+/// built with "Certify geometry" off: their definitions are adopted with their stated bounds,
+/// marked, never refused (`adopt_unchecked_definitions`); every other face as [`to_kernel`]
+/// adopts it.
+///
+/// # Errors
+///
+/// As [`to_kernel`]; [`Unsupported::Invalid`] for `unchecked` not sorted.
+pub fn to_kernel_unchecked(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+    unchecked: &[usize],
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], unchecked, true)?)
 }
 
 /// [`to_kernel`], the uses `bare` names (each `(face, loop, position)`, sorted) going without
@@ -239,12 +292,7 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, bare)? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, bare, &[], true)?)
 }
 
 /// The body, and its record order unless the healer changed its topology. The kernel makes
@@ -258,12 +306,17 @@ fn build(
     record: &r::Brep,
     trusted: bool,
     bare: &[(u32, u32, u32)],
+    unchecked: &[usize],
+    order_shells: bool,
 ) -> R<(Brep, Option<Order>)> {
     record
         .validate_built()
         .map_err(|e| Unsupported::Invalid(e.0))?;
     if !bare.is_sorted() {
         return Err(Unsupported::Invalid("bare uses not sorted"));
+    }
+    if !unchecked.is_sorted() {
+        return Err(Unsupported::Invalid("unchecked faces not sorted"));
     }
     let mut data = data(k, record, bare)?;
     data.set_healer_version(if trusted {
@@ -298,7 +351,7 @@ fn build(
         vertices: b.vertex_list().to_vec(),
         split_edges: 0,
     };
-    adopt(k, &mut b, record, &order.faces)?;
+    adopt(k, &mut b, record, &order.faces, unchecked)?;
     turn_backward_faces(k, &mut b, record, &order.faces)?;
     if (order.faces.len(), order.edges.len(), order.vertices.len())
         != (
@@ -319,7 +372,9 @@ fn build(
             && b.edge_list() == order.edges.as_slice()
             && b.vertex_list() == order.vertices.as_slice()
     };
-    put_enclosing_shells_first(k, &mut b)?;
+    if order_shells {
+        put_enclosing_shells_first(k, &mut b)?;
+    }
     // the body is assembled field by field, so its cached topology (each face's shell, each
     // loop's edges) was never derived; rebuilt last, as `Body::from_smb` does before handing out
     b.refresh_cached_topology();
@@ -503,12 +558,19 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
             return Err(Unsupported::NotYet("traced intersection curves"));
         }
         let (curve, interval): (KernelCurve, Extent1d) = match (&e.curve, &e.nurbs) {
+            // a conic label its form is not proved on is dropped, and the edge is its exact
+            // NURBS, as a face's is (#23062: a circle labelled on a torus found from its form,
+            // 2e-11 off the form's exact circle): a valid body is never refused
             (r::Curve::Circle { .. } | r::Curve::Ellipse { .. }, Some(n)) => {
-                let [lo, hi] = e.interval;
-                (
-                    curves::conic_on_form(k, &crate::curve(&e.curve)?, &crate::curve(n)?)?,
-                    Extent1d::from_raw(lo, hi),
-                )
+                let form = crate::curve(n)?;
+                let label = crate::curve(&e.curve)?;
+                if let Some(c) = curves::conic_on_form_if_proved(k, &label, &form)? {
+                    let [lo, hi] = e.interval;
+                    (c, Extent1d::from_raw(lo, hi))
+                } else {
+                    let c = curves::from_parameters(k, &form, e.interval)?;
+                    (c.curve, c.interval)
+                }
             }
             (_, Some(n)) => {
                 let c = curves::from_parameters(k, &crate::curve(n)?, e.interval)?;
@@ -576,10 +638,10 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     // Faces, their loops and edgeuses.
     let mut eu = 0u64;
     for (fi, f) in rec.faces.iter().enumerate() {
-        // A blend face is built on its net, its NURBS form; its definition is given back once
-        // the body is built ([`adopt`]).
+        // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
+        // given back once the body is built ([`adopt`]).
         let made = match (&f.surface, &f.nurbs) {
-            (r::Surface::Blend { .. }, Some(net)) => {
+            (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => {
                 face_surface(k, &crate::surface(net)?, None, f.domain, &[])?
             }
             _ => face_surface(
@@ -764,19 +826,55 @@ fn own_tolerances(d: &mut BrepData, rec: &r::Brep, zone: f64) -> R<()> {
 /// Give the record's blend faces their definitions back on the body built from it: each face's
 /// surface, its net, becomes the blend its definition makes, the net certified against it again
 /// ([`adopt_definitions`]); a net its definition does not certify refuses the record. `faces` are
-/// the body's faces in the record's order.
-fn adopt(k: &Kernel, b: &mut Brep, record: &r::Brep, faces: &[FaceId]) -> R<()> {
+/// the body's faces in the record's order; the blend faces `unchecked` names (record indices,
+/// sorted) were built with "Certify geometry" off, and are adopted unproved and marked
+/// (`adopt_unchecked_definitions`).
+fn adopt(
+    k: &Kernel,
+    b: &mut Brep,
+    record: &r::Brep,
+    faces: &[FaceId],
+    unchecked: &[usize],
+) -> R<()> {
     let mut definitions = Vec::new();
+    let mut marked = Vec::new();
     for (i, f) in record.faces.iter().enumerate() {
         if let r::Surface::Blend { definition } = &f.surface {
             let face = *faces
                 .get(i)
                 .ok_or(Unsupported::Invalid("a face the body does not have"))?;
-            definitions.push((face, crate::blend::blend(definition)));
+            let made = (face, crate::blend::blend(definition));
+            if unchecked.binary_search(&i).is_ok() {
+                marked.push(made);
+            } else {
+                definitions.push(made);
+            }
         }
     }
     if !definitions.is_empty() {
         adopt_definitions(k, b, &notify_ref, &definitions)?;
+    }
+    if !marked.is_empty() {
+        adopt_unchecked_definitions(k, b, &notify_ref, &marked)?;
+    }
+    // A screw-swept wall's net carries its definition again as its label, which no evaluation
+    // reads: the kernel works on the net as before. A face whose net it does not describe keeps
+    // its net alone ([`adopt_sweeps`]).
+    let mut sweeps = Vec::new();
+    for (i, f) in record.faces.iter().enumerate() {
+        let r::Surface::Sweep { definition } = &f.surface else {
+            continue;
+        };
+        let Some(sweep) = crate::sweep::sweep(definition) else {
+            continue;
+        };
+        let face = *faces
+            .get(i)
+            .ok_or(Unsupported::Invalid("a face the body does not have"))?;
+        sweeps.push((face, sweep));
+    }
+    if !sweeps.is_empty() {
+        adopt_sweeps(k, b, &sweeps)?;
     }
     Ok(())
 }

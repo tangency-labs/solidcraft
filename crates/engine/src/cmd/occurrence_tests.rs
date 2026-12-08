@@ -1,6 +1,7 @@
 // Exact occurrence workflows through the same commands used by the Browser.
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -20,7 +21,7 @@ fn near(value: &Value, expected: f64) {
 #[test]
 fn component_origins_keep_nested_copies_and_visibility_separate() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     let (parent, first) = created(&mut s, "Assembly");
     run(&mut s, "occurrence.move", json!({"occurrence":first,"translate":[100,0,0]}));
@@ -68,7 +69,7 @@ fn component_origins_keep_nested_copies_and_visibility_separate() {
 #[test]
 fn component_origin_picks_use_world_geometry_and_follow_the_placement() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
     let (component, occurrence) = created(&mut s, "Part");
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[20,30,40],"axis":[1,0,0],"angle":"90 deg"}));
@@ -820,7 +821,7 @@ fn isolate_nested_child_hides_ancestor_material_and_sibling() {
         .add_occurrence(
             child_component,
             parent_component,
-            solidcraft_doc::rigid(solidcore_record::Vec3::new(20.0, 0.0, 0.0), solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0),
+            solidcraft_doc::rigid(cad_values::Vec3::new(20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     s.refresh();
@@ -984,7 +985,7 @@ fn instance_styles_follow_source_identity_after_collision_rename_and_pending_mov
         assert!((measured["bodies"][0]["mass_g"].as_f64().unwrap() - 0.068).abs() < 1e-8);
     }
     let definition = s.model.state();
-    assert_eq!(solidcraft_kernel::measure(&definition.body("Shared Renamed").unwrap().body).unwrap().bbox.min, solidcore_record::Vec3::ZERO);
+    assert_eq!(solidcraft_kernel::measure(&definition.body("Shared Renamed").unwrap().body).unwrap().bbox.min, cad_values::Vec3::ZERO);
     let painted = s.doc.painted(&world);
     let secondname = s.occurrence_bodies(&[second], false).unwrap()[0].clone();
     let body = painted.body(&secondname).unwrap();
@@ -1135,7 +1136,7 @@ fn a_cut_or_join_from_the_top_level_into_a_linked_part_is_refused() {
             _ => None,
         })
         .unwrap();
-    let c = plane.to_local(solidcore_record::Vec3::new(55.0, 10.0, 30.0));
+    let c = plane.to_local(cad_values::Vec3::new(55.0, 10.0, 30.0));
     run(&mut s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
     let features = s.doc.features.len();
@@ -1310,7 +1311,7 @@ fn a_stood_up_nested_step_part_is_cut_and_joined_from_its_face() {
     run(&mut src, "occurrence.move", json!({"occurrence": carrier, "translate": [12, 7, 5], "axis": [0, 0, 1], "angle": "30 deg"}));
     run(&mut src, "occurrence.move", json!({"occurrence": nested, "translate": [3, 11, 2], "axis": [0, 1, 0], "angle": "20 deg"}));
     // The middle of the top face, in the file's frame: the imported root's.
-    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), solidcore_record::Vec3::new(20.0, 12.0, 10.0));
+    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), cad_values::Vec3::new(20.0, 12.0, 10.0));
     run(&mut src, "file.export", json!({"path": path, "format": "step"}));
 
     // #5679: the same from the top level, where the part is two moved and turned levels down
@@ -1544,7 +1545,7 @@ fn component_delete_removes_joints_to_its_occurrences_and_undo_restores_them() {
 /// opened with its imported root active, and a sketch on the part's top face. Returns the
 /// session, the sketch, the middle of the top face in the root's frame, the face's outward
 /// normal and that middle in the sketch's coordinates.
-fn nested_part_face_sketch() -> (Session, u64, solidcore_record::Vec3, solidcore_record::Vec3, solidcore_record::Vec2) {
+fn nested_part_face_sketch() -> (Session, u64, cad_values::Vec3, cad_values::Vec3, cad_values::Vec2) {
     let dir = std::env::temp_dir().join(format!("solidcraft-nested-scope-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("nested.step");
@@ -1554,7 +1555,7 @@ fn nested_part_face_sketch() -> (Session, u64, solidcore_record::Vec3, solidcore
     run(&mut src, "solid.box", json!({"length": 40, "width": 24, "height": 10, "body_name": "NestedBlock"}));
     run(&mut src, "occurrence.move", json!({"occurrence": carrier, "translate": [12, 7, 5], "axis": [0, 0, 1], "angle": "30 deg"}));
     run(&mut src, "occurrence.move", json!({"occurrence": nested, "translate": [3, 11, 2], "axis": [0, 1, 0], "angle": "20 deg"}));
-    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), solidcore_record::Vec3::new(20.0, 12.0, 10.0));
+    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), cad_values::Vec3::new(20.0, 12.0, 10.0));
     run(&mut src, "file.export", json!({"path": path, "format": "step"}));
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path, "up": "y"}));
@@ -1751,6 +1752,52 @@ fn reparent_keeps_the_world_position_and_follows_paths() {
     // Undo puts it where it was.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == child).unwrap().parent, 0);
+}
+
+/// #22216: a joint on a placement's origin plane names it by the placement's path from the design
+/// (`o:4/origin/XY`). Moving the placement into another component kept that path, which no longer
+/// leads anywhere, and the joint stopped with "the placement no longer exists". The datum follows
+/// the move as the joint's other references do, and it follows it back out again.
+#[test]
+fn reparent_carries_a_joint_on_the_moved_placements_origin_plane() {
+    let mut s = Session::default();
+    // Three components at the design's top, as the issue's script makes them.
+    let top = |s: &mut Session, name: &str| {
+        let made = created(s, name);
+        run(s, "component.activate", json!({"component": 0}));
+        made
+    };
+    let (_, a) = top(&mut s, "A");
+    let (_, b) = top(&mut s, "B");
+    let (group_component, group) = top(&mut s, "Group");
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "J1", "type": "rigid", "a": {"occurrence": a, "plane": "XY"}, "b": {"occurrence": b, "plane": "XY"}, "offset": 5}),
+    );
+    // A plane built on the datum (an offset of it) names the same path, one level down.
+    let offset = json!({"type": "offset", "base": {"type": "datum", "datum": format!("o:{b}/origin/XZ")}, "distance": "2 mm"});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "J2", "type": "planar", "a": {"occurrence": a, "plane": "XZ"}, "b": {"occurrence": b, "plane": offset}}),
+    );
+    let joint = |s: &mut Session, name: &str| run(s, "joint.inspect", json!({"joint": name}))["joints"][0].clone();
+    let datums = |s: &mut Session| {
+        let (j1, j2) = (joint(s, "J1"), joint(s, "J2"));
+        for j in [&j1, &j2] {
+            assert_eq!(j["b"]["resolves"], json!(true), "{j}");
+            assert!(j["errors"].as_array().is_none_or(Vec::is_empty), "{j}");
+        }
+        (j1["b"]["snap"]["plane"]["datum"].clone(), j2["b"]["snap"]["plane"]["base"]["datum"].clone())
+    };
+    assert_eq!(datums(&mut s), (json!(format!("o:{b}/origin/XY")), json!(format!("o:{b}/origin/XZ"))));
+
+    run(&mut s, "occurrence.reparent", json!({"occurrence": b, "parent": group_component}));
+    assert_eq!(datums(&mut s), (json!(format!("o:{group}/{b}/origin/XY")), json!(format!("o:{group}/{b}/origin/XZ"))));
+
+    run(&mut s, "occurrence.reparent", json!({"occurrence": b, "parent": "root"}));
+    assert_eq!(datums(&mut s), (json!(format!("o:{b}/origin/XY")), json!(format!("o:{b}/origin/XZ"))));
 }
 
 /// A component can't go inside itself or what it holds. Out of a parent placed more than once it
@@ -2049,7 +2096,7 @@ fn join_extrude_to_a_body_of_another_component_leaves_that_body_alone() {
     run(&mut s, "solid.cylinder", json!({"radius":6,"height":10,"body_name":"Connector"}));
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[0,0,10]},"project_edges":false}))["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(sketch).unwrap().plane;
-    let centre = plane.to_local(solidcore_record::Vec3::new(0.0, 0.0, 10.0));
+    let centre = plane.to_local(cad_values::Vec3::new(0.0, 0.0, 10.0));
     run(&mut s, "sketch.circle.center", json!({"center":[centre.x, centre.y],"radius":4}));
     run(&mut s, "sketch.finish", json!({}));
     // The boss runs up to the shell's underside and joins the connector it was sketched on.
@@ -2068,6 +2115,296 @@ fn join_extrude_to_a_body_of_another_component_leaves_that_body_alone() {
     let pi = std::f64::consts::PI;
     assert!((volume("Shell") - 8000.0).abs() < 1e-3, "the shell is unchanged: {}", volume("Shell"));
     assert!((volume("Connector") - (pi * 36.0 * 10.0 + pi * 16.0 * 10.0)).abs() < 1.0, "the connector took the boss: {}", volume("Connector"));
+}
+
+/// Mirror Components (#8400): a plate 40 × 20 × 5 (symmetric about its own mid-planes) and an L
+/// bracket with a gusset at one end (symmetric about none), placed off centre.
+fn mirror_parts() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let (_, plate) = created(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [30, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (_, bracket) = created(&mut s, "Bracket");
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "reach", "width": 30, "height": 5}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 30, "height": 35, "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 15, "width": 5, "height": 15, "corner": [5, 0, 5], "operation": "join"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": bracket, "translate": [30, -60, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    (s, plate, bracket)
+}
+
+fn placed(s: &mut Session, occurrence: u64) -> (Value, Value) {
+    let r = run(s, "occurrence.properties", json!({"occurrence": occurrence}));
+    (r["total"]["bbox"].clone(), r["total"]["center_of_mass"].clone())
+}
+
+#[test]
+fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
+    let (mut s, plate, _) = mirror_parts();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let m = &r["mirrored"][0];
+    assert_eq!(m["as"], "instance");
+    assert_eq!(m["source"], plate);
+    assert_eq!(m["symmetry"], "X");
+    assert_eq!(m["follows"], true);
+    let mirror = m["occurrence"].as_u64().unwrap();
+    let o = s.doc.occurrences.iter().find(|o| o.id == mirror).unwrap();
+    assert_eq!(o.component, s.doc.occurrences.iter().find(|o| o.id == plate).unwrap().component);
+    assert!(solidcraft_doc::valid_transfer_matrix(&o.transform), "a placement stays rigid: {:?}", o.transform);
+    // The plate spans x 30…70: its mirror image across YZ spans x −70…−30.
+    let (bbox, com) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["max"][0], -30.0);
+    near(&bbox["min"][1], 10.0);
+    near(&bbox["max"][1], 30.0);
+    near(&com[0], -50.0);
+    // It follows the plate when the plate moves, and when it turns.
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [10, 5, 0]}));
+    let (bbox, _) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -80.0);
+    near(&bbox["max"][0], -40.0);
+    near(&bbox["min"][1], 15.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "axis": [0, 0, 1], "angle": "90 deg", "origin": [40, 15, 0], "space": "world"}));
+    let (source_box, source_com) = placed(&mut s, plate);
+    let (bbox, com) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -source_box["max"][0].as_f64().unwrap());
+    near(&bbox["max"][0], -source_box["min"][0].as_f64().unwrap());
+    near(&com[1], source_com[1].as_f64().unwrap());
+    // It is placed by its source only, and a deleted source leaves it where it is, free.
+    let refused = s.execute("occurrence.move", &json!({"occurrence": mirror, "translate": [1, 0, 0]})).unwrap_err().to_string();
+    assert!(refused.contains("mirror image of Plate:1"), "{refused}");
+    run(&mut s, "selection.delete", json!({"occurrences": [plate]}));
+    assert!(s.doc.assembly.mirrors.is_empty());
+    run(&mut s, "occurrence.move", json!({"occurrence": mirror, "translate": [1, 0, 0]}));
+}
+
+#[test]
+fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opposite_hand() {
+    let (mut s, _, bracket) = mirror_parts();
+    let doc = s.doc.clone();
+    let refused = s.execute("component.mirror", &json!({"components": ["Bracket:1"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(refused.contains("not symmetric") && refused.contains("opposite_hand"), "{refused}");
+    assert_eq!(s.doc, doc);
+    let (source_box, source_com) = placed(&mut s, bracket);
+    // The new part, through solid.mirror as through component.mirror.
+    let r =
+        run(&mut s, "solid.mirror", json!({"components": ["Bracket"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}, "as": "opposite_hand"}));
+    let m = &r["mirrored"][0];
+    assert_eq!(m["as"], "opposite_hand");
+    assert_eq!(m["name"], "Bracket (mirror):1");
+    let (mirror, part) = (m["occurrence"].as_u64().unwrap(), m["component"].as_u64().unwrap());
+    assert!(s.doc.feature(m["feature"].as_u64().unwrap()).is_some_and(|f| f.component == part));
+    // Exactly the mirror image: the box and the centre of mass reflected across YZ.
+    let (bbox, com) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -source_box["max"][0].as_f64().unwrap());
+    near(&bbox["max"][0], -source_box["min"][0].as_f64().unwrap());
+    for k in 1..3 {
+        near(&bbox["min"][k], source_box["min"][k].as_f64().unwrap());
+        near(&com[k], source_com[k].as_f64().unwrap());
+    }
+    near(&com[0], -source_com[0].as_f64().unwrap());
+    // `solid.mirror` takes components or bodies, not both, and the component options need them.
+    let doc = s.doc.clone();
+    for (p, says) in [
+        (json!({"components": ["Bracket"], "bodies": ["Body1"], "plane": "XY"}), "does not go with `components`"),
+        (json!({"bodies": ["Body1"], "as": "opposite_hand", "plane": "XY"}), "needs `components`"),
+    ] {
+        let refused = s.execute("solid.mirror", &p).unwrap_err().to_string();
+        assert!(refused.contains(says), "{refused}");
+    }
+    assert_eq!(s.doc, doc);
+    // The source's features carry over; it follows the source when it moves.
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "60 mm"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": bracket, "translate": [0, 0, 10]}));
+    let (source_box, source_com) = placed(&mut s, bracket);
+    let (bbox, com) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -source_box["max"][0].as_f64().unwrap());
+    near(&bbox["min"][2], 10.0);
+    near(&com[0], -source_com[0].as_f64().unwrap());
+    // Placed once, it no longer follows.
+    let once = run(&mut s, "component.mirror", json!({"components": ["Bracket:1"], "plane": "XZ", "as": "opposite_hand", "follow": false}));
+    assert_eq!(once["mirrored"][0]["follows"], false);
+    assert_eq!(once["mirrored"][0]["name"], "Bracket (mirror 2):1");
+    assert_eq!(s.doc.assembly.mirrors.len(), 1);
+}
+
+/// The Mirror window sends a picked face as the plane: a component is mirrored across it as a
+/// Mirror of bodies is, not refused for wanting a normal.
+#[test]
+fn a_component_is_mirrored_across_a_picked_face() {
+    let (mut s, plate, _) = mirror_parts();
+    // The plate spans 30..70 in x; mirrored across its own end face it spans 70..110.
+    let r = run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": {"face": [70, 20, 2.5]}, "as": "instance"}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 70.0);
+    near(&bbox["max"][0], 110.0);
+    let (source_box, _) = placed(&mut s, plate);
+    near(&source_box["max"][0], 70.0);
+}
+
+/// A picked face stays the mirror plane: found in the right place while another component is
+/// active, and followed when its part moves.
+#[test]
+fn a_mirror_across_a_face_finds_it_with_a_component_active_and_follows_it() {
+    let (mut s, plate, _) = mirror_parts();
+    run(&mut s, "component.activate", json!({"component": "Plate"}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": {"face": [70, 20, 2.5]}}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 70.0);
+    near(&bbox["max"][0], 110.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [10, 0, 0]}));
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 80.0);
+    near(&bbox["max"][0], 120.0);
+}
+
+#[test]
+fn a_mirrored_placement_stays_the_mirror_image_when_the_part_changes_size() {
+    let mut s = Session::default();
+    created(&mut s, "Bar");
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "reach", "width": 10, "height": 5, "corner": [10, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Bar"], "plane": "YZ"}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "50 mm"}));
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], -60.0);
+    near(&bbox["max"][0], -10.0);
+}
+
+#[test]
+fn a_part_inside_a_subassembly_placed_twice_is_not_mirrored_by_guesswork() {
+    let mut s = Session::default();
+    let (sub, _) = created(&mut s, "Sub");
+    created(&mut s, "Leaf");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}));
+    let doc = s.doc.clone();
+    let refused = s.execute("component.mirror", &json!({"components": ["Leaf"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(refused.contains("placed more than once"), "{refused}");
+    assert_eq!(s.doc, doc);
+}
+
+#[test]
+fn mirrored_occurrences_survive_saving_and_hostile_mirrors_are_ignored() {
+    let (mut s, plate, _) = mirror_parts();
+    run(&mut s, "component.mirror", json!({"components": [plate.to_string()], "plane": {"origin": [-5, 0, 0], "normal": [1, 0, 0]}}));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.assembly.mirrors, s.doc.assembly.mirrors);
+    // A forced mirror of a part that is not symmetric places it anyway, about its own X.
+    let forced = run(&mut s, "component.mirror", json!({"components": ["Bracket"], "plane": "YZ", "symmetry": "x"}));
+    assert_eq!(forced["mirrored"][0]["symmetry"], "X");
+    for bad in [
+        json!({"components": [], "plane": "YZ"}),
+        json!({"components": ["root"], "plane": "YZ"}),
+        json!({"components": ["Nothing"], "plane": "YZ"}),
+        json!({"components": ["Plate"], "plane": "Nowhere"}),
+        json!({"components": ["Plate"], "plane": "YZ", "as": "sideways"}),
+        json!({"components": ["Plate"], "plane": "YZ", "symmetry": "W"}),
+        json!({"components": ["Plate"], "plane": {"origin": [0, 0, 0], "normal": [0, 0, 0]}}),
+    ] {
+        assert!(s.execute("component.mirror", &bad).is_err(), "{bad}");
+    }
+    // A design whose mirror points at nothing, or holds no reflection, opens and evaluates.
+    let mut doc = (*s.doc).clone();
+    doc.assembly.mirrors[0].local = solidcraft_doc::IDENTITY;
+    doc.assembly.mirrors.push(solidcraft_doc::occurrence_mirror::OccurrenceMirror {
+        occurrence: u64::MAX,
+        source: 0,
+        ..doc.assembly.mirrors[0].clone()
+    });
+    s.doc = std::sync::Arc::new(doc);
+    s.refresh();
+    assert_eq!(s.doc.assembly.mirrors.len(), 2);
+}
+
+/// A mirror plane placed by a parameter is one of the parameter's users: renaming the parameter
+/// renames it there, and the mirror keeps following the plane.
+#[test]
+fn a_mirror_plane_follows_a_renamed_parameter() {
+    let (mut s, _, _) = mirror_parts();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": {"origin": ["gap", 0, 0], "normal": [1, 0, 0]}}));
+    let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let users = run(&mut s, "parameters.users", json!({"name": "gap"}));
+    assert_eq!(users["users"][0]["type"], "mirror", "{users}");
+    assert_eq!(users["users"][0]["occurrence"], mirror, "{users}");
+    assert!(s.execute("parameters.delete", &json!({"name": "gap"})).is_err(), "a parameter a mirror plane uses can't be deleted");
+    run(&mut s, "parameters.rename", json!({"name": "gap", "new_name": "offset"}));
+    run(&mut s, "parameters.change", json!({"name": "offset", "expression": "10 mm"}));
+    // The plate spans x 30…70: across x = 10 its image spans x −50…−10.
+    let (bbox, _) = placed(&mut s, mirror);
+    near(&bbox["min"][0], -50.0);
+    near(&bbox["max"][0], -10.0);
+}
+
+/// A mirror of a mirrored occurrence is placed from where its source is now, in the same refresh.
+#[test]
+fn a_mirror_of_a_mirror_follows_in_one_step() {
+    let (mut s, plate, _) = mirror_parts();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let first = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let r = run(&mut s, "component.mirror", json!({"components": [first.to_string()], "plane": "XZ"}));
+    let second = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    // The plate spans x 30…70, y 10…30; the second image is it turned half about z: x −70…−30, y −30…−10.
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [10, 5, 0]}));
+    let (bbox, _) = placed(&mut s, second);
+    near(&bbox["min"][0], -80.0);
+    near(&bbox["max"][0], -40.0);
+    near(&bbox["min"][1], -35.0);
+    near(&bbox["max"][1], -15.0);
+}
+
+/// An occurrence a mirror places moves with its source only: aligning it, reaching with it and
+/// joining it are refused, as moving and dragging it are.
+#[test]
+fn a_mirrored_occurrence_is_not_aligned_reached_or_joined() {
+    let (mut s, _, bracket) = mirror_parts();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let doc = s.doc.clone();
+    let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    for (cmd, p) in [
+        ("occurrence.align", json!({"paths": [[mirror]], "from": [0, 0, 0], "to": [5, 0, 0]})),
+        ("joint.reach", json!({"occurrence": mirror, "point": [5, 0, 0]})),
+        ("joint.create", json!({"type": "rigid", "a": at(bracket), "b": at(mirror)})),
+        ("joint.create", json!({"type": "rigid", "a": at(mirror), "b": at(bracket)})),
+    ] {
+        let refused = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(refused.contains("mirror image of Plate:1"), "{cmd}: {refused}");
+        assert_eq!(s.doc, doc, "{cmd} changed the design");
+    }
+}
+
+/// A mirrored occurrence moved into a parent placed twice, through the parent's second
+/// placement: the mirror places it again by the parent's first placement as the design
+/// refreshes. The command reports that final placement, not the one worked out from the second,
+/// and the occurrence is still the mirror image of its source.
+#[test]
+fn a_mirrored_occurrence_moved_into_a_second_placement_reports_where_its_mirror_puts_it() {
+    let (mut s, _, _) = mirror_parts();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let c = run(&mut s, "component.create", json!({"name": "Holder", "activate": false}));
+    let (holder, first) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    let second = run(&mut s, "occurrence.copy", json!({"component": holder, "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+    let out = run(&mut s, "occurrence.reparent", json!({"occurrence": mirror, "parent": holder, "parent_path": [second]}));
+    let o = s.doc.occurrences.iter().find(|o| o.id == mirror).unwrap();
+    assert_eq!(o.parent, holder);
+    assert_eq!(out["transform"], json!(o.transform), "the reported placement is the final one");
+    // The plate spans x 30…70, y 10…30: through the first placement its image spans x −70…−30.
+    let r = run(&mut s, "occurrence.properties", json!({"occurrence": mirror, "path": [first, mirror]}));
+    let bbox = &r["total"]["bbox"];
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["max"][0], -30.0);
+    near(&bbox["min"][1], 10.0);
+    near(&bbox["max"][1], 30.0);
 }
 
 /// A pattern of bodies made in a component copies them about its own component's axis, so
@@ -2180,7 +2517,7 @@ fn occurrence_align_supports_snaps_planes_flip_nested_paths_and_pending_capture(
         }),
     );
     let at_origin = s.world_state().unwrap().body("Plate").unwrap().mesh().bounds();
-    assert!(at_origin.min.dist(solidcore_record::Vec3::ZERO) < 1e-5, "{at_origin:?}");
+    assert!(at_origin.min.dist(cad_values::Vec3::ZERO) < 1e-5, "{at_origin:?}");
 
     // Hostile / invalid parameters never panic.
     for bad_params in [
@@ -2205,7 +2542,7 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "body_name": "Plate"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let b = run(&mut s, "occurrence.copy", json!({"component": frame, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
-    let origin = |s: &Session, path: &[u64]| solidcraft_doc::apply_point(&s.occurrence_placement(path).unwrap().world, solidcore_record::Vec3::ZERO);
+    let origin = |s: &Session, path: &[u64]| solidcraft_doc::apply_point(&s.occurrence_placement(path).unwrap().world, cad_values::Vec3::ZERO);
     let (a0, ab0, b0, bb0) = (origin(&s, &[a]), origin(&s, &[a, bracket]), origin(&s, &[b]), origin(&s, &[b, bracket]));
 
     assert!(!s.occurrence_shared(&[a]) && !s.occurrence_shared(&[b]), "top-level placements are their own");
@@ -2215,7 +2552,7 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     assert_eq!(r["paths"], json!([[a, bracket], [b]]), "{r}");
     assert_eq!(r["shared"], json!([[a, bracket]]), "{r}");
 
-    let shift = solidcore_record::Vec3::new(5.0, 0.0, 0.0);
+    let shift = cad_values::Vec3::new(5.0, 0.0, 0.0);
     assert!(origin(&s, &[a]).dist(a0) < 1e-9, "A itself stays");
     assert!(origin(&s, &[a, bracket]).dist(ab0 + shift) < 1e-9, "the picked Bracket moves");
     assert!(origin(&s, &[b]).dist(b0 + shift) < 1e-9, "B moves");
@@ -2393,7 +2730,7 @@ fn absolute_move_refuses_relative_keys_and_keeps_capture_and_grounding() {
 #[test]
 fn resolver_order_is_feature_first_at_every_site() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, PlaneRef};
     let mut s = Session::default();
     let (_, child) = created(&mut s, "Child");
@@ -2449,7 +2786,7 @@ fn resolver_order_is_feature_first_at_every_site() {
 /// component origins, not on a construction axis named `x`.
 #[test]
 fn world_axis_names_keep_their_precedence_at_the_axis_resolvers() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, PlaneRef};
     let mut s = Session::default();
     // An older design can hold a construction axis named like a world axis (case included):
@@ -2473,7 +2810,7 @@ fn world_axis_names_keep_their_precedence_at_the_axis_resolvers() {
 #[test]
 fn look_at_keeps_the_world_planes_for_their_names() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     let (_, occurrence) = created(&mut s, "Part");
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,5]}));
@@ -2571,8 +2908,9 @@ fn an_expressed_world_move_under_a_turned_parent_follows_along_world_axes() {
     assert!((after[0] - 29.5).abs() < 1e-6 && (after[1] - 0.5).abs() < 1e-6, "{after:?}");
 }
 
-/// Plain numbers move as they always did and keep nothing; a move by expressions refuses to stay
-/// pending, and an expression that is not a length is refused with the design unchanged.
+/// Plain numbers move as they always did and keep nothing; a move by expressions with
+/// `capture: false` stays pending with its expressions until `component.capture_position`, and an
+/// expression that is not a length is refused with the design unchanged.
 #[test]
 fn numbers_keep_no_expressions_and_bad_expressions_are_refused() {
     let mut s = Session::default();
@@ -2591,10 +2929,20 @@ fn numbers_keep_no_expressions_and_bad_expressions_are_refused() {
     run(&mut s, "parameters.change", json!({"name": "dy", "expression": "20 mm"}));
     at(centre(&mut s, occ), [1.0, 10.5, 0.5]);
 
+    // Pending expression moves are accepted and update live before capture, then enter CapturePosition.
+    let pending_move = run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [0, "dy", 0], "capture": false}));
+    assert_eq!(pending_move["pending"], json!(true));
+    assert_eq!(s.pending_moves.get(&occ).unwrap()[3][1], 30.0);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    assert_eq!(s.pending_moves.get(&occ).unwrap()[3][1], 35.0);
+    let cap = run(&mut s, "component.capture_position", json!({}));
+    assert!(cap["feature"].as_u64().is_some(), "{cap}");
+    at(centre(&mut s, occ), [1.0, 35.5, 0.5]);
+
     let doc = s.doc.clone();
     for (translate, capture, expected) in [
-        (json!([0, "dy", 0]), false, "captured"),
         (json!([0, "turn", 0]), true, "translate:"),
+        (json!([0, "turn", 0]), false, "translate:"),
         (json!([0, "nope", 0]), true, "translate:"),
         (json!([0, true, 0]), true, "three finite numbers"),
         (json!([0, true, "dy"]), true, "numbers or length expressions"),
@@ -2860,6 +3208,39 @@ fn component_names_count_characters_not_bytes() {
     assert!(error.contains("1…128 characters"), "{error}");
 }
 
+/// Activate Parent goes up one level a call, through the placement the active part sits in, to
+/// the design at the top; there it is refused and nothing changes (#18516).
+#[test]
+fn activate_parent_goes_up_one_level_through_the_active_placement() {
+    let mut s = Session::default();
+    let (assembly, first) = created(&mut s, "Assembly");
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let active = |s: &Session| (s.active_component, s.active_occurrence_path.clone());
+    // The part inside the second placement of the assembly, as a double-click on its face activates it.
+    let path = s.doc.placements().into_iter().map(|(_, path, _)| path).find(|p| p.len() == 2 && p[0] == second).unwrap();
+    run(&mut s, "component.activate", json!({"component": part, "occurrence": path[1], "path": path}));
+    assert_eq!(run(&mut s, "component.activate.parent", json!({}))["active"], json!(assembly));
+    assert_eq!(active(&s), (assembly, Some(vec![second])), "the assembly the part sits in, not its first placement");
+    assert_eq!(s.active_component_frame()[3][0], 50.0);
+    run(&mut s, "component.activate.parent", json!({}));
+    assert_eq!(active(&s), (0, None));
+    // At the top: refused, and the design stays active.
+    let error = s.execute("component.activate.parent", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("no parent"), "{error}");
+    assert_eq!(active(&s), (0, None));
+    // Activated with no placement (the Browser's radio button): up through its first placement.
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "component.activate.parent", json!({}));
+    assert_eq!(active(&s), (assembly, Some(vec![first])));
+    // A placement that no longer leads to the active component (deleted since) counts as none.
+    s.active_component = part;
+    s.active_occurrence_path = Some(vec![999]);
+    run(&mut s, "component.activate.parent", json!({}));
+    assert_eq!(active(&s), (assembly, Some(vec![first])));
+}
+
 /// The Browser's index of placed bodies (their path, by world name) makes the design's name
 /// index once for the whole walk, not once at every placement: naming each placement on its own
 /// built the index for every placement, and on a 100-printer assembly that was 14 s inside one
@@ -2897,4 +3278,781 @@ fn the_browser_body_paths_make_the_name_index_once() {
         let placement = s.occurrence_placement(path).expect("a path the index named");
         assert!(placement.bodies.iter().any(|b| &b.world == world), "{world} at {path:?}");
     }
+}
+
+#[test]
+fn capture_position_creates_timeline_feature_preserves_expressions_and_isolates_history() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "5 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "ox", "expression": "5 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "theta", "expression": "90 deg"}));
+
+    let (_, occ) = created(&mut s, "Block");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // #20644: a root-level cut using Block before CapturePosition sees Block at its pre-capture placement.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut", "keep_tools": true}));
+    let plate_vol = |s: &Session| s.model.state().body("Plate").map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0);
+    assert!((plate_vol(&s) - 3000.0).abs() < 1e-6, "pre-capture cut volume: {}", plate_vol(&s));
+
+    // Move Block with capture: false preserving translate, origin, and angle expressions.
+    let mv = run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": occ, "translate": ["dx", "dy", 0], "origin": ["ox", 0, 0], "axis": [0, 0, 1], "angle": "theta", "capture": false}),
+    );
+    assert_eq!(mv["pending"], json!(true));
+    assert!(s.pending_moves.contains_key(&occ));
+
+    // While pending, parameters.users lists the pending move and parameters.delete refuses.
+    let users = run(&mut s, "parameters.users", json!({"name": "dx"}));
+    assert!(users.to_string().contains("translate x"), "{users}");
+    assert!(s.execute("parameters.delete", &json!({"name": "dx"})).is_err());
+
+    // Capture Pos. creates FeatureKind::CapturePosition preserving all expressions.
+    let cap = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(cap["captured"], json!(1));
+    let cp_id = cap["feature"].as_u64().expect("CapturePosition feature id");
+    assert!(s.pending_moves.is_empty());
+
+    let feat = s.doc.feature(cp_id).expect("CapturePosition feature exists");
+    let solidcraft_doc::FeatureKind::CapturePosition { moves, .. } = &feat.kind else {
+        panic!("expected CapturePosition, got {:?}", feat.kind);
+    };
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].translate, ["dx", "dy", "0"]);
+    assert_eq!(moves[0].origin, Some([solidcraft_doc::Expr::new("ox"), solidcraft_doc::Expr::new("0"), solidcraft_doc::Expr::new("0")]));
+    assert_eq!(moves[0].angle.as_deref(), Some("theta"));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == occ).unwrap().base_transform, Some(solidcraft_doc::IDENTITY));
+
+    // A 10x10x10 box rotated 90 deg about (5, 0, 0) lands at x in [-5, 5], y in [-5, 5], then + (10, 5, 0) -> center (10, 5, 5).
+    at(centre(&mut s, occ), [10.0, 5.0, 5.0]);
+
+    // Changing dx updates CapturePosition and downstream world placement, while Plate's pre-capture cut stays at 3000 mm3.
+    run(&mut s, "parameters.change", json!({"name": "dx", "expression": "25 mm"}));
+    at(centre(&mut s, occ), [25.0, 5.0, 5.0]);
+    assert!((plate_vol(&s) - 3000.0).abs() < 1e-6, "post-capture change must not alter pre-capture cut: {}", plate_vol(&s));
+
+    // Renaming dx updates the CapturePosition expression and deleting a referenced parameter is refused.
+    run(&mut s, "parameters.rename", json!({"name": "dx", "new_name": "shift_x"}));
+    let solidcraft_doc::FeatureKind::CapturePosition { moves, .. } = &s.doc.feature(cp_id).unwrap().kind else {
+        panic!("expected CapturePosition");
+    };
+    assert_eq!(moves[0].translate[0], "shift_x");
+    assert!(s.execute("parameters.delete", &json!({"name": "shift_x"})).is_err());
+    run(&mut s, "parameters.change", json!({"name": "shift_x", "expression": "40 mm"}));
+    at(centre(&mut s, occ), [40.0, 5.0, 5.0]);
+
+    // Save/reopen preserves base_transform, CapturePosition timeline, and live parameter rebuilds.
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    at(centre(&mut reopened, occ), [40.0, 5.0, 5.0]);
+    run(&mut reopened, "parameters.change", json!({"name": "shift_x", "expression": "15 mm"}));
+    at(centre(&mut reopened, occ), [15.0, 5.0, 5.0]);
+}
+
+#[test]
+fn capture_position_composes_multiple_pending_moves_base_transform_world_space_and_direct_moves() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "step_x", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "step_y", "expression": "4 mm"}));
+
+    let (parent_c, parent_occ) = created(&mut s, "Parent");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let (_, child_occ) = (
+        run(&mut s, "component.create", json!({"name": "Child", "parent": parent_c}))["component"].as_u64().unwrap(),
+        s.doc.occurrences.last().unwrap().id,
+    );
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Sequential pending moves on parent (expression + matrix expression), then world-space child move.
+    run(&mut s, "occurrence.move", json!({"occurrence": parent_occ, "translate": ["step_x", 0, 0], "capture": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": parent_occ, "matrix": [0, -1, 0, 0, 1, 0, 0, "step_y", 0, 0, 1, 0], "capture": false}));
+    let baseline = s.occurrence_placement(&[parent_occ]).unwrap().local;
+    for scrub in [2.0, 7.0, 0.0] {
+        run(&mut s, "occurrence.move", json!({"occurrence": parent_occ, "base_transform": baseline, "translate": [scrub, 0, 0], "capture": false}));
+    }
+    // World-space move on child after parent moved + rotated.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": child_occ, "path": [parent_occ, child_occ], "space": "world", "translate": ["step_x", 0, 0], "capture": false}),
+    );
+    let child_world_before = s.occurrence_placement(&[parent_occ, child_occ]).unwrap().world;
+
+    let cap = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(cap["captured"], json!(2), "{cap}");
+    assert!(cap["feature"].as_u64().is_some(), "{cap}");
+    let child_world_after = s.occurrence_placement(&[parent_occ, child_occ]).unwrap().world;
+    for (a, b) in child_world_before.iter().flatten().zip(child_world_after.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "world transform mismatch: {child_world_before:?} vs {child_world_after:?}");
+    }
+
+    // Second empty capture is a no-op with no timeline feature created.
+    let features_before = s.doc.features.len();
+    let noop = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(noop["captured"], json!(0));
+    assert!(noop.get("feature").is_none(), "{noop}");
+    assert_eq!(s.doc.features.len(), features_before);
+
+    // Direct capture: true move after CapturePosition adjusts base_transform so rebuilds keep it.
+    run(&mut s, "occurrence.move", json!({"occurrence": parent_occ, "space": "world", "translate": [0, 0, 20], "capture": true}));
+    let z_after_direct = s.occurrence_placement(&[parent_occ]).unwrap().world[3][2];
+    assert!((z_after_direct - 20.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "step_x", "expression": "15 mm"}));
+    let z_after_param = s.occurrence_placement(&[parent_occ]).unwrap().world[3][2];
+    assert!((z_after_param - 20.0).abs() < 1e-6, "direct move lost on rebuild: {z_after_param}");
+}
+
+#[test]
+fn capture_position_timeline_suppress_rollback_reorder_delete_and_undo_redo() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
+    let (_, occ) = created(&mut s, "Block");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Step 1: translate by dx (10, 0, 0) -> pending -> capture -> undo -> redo.
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["dx", 0, 0], "capture": false}));
+    let cap1 = run(&mut s, "component.capture_position", json!({}));
+    let cp1 = cap1["feature"].as_u64().unwrap();
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+
+    // Undo restores pending_moves AND pending_move_records (with expression "dx"); redo restores CapturePosition.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.pending_moves.contains_key(&occ));
+    assert!(s.doc.feature(cp1).is_none());
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.pending_moves.is_empty());
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+    // Verify undo-restored pending_move_records still follow parameter changes when undone cleanly.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "dx", "expression": "12 mm"}));
+    assert_eq!(s.pending_moves.get(&occ).unwrap()[3][0], 12.0);
+    run(&mut s, "parameters.change", json!({"name": "dx", "expression": "10 mm"}));
+    let cp1 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert!(s.pending_moves.is_empty());
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+
+    // Step 2: rotate 90 deg about origin -> capture as cp2.
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "capture": false}));
+    let cp2 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    // Translate (10,0,0) THEN rotate 90 deg about Z -> (0, 10, 0).
+    at(centre(&mut s, occ), [0.0, 10.0, 0.0]);
+
+    // Suppress cp2 -> back to cp1 (10, 0, 0); unsuppress -> (0, 10, 0).
+    run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": true}));
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+    run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": false}));
+    at(centre(&mut s, occ), [0.0, 10.0, 0.0]);
+
+    // Rollback before cp1 -> back to base (0, 0, 0); roll_to end -> (0, 10, 0).
+    let idx1 = s.doc.feature_index(cp1).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": idx1}));
+    at(centre(&mut s, occ), [0.0, 0.0, 0.0]);
+    run(&mut s, "timeline.roll_to", json!({}));
+    at(centre(&mut s, occ), [0.0, 10.0, 0.0]);
+
+    // Reorder cp2 before cp1: rotate 90 deg about Z (at origin) THEN translate (10, 0, 0) -> (10, 0, 0)!
+    run(&mut s, "timeline.reorder", json!({"feature": cp2, "position": idx1}));
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+
+    // Delete cp2 -> cp1 still active -> delete cp1 -> base_transform cleared to None and o.transform restored to 0.
+    run(&mut s, "timeline.delete", json!({"feature": cp2}));
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+    assert!(s.doc.occurrences.iter().find(|o| o.id == occ).unwrap().base_transform.is_some());
+
+    run(&mut s, "timeline.delete", json!({"feature": cp1}));
+    at(centre(&mut s, occ), [0.0, 0.0, 0.0]);
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == occ).unwrap().base_transform, None);
+}
+
+#[test]
+fn capture_position_timeline_inspect_edit_and_redefine() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "theta", "expression": "90 deg"}));
+    let (_, occ) = created(&mut s, "Block");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["dx", 0, 0], "capture": false}));
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    at(centre(&mut s, occ), [10.0, 0.0, 0.0]);
+
+    // timeline.inspect exposes definition and dN inputs.
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": cp_id}));
+    assert_eq!(inspected["definition"]["moves"][0]["translate"][0], json!("dx"));
+    assert!(!inspected["inputs"].as_array().unwrap().is_empty(), "{inspected}");
+    let first_param = inspected["inputs"][0]["param"].as_str().unwrap().to_string();
+
+    // timeline.edit updates expressions and rebuilds; bad occurrence or typo field is refused atomically.
+    run(&mut s, "timeline.edit", json!({"feature": cp_id, "set": {"moves": [{"occurrence": occ, "translate": ["dx * 2", "0", "0"]}]}}));
+    at(centre(&mut s, occ), [20.0, 0.0, 0.0]);
+    let doc_before_err = s.doc.clone();
+    assert!(s.execute("timeline.edit", &json!({"feature": cp_id, "set": {"moves": [{"occurrence": 9999, "translate": ["1", "0", "0"]}]}})).is_err());
+    assert!(s.execute("timeline.edit", &json!({"feature": cp_id, "set": {"moves": [{"occurrence": occ, "typo": 1}]}})).is_err());
+    assert_eq!(s.doc, doc_before_err);
+
+    // timeline.redefine with component.capture_position preserves dN parameter names and updates geometry.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": cp_id,
+            "command": "component.capture_position",
+            "params": {"moves": [{"occurrence": occ, "translate": ["dx + 5 mm", 0, 0], "angle": "theta"}]}
+        }),
+    );
+    at(centre(&mut s, occ), [15.0, 0.0, 0.0]);
+    let inspected_after = run(&mut s, "timeline.inspect", json!({"feature": cp_id}));
+    assert_eq!(inspected_after["inputs"][0]["param"], json!(first_param));
+    assert!(
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": cp_id, "command": "component.capture_position", "params": {"moves": [{"occurrence": 9999, "translate": [1, 0, 0]}]}})
+        )
+        .is_err()
+    );
+    at(centre(&mut s, occ), [15.0, 0.0, 0.0]);
+}
+
+#[test]
+fn capture_position_redefine_while_rolled_back_does_not_leak_transforms() {
+    let mut s = Session::default();
+    let (_, o1) = created(&mut s, "One");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, o2) = created(&mut s, "Two");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    run(&mut s, "occurrence.move", json!({"occurrence": o1, "translate": [10, 0, 0], "capture": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": o2, "translate": [0, 5, 0], "capture": false}));
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    at(centre(&mut s, o1), [10.0, 0.0, 0.0]);
+    at(centre(&mut s, o2), [0.0, 5.0, 0.0]);
+
+    let cp_idx = s.doc.feature_index(cp_id).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": cp_idx}));
+    at(centre(&mut s, o1), [0.0, 0.0, 0.0]);
+    at(centre(&mut s, o2), [0.0, 0.0, 0.0]);
+
+    let redef = run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": cp_id,
+            "command": "component.capture_position",
+            "params": {
+                "moves": [
+                    {"occurrence": o1, "translate": [20, 0, 0]},
+                    {"occurrence": o2, "translate": [0, 7, 0]}
+                ]
+            }
+        }),
+    );
+    assert_eq!(redef["rolled_back"], json!(true), "{redef}");
+    // While still rolled back behind marker, occurrences must remain at pre-capture (0, 0, 0).
+    at(centre(&mut s, o1), [0.0, 0.0, 0.0]);
+    at(centre(&mut s, o2), [0.0, 0.0, 0.0]);
+
+    run(&mut s, "timeline.roll_to", json!({}));
+    at(centre(&mut s, o1), [20.0, 0.0, 0.0]);
+    at(centre(&mut s, o2), [0.0, 7.0, 0.0]);
+}
+
+#[test]
+fn capture_position_isolates_failing_pending_move_and_validates_suppressed_edit() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "1"}));
+
+    let (_, o1) = created(&mut s, "Healthy");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (p_comp, o2) = created(&mut s, "BrokenParent");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    let (_, c_occ) = (
+        run(&mut s, "component.create", json!({"name": "HealthyWorldChild", "parent": p_comp, "grounded": false}))["component"].as_u64().unwrap(),
+        s.doc.occurrences.last().unwrap().id,
+    );
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    run(&mut s, "occurrence.move", json!({"occurrence": o1, "translate": ["dx", 0, 0], "capture": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": o2, "translate": ["10 mm / k", 0, 0], "capture": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c_occ, "path": [o2, c_occ], "space": "world", "translate": ["dx", 0, 0], "capture": false}));
+    // Break o2's pending expression without removing its pending transform.
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0"}));
+
+    let cap_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::CapturePosition { moves, .. } = &s.doc.feature(cap_id).unwrap().kind else {
+        panic!("expected CapturePosition");
+    };
+    let m1 = moves.iter().find(|m| m.occurrence == o1).expect("o1 move");
+    let mc = moves.iter().find(|m| m.occurrence == c_occ).expect("c_occ move");
+    assert_eq!(m1.translate[0].as_ref(), "dx", "healthy o1 must keep its expression");
+    assert_eq!(mc.translate[0].as_ref(), "dx", "healthy world child must keep its expression");
+    at(centre(&mut s, o1), [10.0, 0.0, 0.0]);
+    assert!((s.occurrence_placement(&[o2]).unwrap().world[3][0] - 10.0).abs() < 1e-6);
+    assert!((s.occurrence_placement(&[o2, c_occ]).unwrap().world[3][0] - 20.0).abs() < 1e-6);
+
+    run(&mut s, "parameters.change", json!({"name": "dx", "expression": "25 mm"}));
+    at(centre(&mut s, o1), [25.0, 0.0, 0.0]);
+    assert!((s.occurrence_placement(&[o2]).unwrap().world[3][0] - 10.0).abs() < 1e-6);
+    assert!((s.occurrence_placement(&[o2, c_occ]).unwrap().world[3][0] - 35.0).abs() < 1e-6);
+
+    // Eager validation in timeline.edit even when CapturePosition is suppressed or behind marker.
+    run(&mut s, "timeline.suppress", json!({"feature": cap_id, "suppressed": true}));
+    let doc_before = s.doc.clone();
+    let scale_rot = [[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let trans_rot = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 0.0, 0.0, 1.0]];
+    assert!(s.execute("timeline.edit", &json!({"feature": cap_id, "set": {"moves": [{"occurrence": o1, "rotation": scale_rot}]}})).is_err());
+    assert!(s.execute("timeline.edit", &json!({"feature": cap_id, "set": {"moves": [{"occurrence": o1, "rotation": trans_rot}]}})).is_err());
+    assert_eq!(s.doc, doc_before);
+
+    // Bug 2 regression: suppressed and rolled-back timeline.edit eagerly rejects invalid move expressions and zero rotation axis.
+    for state in ["suppressed", "rolled_back"] {
+        if state == "suppressed" {
+            run(&mut s, "timeline.suppress", json!({"feature": cap_id, "suppressed": true}));
+        } else {
+            run(&mut s, "timeline.suppress", json!({"feature": cap_id, "suppressed": false}));
+            let idx = s.doc.feature_index(cap_id).unwrap();
+            run(&mut s, "timeline.rollback", json!({"position": idx}));
+        }
+        let doc_snap = s.doc.clone();
+        for bad_set in [
+            json!({"moves": [{"occurrence": o1, "translate": ["missing_param", "0", "0"]}]}),
+            json!({"moves": [{"occurrence": o1, "translate": ["2 * (", "0", "0"]}]}),
+            json!({"moves": [{"occurrence": o1, "translate": ["1e12", "0", "0"]}]}),
+            json!({"moves": [{"occurrence": o1, "translate": ["0", "0", "0"], "rotate_axis": [0, 0, 0], "angle": "90 deg"}]}),
+        ] {
+            assert!(s.execute("timeline.edit", &json!({"feature": cap_id, "set": bad_set})).is_err(), "{state}: {bad_set}");
+        }
+        assert_eq!(s.doc, doc_snap, "{state}: failed edit must not mutate doc");
+        if state == "rolled_back" {
+            run(&mut s, "timeline.roll_to", json!({}));
+        }
+    }
+}
+
+#[test]
+fn capture_position_joint_driven_20644_isolation_across_suppress_rollback_and_reopen() {
+    let mut s = Session::default();
+    let (_, base_occ) = created(&mut s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base_occ, "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "body_name": "BaseBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let (_, arm_occ) = created(&mut s, "Arm");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [20, 0, 0], "body_name": "ArmBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Create Slider joint placing ArmBox aligned on BaseBox top (at [0..10, 0..10, 0..20]).
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 20]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+
+    // Pre-capture Plate [0..20, 0..10, 25..35] cut by ArmBox (initially at [0..10, 0..10, 20..40]).
+    // Measure pre-drive Plate cut volume and pre-capture offset plane Z on ArmBox top face (z=40).
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 25], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["ArmBox"], "operation": "cut", "keep_tools": true}));
+    let pre_plane =
+        run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 40]}, "offset": 0, "name": "PreArmTop"}))["feature"].as_u64().unwrap();
+    let plate_vol = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let plane_z = |s: &Session, name: &str| crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).unwrap().2.origin.z;
+    let base_vol = plate_vol(&s);
+    let base_z = plane_z(&s, "PreArmTop");
+
+    // Drive Rail by +20 mm and capture in timeline.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 20}));
+    let cp1 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == arm_occ).unwrap().base_transform, None);
+
+    // #20644 isolation: pre-capture Plate cut and PreArmTop must keep pre-capture pose while CP1 is active.
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-4, "active CP1 leaked joint pose into pre-capture Plate: {} vs {base_vol}", plate_vol(&s));
+    assert!(
+        (plane_z(&s, "PreArmTop") - base_z).abs() < 1e-6,
+        "active CP1 leaked joint pose into PreArmTop: {} vs {base_z}",
+        plane_z(&s, "PreArmTop")
+    );
+
+    // Post-capture offset plane sees driven pose (base_z + 20).
+    let post_top = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, base_z + 20.0]}, "offset": 0, "name": "PostArmTop"}));
+    let _ = post_top;
+    assert!((plane_z(&s, "PostArmTop") - (base_z + 20.0)).abs() < 1e-6);
+
+    // Suppress, unsuppress, rollback, roll_to, and save/reopen preserve pre-capture isolation.
+    run(&mut s, "timeline.suppress", json!({"feature": cp1, "suppressed": true}));
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-4);
+    assert!((plane_z(&s, "PreArmTop") - base_z).abs() < 1e-6);
+    assert!((plane_z(&s, "PostArmTop") - base_z).abs() < 1e-6);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp1, "suppressed": false}));
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-4);
+    assert!((plane_z(&s, "PreArmTop") - base_z).abs() < 1e-6);
+    assert!((plane_z(&s, "PostArmTop") - (base_z + 20.0)).abs() < 1e-6);
+
+    let idx = s.doc.feature_index(cp1).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": idx}));
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-4);
+    assert!((plane_z(&s, "PreArmTop") - base_z).abs() < 1e-6);
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!((plate_vol(&s) - base_vol).abs() < 1e-4);
+    assert!((plane_z(&s, "PreArmTop") - base_z).abs() < 1e-6);
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((plate_vol(&reopened) - base_vol).abs() < 1e-4);
+    assert!((plane_z(&reopened, "PreArmTop") - base_z).abs() < 1e-6);
+    assert!((plane_z(&reopened, "PostArmTop") - (base_z + 20.0)).abs() < 1e-6);
+    let _ = pre_plane;
+}
+
+#[test]
+fn capture_position_edit_cleanup_redefine_zero_delta_copy_and_rollback_persistence() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "ox", "expression": "2 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "theta", "expression": "90 deg"}));
+
+    // Parent rotated 90 deg around Z + nested Child + Copy of Parent + Free Part.
+    let (p_comp, p_occ1) = created(&mut s, "Parent");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-2, -2, -2]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": p_occ1, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let (_, c_occ) = (
+        run(&mut s, "component.create", json!({"name": "Child", "parent": p_comp, "grounded": false}))["component"].as_u64().unwrap(),
+        s.doc.occurrences.last().unwrap().id,
+    );
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let p_occ2 = run(&mut s, "occurrence.copy", json!({"component": p_comp, "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+    let (_, free_occ) = created(&mut s, "Free");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Item 3a: Zero-delta parametric move ("gap - gap" and "gap - 5 mm") still records and tracks parameter changes.
+    run(&mut s, "occurrence.move", json!({"occurrence": free_occ, "translate": ["gap - 5 mm", "gap - gap", 0], "capture": false}));
+    let cp_zero = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(cp_zero["captured"], json!(1));
+    let cp1 = cp_zero["feature"].as_u64().unwrap();
+    at(centre(&mut s, free_occ), [0.0, 0.0, 0.0]);
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "15 mm"}));
+    at(centre(&mut s, free_occ), [10.0, 0.0, 0.0]);
+
+    // Item 2b: timeline.edit reassigning moves (free_occ -> p_occ2) and clearing moves: [] cleans up unused base_transform.
+    run(&mut s, "timeline.edit", json!({"feature": cp1, "set": {"moves": [{"occurrence": p_occ2, "translate": ["10 mm", "0", "0"]}]}}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == free_occ).unwrap().base_transform, None);
+    assert!(s.doc.occurrences.iter().find(|o| o.id == p_occ2).unwrap().base_transform.is_some());
+    assert!((s.occurrence_placement(&[p_occ2]).unwrap().world[3][0] - 10.0).abs() < 1e-6);
+    assert!((s.occurrence_placement(&[p_occ1]).unwrap().world[3][0]).abs() < 1e-6);
+
+    run(&mut s, "timeline.edit", json!({"feature": cp1, "set": {"moves": []}}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == p_occ2).unwrap().base_transform, None);
+    assert!((s.occurrence_placement(&[p_occ2]).unwrap().world[3][0]).abs() < 1e-6);
+
+    // Item 2b nested World edit preserving vs omitting space/path + Item 4b same-occurrence nested reorder.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": c_occ, "path": [p_occ1, c_occ], "space": "world", "translate": [10, 0, 0], "capture": false}),
+    );
+    let cp_world = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    run(
+        &mut s,
+        "timeline.edit",
+        json!({"feature": cp_world, "set": {"moves": [{"occurrence": c_occ, "space": "world", "path": [p_occ1, c_occ], "translate": ["18 mm", "0", "0"]}]}}),
+    );
+    // Preserving space=world and path keeps +18 along world +X even though p_occ1 is rotated +90Z.
+    let w_after_world = s.occurrence_placement(&[p_occ1, c_occ]).unwrap().world;
+    assert!((w_after_world[3][0] - 18.0).abs() < 1e-6 && w_after_world[3][1].abs() < 1e-6, "{:?}", w_after_world[3]);
+    run(&mut s, "timeline.edit", json!({"feature": cp_world, "set": {"moves": [{"occurrence": c_occ, "translate": ["12 mm", "0", "0"]}]}}));
+    // Replacing moves without space/path defaults to Local (+12 in p_occ1's +90Z frame -> world +12 Y).
+    let w_after_local = s.occurrence_placement(&[p_occ1, c_occ]).unwrap().world;
+    assert!(w_after_local[3][0].abs() < 1e-6 && (w_after_local[3][1] - 12.0).abs() < 1e-6, "{:?}", w_after_local[3]);
+
+    // Item 2c: redefine with origin expression + multi-move on p_occ1 checks input_keys.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": cp_world,
+            "command": "component.capture_position",
+            "params": {
+                "moves": [
+                    {"occurrence": p_occ1, "origin": ["ox", 0, 0], "rotate_axis": [0, 0, 1], "angle": "theta", "translate": [0, 0, 0]},
+                    {"occurrence": p_occ1, "translate": [5, 0, 0]}
+                ]
+            }
+        }),
+    );
+    let inspect = run(&mut s, "timeline.inspect", json!({"feature": cp_world}));
+    assert!(inspect["inputs"].as_array().unwrap().len() >= 4, "{inspect}");
+    let before_ox = s.occurrence_placement(&[p_occ1]).unwrap().world[3];
+    run(&mut s, "parameters.change", json!({"name": "ox", "expression": "10 mm"}));
+    let after_ox = s.occurrence_placement(&[p_occ1]).unwrap().world[3];
+    assert!((after_ox[0] - before_ox[0]).abs() > 1.0 || (after_ox[1] - before_ox[1]).abs() > 1.0);
+
+    // Item 3b: occurrence.copy isolation across suppress & rollback.
+    run(&mut s, "timeline.suppress", json!({"feature": cp_world, "suppressed": true}));
+    assert!((s.occurrence_placement(&[p_occ2]).unwrap().world[3][1] - 40.0).abs() < 1e-6);
+    assert!((s.occurrence_placement(&[p_occ1]).unwrap().world[3][0]).abs() < 1e-6);
+    run(&mut s, "timeline.suppress", json!({"feature": cp_world, "suppressed": false}));
+
+    // Item 3c: Save/reopen while suppressed (without rollback), save/reopen while rolled back before CP1,
+    // and capturing a new CapturePosition while rolled back before CP1.
+    run(&mut s, "timeline.suppress", json!({"feature": cp_world, "suppressed": true}));
+    let mut reopened_sup = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((reopened_sup.occurrence_placement(&[p_occ1]).unwrap().world[3][0]).abs() < 1e-6);
+    run(&mut reopened_sup, "timeline.suppress", json!({"feature": cp_world, "suppressed": false}));
+    assert!((reopened_sup.occurrence_placement(&[p_occ1]).unwrap().world[3][0] - after_ox[0]).abs() < 1e-6);
+
+    let idx_cp1 = s.doc.feature_index(cp1).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": idx_cp1}));
+    let mut reopened_rb = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened_rb.doc.marker, Some(idx_cp1));
+    run(&mut reopened_rb, "occurrence.move", json!({"occurrence": free_occ, "translate": [7, 0, 0], "capture": false}));
+    let cp_rb = run(&mut reopened_rb, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    at(centre(&mut reopened_rb, free_occ), [7.0, 0.0, 0.0]);
+    run(&mut reopened_rb, "timeline.roll_to", json!({}));
+    at(centre(&mut reopened_rb, free_occ), [7.0, 0.0, 0.0]);
+    let _ = cp_rb;
+
+    // Item 4c: Mixed-ID revert_position atomicity.
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": free_occ, "translate": [3, 0, 0], "capture": false}));
+    let doc_snap = s.doc.clone();
+    let pending_snap = s.pending_moves.clone();
+    assert!(s.execute("component.revert_position", &json!({"occurrences": [free_occ, 99999]})).is_err());
+    assert_eq!(s.doc, doc_snap);
+    assert_eq!(s.pending_moves, pending_snap);
+
+    // Item 5: selection.delete of referenced occurrence + suppress does not panic.
+    run(&mut s, "select.set", json!({"items": [{"type": "occurrence", "path": [p_occ1]}]}));
+    let _ = s.execute("selection.delete", &json!({}));
+    let _ = s.execute("timeline.suppress", &json!({"feature": cp_world, "suppressed": true}));
+}
+
+#[test]
+fn capture_position_rotational_align_persistence_and_reorder() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
+    let (_, o_base) = created(&mut s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": o_base, "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BaseBox"}));
+    // Tilt BaseBox 90 deg about X so its top face normal tilts onto -Y.
+    run(&mut s, "occurrence.move", json!({"occurrence": o_base, "axis": [1, 0, 0], "angle": "90 deg", "move_grounded": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let (_, o_part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PartBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Non-parallel rotational align(capture: false) followed by parametric move -> capture -> save/reopen -> suppress.
+    run(&mut s, "occurrence.align", json!({"occurrence": o_part, "from_face": [25, 5, 10], "to_face": [5, -10, 5], "capture": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": o_part, "translate": ["dx", 0, 0], "capture": false}));
+    let cp1 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::CapturePosition { moves, .. } = &s.doc.feature(cp1).unwrap().kind else {
+        panic!("expected CapturePosition");
+    };
+    assert!(moves[0].rotation.is_some(), "rotational align should persist rotation matrix");
+
+    let pos_after = centre(&mut s, o_part);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    at(centre(&mut reopened, o_part), [pos_after[0], pos_after[1], pos_after[2]]);
+    run(&mut reopened, "parameters.change", json!({"name": "dx", "expression": "25 mm"}));
+    at(centre(&mut reopened, o_part), [pos_after[0] + 15.0, pos_after[1], pos_after[2]]);
+    run(&mut reopened, "timeline.suppress", json!({"feature": cp1, "suppressed": true}));
+    at(centre(&mut reopened, o_part), [25.0, 5.0, 5.0]);
+}
+
+#[test]
+fn capture_position_session_new_syncs_unsynced_document_moves_and_joints() {
+    let mut s = Session::default();
+    let (_, occ_a) = created(&mut s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ_a, "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxA"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let (_, _occ_b) = created(&mut s, "Slider");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "BoxB"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let jid = run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}))["joint"]
+        .as_u64()
+        .unwrap();
+
+    let (_, occ_c) = created(&mut s, "Mover");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "BoxC"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Build an unsynced Document where CapturePosition exists in doc.features, while occurrences and joints
+    // still hold pre-capture values/transforms (Bug A: Session::with_model must not short-circuit sync).
+    let mut doc = (*s.doc).clone();
+    if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == occ_c) {
+        o.base_transform = Some(solidcraft_doc::IDENTITY);
+        o.transform = solidcraft_doc::IDENTITY;
+    }
+    if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == jid) {
+        j.base_values = Some(vec![0.0]);
+        j.values = vec![0.0];
+        j.captured = None;
+    }
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::CapturePosition {
+            moves: vec![solidcraft_doc::CapturedOccurrenceMove {
+                occurrence: occ_c,
+                space: solidcraft_doc::MoveSpace::Local,
+                translate: ["15 mm".into(), "0 mm".into(), "0 mm".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: vec![solidcraft_doc::CapturedJoint { joint: jid, values: vec![20.0], exprs: Vec::new() }],
+        },
+        None,
+    )
+    .unwrap();
+
+    let synced = Session::new(doc);
+    let world_c = synced.occurrence_placement(&[occ_c]).unwrap().world;
+    assert!((world_c[3][0] - 15.0).abs() < 1e-6, "occ_c remained unsynced: {:?}", world_c[3]);
+    let joint = synced.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+    assert_eq!(joint.captured, Some(vec![20.0]));
+    assert_eq!(joint.values, vec![20.0]);
+}
+
+/// A mesh body has one face, the whole body. A look given to that face (a pick on the mesh in
+/// the view selects its face) hid every body look from then on: a mesh in a component painted
+/// red from the top of the design stayed in the face's grey, and its opacity stayed at the
+/// face's 0.41 (#22573). A body look on a mesh now replaces its face look; a solid keeps its own.
+#[test]
+fn a_body_look_on_a_mesh_in_a_component_replaces_the_look_on_its_one_face() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-22573-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("Chip.stl");
+    // A tetrahedron with 10 mm legs; its slanted side is x + y + z = 10.
+    let facet = |[a, b, c]: [[i32; 3]; 3]| {
+        let v = |p: [i32; 3]| format!("vertex {} {} {}\n", p[0], p[1], p[2]);
+        format!("facet normal 0 0 0\nouter loop\n{}{}{}endloop\nendfacet\n", v(a), v(b), v(c))
+    };
+    let corners = [
+        [[0, 0, 0], [0, 10, 0], [10, 0, 0]],
+        [[0, 0, 0], [10, 0, 0], [0, 0, 10]],
+        [[0, 0, 0], [0, 0, 10], [0, 10, 0]],
+        [[10, 0, 0], [0, 10, 0], [0, 0, 10]],
+    ];
+    std::fs::write(&stl, format!("solid t\n{}endsolid t\n", corners.into_iter().map(facet).collect::<String>())).unwrap();
+    let mut s = Session::default();
+    created(&mut s, "Door");
+    // Insert Mesh puts the mesh in a component of its own, here inside Door.
+    run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let world = s.world_state().unwrap();
+    let mesh = world.bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    assert_eq!(world.body(&mesh).unwrap().body.face_count(), 1);
+    // The grey and opacity the reporter's mesh face kept, then the face of the solid.
+    run(&mut s, "appearance.assign", json!({"faces":[{"body":mesh,"point":[3,3,4]}],"color":"#c4c7cc","opacity":0.41}));
+    run(&mut s, "appearance.assign", json!({"faces":[{"body":"Block","point":[35,5,10]}],"color":"#00ff00"}));
+    let look = |s: &Session, name: &str| {
+        let world = s.world_state().unwrap();
+        let b = world.body(name).unwrap();
+        (s.doc.model_face_look(b, 0).map(|l| (l.color, l.opacity)), s.doc.face_colors(b).len())
+    };
+    assert_eq!(look(&s, &mesh), (Some(([196, 199, 204], 0.41)), 1));
+    for opacity in [1.0, 0.5, 1.0] {
+        run(&mut s, "appearance.assign", json!({"bodies":[mesh],"color":"#ff0000","opacity":opacity}));
+        assert_eq!(look(&s, &mesh), (Some(([255, 0, 0], opacity)), 0), "the mesh shows its body look at opacity {opacity}");
+    }
+    run(&mut s, "appearance.assign", json!({"bodies":["Block"],"color":"#0000ff"}));
+    let world = s.world_state().unwrap();
+    let block = world.body("Block").unwrap();
+    assert_eq!(s.doc.face_colors(block).iter().map(|(_, l)| l.color).collect::<Vec<_>>(), [[0, 255, 0]], "a solid keeps its face look");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Total closed-body volume of the assembly, mm³, as `assembly.mass_properties` counts it.
+fn assembly_volume(s: &mut Session) -> f64 {
+    let r = run(s, "assembly.mass_properties", json!({}));
+    r["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap().iter()).filter_map(|b| b["volume_mm3"].as_f64()).sum()
+}
+
+/// #23999: Disable turns a placement and everything inside it off without taking it out of the
+/// assembly: its bodies are still there (and visible), still counted in mass and the bill of
+/// materials, and selected as before; only the view draws them see-through and lets a click
+/// through their faces. It is saved with the design, undone, and every path is checked first.
+#[test]
+fn disabling_a_placement_keeps_it_in_the_assembly_and_undoes() {
+    let mut s = Session::default();
+    // A 10 mm cube part, a 2 × 3 × 4 mm block inside it as a sub-part, and a 5 mm cube beside.
+    let (_, parent) = created(&mut s, "Parent");
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length":2,"width":3,"height":4}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let body = |s: &Session, path: &[u64]| s.occurrence_bodies(path, false).unwrap()[0].clone();
+    let (parent_body, child_body, other_body) = (body(&s, &[parent]), body(&s, &[parent, child]), body(&s, &[other]));
+    let volume = 1000.0 + 24.0 + 125.0;
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6);
+    let parts = run(&mut s, "assembly.bom", json!({}))["total_occurrences"].clone();
+    let undo = s.undo.len();
+
+    let r = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!((r["enabled"].clone(), r["changed"].clone(), r["disabled_occurrences"].clone()), (json!(false), json!(1), json!([[parent]])));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert!(s.occurrence_disabled(&[parent]) && !s.occurrence_disabled(&[parent, child]), "the child's own state is untouched");
+    assert!(!s.occurrence_enabled(&[parent, child]), "but its parent turns it off");
+    assert!(s.body_disabled(&parent_body) && s.body_disabled(&child_body) && !s.body_disabled(&other_body));
+    assert_eq!(s.disabled_bodies().len(), 2);
+    // Still in the assembly: shown, weighed and counted as before.
+    assert!(s.body_visible(&parent_body) && s.body_visible(&child_body));
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6, "a disabled part keeps its mass");
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["total_occurrences"], parts);
+    // Selection is unchanged: the disabled part's body and placement still select.
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":parent_body},{"type":"occurrence","path":[parent]}]}));
+    assert_eq!(s.selection.len(), 2);
+    // The design saves it, and asking again changes nothing.
+    assert_eq!(crate::as_saved(&s.doc, &s.visibility, &Default::default()).visibility.disabled_occurrences, vec![vec![parent]]);
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":false}));
+    let steps = s.undo.len();
+    let again = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent], vec![other]], "kept in its place");
+    assert_eq!(s.undo.len(), steps, "no undo step");
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":true}));
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent]]);
+
+    // A bad path is refused before anything changes.
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other],[987654]],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other]]})).is_err());
+    assert!(s.occurrence_enabled(&[other]));
+
+    run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":true}));
+    assert!(s.visibility.disabled_occurrences.is_empty() && !s.body_disabled(&child_body));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.body_disabled(&child_body), "undo turns it off again");
+    while s.undo.len() > undo {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.visibility.disabled_occurrences.is_empty(), "back to before the first Disable");
+}
+
+#[test]
+fn a_copy_of_a_suppressed_pattern_is_not_mirrored() {
+    let (mut s, _, _) = mirror_parts();
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20}));
+    run(&mut s, "timeline.suppress", json!({"feature": r["feature"], "suppressed": true}));
+    let copy = *s.doc.inactive_pattern_occurrences().iter().next().unwrap();
+    let count = s.doc.occurrences.len();
+    let e = s.execute("component.mirror", &json!({"components": [copy.to_string()], "plane": "YZ"})).unwrap_err();
+    assert!(e.to_string().contains("suppressed"), "{e}");
+    assert_eq!(s.doc.occurrences.len(), count);
 }

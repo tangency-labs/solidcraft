@@ -30,6 +30,18 @@ use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
+/// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
+#[must_use]
+pub fn refine_circle(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    single: [f64; 2],
+    trim: [f64; 2],
+    fit: Option<([f64; 3], f64, [f64; 3])>,
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    solidcore::eval::sphere::refine_circle(knots, homogeneous, single, trim, fit)
+}
+
 /// The clamped B-spline of `degree` through `points` in order, on `[0, 1]`, each point at its
 /// share of the polygon's length (chord-length parameters) and the knots their averages (The
 /// NURBS Book, eq. 9.8), and the kernel's certified bound of how far the curve misses a point
@@ -270,6 +282,23 @@ pub fn rebuild(curve: &Curve, degree: usize, spans: usize) -> Result<(Curve, f64
     })?
 }
 
+/// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
+/// common domain: the kernel's certified bound ([`certified_distance`]), every rounding
+/// counted, so no point `a(t)` is farther than it from `b(t)`. For a caller that fits a curve
+/// of its own and must know it lies within a tolerance of what it fits (laid on the fit's
+/// parameters). It is the bound [`rebuild`] and [`rebuild_within`] already report; asking it
+/// adds no proof to them.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid spline; the kernel's status otherwise
+/// (curves on different domains, a rational spline it does not certify yet).
+pub fn curve_distance(a: &Curve, b: &Curve) -> Result<f64> {
+    let (na, nb) = (nurb_of(a)?, nurb_of(b)?);
+    run("curve_fit::curve_distance", |_| {
+        Ok(Ok(certified_distance(&na, &nb)?))
+    })?
+}
+
 /// `curve` refitted as a clamped spline of `degree` on `[0, 1]` within `tolerance` of it at
 /// every parameter (mapped onto `[0, 1]`), through its two ends, the start leaving along
 /// `start` and the end reached along `end` where they are given, and the kernel's certified
@@ -367,16 +396,7 @@ pub fn rebuild_within(
     })?
 }
 
-/// What [`fit_spline_bounds`] certifies, in the points' units.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FitSplineBounds {
-    /// How far, at most, a point given with a fit point is from the curve there
-    /// ([`interpolation_bound`]); 0 without such points.
-    pub deviation: f64,
-    /// How far, at most, the curve is from the polygon through its fit points, each span
-    /// against its chord at the same share of the span ([`certified_distance`]).
-    pub bulge: f64,
-}
+pub use solidcore_record::curve_query::FitSplineBounds;
 
 impl Answer for FitSplineBounds {}
 

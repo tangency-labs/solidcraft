@@ -1,7 +1,29 @@
 use super::*;
-use crate::brep::eval::SurfaceEval;
 use crate::linkage::surface_jet;
 use solidcore_record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_services::eval_surface::ExactSurface;
+
+/// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
+struct Exact<'a>(&'a ExactSurface);
+
+impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        self.0.point(uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.derivs(u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
+        self.0.partials(u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
+}
 
 /// A homogeneous point of an edge.
 fn eval_edge_h(e: &IsoEdge, t: f64) -> SplineResult<HPoint> {
@@ -20,7 +42,7 @@ fn spec() -> IsoSpec<'static> {
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
 /// form (rational quadratic quarter arcs, as SMLib holds circles); run backwards when `reverse`.
 fn arc(frame: Frame, r: f64, [a0, a1]: [f64; 2], reverse: bool) -> IsoEdge {
-    let (form, [t0, t1]) = crate::brep::form::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
+    let (form, [t0, t1]) = solidcraft_kernel_api::forms::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
     let Curve::RationalSpline { knots, homogeneous } = form else { panic!("a circle's form is rational") };
     let h: Vec<HPoint> = homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
     let p = knots.len() - h.len() - 1;
@@ -53,7 +75,7 @@ fn window() -> Vec<IsoEdge> {
 /// The sphere round the window, met with continuity `order` (1 … 4): its outward normal, the way
 /// it leaves into the window, and its jet.
 fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
-    let sphere = SurfaceEval::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
+    let sphere = ExactSurface::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
     move |k, ts| {
         let e = &edges[k];
         ts.iter()
@@ -68,7 +90,7 @@ fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -
                     2 => sv.normalized().unwrap() * -1.0,
                     _ => su.normalized().unwrap(),
                 };
-                let jet = (order >= 2).then(|| surface_jet(&sphere, uv, normal, leave, order).unwrap());
+                let jet = (order >= 2).then(|| surface_jet(&Exact(&sphere), uv, normal, leave, order).unwrap());
                 Ok(Some(Across { leave, normal, bend: None, jet }))
             })
             .collect()
@@ -90,12 +112,12 @@ fn off_sphere(fill: &IsoFill) -> f64 {
 }
 
 /// The fill's one patch as a surface record, to be evaluated independently of the fill.
-fn record(fill: &IsoFill) -> SurfaceEval {
+fn record(fill: &IsoFill) -> ExactSurface {
     let s = &fill.patches[0].surface;
     let [nu, nv] = s.count();
     let homogeneous = (0..nu).map(|i| (0..nv).map(|j| s.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
     let [u_knots, v_knots] = s.knots().clone();
-    SurfaceEval::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
+    ExactSurface::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
 }
 
 /// The largest jump of order `k` (2 … 4) across the window's edges, clear of the corners: the
@@ -249,7 +271,7 @@ fn beside_by<'a>(
 /// Whether any patch of the fill folds (its normal reverses between neighbouring samples).
 fn any_fold(fill: &IsoFill) -> bool {
     fill.patches.iter().any(|p| {
-        let s = SurfaceEval::new(&Surface::RationalSpline {
+        let s = ExactSurface::new(&Surface::RationalSpline {
             u_knots: p.surface.knots()[0].clone(),
             v_knots: p.surface.knots()[1].clone(),
             homogeneous: (0..p.surface.count()[0])
@@ -301,7 +323,7 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
-    let s = SurfaceEval::new(&Surface::RationalSpline {
+    let s = ExactSurface::new(&Surface::RationalSpline {
         u_knots: p.surface.knots()[0].clone(),
         v_knots: p.surface.knots()[1].clone(),
         homogeneous: (0..p.surface.count()[0])
@@ -427,4 +449,159 @@ fn a_fill_is_the_same_to_the_last_bit_every_time() {
     assert_eq!(a.patches, b.patches, "the ring");
     let (a, b) = (centre(&mut g0), centre(&mut g0));
     assert_eq!(a.patches, b.patches, "about a centre");
+}
+
+#[test]
+fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface() {
+    let corners = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
+    let edges = (0..4)
+        .map(|i| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[i], corners[(i + 1) % 4]], weights: None })
+        .collect::<Vec<_>>();
+    let (sides, _) = loop_sides(&edges, 1f64.to_radians());
+    let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
+    assert_eq!(quilt.unknowns, 0);
+    let points = [Vec3::new(5.0, 5.0, 3.0)];
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }).unwrap();
+    assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
+    assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
+    let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
+    assert!(fill.achieved.point_deviation <= spec().tol);
+    assert!(fill.patches[0].surface.eval(0.5, 0.5).unwrap().dist(points[0]) <= spec().tol);
+    assert!(fill.patches[0].surface.degree().iter().all(|p| *p >= 2));
+    for guide in [points[0], Vec3::new(5.7, 4.6, 3.0)] {
+        let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &[guide], ..spec() }).unwrap();
+        let p = &fill.patches[0];
+        assert!(fill.achieved.point_deviation <= spec().tol);
+        assert!(!any_fold(&fill));
+        for (side, edge) in edges.iter().enumerate() {
+            for i in 0..=24 {
+                let t = i as f64 / 24.0;
+                let (uv, _) = station_on(side, t);
+                assert!(p.surface.eval(uv[0], uv[1]).unwrap().dist(eval_edge_h(edge, t).unwrap().project().unwrap()) < 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
+    let corners = [Vec3::ZERO, Vec3::X * 10.0, Vec3::new(10.0, 10.0, 0.0), Vec3::Y * 10.0];
+    let edges = (0..4)
+        .map(|i| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[i], corners[(i + 1) % 4]], weights: None })
+        .collect::<Vec<_>>();
+    let result = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &[Vec3::new(5.0, 5.0, 3.0)], crown: 0.05, ..spec() });
+    assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
+}
+
+#[test]
+fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular() {
+    let corners = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
+    let edges = (0..4)
+        .map(|i| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[i], corners[(i + 1) % 4]], weights: None })
+        .collect::<Vec<_>>();
+    let normals = [-Vec3::Y, Vec3::X, Vec3::Y, -Vec3::X];
+    for guide in [Vec3::new(5.0, 5.0, 7.0), Vec3::new(5.3, 4.8, 3.0)] {
+        let mut across = |k: usize, ts: &[f64]| Ok(vec![Some(Across { normal: normals[k], leave: Vec3::Z, bend: None, jet: None }); ts.len()]);
+        let fill = iso_fill(&edges, &mut across, &IsoSpec { points: &[guide], ..spec() }).unwrap();
+        assert!(fill.achieved.point_deviation <= spec().tol);
+        assert!(fill.achieved.normal_deviation <= spec().angle_tol);
+        assert!(!any_fold(&fill), "a corner conflict must not pinch the surface");
+        let p = &fill.patches[0];
+        for (side, normal) in normals.iter().enumerate() {
+            for i in 0..37 {
+                let t = CLASH_SHARE + (1.0 - 2.0 * CLASH_SHARE) * (i as f64 + 0.37) / 37.0;
+                let (uv, _) = station_on(side, t);
+                let (_, u, v) = p.surface.derivs(uv).unwrap();
+                let actual = u.cross(v).normalized().unwrap();
+                assert!(actual.dot(*normal).abs().clamp(0.0, 1.0).acos() <= spec().angle_tol, "side {side}, t={t}");
+            }
+        }
+        for uv in [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]] {
+            let (angle, u, v) = corner_angle(p, uv);
+            assert!((angle - 90.0).abs() < 1e-6 && u > 1.0 && v > 1.0, "{angle}, {u}, {v}");
+        }
+        for (side, edge) in edges.iter().enumerate() {
+            for i in 0..=24 {
+                let t = i as f64 / 24.0;
+                let (uv, _) = station_on(side, t);
+                assert!(p.surface.eval(uv[0], uv[1]).unwrap().dist(eval_edge_h(edge, t).unwrap().project().unwrap()) < 1e-10);
+            }
+        }
+    }
+    let corner = Asked::near(1, [(Some(0), 0.02), (None, 1.0)]);
+    assert_eq!(corner.order(), 0, "G1 is incompatible with both fixed corner tangents");
+    assert!(!corner.held);
+    let transition = Asked::near(1, [(Some(0), 1.5 * CLASH_SHARE), (None, 1.0)]);
+    assert_eq!(transition.order(), 1);
+    assert!(transition.fade > 0.0 && transition.fade < 1.0 && transition.held);
+}
+
+#[test]
+fn exact_quad_cap_reproduces_a_rational_quarter_cylinder_with_split_directed_sides() {
+    use crate::bspline::CurveN;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let arc = [HPoint::weighted(Vec3::X, 1.0), HPoint::weighted(Vec3::new(1.0, 1.0, 0.0), w), HPoint::weighted(Vec3::Y, 1.0)];
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let cut = 0.375;
+    let curve = |[a, b]: [f64; 2], z: f64, reverse: bool| {
+        let (k, h) = segment(2, &knots, &arc, a, b).unwrap();
+        let values = |p: HPoint| [p.x, p.y, p.z + p.w * z, p.w];
+        let spline = if reverse {
+            CurveN { degree: 2, knots: k.iter().rev().map(|&t| (b - t) / (b - a)).collect(), ctrl: h.into_iter().rev().map(values).collect() }
+        } else {
+            CurveN { degree: 2, knots: k.iter().map(|&t| (t - a) / (b - a)).collect(), ctrl: h.into_iter().map(values).collect() }
+        };
+        (if reverse { [1.0 - b, 1.0 - a] } else { [a, b] }, spline)
+    };
+    let line = |a: Vec3, b: Vec3| {
+        ([0.0, 1.0], CurveN { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[a.x, a.y, a.z, 1.0], [b.x, b.y, b.z, 1.0]] })
+    };
+    let mut bottom = [curve([0.0, cut], 0.0, false), curve([cut, 1.0], 0.0, false)];
+    let right = [line(Vec3::Y, Vec3::Y + Vec3::Z * 2.0)];
+    let top = [curve([cut, 1.0], 2.0, true), curve([0.0, cut], 2.0, true)];
+    let left = [line(Vec3::X + Vec3::Z * 2.0, Vec3::X)];
+    let cap = quad_cap([&bottom, &right, &top, &left]).unwrap();
+    for i in 0..=100 {
+        let u = i as f64 / 100.0;
+        let h = arc[0] * (1.0 - u).powi(2) + arc[1] * (2.0 * u * (1.0 - u)) + arc[2] * u.powi(2);
+        let point = h.project().unwrap();
+        for v in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            assert!(cap.eval(u, v).unwrap().dist(point + Vec3::Z * (2.0 * v)) < 1e-11, "u={u}, v={v}");
+        }
+    }
+    assert!(quad_cap([&bottom, &left, &top, &right]).is_err(), "crossed rim order is invalid");
+    bottom[1].0[0] += 1e-5;
+    assert!(quad_cap([&bottom, &right, &top, &left]).is_err(), "a missing rim interval must not be interpolated");
+    bottom[1].0[0] = cut;
+    bottom[1].1.ctrl[1][3] = f64::INFINITY;
+    assert!(quad_cap([&bottom, &right, &top, &left]).is_err(), "hostile homogeneous data is refused");
+}
+
+#[test]
+fn quad_cap_adapter_keeps_source_pieces_intact_on_success_and_refusal() {
+    use crate::bspline::CurveN;
+    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    let sides = std::array::from_fn::<_, 4, _>(|i| {
+        let [a, b] = [corners[i], corners[(i + 1) % 4]];
+        vec![([0., 1.], CurveN { degree: 1, knots: vec![0., 0., 1., 1.], ctrl: vec![[a[0], a[1], 0., 1.], [b[0], b[1], 0., 1.]] })]
+    });
+    let saved = sides.clone();
+    let surface = quad_cap(sides.each_ref().map(Vec::as_slice)).unwrap();
+    assert!(surface.eval(0.3, 0.7).unwrap().dist(Vec3::new(0.3, 0.7, 0.)) < 1e-13);
+    assert_eq!(sides, saved);
+    let mut gap = sides.clone();
+    gap[0][0].0[0] = 0.125;
+    let saved = gap.clone();
+    assert!(quad_cap(gap.each_ref().map(Vec::as_slice)).is_err());
+    assert_eq!(gap, saved);
+    let mut negative = sides.clone();
+    negative[2][0].1.ctrl[0][3] = -1.;
+    let saved = negative.clone();
+    assert!(quad_cap(negative.each_ref().map(Vec::as_slice)).is_err());
+    assert_eq!(negative, saved);
+    let mut over = sides.clone();
+    over[0] = vec![sides[0][0].clone(); CAP_MAX_PIECES + 1];
+    let saved = over.clone();
+    assert!(quad_cap(over.each_ref().map(Vec::as_slice)).is_err());
+    assert_eq!(over, saved);
 }

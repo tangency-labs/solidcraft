@@ -50,7 +50,7 @@ fn pending_and_reverted_moves_replace_cached_transforms() {
     h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[20,0,0],"capture":false})).unwrap();
     let moved = super::model_placement(&mut h.app, &[occurrence]).unwrap();
     assert!(!Arc::ptr_eq(&first, &moved));
-    assert!((solidcraft_engine::doc::apply_point(&moved.world, solidcore_record::Vec3::ZERO).x - 20.0).abs() < 1e-9);
+    assert!((solidcraft_engine::doc::apply_point(&moved.world, cad_values::Vec3::ZERO).x - 20.0).abs() < 1e-9);
     rows_find_what_the_session_finds(&mut h);
     h.app.run("component.revert_position", json!({"occurrences":[occurrence]})).unwrap();
     let reverted = super::model_placement(&mut h.app, &[occurrence]).unwrap();
@@ -192,7 +192,7 @@ fn a_face_picked_in_the_viewport_opens_the_browser_to_its_placements_body() {
         !h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&format!("b:{second}")),
         "the body's row is closed away"
     );
-    let face = Sel::Face { body: second.clone(), index: 0, point: solidcore_record::Vec3::new(55.0, 5.0, 10.0) };
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
     crate::viewport::select(&mut h.app, Some(face), false, false);
     assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()));
     h.frames(2);
@@ -237,42 +237,30 @@ fn browser_rows_start_closed_closes_placements_even_with_components_start_open()
     assert!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&row), "off again, it is open again");
 }
 
-/// #8768: while the Browser's rows start closed (Preferences › Layout), a pick in the 3D view
-/// opens, closes and scrolls nothing, and neither the pick nor a body under the pointer has its
-/// placement looked up to mark the rows above it: on a large assembly that lookup names every
-/// placement again after each edit. With the preference off again, the rows above the hovered
-/// body are marked (#3009); a picked face marks its feature's row, not its body's (#9848).
+/// #25420: enabling "Browser rows start closed" keeps initial rows collapsed without disabling 3D
+/// viewport selection reveal (`reveal_pick`) or ancestor highlighting (`Lit::of`).
 #[test]
-fn a_pick_in_the_viewport_leaves_the_browser_alone_while_its_rows_start_closed() {
+fn a_pick_in_the_viewport_reveals_its_body_even_while_rows_start_closed() {
     let (mut h, _, occurrence) = fixture();
     assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
     let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let first = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
     let second = super::model_placement(&mut h.app, &[copy]).unwrap().bodies[0].world.clone();
     h.app.ui.show_browser = true;
-    // Both placements open by hand, their Bodies folders closed as they start.
-    h.app.tree.expanded.extend([super::occurrence_key(&[occurrence]), super::occurrence_key(&[copy])]);
     h.frames(2);
-    let (collapsed, expanded, order) = (
-        h.app.tree.collapsed.clone(),
-        h.app.tree.expanded.clone(),
-        h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone(),
-    );
-    let point = solidcore_record::Vec3::new(55.0, 5.0, 10.0);
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&[occurrence]), false), "first placement starts closed");
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&[copy]), false), "second placement starts closed");
+
+    let point = cad_values::Vec3::new(55.0, 5.0, 10.0);
     crate::viewport::select(&mut h.app, Some(Sel::Face { body: second.clone(), index: 0, point }), false, false);
-    assert!(h.app.tree.reveal.is_none(), "nothing to scroll to");
+    assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()), "3D pick schedules reveal");
     h.frames(3);
-    assert!(!h.app.session.selection.is_empty(), "the face is picked");
-    assert_eq!((&h.app.tree.collapsed, &h.app.tree.expanded), (&collapsed, &expanded), "every row stays open or closed as it was");
-    assert_eq!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order, order, "the same rows are drawn");
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert!(lit.paths.is_empty(), "no row above the picked or hovered body is marked: {:?}", lit.paths);
-    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "the placements were not walked for the pick or the pointer");
-    assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": false}))["ok"], true);
-    // The call's frames took the hover from the pointer, which is elsewhere.
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert_eq!(lit.paths, [vec![copy]], "the placement above the hovered body, which also holds the picked face, once");
+    assert!(h.app.tree.reveal.is_none(), "the revealed body row was drawn and scrolled to");
+    let order = &h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order;
+    assert!(order.contains(&format!("b:{second}")), "picked body is revealed in the Browser");
+    assert!(!order.contains(&format!("b:{first}")), "other placements remain closed");
+    h.app.viewport.hover = None;
+    assert_eq!(super::Lit::of(&mut h.app).paths, [vec![copy]], "ancestor placement is marked");
 }
 
 /// #8768: while the Browser's rows start closed, a new design's Bodies and Sketches folders list
@@ -424,7 +412,7 @@ fn render_browser_swatch_resolves_face_body_component_then_physical_material() {
     assert_eq!(swatch(&h).name, "ABS - Red");
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"appearance":"ABS - Blue"})).unwrap();
     assert_eq!(swatch(&h).name, "ABS - Blue");
-    let point = solidcore_record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     h.app.run("appearance.assign", json!({"body":"Body1","faces":[point],"appearance":"ABS - Red"})).unwrap();
     let state = crate::open_meshing::session_world(&h.app.session);
     let body = state.body("Body1").unwrap();
@@ -509,13 +497,13 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     let group = group["group"].as_u64().unwrap();
     open_move(&mut h);
     h.frames(2);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()), "{names:?}");
     assert!(!h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the group label selects; it does not fold");
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(body_names(&h.app).is_empty(), "clicking the group again clears those bodies");
-    click(&mut h, "fold:Pair (2)");
+    click(&mut h, "fold:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the arrow still folds the group");
     assert!(body_names(&h.app).is_empty());
 
@@ -632,10 +620,69 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     click(&mut h, "row:Left");
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.selection, vec![Sel::Body { name: "Left".into() }]);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "a group click folds when no command wants bodies");
     click(&mut h, "row:Bodies");
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
+}
+
+/// A part placed twice lists its features under each placement, and each row is keyed by its
+/// own placement (`o:<id>/f:<feature>`): the eye, a click and a double-click on the second
+/// placement's feature row act on the second placement, not the first. The rows shared one key
+/// `f:<feature>` before, so the second placement's clicks landed on the first's row.
+#[test]
+fn a_part_placed_twice_feature_rows_act_on_the_placement_clicked() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    let plate = h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[60,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.ui.show_browser = true;
+    for occurrence in [first, second] {
+        let scope = super::occurrence_key(&[occurrence]);
+        super::open_path(&mut h.app, &[occurrence]);
+        h.app.tree.open_row(&scope);
+        h.app.tree.expanded.insert(format!("{scope}/features"));
+    }
+    h.frames(2);
+    let scope = super::occurrence_key(&[second]);
+    let bodies_of = |h: &Harness, occurrence: u64| h.app.session.feature_bodies(&[plate], Some((component, &[occurrence])));
+    let hidden = |h: &Harness, occurrence: u64| {
+        let names = bodies_of(h, occurrence);
+        assert!(!names.is_empty(), "placement {occurrence} has the plate");
+        names.iter().all(|name| h.app.session.visibility.hidden_bodies.contains(name))
+    };
+    assert_ne!(bodies_of(&h, first), bodies_of(&h, second), "each placement has its own plate");
+
+    // The eye on the second placement's row hides the second plate only.
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(hidden(&h, second), "the second placement's plate is hidden");
+    assert!(!hidden(&h, first), "the first placement's plate stays shown");
+    h.step(&json!({"click": {"handle": format!("eye:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert!(!hidden(&h, second), "a second eye click shows it again");
+
+    // A click selects the feature from the second placement's row.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: plate }]);
+    assert_eq!(h.app.session.active_component, 0, "a plain click only selects");
+
+    // A double-click edits the feature in the second placement.
+    h.step(&json!({"click": {"handle": format!("row:browser-feature:{scope}:{plate}")}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == plate)), "the editor opened");
+    assert_eq!(h.app.session.active_component, component);
+    assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([second].as_slice()), "the placement clicked, not the first");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+
+    // Row keys: a placement's row is `<placement>/f:<id>` and still names the feature.
+    assert_eq!(super::sel_of_key(&format!("{scope}/f:{plate}")), Some(Sel::Feature { id: plate }));
+    assert_eq!(super::sel_of_key(&format!("f:{plate}")), Some(Sel::Feature { id: plate }));
 }
 
 #[test]
@@ -711,7 +758,7 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
             h.app.run("browser.order", json!({"folder":"bodies","order":saved})).unwrap();
         }
         // The old layout: groups in creation order, then the loose items by their saved place.
-        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n} ({}): {}}}", items.len(), items.join(","))).collect();
+        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n}: {}}}", items.join(","))).collect();
         let mut loose: Vec<&str> = BODIES.into_iter().filter(|b| !groups.iter().any(|(_, items)| items.contains(b))).collect();
         loose.sort_by_key(|b| saved.iter().position(|s| s == b).unwrap_or(usize::MAX));
         expected.extend(loose.into_iter().map(String::from));
@@ -730,6 +777,9 @@ fn placements_start_closed_and_the_preference_opens_them_as_before() {
         super::drawn_occurrences().into_iter().map(|(path, _, _, open)| (path, open)).collect()
     }
     let mut h = crate::scenario::Harness::new();
+    // Tall enough that Expand All, which opens Document Settings and the folders above the
+    // placements too, leaves every placement row on screen (rows out of view are not drawn).
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
     h.app.ui.show_browser = true;
     let sub = h.app.run("component.create", json!({"name":"Sub"})).unwrap();
     let outer = vec![sub["occurrence"].as_u64().unwrap()];
@@ -785,7 +835,7 @@ fn find_in_browser_opens_placements_that_start_closed() {
 fn a_body_keeps_a_faint_bar_while_one_of_its_faces_is_selected() {
     let (mut h, component, occurrence) = fixture();
     let body = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
-    let point = solidcore_record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     let state = crate::open_meshing::session_world(&h.app.session);
     let face = solidcraft_engine::doc::appearance::face_index_at(state.body(&body).unwrap(), point).unwrap();
     let row = |app: &mut crate::SolveApp| {
@@ -909,9 +959,18 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     // One copy keeps the component's bare name; every other is named by its placement.
     let placed = bodies.iter().find(|name| name.as_str() != "Wheel").cloned().expect("a repeated copy, named by its placement");
     drop(world);
+    // Hold the worker before it walks, so "not yet" is the state the frame really sees, not a race
+    // with a fast walk (it flaked when the worker landed before the frame's own poll).
+    let (open, gate) = std::sync::mpsc::channel();
+    super::model::BODY_PATHS_GATE.with(|held| *held.borrow_mut() = Some(gate));
     crate::browser::prepare_body_paths(&mut h.app);
+    assert!(super::model::BODY_PATHS_GATE.with(|held| held.borrow().is_none()), "the walk went to a worker");
     assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "the frame names nothing: the walk runs beside it");
     assert!(crate::browser::placed_body_path(&h.app, &placed).is_none(), "nothing to mark yet");
+    // Another frame while the walk is still running returns without it.
+    crate::browser::prepare_body_paths(&mut h.app);
+    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "a frame never waits for the walk");
+    open.send(()).unwrap();
     // It lands a frame or two later.
     let mut ready = false;
     for _ in 0..2000 {
@@ -926,4 +985,200 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     let path = crate::browser::placed_body_path(&h.app, &placed).expect("the placed body's path");
     let placement = h.app.session.occurrence_placement(&path).unwrap();
     assert!(placement.bodies.iter().any(|b| b.world == placed), "{placed} is named at {path:?}");
+}
+
+/// Building the Browser's body-by-component index uses `Document::model_body_components` (one
+/// pass over features and bodies) and groups every body into its exact owning component.
+#[test]
+fn body_rename_reuses_the_browser_history_index() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "base": [20, 0, 0], "operation": "new"})).unwrap();
+    let feature = h.app.session.doc.features[0].id;
+    super::prepare_model(&mut h.app);
+    let model = h.app.tree.model.as_mut().unwrap();
+    assert_eq!(model.position(&h.app.session, feature), Some(0));
+    assert_eq!(model.feature_bodies(feature, Some((0, &[]))), ["Body1"]);
+    let builds = super::model::PLACES_BUILT.with(std::cell::Cell::get);
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        h.app.run(command, params).unwrap();
+        super::prepare_model(&mut h.app);
+        let model = h.app.tree.model.as_mut().unwrap();
+        assert_eq!(model.position(&h.app.session, feature), Some(0));
+        assert_eq!(model.feature_bodies(feature, Some((0, &[]))), [name]);
+        assert_eq!(super::model::PLACES_BUILT.with(std::cell::Cell::get), builds, "{command} rebuilt the history index");
+    }
+}
+
+#[test]
+fn browser_model_groups_multi_component_bodies_identically() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "RootBox"})).unwrap();
+    h.app.run("component.create", json!({"name": "Alpha", "grounded": false})).unwrap();
+    let alpha = h.app.session.active_component;
+    for k in 0..4 {
+        h.app.run("solid.cylinder", json!({"radius": 2, "height": 6, "base": [k * 10, 0, 0], "body_name": format!("A{k}")})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Beta", "grounded": false})).unwrap();
+    let beta = h.app.session.active_component;
+    for k in 0..3 {
+        h.app.run("solid.cylinder", json!({"radius": 2, "height": 6, "base": [k * 10, 20, 0], "body_name": format!("B{k}")})).unwrap();
+    }
+    let model = super::model::Model::new(&h.app.session);
+    let state = h.app.session.model.state();
+    for (i, body) in state.bodies.iter().enumerate() {
+        let owner = h.app.session.doc.model_body_component(body);
+        assert!(model.bodies.get(&owner).is_some_and(|list| list.contains(&i)), "body {} missing from component {owner}", body.name);
+    }
+    assert_eq!(model.bodies.get(&0).map(Vec::len), Some(1));
+    assert_eq!(model.bodies.get(&alpha).map(Vec::len), Some(4));
+    assert_eq!(model.bodies.get(&beta).map(Vec::len), Some(3));
+}
+
+#[test]
+fn clicking_a_nested_occurrence_in_the_viewport_reveals_its_row_without_opening_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.show_browser = true;
+    let sub_a = h.app.run("component.create", json!({"name": "SubA"})).unwrap()["occurrence"].as_u64().unwrap();
+    let part_a = h.app.run("component.create", json!({"name": "PartA"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PlateA"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let sub_b = h.app.run("component.create", json!({"name": "SubB"})).unwrap()["occurrence"].as_u64().unwrap();
+    let part_b = h.app.run("component.create", json!({"name": "PartB"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "PlateB"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+
+    let path_a = vec![sub_a, part_a];
+    let path_b = vec![sub_b, part_b];
+    let key_sub_a = super::occurrence_key(&[sub_a]);
+    let key_part_a = super::occurrence_key(&path_a);
+    let key_sub_b = super::occurrence_key(&[sub_b]);
+    let key_part_b = super::occurrence_key(&path_b);
+    let body_a = h.app.session.occurrence_bodies(&path_a, false).unwrap()[0].clone();
+    h.frames(2);
+    assert!(!super::is_open(&h.app, &key_sub_a, true) && !super::is_open(&h.app, &key_sub_b, true));
+
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path_a.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path_a));
+    assert!(h.app.tree.reveal.is_none());
+    assert!(super::is_open(&h.app, &key_sub_a, true), "ancestor placement opens");
+    assert!(!super::is_open(&h.app, &key_part_a, true), "clicked placement itself stays closed");
+    assert!(!h.app.tree.expanded.contains(&format!("{key_part_a}/bodies")), "target Bodies folder is not expanded");
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none(), "occurrence reveal acknowledged once presented");
+    assert!(super::drawn_occurrences().iter().any(|(path, _, _, open)| path == &path_a && !*open), "clicked nested placement row is drawn closed");
+    assert!(
+        !h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&format!("b:{body_a}")),
+        "body inside the clicked placement stays hidden"
+    );
+    let sub_a_comp = h.app.session.doc.occurrences.iter().find(|o| o.id == sub_a).unwrap().component;
+    let lit = super::Lit::of(&mut h.app);
+    assert_eq!(lit.placement(&h.app.session.doc, &[sub_a], sub_a_comp), super::Mark::Branch);
+
+    // Selecting another nested component closes the previously auto-opened ancestor cleanly.
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path_b.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path_b));
+    assert!(!super::is_open(&h.app, &key_sub_a, true), "previous auto-opened ancestor closes again");
+    assert!(!h.app.tree.collapsed.contains(&key_sub_a), "auto-closing does not mark an untouched ancestor as user-collapsed");
+    assert!(super::is_open(&h.app, &key_sub_b, true), "new ancestor opens");
+    assert!(!super::is_open(&h.app, &key_part_b, true), "new target stays closed");
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none());
+    assert!(super::drawn_occurrences().iter().any(|(path, _, _, open)| path == &path_b && !*open));
+    assert!(!super::drawn_occurrences().iter().any(|(path, ..)| path == &path_a));
+
+    // An ancestor opened by hand stays open across later viewport component picks.
+    click(&mut h, &format!("fold:occurrence:{sub_a}"));
+    assert!(super::is_open(&h.app, &key_sub_a, true));
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path_b }), false, false);
+    assert!(super::is_open(&h.app, &key_sub_a, true), "hand-opened ancestor stays open");
+}
+
+#[test]
+fn clicking_an_off_screen_occurrence_scrolls_it_into_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.show_browser = true;
+    let first = h.app.run("component.create", json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let mut last = first;
+    for i in 1..=80 {
+        last = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [20.0 * f64::from(i), 0, 0]})).unwrap()["occurrence"]
+            .as_u64()
+            .unwrap();
+    }
+    h.frames(2);
+    let target = vec![last];
+    assert!(!super::drawn_occurrences().iter().any(|(path, ..)| path == &target), "target placement starts below the scroll clip");
+
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: target.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&target));
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&target), true), "target placement stays closed");
+
+    let arrived = (0..240).any(|_| {
+        h.frames(1);
+        super::drawn_occurrences().iter().any(|(path, _, _, open)| path == &target && !*open) && h.app.tree.reveal_occurrence.is_none()
+    });
+    assert!(arrived, "the off-screen placement row was never scrolled into view and acknowledged");
+}
+
+#[test]
+fn reveal_pick_follows_shared_panel_open_state_over_show_browser_flag() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.show_browser = true;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer, inner];
+    let outer_key = super::occurrence_key(&[outer]);
+    h.frames(2);
+    assert!(super::panel_open(&h.app));
+
+    // Shared panel host still reports the Browser open even if the legacy window flag differs.
+    h.app.ui.show_browser = false;
+    assert!(super::panel_open(&h.app));
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path));
+    assert!(super::is_open(&h.app, &outer_key, true));
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&path), true));
+
+    h.app.ui.show_browser = true;
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none());
+
+    // Closing the shared panel prevents reveal_pick even if show_browser is still true.
+    super::close_shared_panel(&mut h.app, "browser");
+    assert!(!super::panel_open(&h.app));
+    h.app.tree.close_row(&outer_key);
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path }), false, false);
+    assert!(h.app.tree.reveal_occurrence.is_none());
+    assert!(!super::is_open(&h.app, &outer_key, true));
+}
+
+#[test]
+fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
+    let mut h = crate::scenario::Harness::new();
+    assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer, inner];
+    let outer_key = super::occurrence_key(&[outer]);
+    h.app.ui.show_browser = true;
+    h.frames(2);
+    assert!(!super::is_open(&h.app, &outer_key, false));
+
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path));
+    assert!(super::is_open(&h.app, &outer_key, false));
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&path), false));
+    assert_eq!(super::Lit::of(&mut h.app).paths, std::slice::from_ref(&path));
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none());
 }

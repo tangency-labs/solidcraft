@@ -13,7 +13,7 @@
 //! need the read B-rep renumbered into that order first. After the read the B-rep
 //! records its geometry owners under arena identities ([`Brep::use_arena_naming`]),
 //! as a kernel-built B-rep does. Runners whose own `key_of` identities name the
-//! geometry (the naming audit, `plan/findings/general--difftest-import-naming-audit.md`)
+//! geometry (the naming audit, finding `general--difftest-import-naming-audit`)
 //! keep their naming.
 //!
 //! This is the file-source counterpart of `own_builder` (the shim-built sources).

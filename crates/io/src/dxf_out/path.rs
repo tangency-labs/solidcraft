@@ -3,10 +3,10 @@
 //! Admission precedes recognition and fitting. A failed conversion returns no partial path;
 //! piece errors always refer to the original input, including after arc splitting or fitting.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 use solidcraft_geom::MAX_FIT_PIECES;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::dxf::export as geometry;
+use solidcraft_kernel::dxf::export as geometry;
 
 use super::DxfShape;
 use crate::{IoError, Result};
@@ -81,7 +81,8 @@ pub fn admit_path(path: DxfPath<'_>, style: DxfPathStyle) -> Result<()> {
     geometry::admit_path(parts(path).0, style).map_err(refusal)
 }
 
-/// Convert a bounded path without dropping, reordering or modifying its pieces.
+/// Convert a bounded path without dropping, reordering or modifying its pieces, except that the
+/// polyline style merges a piece written as one point on the 1e-9 grid into its neighbours.
 /// The kernel owns exact geometry; the existing bounded fitter is the one arc fitter.
 pub fn path_shapes(path: DxfPath<'_>, style: DxfPathStyle) -> Result<Vec<DxfShape>> {
     admit_path(path, style)?;
@@ -121,7 +122,11 @@ fn fitted(segs: &[Seg2], tolerance: f64) -> Result<Vec<DxfShape>> {
             push_shape(&mut shapes, exact(seg, piece)?)?;
             continue;
         }
-        let adjusted = seg.fit_arcs(tolerance).ok_or_else(|| piece.invalid("curve could not be fitted within the arc fitting budget"))?;
+        // proved when the work runs certified (Certify Geometry), sampled when it runs fast
+        let certify = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
+        let adjusted = seg
+            .fit_arcs_within(tolerance, Some(MAX_FIT_PIECES), certify)
+            .ok_or_else(|| piece.invalid("curve could not be fitted within the arc fitting budget"))?;
         if adjusted.is_empty() {
             return Err(piece.invalid("fitting produced no pieces"));
         }

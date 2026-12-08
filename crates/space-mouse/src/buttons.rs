@@ -77,7 +77,8 @@ const MEASURED: &[Row] = &[
     (0x046d, 0xc62b, 27, Short, Some(Action::RotationLock)),
     // SpaceMouse Enterprise (256f:c633): our own measurement on a SpaceMouse Enterprise,
     // 2026-11-13 (all 31 keys, short and long, read from its HID reports 0x1c and 0x1d).
-    // Each row is one printed key; a long press reports the key's own id.
+    // Each row is one printed key; a long press reports the key's own id. The rows are in the
+    // order a settings list shows them (`measured`): views, V1–V3, 1–12, keyboard keys, the lock.
     (0x256f, 0xc633, 1, Short, Some(Action::Menu)),
     (0x256f, 0xc633, 2, Short, Some(Action::Fit)),
     (0x256f, 0xc633, 3, Short, Some(Action::ViewTop)),
@@ -86,9 +87,12 @@ const MEASURED: &[Row] = &[
     (0x256f, 0xc633, 5, Long, Some(Action::ViewLeft)),
     (0x256f, 0xc633, 6, Short, Some(Action::ViewFront)),
     (0x256f, 0xc633, 6, Long, Some(Action::ViewBack)),
-    (0x256f, 0xc633, 9, Short, Some(Action::Roll)),
     (0x256f, 0xc633, 11, Short, Some(Action::ViewIso)), // printed "ISO"
-    (0x256f, 0xc633, 13, Short, None),                  // printed "1"; 14 to 22 are "2" to "10"
+    (0x256f, 0xc633, 9, Short, Some(Action::Roll)),
+    (0x256f, 0xc633, 103, Short, None), // printed "V1"; 104, 105 are "V2", "V3"
+    (0x256f, 0xc633, 104, Short, None),
+    (0x256f, 0xc633, 105, Short, None),
+    (0x256f, 0xc633, 13, Short, None), // printed "1"; 14 to 22 are "2" to "10"
     (0x256f, 0xc633, 14, Short, None),
     (0x256f, 0xc633, 15, Short, None),
     (0x256f, 0xc633, 16, Short, None),
@@ -98,21 +102,89 @@ const MEASURED: &[Row] = &[
     (0x256f, 0xc633, 20, Short, None),
     (0x256f, 0xc633, 21, Short, None),
     (0x256f, 0xc633, 22, Short, None),
+    (0x256f, 0xc633, 77, Short, None), // printed "11"
+    (0x256f, 0xc633, 78, Short, None), // printed "12"
     (0x256f, 0xc633, 23, Short, Some(Action::Esc)),
     (0x256f, 0xc633, 24, Short, Some(Action::Alt)),
     (0x256f, 0xc633, 25, Short, Some(Action::Shift)),
     (0x256f, 0xc633, 26, Short, Some(Action::Ctrl)),
-    (0x256f, 0xc633, 27, Short, Some(Action::RotationLock)),
-    (0x256f, 0xc633, 36, Short, Some(Action::Enter)),
-    (0x256f, 0xc633, 37, Short, Some(Action::Delete)),
-    (0x256f, 0xc633, 77, Short, None),  // printed "11"
-    (0x256f, 0xc633, 78, Short, None),  // printed "12"
-    (0x256f, 0xc633, 103, Short, None), // printed "V1"; 104, 105 are "V2", "V3"
-    (0x256f, 0xc633, 104, Short, None),
-    (0x256f, 0xc633, 105, Short, None),
     (0x256f, 0xc633, 175, Short, Some(Action::Tab)),
     (0x256f, 0xc633, 176, Short, Some(Action::Space)),
+    (0x256f, 0xc633, 36, Short, Some(Action::Enter)),
+    (0x256f, 0xc633, 37, Short, Some(Action::Delete)),
+    (0x256f, 0xc633, 27, Short, Some(Action::RotationLock)),
 ];
+
+/// What is printed on a measured key: its text (`T`, `Esc`, `V1`), or a symbol, which the interface
+/// names in the user's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Printed {
+    Text(&'static str),
+    /// The roll arrow (rolls the view by 90°).
+    Roll,
+    /// The padlock (the key that switches the rotation lock).
+    Lock,
+}
+
+use Printed::Text;
+
+/// What is printed on each measured key, to name it in the interface instead of its number. Same
+/// measurements as [`MEASURED`].
+const PRINTED: &[(u16, u16, u8, Printed)] = &[
+    // SpaceMouse Pro (046d:c62b)
+    (0x046d, 0xc62b, 1, Text("Menu")),
+    (0x046d, 0xc62b, 2, Text("Fit")),
+    (0x046d, 0xc62b, 3, Text("T")),
+    (0x046d, 0xc62b, 5, Text("R")),
+    (0x046d, 0xc62b, 6, Text("F")),
+    (0x046d, 0xc62b, 9, Printed::Roll),
+    (0x046d, 0xc62b, 13, Text("1")),
+    (0x046d, 0xc62b, 14, Text("2")),
+    (0x046d, 0xc62b, 15, Text("3")),
+    (0x046d, 0xc62b, 16, Text("4")),
+    (0x046d, 0xc62b, 23, Text("Esc")),
+    (0x046d, 0xc62b, 24, Text("Alt")),
+    (0x046d, 0xc62b, 25, Text("Shift")),
+    (0x046d, 0xc62b, 26, Text("Ctrl")),
+    (0x046d, 0xc62b, 27, Printed::Lock),
+    // SpaceMouse Enterprise (256f:c633)
+    (0x256f, 0xc633, 1, Text("Menu")),
+    (0x256f, 0xc633, 2, Text("Fit")),
+    (0x256f, 0xc633, 3, Text("T")),
+    (0x256f, 0xc633, 5, Text("R")),
+    (0x256f, 0xc633, 6, Text("F")),
+    (0x256f, 0xc633, 9, Printed::Roll),
+    (0x256f, 0xc633, 11, Text("ISO")),
+    (0x256f, 0xc633, 13, Text("1")),
+    (0x256f, 0xc633, 14, Text("2")),
+    (0x256f, 0xc633, 15, Text("3")),
+    (0x256f, 0xc633, 16, Text("4")),
+    (0x256f, 0xc633, 17, Text("5")),
+    (0x256f, 0xc633, 18, Text("6")),
+    (0x256f, 0xc633, 19, Text("7")),
+    (0x256f, 0xc633, 20, Text("8")),
+    (0x256f, 0xc633, 21, Text("9")),
+    (0x256f, 0xc633, 22, Text("10")),
+    (0x256f, 0xc633, 23, Text("Esc")),
+    (0x256f, 0xc633, 24, Text("Alt")),
+    (0x256f, 0xc633, 25, Text("Shift")),
+    (0x256f, 0xc633, 26, Text("Ctrl")),
+    (0x256f, 0xc633, 27, Printed::Lock),
+    (0x256f, 0xc633, 36, Text("Enter")),
+    (0x256f, 0xc633, 37, Text("Delete")),
+    (0x256f, 0xc633, 77, Text("11")),
+    (0x256f, 0xc633, 78, Text("12")),
+    (0x256f, 0xc633, 103, Text("V1")),
+    (0x256f, 0xc633, 104, Text("V2")),
+    (0x256f, 0xc633, 105, Text("V3")),
+    (0x256f, 0xc633, 175, Text("Tab")),
+    (0x256f, 0xc633, 176, Text("Space")),
+];
+
+/// What is printed on button `number` of this device, or `None` for a key we have not measured.
+pub fn printed(vendor: u16, product: u16, number: u8) -> Option<Printed> {
+    PRINTED.iter().find(|row| (row.0, row.1, row.2) == (vendor, product, number)).map(|row| row.3)
+}
 
 /// The highest button number a row may have.
 const MAX_NUMBER: usize = u8::MAX as usize;
@@ -130,6 +202,19 @@ pub fn long_defaults(vendor: u16, product: u16) -> Option<BTreeMap<u8, Action>> 
     from_rows(MEASURED, vendor, product, Long)
 }
 
+/// Every button we have measured on this device, with or without a default job, in the order of its
+/// rows in [`MEASURED`] (the printed groups, not the numbers): the keys a settings list can show
+/// before any of them is pressed, in the order to show them. Empty for a device we haven't measured.
+pub fn measured(vendor: u16, product: u16) -> Vec<u8> {
+    let mut numbers: Vec<u8> = Vec::new();
+    for row in MEASURED.iter().filter(|row| row.0 == vendor && row.1 == product) {
+        if let Some(number) = u8::try_from(row.2).ok().filter(|&number| number >= 1 && !numbers.contains(&number)) {
+            numbers.push(number);
+        }
+    }
+    numbers
+}
+
 fn from_rows(rows: &[Row], vendor: u16, product: u16, hold: Hold) -> Option<BTreeMap<u8, Action>> {
     let out: BTreeMap<u8, Action> = rows
         .iter()
@@ -145,6 +230,23 @@ fn from_rows(rows: &[Row], vendor: u16, product: u16, hold: Hold) -> Option<BTre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_lists_every_key_once_with_or_without_a_job() {
+        let enterprise = measured(0x256f, 0xc633);
+        assert_eq!(enterprise.len(), 31, "all 31 keys, a key with a long row once");
+        for number in [3, 9, 13, 22, 27, 77, 78, 103, 105, 176] {
+            assert!(enterprise.contains(&number), "{number}");
+        }
+        let at = |number: u8| enterprise.iter().position(|&n| n == number).unwrap_or_else(|| panic!("{number}"));
+        // Printed order: the views, V1–V3, 1–12 (numbers 13–22, then 77 and 78), the keyboard keys, the lock.
+        assert_eq!((at(1), at(9), at(103), at(105), at(13)), (0, 6, 7, 9, 10), "{enterprise:?}");
+        assert_eq!((at(22), at(77), at(78), at(23)), (19, 20, 21, 22), "11 and 12 right after 10: {enterprise:?}");
+        assert_eq!(enterprise.last(), Some(&27), "the lock last: {enterprise:?}");
+        let pro = measured(0x046d, 0xc62b);
+        assert_eq!(pro, [1, 2, 3, 5, 6, 9, 13, 14, 15, 16, 23, 24, 25, 26, 27], "the Pro's table is in printed order already");
+        assert!(measured(0x1234, 0x5678).is_empty());
+    }
 
     #[test]
     fn pro_rows_resolve() {
@@ -210,6 +312,26 @@ mod tests {
         assert_eq!(from_rows(rows, 1, 2, Long).map(|t| t.len()), Some(1));
         assert!(from_rows(rows, 1, 3, Short).is_none());
         assert!(from_rows(rows, 1, 4, Short).is_none());
+    }
+
+    /// Every measured key of the Enterprise has its printed name, and only measured keys have one.
+    #[test]
+    fn printed_names_cover_the_measured_keys() {
+        assert_eq!(printed(0x256f, 0xc633, 3), Some(Text("T")));
+        assert_eq!(printed(0x256f, 0xc633, 13), Some(Text("1")));
+        assert_eq!(printed(0x256f, 0xc633, 78), Some(Text("12")));
+        assert_eq!(printed(0x256f, 0xc633, 176), Some(Text("Space")));
+        assert_eq!(printed(0x256f, 0xc633, 9), Some(Printed::Roll));
+        assert_eq!(printed(0x046d, 0xc62b, 27), Some(Printed::Lock));
+        assert_eq!(printed(0x256f, 0xc633, 4), None);
+        assert_eq!(printed(0, 0, 1), None);
+        for &(vendor, product, number, _, _) in MEASURED {
+            let number = u8::try_from(number).unwrap();
+            assert!(printed(vendor, product, number).is_some(), "button {number} of {vendor:04x}:{product:04x} has no name");
+        }
+        for &(vendor, product, number, _) in PRINTED {
+            assert!(MEASURED.iter().any(|row| (row.0, row.1, row.2) == (vendor, product, usize::from(number))), "{number} is not measured");
+        }
     }
 
     #[test]

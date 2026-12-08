@@ -10,6 +10,11 @@ ignore = [
   # gives these crates a private key.
   { id = "RUSTSEC-2023-0071", reason = "rsa here verifies public-key OpenPGP signatures only; no private-key operations" },
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint here is used for public-key signature verification only; no secret-key arithmetic" },
+  # curve25519-dalek 4.1.3 (through pgp) picks its AVX-512 backend only when built with a nightly
+  # compiler; every SolidCraft build uses the stable rustc in rust-toolchain.toml, so it runs the
+  # serial or AVX2 backend, which the advisory says are fine. The fix is only in 5.1.0, which pgp
+  # 0.21 cannot take yet: drop this line when pgp moves to curve25519-dalek 5.1.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.x needs a nightly compiler; we build with stable only" },
 ]
 
 [bans]

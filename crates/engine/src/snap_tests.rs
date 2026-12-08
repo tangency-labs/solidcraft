@@ -4,8 +4,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::snap::{SnapKind, SnapPoint, SnapSource, snap_points, snap_points_from};
 use crate::{Sel, Session};
@@ -318,4 +319,38 @@ fn nearby_holes_far_from_the_origin_keep_a_centre_each() {
     // A point found twice, rounded a little differently, is still one.
     let twice = vec![(a, SnapKind::End, rim(a)), (a + Vec3::new(1e-9, 0.0, 0.0), SnapKind::End, rim(a))];
     assert_eq!(crate::snap::merged(twice, "Body1").len(), 1);
+}
+
+/// Where the kernel joins two pieces of one edge (a ball's seam ending on a rim, #18508) the
+/// pick finds no vertex, and an edge's snap points offer no end there either: for a ball cut by
+/// a slot, its seam ends on the x = 7 wall's rim at `(7, 0, 12.5 − √(12.5² − 7²))`; for a ball
+/// with its top cut off level, on the ring of pieces at z = 15.
+#[test]
+fn an_edge_a_balls_seam_splits_offers_no_end_where_its_pieces_meet() {
+    let slot = json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"});
+    let cap = json!({"corner": [-20, -20, 15], "length": 40, "width": 40, "height": 15, "operation": "cut"});
+    let seam_end = Vec3::new(7.0, 0.0, 12.5 - (12.5f64 * 12.5 - 49.0).sqrt());
+    for (name, cut) in [("slot", slot), ("cap", cap)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 12.5, "center": [0, 0, 12.5]}));
+        run(&mut s, "solid.box", cut);
+        let st = s.model.state();
+        let b = st.bodies.first().unwrap();
+        let m = b.mesh();
+        let ends = b.running_on();
+        let inside: Vec<Vec3> = (0..m.edges.len())
+            .flat_map(|i| [(i, 0), (i, 1)])
+            .filter(|&(i, k)| ends.at(i, k))
+            .filter_map(|(i, k)| if k == 0 { m.edges[i].first() } else { m.edges[i].last() }.copied())
+            .collect();
+        assert!(!inside.is_empty(), "{name}: the seam ends on a rim");
+        if name == "slot" {
+            assert!(inside.iter().any(|p| p.dist(seam_end) < 1e-6), "{name}: {inside:?}");
+        }
+        for (i, e) in m.edges.iter().enumerate().filter(|(i, _)| m.edge_pickable(*i)) {
+            let got = snap_points(&s, &sel(json!({"type": "edge", "body": b.name, "index": i, "point": e[e.len() / 2]})));
+            let at_join: Vec<Vec3> = of(&got, SnapKind::End).into_iter().filter(|p| inside.iter().any(|q| q.dist(*p) < 1e-6)).collect();
+            assert!(at_join.is_empty(), "{name}, edge {i}: an end where two pieces meet {at_join:?} in {got:?}");
+        }
+    }
 }

@@ -11,6 +11,8 @@
 //! change can move it; a face link takes its name when its sketch is next edited. A link a
 //! sketch's plane was placed by (`auto_face`) keeps its name. The last release warns about the
 //! newer format number and opens the design, the links being found by their points.
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
@@ -18,7 +20,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         return Ok(());
     };
     // The sweeps along more than one curve, by id.
-    let sweeps: Vec<u64> = features
+    let sweeps: HashSet<u64> = features
         .iter()
         .filter(|f| f.get("type").and_then(Value::as_str) == Some("sweep"))
         .filter(|f| ["path", "path_edges"].iter().any(|k| f.get(*k).and_then(Value::as_array).is_some_and(|p| p.len() > 1)))
@@ -36,7 +38,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
                 if key == "face_name" && placed {
                     continue;
                 }
-                if link.get(key).and_then(Value::as_str).is_some_and(|name| sweeps.iter().any(|id| names_face_of(name, *id))) {
+                if link.get(key).and_then(Value::as_str).is_some_and(|name| names_face_of_any(name, &sweeps)) {
                     link.remove(key);
                     if key != "face_name" {
                         link.insert("name_dropped".into(), Value::Bool(true));
@@ -48,10 +50,20 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     Ok(())
 }
 
-/// Whether the persistent name `name` holds a face of feature `id` (`F<id>:`).
-fn names_face_of(name: &str, id: u64) -> bool {
-    let tag = format!("F{id}:");
-    name.match_indices(&tag).any(|(at, _)| !name.get(..at).and_then(|before| before.chars().next_back()).is_some_and(|c| c.is_ascii_alphanumeric()))
+/// Whether the persistent name `name` holds a face of one of the features `ids` (`F<id>:`, not
+/// preceded by a letter or digit), reading each tag once.
+fn names_face_of_any(name: &str, ids: &HashSet<u64>) -> bool {
+    name.match_indices('F').any(|(at, _)| {
+        if name.get(..at).and_then(|before| before.chars().next_back()).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let rest = &name[at + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0
+            && (digits == 1 || !rest.starts_with('0'))
+            && rest.as_bytes().get(digits) == Some(&b':')
+            && rest[..digits].parse::<u64>().is_ok_and(|id| ids.contains(&id))
+    })
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 //! B-spline times degree 1 along the extrusion vector (a circle extruded along its axis, and a
 //! circle revolved in a plane through the axis, become the cylinder and ring torus they are, so
 //! whole turns keep a periodic parameter); OFFSET_SURFACE of an analytic surface
-//! becomes that surface moved along its normal; HYPERBOLA and PARABOLA become exact rational
+//! becomes that surface moved along its normal, and of a spline (or a sweep read as one) the
+//! kernel's certified bicubic offset of it over its own (u, v); HYPERBOLA and PARABOLA become exact rational
 //! quadratic and quadratic splines.
 //!
 //! Profiles are bounded where the face needs them: a line, a conic or an open conic over the
@@ -23,6 +24,7 @@ use solidcore_record::brep::{Curve as BCurve, Surface as BSurface};
 use super::{MAX_NESTING, R, frame, map_bspline_curve, unsupported, v3};
 use crate::assembly::SweptSurface;
 use crate::geom::{Axis1, Curve, P3, Placement, Surface};
+use solidcore::math::det;
 use solidcore_record::brep::Frame;
 use std::sync::Arc;
 
@@ -54,17 +56,17 @@ fn p3(v: Vec3) -> P3 {
 pub(super) fn hyperbola_spline(p: &Placement, a: f64, b: f64, t0: f64, t1: f64) -> BCurve {
     let n = (((t1 - t0) / HYPERBOLA_STEP).ceil() as usize).clamp(1, MAX_PIECES);
     let dt = (t1 - t0) / n as f64;
-    let w = (0.5 * dt).cosh();
+    let w = det::cosh(0.5 * dt);
     let at = |c: f64, s: f64| p.at(a * c, b * s, 0.0);
     let mut knots = vec![t0; 3];
-    let first = at(t0.cosh(), t0.sinh());
+    let first = at(det::cosh(t0), det::sinh(t0));
     let mut homogeneous = vec![[first[0], first[1], first[2], 1.0]];
     for i in 0..n {
         let ta = t0 + dt * i as f64;
         let (tm, tb) = (ta + 0.5 * dt, ta + dt);
-        let m = at(tm.cosh() / w, tm.sinh() / w);
+        let m = at(det::cosh(tm) / w, det::sinh(tm) / w);
         homogeneous.push([m[0] * w, m[1] * w, m[2] * w, w]);
-        let e = at(tb.cosh(), tb.sinh());
+        let e = at(det::cosh(tb), det::sinh(tb));
         homogeneous.push([e[0], e[1], e[2], 1.0]);
         let k = if i + 1 == n { t1 } else { tb };
         knots.extend([k, k]);
@@ -119,7 +121,7 @@ fn basis(c: &Curve) -> R<&Curve> {
 /// The conic angle of a point in the conic's plane.
 fn conic_angle(p: &Placement, radii: [f64; 2], q: Vec3) -> f64 {
     let d = q - v3(p.origin);
-    (d.dot(v3(p.y())) / radii[1]).atan2(d.dot(v3(p.ref_direction)) / radii[0])
+    det::atan2(d.dot(v3(p.y())) / radii[1], d.dot(v3(p.ref_direction)) / radii[0])
 }
 
 /// The STEP parameter of `q` (a point on, or projected into the plane of, a planar curve):
@@ -133,7 +135,7 @@ fn planar_param(c: &Curve, q: Vec3) -> Option<f64> {
         Curve::Line { origin, direction, magnitude } => (q - v3(*origin)).dot(v3(*direction)) / magnitude,
         Curve::Circle { position, radius } => conic_angle(position, [*radius; 2], q),
         Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => conic_angle(position, [*semi_axis_1, *semi_axis_2], q),
-        Curve::Hyperbola { position, semi_imag_axis, .. } => (local(position).1 / semi_imag_axis).asinh(),
+        Curve::Hyperbola { position, semi_imag_axis, .. } => det::asinh(local(position).1 / semi_imag_axis),
         Curve::Parabola { position, focal_dist } => local(position).1 / (2.0 * focal_dist),
         _ => return None,
     };
@@ -479,14 +481,14 @@ fn conic_side_arc(c: &Curve, o: Vec3, e: Vec3, near: f64, tube: Option<(f64, f64
     let (s0, m) = match tube {
         // The tube's centre lies along the circle's reference direction, on the side `e` is.
         Some((major, minor)) => (major * ca.signum(), minor.abs()),
-        None => ((v3(position.origin) - o).dot(e), ca.hypot(cb)),
+        None => ((v3(position.origin) - o).dot(e), det::hypot(ca, cb)),
     };
     let ratio = -s0 / m;
     if !(m > 0.0 && (-1.0..=1.0).contains(&ratio)) {
         return None;
     }
-    let half = ratio.acos();
-    let phi = cb.atan2(ca);
+    let half = det::acos(ratio);
+    let phi = det::atan2(cb, ca);
     let centre = phi + ((near - phi) / TAU).round() * TAU;
     (centre.is_finite() && half > 0.0).then_some((centre - half, centre + half))
 }
@@ -620,8 +622,9 @@ fn extruded(curve: BCurve, d: Vec3, ext: &Extent) -> R<BSurface> {
 }
 
 /// An analytic surface moved `d` along its natural normal (every analytic kind's natural
-/// normal points out of its axis, or along z × … for a plane): checked at each level.
-fn offset(s: BSurface, d: f64) -> R<BSurface> {
+/// normal points out of its axis, or along z × … for a plane): checked at each level. A spline
+/// becomes its certified offset within `tol` ([`spline_offset`]).
+fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
     let bad = |what: &str| Err(format!("an offset {what}"));
     Ok(match s {
         BSurface::Plane { origin, u_axis, v_axis } => {
@@ -643,7 +646,7 @@ fn offset(s: BSurface, d: f64) -> R<BSurface> {
         BSurface::Cone { frame, radius_at_origin, half_angle } => {
             // The normal is (cos a, −sin a) in (radial, axial): the reference radius grows by
             // d / cos a, the angle stays.
-            let r = radius_at_origin + d / half_angle.cos();
+            let r = radius_at_origin + d / det::cos(half_angle);
             if !(r >= 0.0 && r.is_finite()) {
                 return bad("cone whose reference radius turns negative");
             }
@@ -656,7 +659,53 @@ fn offset(s: BSurface, d: f64) -> R<BSurface> {
             }
             BSurface::Torus { frame, major_radius, minor_radius: r, tube_start }
         }
+        BSurface::PlacedRevolution { .. } if d == 0.0 => s,
+        BSurface::Spline { .. } | BSurface::RationalSpline { .. } => spline_offset(&s, d, tol)?,
         _ => return Err(unsupported("an OFFSET_SURFACE of a spline or swept surface")),
+    })
+}
+
+/// A spline (a B-spline, or a sweep read as one) moved `d` along its natural normal
+/// `S_u × S_v`, STEP's surface normal: the kernel's certified bicubic offset of it over the
+/// spline's own (u, v), so the file's pcurves stay on it. Taken only where its certified
+/// bound from the exact offset is within `tol`, the file's distance uncertainty (#15527).
+fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Nurb;
+    if d == 0.0 {
+        return Ok(s.clone());
+    }
+    let (u_knots, v_knots, net) = match s {
+        BSurface::Spline { u_knots, v_knots, points } => {
+            (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| CPoint::new(p[0], p[1], p[2], NOW)).collect::<Vec<_>>()).collect::<Vec<_>>())
+        }
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (
+            u_knots,
+            v_knots,
+            homogeneous.iter().map(|r| r.iter().map(|h| CPoint::new(h[0], h[1], h[2], h[3])).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        ),
+        _ => return Err("an offset of a surface that is not a spline".into()),
+    };
+    // Degrees from the counts: knots = points + degree + 1 along each parameter.
+    let rows = net.len();
+    let cols = net.first().map_or(0, Vec::len);
+    let degree =
+        |knots: &[f64], count: usize| knots.len().checked_sub(count + 1).filter(|p| *p >= 1).ok_or("a spline whose knots do not match its points");
+    let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
+    let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
+    let kernel = solidcore::kernel::Kernel::default();
+    let made = solidcore::offset::construction::sheets::certified_offset(&kernel, &base, d, tol)
+        .map_err(|e| unsupported(format!("an OFFSET_SURFACE of a spline the kernel cannot offset within the file's tolerance: {e}")))?;
+    if !(made.bound <= tol) {
+        return Err(unsupported(format!("an OFFSET_SURFACE of a spline whose offset is certified only within {:.3e}", made.bound)));
+    }
+    let g = made.surface;
+    let (u_knots, v_knots) = (g.u_knots().to_vec(), g.v_knots().to_vec());
+    let cpts = g.cpts();
+    Ok(if g.is_rational() {
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous: cpts.iter().map(|r| r.iter().map(|c| [c.x, c.y, c.z, c.w]).collect()).collect() }
+    } else {
+        BSurface::Spline { u_knots, v_knots, points: cpts.iter().map(|r| r.iter().map(|c| [c.x, c.y, c.z]).collect()).collect() }
     })
 }
 
@@ -667,7 +716,7 @@ fn offset(s: BSurface, d: f64) -> R<BSurface> {
 /// over `ext` is read as that plane.
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64) -> R<(BSurface, bool)> {
     let mut reversed = false;
-    let s = map_surface_in(s, ext, tol, 0, &mut reversed)?;
+    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true)?;
     Ok((s, reversed))
 }
 
@@ -776,7 +825,7 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     let (mut swept, mut last) = (0.0, 0.0);
     for p in samples {
         let d = p - centre;
-        let angle = d.dot(y).atan2(d.dot(x));
+        let angle = det::atan2(d.dot(y), d.dot(x));
         let step = (angle - last + PI).rem_euclid(TAU) - PI;
         // Samples a fraction of a turn apart: a step back is not this spline's way round.
         if !(step >= -1e-9) {
@@ -784,6 +833,15 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
         }
         swept += step;
         last = angle;
+    }
+    // The arc must bow out of its chord by more than 1e-6 of the spline's size. A spline that
+    // straight lies within the proof's reach of a circle of almost any radius through three of
+    // its points, so that circle is not the spline's: a straight 3 mm edge was read as an arc
+    // of radius 8.8e8 mm, and its NURBS form's middle point, 1e9 mm out, made SMLib refuse the
+    // face (#20805). Refused, the spline stays the file's spline, which it is exactly.
+    let sagitta = 2.0 * radius * det::powi(det::sin(0.25 * swept.min(PI)), 2);
+    if !(sagitta > 1e-6 * (hi - lo).len()) {
+        return None;
     }
     Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius }, swept))
 }
@@ -891,7 +949,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
     }
 }
 
-fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool) -> R<BSurface> {
+fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool, recognise_bspline: bool) -> R<BSurface> {
     if depth > MAX_NESTING {
         return Err("surfaces nested too deeply".into());
     }
@@ -920,14 +978,32 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
         Surface::DegenerateTorus { position, major_radius, minor_radius, .. } => {
             return torus_revolved(position, *major_radius, *minor_radius, ext);
         }
-        Surface::BSpline(b) => super::map_bspline_surface(b)?,
-        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed)?,
+        Surface::BSpline(b) => {
+            let mapped = super::map_bspline_surface(b)?;
+            if recognise_bspline && let Some((recognised, flip)) = crate::kernel::recognise_revolved_bspline(&mapped)? {
+                *reversed ^= flip;
+                recognised
+            } else {
+                mapped
+            }
+        }
+        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?,
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
         Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
         Surface::Offset { basis, distance, .. } => {
-            // Along STEP's normal: the record's, or its opposite.
-            let b = map_surface_in(basis, ext, tol, depth + 1, reversed)?;
-            offset(b, if *reversed { -*distance } else { *distance })?
+            // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
+            // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
+            // offsetting the original B-spline so previously-supported offsets are never refused.
+            let mut rev = *reversed;
+            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline)?;
+            let d = if rev { -*distance } else { *distance };
+            if recognise_bspline && d != 0.0 && matches!(b, BSurface::PlacedRevolution { .. }) {
+                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false)?;
+                offset(raw, if *reversed { -*distance } else { *distance }, tol)?
+            } else {
+                *reversed = rev;
+                offset(b, d, tol)?
+            }
         }
     })
 }
@@ -942,7 +1018,7 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
 /// `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
-    let cot = semi_angle.cos() / semi_angle.sin();
+    let cot = det::cos(semi_angle) / det::sin(semi_angle);
     let mut deviation = (radius * cot).abs();
     let mut widest: Option<(f64, f64)> = None;
     for p in &ext.points {
@@ -959,7 +1035,7 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
         return None;
     }
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).
-    *reversed ^= (radius + h * semi_angle.tan()) * semi_angle.tan() > 0.0;
+    *reversed ^= (radius + h * det::tan(semi_angle)) * det::tan(semi_angle) > 0.0;
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
 }
 

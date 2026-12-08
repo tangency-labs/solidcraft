@@ -1,0 +1,163 @@
+{
+ "area": "booleans",
+ "case": "24194-long-weld-1-5e-6-off-parallel",
+ "sources": [
+  "tangency-labs/solidcraft#24194"
+ ],
+ "what": "The family of tangency-labs/solidcraft#24194 built by extrusion: the hull's side profile (x 0..5100 at its top z 1593, its front face tilted back 46.2046 in 280) extruded 1970 along y, and the weld (radius 7, 3 mm behind the front edge and 2 mm inside the side face y = 985, its top cap centred at z 1593) a circle extruded along its axis to 23 mm below the hull. The hull 3000 mm tall and a weld 3023 mm long, its axis turned 1.5e-6 rad from the front face: the section is the ellipse, whose ends upstream read off its affine angle, micrometres along it. hull ∩ weld.",
+ "bodies": {},
+ "calls": [
+  {
+   "op": "extrude",
+   "inputs": [],
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "profile": [
+     {
+      "line": {
+       "start": [
+        0.0,
+        -985.0,
+        -1407.0
+       ],
+       "end": [
+        5595.049285714285,
+        -985.0,
+        -1407.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        5595.049285714285,
+        -985.0,
+        -1407.0
+       ],
+       "end": [
+        5100.0,
+        -985.0,
+        1593.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        5100.0,
+        -985.0,
+        1593.0
+       ],
+       "end": [
+        0.0,
+        -985.0,
+        1593.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        0.0,
+        -985.0,
+        1593.0
+       ],
+       "end": [
+        0.0,
+        -985.0,
+        -1407.0
+       ]
+      }
+     }
+    ],
+    "direction": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "distance": 1970.0,
+    "cap": true
+   }
+  },
+  {
+   "op": "extrude",
+   "inputs": [],
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "profile": [
+     {
+      "arc": {
+       "center": [
+        5097.0,
+        983.0,
+        1593.0
+       ],
+       "axis": [
+        0.16281604271323144,
+        0.0,
+        -0.9866564428590143
+       ],
+       "reference": [
+        0.9866564428590143,
+        0.0,
+        0.16281604271323144
+       ],
+       "start": 0.0,
+       "end": 6.283185307179586,
+       "radius": 7.0
+      }
+     }
+    ],
+    "direction": [
+     0.16281604271323144,
+     0.0,
+     -0.9866564428590143
+    ],
+    "distance": 3063.8830992075764,
+    "cap": true
+   }
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "b1",
+    "b2"
+   ],
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "op": "intersect"
+   }
+  }
+ ],
+ "result": [
+  {
+   "body": "Result",
+   "made": "b3"
+  }
+ ],
+ "expected": {
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24194"
+  ],
+  "body_count": 1,
+  "faces": 6,
+  "edges": 12,
+  "vertices": 8,
+  "volume_mm3": 237980.55251598562,
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "method": "The weld inside the hull in closed form, as for 24194-hull-intersect-weld: V = int W(u) L(u) du over the weld's disc, L piecewise linear, integrated with the antiderivatives of sqrt(R^2 - u^2) and u sqrt(R^2 - u^2) at 50 digits. Tolerance: the volume is measured to 1e-9 relative; this geometry rebuilt by extrusion has its edges within 1.1e-10 of the exact surfaces (measured with this fix), which over about 1e5 mm^2 of the weld's wall is 1.1e-5 mm^3, 5e-11 relative of 237981 mm^3. Counts, from the construction: in the weld's frame (t along its axis from the top cap, u across it toward the front face, w along y toward the side face y = 985) the hull's front plane is u = 3 cos 9.37 deg = 2.96 and its side plane w = 2, so the weld's section inside the hull is the disc u^2 + w^2 <= 49 cut by both: one arc and two chords, which meet inside the disc at the hull's front-side corner edge, so that edge lies inside the weld over the hull's whole height. The top cap's plane crosses the top face's along u = 0 through the cap's centre: for u < 0 the cap bounds the weld below the top face, for u > 0 the top face does. The bottom face cuts the whole section (the weld runs 23 mm past it; the hull is 3000 mm tall here). This weld is extruded from a circle whose start, the seam, is at u = +7, w = 0, in front of the front plane and outside the hull. So the counts are 24194-hull-intersect-weld's less the seam: the wall inside the hull is one face, and the seam edge, its two vertices and the two splits of the cap and bottom arcs at them are gone. Faces 6, edges 12, vertices 8 (V - E + F = 2)."
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "why_not": [],
+ "ungraded": []
+}

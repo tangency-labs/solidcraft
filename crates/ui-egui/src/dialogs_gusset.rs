@@ -1,9 +1,10 @@
 //! Thin gusset form; exact support and fabrication validation live in the command.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::{PLANAR_FACES, SelInput},
-    ui_kit::{IconSegment, choice_row, expr_row, row, segmented_icons},
+    tool_form::Field,
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -45,16 +46,22 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 /// Draw the dimensions and side icons; report Enter from the expression fields.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, g: &mut Gusset) -> bool {
-    choice_row(ui, app.tr("ui.gusset.profile"), "gusset_profile", &mut g.profile, &[app.tr("ui.gusset.triangle"), app.tr("ui.gusset.clipped")]);
-    let mut enter = expr_row(ui, app.tr("ui.gusset.leg1"), &mut g.leg1);
-    enter |= expr_row(ui, app.tr("ui.gusset.leg2"), &mut g.leg2);
-    enter |= expr_row(ui, app.tr("ui.thickness"), &mut g.thickness);
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, g: &mut Gusset) -> bool {
+    let profile_options = [tr!(app, "ui.gusset.triangle"), tr!(app, "ui.gusset.clipped")];
+    host.show([Field::choice("gusset_profile", tr!(app, "ui.gusset.profile"), &mut g.profile, &profile_options)]);
+    let mut dimensions = vec![
+        Field::expr("gusset_leg1", tr!(app, "ui.gusset.leg1"), &mut g.leg1, ""),
+        Field::expr("gusset_leg2", tr!(app, "ui.gusset.leg2"), &mut g.leg2, ""),
+        Field::expr("gusset_thickness", tr!(app, "ui.thickness"), &mut g.thickness, ""),
+    ];
     if g.profile == 1 {
-        enter |= expr_row(ui, app.tr("ui.gusset.clip"), &mut g.clip);
+        dimensions.push(Field::expr("gusset_clip", tr!(app, "ui.gusset.clip"), &mut g.clip, ""));
     }
-    enter |= expr_row(ui, app.tr("ui.gusset.relief"), &mut g.relief);
-    enter |= expr_row(ui, app.tr("ui.gusset.offset"), &mut g.offset);
+    dimensions.extend([
+        Field::expr("gusset_relief", tr!(app, "ui.gusset.relief"), &mut g.relief, ""),
+        Field::expr("gusset_offset", tr!(app, "ui.gusset.offset"), &mut g.offset, ""),
+    ]);
+    let enter = host.show(dimensions);
     // Visual order follows the two sides around the joint plane; stored placement values
     // retain the command's center/positive/negative order.
     let mut selected = match g.placement {
@@ -62,34 +69,35 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, g: &mut Gusset) -> bool {
         1 => 2,
         _ => 1,
     };
-    let choices = [
-        IconSegment { key: app.tr("ui.gusset.negative"), icon: "gusset_side_negative", tip: app.tr("ui.gusset.negative").into() },
-        IconSegment { key: app.tr("ui.gusset.center"), icon: "gusset_side_center", tip: app.tr("ui.gusset.center").into() },
-        IconSegment { key: app.tr("ui.gusset.positive"), icon: "gusset_side_positive", tip: app.tr("ui.gusset.positive").into() },
-    ];
-    row(ui, app.tr("ui.gusset.placement"), |ui| {
-        if segmented_icons(ui, &mut selected, &choices, &[]) {
-            g.placement = match selected {
-                0 => 2,
-                2 => 1,
-                _ => 0,
-            };
-        }
-    });
+    host.show([Field::control(
+        "gusset_placement",
+        crate::tool_form::Control::Icons {
+            leading: None,
+            label: tr!(app, "ui.gusset.placement"),
+            selected: &mut selected,
+            labels: &[tr!(app, "ui.gusset.negative"), tr!(app, "ui.gusset.center"), tr!(app, "ui.gusset.positive")],
+            icons: &["gusset_side_negative", "gusset_side_center", "gusset_side_positive"],
+        },
+    )]);
+    g.placement = match selected {
+        0 => 2,
+        2 => 1,
+        _ => 0,
+    };
     enter
 }
 /// Send the ordered face picks and displayed expressions through the same command as scripts.
 pub fn commands(app: &SolveApp, g: &Gusset, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let mut supports = Vec::new();
     for i in 0..2 {
-        let [Sel::Face { body, index, point }] = crate::selection::items(inputs, i) else { return Err(app.tr("error.gusset_support").into()) };
+        let [Sel::Face { body, index, point }] = crate::selection::items(inputs, i) else { return Err(tr!(app, "error.gusset_support").into()) };
         supports.push(json!({"face":point,"body":body,"index":index}));
     }
     let placement = match g.placement {
         0 => "center",
         1 => "positive",
         2 => "negative",
-        _ => return Err(app.tr("error.gusset_support").into()),
+        _ => return Err(tr!(app, "error.gusset_support").into()),
     };
     // Keep a stored zero expression when editing another field; choosing the triangle
     // otherwise clears the clipping distance.
@@ -137,7 +145,7 @@ pub fn for_feature(
             && let Ok(plane) = app.session.doc.resolve_face_anchor(anchor, component, &state)
             && let Some(index) = app.session.doc.configuration_face_indices(body, &anchor.target).ok().and_then(|is| is.first().copied())
         {
-            let on_face = solidcraft_kernel::services::frame_gusset::support_pick(&plane, *at);
+            let on_face = solidcraft_feature_frames::frames_route::gusset_support_pick(&plane, *at);
             let name = app.session.doc.world_body_name(&state, &body.name, anchor.component, &anchor.path);
             input.items = vec![Sel::Face { body: name, index, point: solidcraft_engine::doc::apply_point(frame, on_face) }];
         }

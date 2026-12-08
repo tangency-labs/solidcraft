@@ -15,6 +15,60 @@ fn group_menu() -> Vec<Item> {
     vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
 }
 
+/// #27402: Right on an open row goes to its first item and Left on an item goes back to the row
+/// holding it; on a row that can fold they still open and close it first.
+#[test]
+fn right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item() {
+    use egui::Key::{ArrowLeft, ArrowRight};
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Select { id: 9, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: false }]);
+    // A closed row at the top has nowhere to go.
+    rig.frame(Vec::new());
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: true }]);
+    // A body's folder can't be selected, so Left stays on the body.
+    rig.click(rig.at("row:A"));
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+}
+
+/// Left and Right arriving together on an open row close it and go nowhere: its items are about
+/// to be hidden.
+#[test]
+fn left_and_right_in_one_frame_do_not_go_into_the_closing_row() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    let press = |key| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let events = rig.frame(vec![press(egui::Key::ArrowLeft), press(egui::Key::ArrowRight)]);
+    assert_eq!(events, vec![Event::Fold { id: GROUP, open: false }]);
+}
+
+/// The keys move over the rows on screen: a query typed this frame is not drawn yet, so its
+/// matches are not reachable until it is.
+#[test]
+fn the_keys_do_not_reach_a_match_that_is_not_drawn_yet() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.search.set(true);
+    rig.frame(Vec::new());
+    rig.state.borrow_mut().set_query("c");
+    rig.frame(Vec::new());
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:C"));
+    rig.state.borrow_mut().set_query("a");
+    rig.frame(Vec::new());
+    // C is the last row drawn, so Down stays on it rather than reaching A.
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
+}
+
 /// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
 /// settings row that is no item.
 struct Host {
@@ -30,6 +84,8 @@ struct Host {
     g_takes: Option<Zone>,
     /// B is laid out by the host itself, out of view: passed, not drawn.
     pass_b: bool,
+    /// G holds one item while open.
+    g_child: bool,
     /// Each row's response this frame.
     outs: RefCell<Vec<(NodeId, RowOut)>>,
 }
@@ -45,6 +101,7 @@ impl Default for Host {
             hidden_in_drag: None,
             g_takes: None,
             pass_b: false,
+            g_child: false,
             outs: RefCell::new(Vec::new()),
         }
     }
@@ -126,6 +183,10 @@ impl Host {
                 ..Default::default()
             },
         );
+        if self.g_child && self.folds.is_open("g", true) {
+            let row = Row { depth: 1, icon: "body", label: "In G", ..Default::default() };
+            self.emit(rows, Node { id: 9, key: "in_g", row, select: Selectable::Yes(0), ..Default::default() });
+        }
         self.emit(
             rows,
             Node {
@@ -740,4 +801,39 @@ fn the_gestures_of_a_presentation_not_drawn_end_from_the_context() {
     assert_eq!(ended, vec![Event::EyeGesture(Gesture::End)]);
     assert!(rig.ctx.dragged_id().is_none());
     assert!(end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 }).is_empty(), "once");
+}
+
+/// A trailing badge follows its row's name and stays clear of the count, also when the name is
+/// cut off to fit (#22361): the badge used to land on the count.
+#[test]
+fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
+    let ctx = egui::Context::default();
+    for (label, cut) in [("Power", false), ("Basic components and connectors", true)] {
+        solidcraft_ui_registry::clear_handles();
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+        let out = crate::test_support::raw_frame(&ctx, input, |ui| {
+            ui.set_width(170.0);
+            tree_row(ui, ui.scope_id().with(label), &Row { label, name: true, compact: true, count: "48", badges: &["lock"], ..Default::default() });
+        });
+        let count = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "48" => Some(clipped.shape.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("the count is drawn");
+        let name = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() != "48" => Some((text.galley.elided, clipped.shape.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("the name is drawn");
+        let badge = solidcraft_ui_registry::rect_of(&format!("row_badge:lock:{label}")).expect("the badge is drawn");
+        assert_eq!(name.0, cut, "{label}: the name is cut off only when it does not fit");
+        assert!(badge.left() >= name.1.right(), "{label}: badge {badge:?} overlaps the name {:?}", name.1);
+        assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
+    }
 }
