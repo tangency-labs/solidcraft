@@ -24,7 +24,7 @@
 //!
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
 //! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
-//! check after a split, [`splitface::has_cap_at`].
+//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`].
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -123,6 +123,8 @@ pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorn
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 #[cfg(feature = "solidcore")]
 pub mod nets;
+#[cfg(feature = "solidcore")]
+pub mod ops;
 #[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
