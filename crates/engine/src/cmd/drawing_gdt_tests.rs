@@ -588,7 +588,11 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Box.step");
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
-    assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(3), Some(2)), "{reply}");
+    assert_eq!(
+        (reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64(), reply["pmi"]["dimensions"].as_u64()),
+        (Some(3), Some(2), Some(1)),
+        "{reply}"
+    );
     let not_written = reply["pmi"]["not_written"].as_array().unwrap();
     assert_eq!(not_written.len(), 1, "{reply}");
     assert!(not_written[0].as_str().unwrap().contains("on an edge"), "{reply}");
@@ -608,6 +612,104 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!plain_text.contains("DATUM"));
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
+}
+
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
+/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
+/// two side edges as a linear distance between those very edges, and lists a vertex-to-vertex
+/// height and a fit-coded dimension as not written.
+#[test]
+fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
+    );
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}], "text_at": [40, -15], "tolerance": {"plus": 0.2, "minus": 0.2}}),
+    );
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}], "type": "vertical", "text_at": [-20, 15]}),
+    );
+    let kinds: Vec<String> = s.doc.annotations.planes[0]
+        .sketch
+        .constraints
+        .iter()
+        .filter(|c| c.kind.is_dimension())
+        .map(|c| serde_json::to_value(&c.kind).unwrap()["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["diameter", "point_line_distance", "distance_y"]);
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-dims-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
+    let not_written = reply["pmi"]["not_written"].as_array().unwrap();
+    assert_eq!(not_written.len(), 1, "{reply}");
+    assert!(not_written[0].as_str().unwrap().contains("corner"), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    // The entity each shape aspect's usage identifies.
+    let items = |aspect: u64| -> Vec<String> {
+        named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+            .map(|(_, u)| ex.get(u.params()[4].as_ref_id().unwrap()).unwrap().name().to_owned())
+            .collect()
+    };
+    let sizes = named("DIMENSIONAL_SIZE");
+    assert_eq!(sizes.len(), 1, "{text}");
+    assert_eq!(sizes[0].1.params()[1].as_str(), Some("diameter"));
+    let faces = items(sizes[0].1.params()[0].as_ref_id().unwrap());
+    assert!(!faces.is_empty() && faces.iter().all(|f| f == "ADVANCED_FACE"), "{faces:?}");
+    let locations = named("DIMENSIONAL_LOCATION");
+    assert_eq!(locations.len(), 1, "{text}");
+    for end in [2, 3] {
+        assert_eq!(items(locations[0].1.params()[end].as_ref_id().unwrap()), ["EDGE_CURVE"], "{text}");
+    }
+    // Each end is the vertical side edge it was projected from: x 0 and x 80 at y 0.
+    let xs: Vec<f64> = [2, 3]
+        .iter()
+        .map(|end| {
+            let aspect = locations[0].1.params()[*end].as_ref_id().unwrap();
+            let (_, usage) = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(aspect)).unwrap();
+            let edge = ex.get(usage.params()[4].as_ref_id().unwrap()).unwrap();
+            let point = |at: usize| {
+                let vertex = ex.get(edge.params()[at].as_ref_id().unwrap()).unwrap();
+                let xyz = ex.get(vertex.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec();
+                xyz.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>()
+            };
+            let (a, b) = (point(1), point(2));
+            assert!((a[0] - b[0]).abs() < 1e-9 && a[1].abs() < 1e-9 && b[1].abs() < 1e-9 && (a[2] - b[2]).abs() > 29.0, "{a:?} {b:?}");
+            a[0]
+        })
+        .collect();
+    let mut sorted = xs.clone();
+    sorted.sort_by(f64::total_cmp);
+    assert_eq!(sorted, [0.0, 80.0], "{xs:?}");
+    // Limits: Ø12 -0.05/+0.1 and 80 -0.2/+0.2.
+    for (entity, count) in [("PLUS_MINUS_TOLERANCE(", 2), ("TOLERANCE_VALUE(", 2), ("SHAPE_DIMENSION_REPRESENTATION(", 2)] {
+        assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
+    }
+    for limit in ["LENGTH_MEASURE(-0.05)", "LENGTH_MEASURE(0.1)", "LENGTH_MEASURE(-0.2)", "LENGTH_MEASURE(0.2)"] {
+        assert!(text.contains(limit), "{limit}\n{text}");
+    }
+    // A fit code is listed, not written.
+    let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": id, "tolerance": {"fit": "H7"}}));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    assert!(reply["pmi"]["not_written"].to_string().contains("fit H7"), "{reply}");
 }
 
 #[test]

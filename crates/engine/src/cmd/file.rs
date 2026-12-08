@@ -4849,6 +4849,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
             datums: report.datums,
             tolerances: report.tolerances,
+            dimensions: report.dimensions,
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;
