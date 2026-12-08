@@ -3047,15 +3047,18 @@ fn complete_face_seams_edit(
                 None,
                 &|o: HealLoopHandle| o.as_topology(),
             )?;
-            for e in split.edges {
-                store_imported_seam_curve(k, b, e, scope.env)?;
-                seams.push(e);
-                inserted = true;
-            }
             for face in split.faces {
                 if !faces.contains(&face) {
                     faces.push(face);
                 }
+            }
+            for &face in &faces {
+                reset_periodic_uv_domain(k, b, face)?;
+            }
+            for e in split.edges {
+                store_imported_seam_curve(k, b, e, scope.env)?;
+                seams.push(e);
+                inserted = true;
             }
         }
         #[cfg(test)]
@@ -3139,6 +3142,28 @@ fn complete_face_seams_edit(
         }
         Ok(Some((faces, inserted)))
     })
+}
+
+/// Resets each periodic direction of `face`'s cached UV domain to the surface's natural
+/// base period. After `split_at_seam_notified` inserts natural seams, any lazily rebuilt
+/// seam or boundary trim must be dropped and evaluated in the base period rather than a
+/// stale lifted imported domain.
+fn reset_periodic_uv_domain(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<()> {
+    let surface = surface_deref(b, face)?;
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    let periodic_u = surface.is_periodic(k, &natural, SurfParamType::U)?;
+    let periodic_v = surface.is_periodic(k, &natural, SurfParamType::V)?;
+    if !periodic_u && !periodic_v {
+        return Ok(());
+    }
+    let mut domain = fp2::uv_domain(b, face)?;
+    if periodic_u {
+        domain.set_u_interval(&natural.u_interval());
+    }
+    if periodic_v {
+        domain.set_v_interval(&natural.v_interval());
+    }
+    fp2::set_uv_domain(b, face, &domain)
 }
 
 /// The bisection steps [`end_trim_on_seam`] takes at most: a bracket of doubles halves to
@@ -3763,6 +3788,11 @@ fn split_at_seam_merges<O: LoopObject>(
                 }
             }
         }
+        // Seam insertion has replaced the vertex-only boundary with the surface's natural
+        // outer boundary. Refresh the face's cached UV domain before clearing trims so
+        // subsequent lazy trim creation does not clamp against a stale or shifted domain.
+        let domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
+        fp2::set_uv_domain(b, f, &domain)?;
         remove_uv_trim_curves(b, f)?;
         face_notify(b, f, NotifyOperation::PostEdit)?;
     }
@@ -4837,6 +4867,78 @@ mod seam_completion_fault_tests {
         );
         for e in b.edge_list().to_vec() {
             assert!(crate::topology::edge::is_manifold(&b, e).unwrap());
+        }
+    }
+
+    /// #28425: when all internal seams of a doubly-periodic face with a shifted imported UV
+    /// domain are replaced (leaving an oblique vertex on the V seam so V splits into two
+    /// sub-intervals), seam completion refreshes `face.uv_domain` before rebuilding trims so
+    /// every seam edge gets opposite seam sides rather than duplicating one side.
+    #[test]
+    fn complete_imported_face_seams_with_shifted_uv_domain_assigns_opposite_seam_sides() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+            .unwrap();
+        let face = b.face_list()[0];
+        let surface = surface_deref(&b, face).unwrap().clone();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let u_period = natural.u_interval().length();
+        // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
+        // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
+        // an oblique meridian seam.
+        let v = b.vertex_list()[0];
+        let oblique_pt = surface
+            .evaluate_point(&k, Point2::new(natural.u_min() + 0.5, natural.v_min()))
+            .unwrap();
+        b.vertex_mut(v).unwrap().point = oblique_pt;
+        let shifted = Extent2d::from_bounds(
+            natural.u_min() + 0.5,
+            natural.v_min(),
+            natural.u_max() + 0.5,
+            natural.v_max(),
+        );
+        fp2::set_uv_domain(&mut b, face, &shifted).unwrap();
+
+        FAULTS.set(SeamFaults {
+            force_redundant: true,
+            first_inserts_nothing: false,
+            retained_cancelled: false,
+        });
+        let r = complete_imported_face_seams(&mut k, &mut b, face);
+        FAULTS.set(SeamFaults::default());
+        assert_eq!(r.unwrap(), Some(vec![face]));
+        assert!(fp2::uv_domain(&b, face).unwrap().are_equal(&natural, 1e-6));
+
+        // Every upward seam edge pair on `face` must lie on opposite sides of the seam.
+        let eus = crate::topology::face::p4::upward_edgeuses(&b, face, false, None).unwrap();
+        assert_eq!(
+            eus.len(),
+            6,
+            "expected 1 U seam + 2 V seam segments (6 uses)"
+        );
+        for e in b.edge_list().to_vec() {
+            let pair: Vec<EdgeuseId> = eus
+                .iter()
+                .copied()
+                .filter(|&eu| eu1::edge(&b, eu).unwrap() == Some(e))
+                .collect();
+            assert_eq!(
+                pair.len(),
+                2,
+                "edge {e:?} should have 2 upward uses on face"
+            );
+            let mut mid_uv = |eu: EdgeuseId| {
+                let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+                let ivl = trim.natural_interval();
+                trim.evaluate_point(&k, ivl.evaluate(0.5)).unwrap()
+            };
+            let p0 = mid_uv(pair[0]);
+            let p1 = mid_uv(pair[1]);
+            let sep = (p0.x - p1.x).abs().max((p0.y - p1.y).abs());
+            assert!(
+                (sep - u_period).abs() < 1e-6,
+                "seam edge {e:?} uses lie on the same side: {p0:?} vs {p1:?}"
+            );
         }
     }
 }
