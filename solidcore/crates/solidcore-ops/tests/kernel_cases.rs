@@ -2567,6 +2567,70 @@ fn filled_setback_replays_the_captured_corner() {
     run_case(&entry, &e).unwrap();
 }
 
+/// The captured half cylinder has one selected setback vertex. Its open G2 blend must
+/// return the boundary of that one hole so the caller can build the corner fill.
+#[test]
+fn open_g2_setback_beside_a_cylinder_returns_its_hole() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("fillets/cov-fillet-g2-corner-beside-a-cylinder.json");
+    let case: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let record = serde_json::from_value(records(&entry, &case)["b2"].clone()).unwrap();
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    // The exported recipe copies the operand twice and edits a copy of the tagged body.
+    let (body, order) = body.copy_with_order(&order).unwrap();
+    let (body, order) = body.copy_with_order(&order).unwrap();
+    let (body, order) = body.copy_with_order(&order).unwrap();
+    let call = case["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["op"] == "blend_setback_open")
+        .unwrap();
+    let params = &call["params"];
+    let edges = record_picks(
+        "blend_setback_open",
+        &params["edges"],
+        "edge",
+        order.edges.len(),
+    )
+    .unwrap();
+    let vertices = record_picks(
+        "blend_setback_open",
+        &params["corners"],
+        "vertex",
+        order.vertices.len(),
+    )
+    .unwrap();
+    let [vertex] = vertices.as_slice() else {
+        panic!("the rig selects one setback vertex");
+    };
+    let sizes: Vec<f64> = serde_json::from_value(params["sizes"].clone()).unwrap();
+    let setback = SetBack {
+        vertex: *vertex,
+        distance: params["setbacks"][0].as_f64().unwrap(),
+    };
+    let made = blend_ordered(
+        &body,
+        &order,
+        Blend::Curvature,
+        &edges,
+        &sizes,
+        &[setback],
+        Corners::Open,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    let [hole] = made.holes.as_slice() else {
+        panic!("the one setback vertex must leave one hole");
+    };
+    let [faces, edges, _] = body.counts().unwrap();
+    assert!(hole.edges.len() >= 3);
+    assert!(hole
+        .edges
+        .iter()
+        .all(|edge| edge.face < faces && edge.edge < edges));
+}
+
 fn filled_setback_input() -> (Value, Slot) {
     let entry = corpus().join("ladder/07-fillets/013-corner-setback.json");
     let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
