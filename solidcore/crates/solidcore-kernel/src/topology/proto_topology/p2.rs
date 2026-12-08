@@ -4042,12 +4042,32 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok(0);
         }
 
-        // Check distance: if they're too far apart, we can't combine them.
+        // Check distance: if they're too far apart, we can't combine them — unless both
+        // definitions sit on the exact same topology in both B-reps and already belong to
+        // one proto vertex whose uncertainty regions (or a declared contact) did not prove
+        // them apart (docs/booleans.md, "One point or two").
         let dist = v1.position().distance(v2.position());
         let mut tol = v1.tolerance(k) + v2.tolerance(k);
         tol *= factor;
         if dist > tol {
-            return Ok(0);
+            let same_contact = if t11 == t21 && t12 == t22 {
+                match (v1.proto_vertex(), v2.proto_vertex()) {
+                    (Some(pv1), Some(pv2)) if pv1 == pv2 => self.points_not_proved_apart_at(
+                        k,
+                        pv1,
+                        v1.position(),
+                        v1.tolerance(k),
+                        v2.position(),
+                        v2.tolerance(k),
+                    ),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !same_contact {
+                return Ok(0);
+            }
         }
 
         // get rid of the ones on the higher-dimensional Brep objects.
@@ -4637,6 +4657,114 @@ mod tests {
         m.resolve_proto_vertex(&k, &geo, pv).unwrap();
         assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions(), &[b, c]);
         assert!(m.vertex_def(a).is_none());
+    }
+
+    /// solidcraft#27975: two vertex definitions on the same topology in both B-reps that
+    /// were combined into one proto vertex because their grazing crossing regions overlap
+    /// combine during `resolve_proto_vertex` even when their point distance exceeds
+    /// `VD_TOL_FACTOR * (t1 + t2)`; without overlapping regions they remain separate.
+    #[test]
+    fn combine_vertex_definitions_across_overlapping_crossing_regions() {
+        use super::super::p1::DeclaredContact;
+
+        let k = Kernel::default();
+        let geo = Geo::default();
+        let p1 = Point3::new(-0.0066, -8.0, 16.0);
+        let p2 = Point3::new(0.0066, -8.0, 16.0);
+        let mk_pair = |m: &mut ProtoTopologyManager<H>| {
+            let d1 = VertexDefinition::new(
+                &k,
+                &geo,
+                &region_pc(R0),
+                &region_pc(R1),
+                p1,
+                1e-5,
+                1e-6,
+                None,
+            )
+            .unwrap();
+            let d2 = VertexDefinition::new(
+                &k,
+                &geo,
+                &region_pc(R0),
+                &region_pc(R1),
+                p2,
+                1e-5,
+                2e-6,
+                None,
+            )
+            .unwrap();
+            let a = m.insert_vertex_definition(d1).unwrap();
+            let b = m.insert_vertex_definition(d2).unwrap();
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, -8.0, 16.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            m.add_vertex_definition(pv, a).unwrap();
+            m.add_vertex_definition(pv, b).unwrap();
+            (pv, a, b)
+        };
+
+        // Without noted uncertainty regions: 0.0132 > 5 * 2e-5 stays uncombined.
+        let mut m0 = manager();
+        let (_, a0, b0) = mk_pair(&mut m0);
+        assert_eq!(
+            m0.can_combine_vertex_definitions(&k, &geo, a0, b0).unwrap(),
+            0
+        );
+
+        // With disjoint regions: still stays uncombined.
+        let mut m1 = manager();
+        let (pv1, a1, b1) = mk_pair(&mut m1);
+        m1.note_region(
+            pv1,
+            DeclaredContact {
+                a: Point3::new(-0.008, -8.0, 16.0),
+                b: Point3::new(-0.005, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        m1.note_region(
+            pv1,
+            DeclaredContact {
+                a: Point3::new(0.005, -8.0, 16.0),
+                b: Point3::new(0.008, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        assert_eq!(
+            m1.can_combine_vertex_definitions(&k, &geo, a1, b1).unwrap(),
+            0
+        );
+
+        // With overlapping grazing-crossing regions: combines into one definition and grows
+        // the proto vertex tolerance to cover the absorbed point.
+        let mut m2 = manager();
+        let (pv2, a2, b2) = mk_pair(&mut m2);
+        m2.note_region(
+            pv2,
+            DeclaredContact {
+                a: Point3::new(-0.0166, -8.0, 16.0),
+                b: Point3::new(0.0034, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        m2.note_region(
+            pv2,
+            DeclaredContact {
+                a: Point3::new(-0.0034, -8.0, 16.0),
+                b: Point3::new(0.0166, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        assert_eq!(
+            m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
+            2
+        );
+        m2.resolve_proto_vertex(&k, &geo, pv2).unwrap();
+        assert_eq!(m2.proto_vertex(pv2).unwrap().vertex_definitions(), &[a2]);
+        assert!(m2.vertex_def(b2).is_none());
+        assert!(m2.proto_vertex(pv2).unwrap().tolerance(&k) >= p1.distance(p2));
     }
 
     /// #16637 review: a proto vertex that combines a definition away moves to the average

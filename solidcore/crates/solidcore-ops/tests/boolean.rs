@@ -9423,3 +9423,93 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// tangency-labs/solidcraft#27975: a blind cylinder cut whose flat end face lands at
+/// `y = -8.0`, grazing a cavity's cylindrical arc face (`y_min ≈ -8.0000027`, within the
+/// 1e-5 contact tolerance) must split the cavity face cleanly and return a valid solid
+/// whose volume sits monotonically between `height = 28.99` and `height = 29.01`.
+#[test]
+fn cylinder_cut_end_face_tangent_to_cavity_cylinder() {
+    all_fixes();
+    let v = |x: f64, y: f64| Vec2::new(x, y);
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let deg = |d: f64| d * PI / 180.0;
+    let make_target = || {
+        let outer = Loop2 {
+            segs: vec![
+                line(v(-20.0, -20.0), v(20.0, -20.0)),
+                line(v(20.0, -20.0), v(20.0, 20.0)),
+                line(v(20.0, 20.0), v(-20.0, 20.0)),
+                line(v(-20.0, 20.0), v(-20.0, -20.0)),
+            ],
+        };
+        let hole = Loop2 {
+            segs: vec![
+                line(v(8.0, -4.93), v(4.93, -8.0)),
+                line(v(4.93, -8.0), v(3.1460482294880463, -6.084933205607042)),
+                Seg2::Arc {
+                    center: v(5e-5, -0.0001),
+                    radius: 6.85,
+                    start: deg(297.34000000000003),
+                    sweep: -deg(297.34000000000003 - 292.65999999999997),
+                },
+                line(
+                    v(2.6390940664145384, -6.321330054451896),
+                    v(2.070550139026354, -7.72741831861739),
+                ),
+                Seg2::Arc {
+                    center: v(4.410682195484292e-5, -9.999244314007482e-5),
+                    radius: 7.999902733372651,
+                    start: -1.308999676577793,
+                    sweep: -0.523603951535935,
+                },
+                line(v(-2.070544229719008, -7.727396265010318), v(-4.93, -8.0)),
+                line(v(-4.93, -8.0), v(-8.0, -4.93)),
+                line(v(-8.0, -4.93), v(8.0, -4.93)),
+            ],
+        };
+        let region = Region2 {
+            outer,
+            holes: vec![hole],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], -50.0, 50.0).unwrap()
+    };
+    let cut_at = |height: f64| {
+        let cyl_plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 21.0, 25.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let cyl_region = Region2 {
+            outer: Loop2 {
+                segs: vec![Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: 9.0,
+                    start: 0.6131,
+                    sweep: 2.0 * PI,
+                }],
+            },
+            holes: vec![],
+        };
+        let cyl = extrude_planar_regions(&cyl_plane, &[cyl_region], 0.0, height).unwrap();
+        let out = boolean(make_target(), cyl, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "height {height}: boolean failed: {e:?} detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("non-empty cut");
+        let check = out.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "height {height}: {}", check.text);
+        assert_eq!(out.solid_count().unwrap(), 1, "height {height}");
+        volume(&out)
+    };
+    let v_short = cut_at(28.99);
+    let v_tangent = cut_at(29.0);
+    let v_deep = cut_at(29.01);
+    assert!(
+        v_short > v_tangent && v_tangent > v_deep,
+        "volumes must decrease monotonically across tangency: 28.99={v_short}, 29.0={v_tangent}, 29.01={v_deep}"
+    );
+}

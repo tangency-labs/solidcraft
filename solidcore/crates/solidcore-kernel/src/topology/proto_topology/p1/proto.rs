@@ -4491,6 +4491,69 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(())
     }
 
+    /// Not upstream: whether two points on the same proto vertex `pv` are connected by
+    /// `pv`'s noted uncertainty regions (`self.regions`) or held by one [`DeclaredContact`]
+    /// (`self.declared_contacts`), so [`ProtoTopologyManager::find_proto_vertex_within`] /
+    /// [`ProtoTopologyManager::combine_proto_vertices_not_proved_apart`] did not prove them
+    /// apart even though their point distance exceeds `VD_TOL_FACTOR * (t1 + t2)`.
+    pub(crate) fn points_not_proved_apart_at(
+        &self,
+        k: &Kernel,
+        pv: ProtoVertexId,
+        p1: Point3,
+        t1: f64,
+        p2: Point3,
+        t2: f64,
+    ) -> bool {
+        if self
+            .declared_contacts
+            .iter()
+            .any(|c| c.holds(p1) && c.holds(p2))
+        {
+            return true;
+        }
+        let regs: Vec<DeclaredContact> = self
+            .regions
+            .iter()
+            .filter_map(|&(of, r)| (of == pv).then_some(r))
+            .collect();
+        if regs.is_empty() {
+            return false;
+        }
+        let b1 = DeclaredContact::of_point(p1, t1);
+        let b2 = DeclaredContact::of_point(p2, t2);
+        let mut visited = vec![false; regs.len()];
+        let mut stack = Vec::new();
+        for (i, r) in regs.iter().enumerate() {
+            if r.overlaps(k, &b1) {
+                if r.overlaps(k, &b2) {
+                    return true;
+                }
+                if let Some(slot) = visited.get_mut(i) {
+                    *slot = true;
+                }
+                stack.push(*r);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for (i, r) in regs.iter().enumerate() {
+                if visited.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                if cur.overlaps(k, r) {
+                    if r.overlaps(k, &b2) {
+                        return true;
+                    }
+                    if let Some(slot) = visited.get_mut(i) {
+                        *slot = true;
+                    }
+                    stack.push(*r);
+                }
+            }
+        }
+        false
+    }
+
     /// Not upstream: a listed proto vertex other than `of` that `region` is not proved
     /// apart from, looked for as [`ProtoTopologyManager::find_proto_vertex_within`] does
     /// (within the capture distance of the region's point; its own ball, or a region of a
