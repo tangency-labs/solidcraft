@@ -985,7 +985,10 @@ fn section_view_after_editing_a_plane_adds_a_plane_with_remembered_dialog_values
     ok(&mut h);
     assert_eq!(h.app.session.section.len(), 1, "the edit replaces its plane");
     run(&mut h, Target::OriginPlane { name: "YZ".into() });
-    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { add: true, edit: None, .. })), "a new plane, not an edit");
+    assert!(
+        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { add: true, edit: None, .. })),
+        "a new plane, not an edit"
+    );
     ok(&mut h);
     let cuts = &h.app.session.section;
     assert_eq!(cuts.len(), 2, "the YZ plane joins the section: {cuts:?}");
