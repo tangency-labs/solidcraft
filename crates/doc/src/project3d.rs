@@ -29,19 +29,16 @@ fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::Model
 /// plane, a fillet or any other analytic face is the face alone, as are faces whose seams cannot
 /// be measured.
 fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
-    use solidcraft_kernel::api::record::brep::Surface;
-    let r = body.record();
-    let freeform = |f: usize| r.faces.get(f).is_some_and(|f| matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }));
+    // The kernel's own label: no surface is read or copied to tell a spline face.
+    let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline;
     if !freeform(face) {
         return vec![face];
     }
+    let topology = body.topology();
     // The two-sided edges between freeform faces, the only seams worth measuring.
-    let between: Vec<(usize, [usize; 2])> = r
-        .edges
-        .iter()
-        .enumerate()
-        .filter_map(|(ei, e)| {
-            let mut fs: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+    let between: Vec<(usize, [usize; 2])> = (0..topology.edge_count())
+        .filter_map(|ei| {
+            let mut fs: Vec<usize> = topology.edge_uses(ei).into_iter().flatten().map(|u| u.face as usize).collect();
             fs.sort_unstable();
             fs.dedup();
             match fs[..] {

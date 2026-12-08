@@ -9,13 +9,13 @@ use solidcraft_engine::{
         kernel::{Body, DisplayGuidePoint},
     },
     geom::{
-        brep::eval::SurfaceEval,
         bspline::{CurveN, HPoint, NurbsSurface},
         tess::{EvalSurface, from_kernel},
     },
 };
 use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
+use solidcraft_kernel::services::brep::eval::SurfaceEval;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 type Result<T> = std::result::Result<T, String>;

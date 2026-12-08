@@ -2,7 +2,7 @@
 # or a higher layer (layers.toml [modules]). Written by `cargo xtask layers --update`; may only
 # shrink. A planned crate is cut when no row names a file of it.
 file	to	refs
-crates/solidcore-kernel/src/blend/blend_setback.rs	topology::brep::p3	2
+crates/solidcore-kernel/src/blend/blend_setback.rs	topology::brep::p3	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology::edge	1
 crates/solidcore-kernel/src/blend/fillet_law/radii.rs	topology::vertex	1

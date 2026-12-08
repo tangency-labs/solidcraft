@@ -38,6 +38,39 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     }
 }
 
+/// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
+/// history renumbered and checked over `bodies`.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(bodies)) {
+        Some(Ok(history)) => result.with_history(history, bodies),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
+/// faces it moves (none: every face).
+pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+    solidcraft_kernel_api::HeldMorph {
+        along: match options.projection {
+            MorphProjection::Normal => None,
+            MorphProjection::Direction(d) => Some(d),
+        },
+        translate: matches!(options.map_mode, MorphMapMode::Translate),
+        scale: options.scale,
+        flip_u: options.flip_u,
+        flip_v: options.flip_v,
+        swap_uv: options.swap_uv,
+        tolerance: options.tolerance,
+        faces,
+    }
+}
+
 /// Another kernel's shell of `body` (`open` faces, `thickness`), adopted as [`made_from`], with
 /// what solidcore's shell keeps on its result beside the shape (`polyhedron::shell`), read from
 /// the body and the result's faces: the lines its faces were split along on purpose, and the outer
@@ -317,4 +350,22 @@ pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepO
 /// a kernel with.
 pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
     crate::sweep_api::point_path(path)
+}
+
+/// The segments a sweep follows along a path through 3D sketch curves: each spline as its
+/// spans, each polyline as the lines between its points.
+///
+/// # Errors
+/// A path with no segment, or one that is not finite.
+pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
+    path.segs()
+}
+
+/// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.
+///
+/// # Errors
+/// A path of fewer than 2 or more than 100 000 points, or a point that is not finite.
+pub fn polyline_path(points: &[solidcore_record::Vec3]) -> crate::Result<Vec<crate::PathSeg>> {
+    let pts = crate::sweep_path::clean(points)?;
+    Ok(pts.windows(2).map(|w| crate::PathSeg::Line { a: w[0], b: w[1] }).collect())
 }

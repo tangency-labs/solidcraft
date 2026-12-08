@@ -19,6 +19,8 @@
 //! - [`preview`]: a bounded coarse mesh of a decoded body;
 //! - [`eval`]: the plan evaluator's basis, partials and parameters, for clients that evaluate a
 //!   plan's forms themselves.
+//! - [`ray`]: bounded ray proofs against a record's faces, which face a ray meets first,
+//!   certified (picking on the drawn faces);
 //! - [`weld_symbol`]: a welding symbol's contour mark and V groove depth, the kernel's
 //!   (`solidcraft_feature_weld::weld_symbol`) on the record's plane types.
 //!
@@ -42,6 +44,9 @@ mod par;
 mod plan;
 mod pole;
 pub mod preview;
+// Moved from SolidCraft's kernel services and kept in SolidCraft's formatting, as `mesher` is.
+#[rustfmt::skip]
+pub mod ray;
 mod ring;
 pub mod simplify;
 mod spec;

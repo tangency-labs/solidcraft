@@ -102,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "to_offset",
             "to_offset2",
             "touching",
+            "whole_curves",
         ],
     );
     assert_keys(
@@ -122,6 +123,7 @@ fn schemas_and_the_key_check_agree() {
             "face_body",
             "fixed",
             "join_profile_arcs",
+            "join_profile_curves",
             "name",
             "new_component",
             "operation",

@@ -141,7 +141,7 @@ mod imp {
     use crate::record;
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}"), e)
+        crate::smlib_error(format!("SMLib {what}"), e)
     }
 
     fn corner(c: crate::DraftCorner) -> DraftCorner {
@@ -2875,7 +2875,7 @@ mod imp {
         connected: bool,
     ) -> Result<Body> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made = solidcore_ops::sweep::loft_with_ends(curves, true, ends).map_err(|e| match e {
+            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends)).map_err(|e| match e {
                 solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
                 e => KernelError::Failed(format!("loft: {e}")),
             })?;
@@ -2886,7 +2886,9 @@ mod imp {
             let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
         }
-        let made = solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves)
+        // (under the job's stop: a dialog's preview left behind stops in the check that the walls
+        // do not fold, which can take seconds to refuse them, #28187)
+        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves))
             .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)

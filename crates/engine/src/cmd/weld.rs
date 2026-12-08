@@ -1,4 +1,5 @@
-//! Weld graphics: saved and undoable, with no timeline feature or body.
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds adds its beads to
+//! the model after every feature (`solidcraft_doc::weld_beads`).
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
@@ -184,7 +185,9 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if !raw.contains_key("size") {
         let sizes = match raw.get("weld_type").and_then(Value::as_str) {
             Some("butt") => serde_json::json!({"h":1}),
-            Some("edge" | "seam") => serde_json::json!({"w":6}),
+            // an edge weld's width only when asked: without it the cap spans the stack
+            Some("edge") => serde_json::json!({}),
+            Some("seam") => serde_json::json!({"w":6}),
             Some("plug") => serde_json::json!({"h":20}),
             Some("spot" | "stud") => serde_json::json!({"d":5}),
             Some("surfacing") => serde_json::json!({"t":2}),

@@ -401,7 +401,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         // [`flat_corner_refusal`]). The surface of a loop of one sketch's curves is that sketch's
         // plane, whatever the corners: the face is the plane bounded by the loop, exact. Any
         // other loop with such a corner has no surface here.
-        let flat = made.smlib()?.face_flat_corners(0).map_err(|e| KernelError::smlib("SMLib flat corners", e))?;
+        let flat = made.smlib()?.face_flat_corners(0).map_err(|e| crate::smlib_error("SMLib flat corners", e))?;
         if let Some(&[x, y, z]) = flat.first() {
             if let Some(face) = flat_loop(u.len() + v.len(), &boundary)? {
                 return Ok(face);
@@ -543,7 +543,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<([Vec3;
     let smlib = made.smlib()?;
     let mut gap = 0.0_f64;
     for (curve, interval) in &curves {
-        let bound = smlib.curve_face_gap_bound(curve, *interval, 0, 1e-2 * zone).map_err(|e| KernelError::smlib("SMLib curve/face gap", e))?;
+        let bound = smlib.curve_face_gap_bound(curve, *interval, 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
         gap = gap.max(proved_or_refused(&c.label, bound)?);
     }
     match free_ends(&c.label, &curves)?.as_slice() {

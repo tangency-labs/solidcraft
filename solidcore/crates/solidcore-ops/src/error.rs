@@ -50,8 +50,9 @@ pub enum Error {
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
     /// [`SolidTest`], the first that fails in the order the tests run). [`Error::NotSolid`]
-    /// stays for the calls that return it; [`crate::Body::check_solid`] and the result check of
-    /// an operation under [`crate::Contract::Proved`] return this one.
+    /// stays for the calls that return it; [`crate::Body::check_solid`], the result check of
+    /// an operation under [`crate::Contract::Proved`], and a blend's result that fails the
+    /// validity check at level 2 where its solid input passes it return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none

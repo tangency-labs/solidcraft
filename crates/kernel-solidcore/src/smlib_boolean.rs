@@ -20,7 +20,7 @@ mod smlib {
     use crate::{KernelError, Result, record};
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib boolean: {what}"), e)
+        crate::smlib_error(format!("SMLib boolean: {what}"), e)
     }
 
     /// An operand in SMLib, with where each of its faces and edges is in the body's order: the

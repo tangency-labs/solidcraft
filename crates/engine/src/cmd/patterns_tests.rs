@@ -159,6 +159,47 @@ fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #28326: `mirror_meets` compares each placed body at its actual world placement against the
+/// mirror plane in world coordinates, even when the active component or a nested child component
+/// has been moved.
+#[test]
+fn mirror_meets_checks_placed_body_against_world_mirror_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Leg"}));
+    // Move Frame so Leg sits at world x in [95, 105] while its local bounds still straddle x = 0.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [100, 0, 0]}));
+    let world_yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "world YZ at x = 0 does not meet Leg at world x in [95, 105]"
+    );
+    let world_touch = json!({"origin": [95, 0, 0], "normal": [1, 0, 0]});
+    assert_eq!(s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_touch})).unwrap(), Some(true), "world x = 95 touches Leg's left face");
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": "YZ"})).unwrap(),
+        Some(true),
+        "Frame's own local YZ (world x = 100) cuts through Leg"
+    );
+
+    // Nested moved child inside Frame:1: local x in [-5, 5], moved +50 -> world x in [145, 155].
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [95, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Foot"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Sub:1", "translate": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Frame"}));
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "nested moved child at world x in [145, 155] is apart from world YZ"
+    );
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": {"origin": [145, 0, 0], "normal": [1, 0, 0]}})).unwrap(),
+        Some(true),
+        "nested moved child meets world x = 145"
+    );
+}
+
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
 fn plate_with_hole() -> Session {
     let mut s = Session::default();

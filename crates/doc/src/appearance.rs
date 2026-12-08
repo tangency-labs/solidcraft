@@ -698,8 +698,13 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
 
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
-    let edges = &b.body.record().edges;
-    let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
+    let topology = b.body.topology();
+    let touch = |x: usize, y: usize| {
+        (0..topology.edge_count()).any(|e| {
+            let faces = topology.edge_faces(e);
+            faces.contains(&x) && faces.contains(&y)
+        })
+    };
     while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
         group.push(h);
     }

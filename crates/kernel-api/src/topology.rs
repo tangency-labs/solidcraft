@@ -91,6 +91,13 @@ pub trait Topologies: Backend {
 #[error("{0}")]
 pub struct TopologyError(pub String);
 
+impl From<TopologyError> for crate::error::KernelError {
+    /// A topology that does not number, as invalid input in its words.
+    fn from(e: TopologyError) -> crate::error::KernelError {
+        crate::error::KernelError::Invalid(e.0)
+    }
+}
+
 /// A body's topology in canonical indices: each face's loops, each edge's vertices and the
 /// places it is used. No geometry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

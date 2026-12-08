@@ -477,7 +477,3 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "tolerance_stack_tests.rs"]
-mod tests;

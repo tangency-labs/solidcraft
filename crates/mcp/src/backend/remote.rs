@@ -14,7 +14,7 @@ use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, DesignState, Headless, step_command};
+use super::{Backend, BatchCallError, DesignState, Headless, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
@@ -173,6 +173,10 @@ impl Remote {
     /// for messages, `engine.batch` never sent twice (#743), and the level the app checked the
     /// reply at kept.
     fn call_once(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, String> {
+        self.call_once_raw(method, params, retry_busy).map_err(Into::into)
+    }
+
+    fn call_once_raw(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, CallError> {
         self.echoed = None;
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
@@ -200,15 +204,15 @@ impl Remote {
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
-            return Err(format!(
+            return Err(CallError::Refused(format!(
                 "the SolidCraft app at {} {}: it is serving as many connections as it takes (each \
                  MCP server, CLI run or script connected to it holds one). Close one of them, or send the call again once one has ended",
                 self.conn.addr(),
                 super::REFUSED_UNRUN
-            ));
+            )));
         }
         self.echoed = echoed(&reply);
-        Ok(self.conn.outcome(&reply)?)
+        self.conn.outcome(&reply)
     }
 }
 
@@ -254,17 +258,17 @@ impl Remote {
     /// The reply to a call sent with this bridge's level: at `strict`, one that doesn't say the
     /// app checked it at that level is an error, since the call may have run unchecked; and the
     /// next calls are checked here.
-    fn confirmed(&mut self, reply: Result<Value, String>) -> Result<Value, String> {
+    fn confirmed(&mut self, reply: Result<Value, CallError>) -> Result<Value, CallError> {
         let unconfirmed = reply.is_ok() && self.echoed != Some(self.param_check);
         if unconfirmed {
             self.app_checks = Some((self.conn.serial(), false));
         }
         match reply {
-            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => {
-                Err("the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
-                 before sending it again (the next calls are checked here before they are sent)"
-                    .into())
-            }
+            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => Err(CallError::Lost(
+                "the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
+                     before sending it again (the next calls are checked here before they are sent)"
+                    .into(),
+            )),
             other => other,
         }
     }
@@ -290,8 +294,8 @@ impl Remote {
         }
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.execute", params, true);
-            return self.confirmed(reply);
+            let reply = self.call_once_raw("engine.execute", params, true);
+            return self.confirmed(reply).map_err(Into::into);
         }
         let id = params.get("command").and_then(Value::as_str).unwrap_or_default();
         let issues = contract_issues(id, params.get("params").unwrap_or(&Value::Null));
@@ -310,9 +314,13 @@ impl Remote {
     /// that breaks its command's contract before anything is sent, as the app would refuse it
     /// unrun, and `warn` adds each step's issues to its result.
     fn batch_checked(&mut self, params: Value) -> Result<Value, String> {
+        self.batch_checked_raw(params).map_err(Into::into)
+    }
+
+    fn batch_checked_raw(&mut self, params: Value) -> Result<Value, CallError> {
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.batch", params, true);
+            let reply = self.call_once_raw("engine.batch", params, true);
             return self.confirmed(reply);
         }
         let steps = params.get("commands").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -320,7 +328,7 @@ impl Remote {
             if let Some(refusal) = solidcraft_engine::batch_preflight::contracts(steps) {
                 return Ok(refusal.reply(steps.len(), params.get("rollback").and_then(Value::as_bool).unwrap_or(true)));
             }
-            return self.call_once("engine.batch", params, true);
+            return self.call_once_raw("engine.batch", params, true);
         }
         let issues: Vec<Vec<String>> = steps
             .iter()
@@ -329,7 +337,7 @@ impl Remote {
                 contract_issues(id, step.get("params").unwrap_or(&Value::Null))
             })
             .collect();
-        let mut reply = self.call_once("engine.batch", params, true)?;
+        let mut reply = self.call_once_raw("engine.batch", params, true)?;
         if let Some(results) = reply.get_mut("results").and_then(Value::as_array_mut) {
             for (result, issues) in results.iter_mut().zip(issues) {
                 add_param_warnings(result, issues);
@@ -366,6 +374,13 @@ impl Backend for Remote {
             "control.cancel" => Ok(self.conn.cancel(Self::scoped(params))?),
             _ => self.call_once(method, params, true),
         }
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        let out = if self.param_check != ParamCheck::Off { self.batch_checked_raw(params) } else { self.call_once_raw("engine.batch", params, true) };
+        out.map_err(|e| match e {
+            CallError::Refused(m) | CallError::NotRunning(m) | CallError::StillRunning(m) => BatchCallError::AppRefused(m),
+            CallError::Lost(m) | CallError::BadReply(m) => BatchCallError::Transport(m),
+        })
     }
     fn param_check(&self) -> ParamCheck {
         self.param_check
@@ -558,6 +573,35 @@ impl Backend for Auto {
                 out
             }
             (None, None) => Err("no session".into()),
+        }
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => {
+                let out = r.call_batch(params.clone());
+                match out {
+                    Err(BatchCallError::AppRefused(ref e)) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => {
+                        let e = e.clone();
+                        match &mut self.remote {
+                            Some(r) => r.call_batch(params),
+                            None => Err(BatchCallError::AppRefused(e)),
+                        }
+                    }
+                    other => other,
+                }
+            }
+            (None, Some(h)) => {
+                let before_token = h.session.design_token();
+                let out = h.call_batch(params);
+                if Self::headless_has_work(h) || h.session.design_token() != before_token {
+                    self.had_work = true;
+                }
+                out
+            }
+            (None, None) => Err(BatchCallError::AppRefused("no session".into())),
         }
     }
     fn has_ui(&self) -> bool {

@@ -1716,6 +1716,27 @@ pub fn left_side_inside_circle_2d(
     on.then_some(sweep > 0.0)
 }
 
+/// Not upstream: the middle of the shorter piece the circle about `c` of radius `r` is cut into by
+/// a crossing `x` and its mirror image across the line from `c` towards `toward`: the piece that
+/// faces `toward` when the crossings lie within a right angle of it (two pieces as long included),
+/// else the one facing away. Where two circles cross, the piece of one inside the other faces the
+/// other's centre. `None` where `toward` is on `c`.
+#[must_use]
+pub fn shorter_piece_middle_2d(
+    c: [f64; 2],
+    r: f64,
+    toward: [f64; 2],
+    x: [f64; 2],
+) -> Option<[f64; 2]> {
+    let u = unit_between_2d(c, toward)?;
+    let k = if dot_2d(sub_2d(x, c), u) >= 0.0 {
+        r
+    } else {
+        -r
+    };
+    Some(along_2d(c, u, k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2807,6 +2828,35 @@ mod tests {
         );
         assert_eq!(
             left_side_inside_circle_2d(c, 3.04, f64::NAN, c, 3.04, 1e-9),
+            None
+        );
+    }
+
+    /// Two circles of radius 10 with centres 15 apart cross at (7.5, +-6.61): the piece of each
+    /// inside the other is the shorter and faces the other's centre. A small circle mostly inside
+    /// a large one has its longer piece inside, so its shorter piece faces away. No direction, no
+    /// piece.
+    #[test]
+    fn the_shorter_piece_of_a_crossed_circle_faces_the_crossings() {
+        let y = (100.0_f64 - 56.25).sqrt();
+        assert_eq!(
+            shorter_piece_middle_2d([0.0, 0.0], 10.0, [15.0, 0.0], [7.5, y]),
+            Some([10.0, 0.0])
+        );
+        assert_eq!(
+            shorter_piece_middle_2d([15.0, 0.0], 10.0, [0.0, 0.0], [7.5, -y]),
+            Some([5.0, 0.0])
+        );
+        // Radius 3 about (8, 0) crosses radius 10 about the origin at x = 155/16, past its centre.
+        let x = (100.0 - 9.0 + 64.0) / 16.0;
+        let h = (100.0_f64 - x * x).sqrt();
+        assert!(x < 10.0);
+        assert_eq!(
+            shorter_piece_middle_2d([8.0, 0.0], 3.0, [0.0, 0.0], [x, h]),
+            Some([11.0, 0.0])
+        );
+        assert_eq!(
+            shorter_piece_middle_2d([1.0, 2.0], 3.0, [1.0, 2.0], [4.0, 2.0]),
             None
         );
     }

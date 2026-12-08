@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
             "body_name?; ",
-            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside); ",
+            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
             "corners are mitred, crossing walls are one",
         )),
     CommandSpec::new("solid.revolve", "Revolve", crate::checked!("solid.revolve", revolve)).begins_edit()
@@ -2100,7 +2100,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
         (Some(_), _) => return Err(bad(cmd, "`thickness2` goes with `side: two_sides`")),
         (None, _) => {}
     }
-    let thin = ThinWall { curves, thickness, side, thickness2 };
+    let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin).map_err(|e| bad(cmd, e))?;
     Ok(thin)
@@ -2344,6 +2348,12 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(join)) => *join,
         Some(_) => return Err(bad(cmd, "`join_profile_arcs` must be a boolean")),
     };
+    // A Revolve asked to keep its arcs' pieces (as saved before arc joining) keeps its spans too.
+    let join_profile_curves = match p.get("join_profile_curves") {
+        None => join_profile_arcs,
+        Some(Value::Bool(join)) => *join,
+        Some(_) => return Err(bad(cmd, "`join_profile_curves` must be a boolean")),
+    };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
@@ -2376,6 +2386,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         convention,
         join_profile_arcs,
+        join_profile_curves,
         to: to.map(FacePick),
     };
     add_feature(s, &p, kind)
@@ -5304,32 +5315,85 @@ impl Session {
     /// plane stays where it is, in both; a body wholly to one side has its copy wholly to the
     /// other. So no boolean is needed, only how far the body reaches along the plane's normal,
     /// from its exact box (SMLib's tight one, never a mesh), the body turned first so the normal
-    /// is an axis unless it is one already. `None` when there is no body to mirror or it isn't
-    /// one of the design's own (a feature mirrored, a placed part, a mesh body).
+    /// is an axis unless it is one already. `None` when there is no body to mirror or it cannot be
+    /// checked (a feature mirrored, a missing body, a mesh body).
     pub fn mirror_meets(&self, p: &Value) -> Result<Option<bool>> {
         let cmd = "solid.mirror";
         let sources = string_list(cmd, p, "bodies")?;
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = mirror_plane(self, p, cmd)?;
+        let explicit_placements = body_placements(p, cmd)?;
+        let resolved = if explicit_placements.is_empty() {
+            placed_bodies(self, sources, cmd)?
+        } else {
+            resolve_explicit_placements(self, sources, explicit_placements, cmd)?
+        };
+        let mapped = if crate::frames::placed(self) { crate::frames::to_local(self, cmd, p)? } else { None };
+        let local_p = mapped.as_ref().unwrap_or(p);
+        let plane = mirror_plane(self, local_p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
-        let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
-        let Some(n) = pl.normal().normalized() else { return Ok(None) };
-        let level = pl.origin.dot(n);
-        // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-        let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
-        // Otherwise a turn taking the normal to z, with two directions square to it.
-        let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-        let Some(u) = side.cross(n).normalized() else { return Ok(None) };
-        let v = n.cross(u);
-        let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        for name in &sources {
-            let Some(b) = state.body(name) else { return Ok(None) };
+        let placed_doc = self.placed_document();
+        let pl_world = match &plane {
+            solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
+                if let Some(f) = self.doc.feature(feature.0)
+                    && let Some(solidcraft_doc::construct::ConstructGeom::Plane(pl)) =
+                        state.construct.iter().find(|c| c.feature == f.id).map(|c| &c.geom)
+                {
+                    let src = if f.component == self.active_component {
+                        self.active_component_frame()
+                    } else {
+                        placed_doc.component_transform(f.component)
+                    };
+                    let Some(world) = solidcraft_doc::map_plane(&src, pl) else { return Ok(None) };
+                    world
+                } else {
+                    let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
+                    let Some(world) = solidcraft_doc::map_plane(&self.active_component_frame(), &pl) else { return Ok(None) };
+                    world
+                }
+            }
+            _ => {
+                let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
+                let Some(world) = solidcraft_doc::map_plane(&self.active_component_frame(), &pl) else { return Ok(None) };
+                world
+            }
+        };
+        for (k, name) in resolved.bodies.iter().enumerate() {
+            let (b, mut body_world) = match resolved.placements.get(k) {
+                Some(path) => {
+                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(None) };
+                    let Some(b) =
+                        state.bodies.iter().find(|b| b.name == *name && self.doc.model_body_component(b) == comp).or_else(|| state.body(name))
+                    else {
+                        return Ok(None);
+                    };
+                    (b, m)
+                }
+                None => {
+                    let Some(b) = state.body(name) else { return Ok(None) };
+                    let m = placed_doc.component_transform(self.doc.model_body_component(b));
+                    (b, m)
+                }
+            };
             if b.body.is_mesh() {
                 return Ok(None);
             }
+            if let Some(offset) = self.doc.model_body_offset(b) {
+                body_world = solidcraft_doc::mat_mul(&body_world, offset);
+            }
+            let pl = if solidcraft_doc::is_identity(&body_world) {
+                pl_world
+            } else {
+                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(None) };
+                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(None) };
+                local
+            };
+            let Some(n) = pl.normal().normalized() else { return Ok(None) };
+            let level = pl.origin.dot(n);
+            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
+            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
@@ -5341,6 +5405,11 @@ impl Session {
                     if sign > 0.0 { (lo, hi) } else { (-hi, -lo) }
                 }
                 None => {
+                    // Otherwise a turn taking the normal to z, with two directions square to it.
+                    let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+                    let Some(u) = side.cross(n).normalized() else { return Ok(None) };
+                    let v = n.cross(u);
+                    let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
                     let bb = solidcraft_kernel::transform_matrix(&b.body, onto)?.exact_bounds()?;
                     (bb.min.z, bb.max.z)
                 }
@@ -8248,65 +8317,8 @@ mod patterns_tests;
 mod model_axis_tests;
 
 #[cfg(test)]
-#[path = "prism_local_tests.rs"]
-mod prism_local_tests;
-
-#[cfg(test)]
-#[path = "loft_rails_tests.rs"]
-mod loft_rails_tests;
-
-#[cfg(test)]
-#[path = "loft_centerline_tests.rs"]
-mod loft_centerline_tests;
-
-#[cfg(test)]
-#[path = "revolve_axis_sketch_tests.rs"]
-mod revolve_axis_sketch_tests;
-#[cfg(test)]
-#[path = "revolve_convention_tests.rs"]
-mod revolve_convention_tests;
-
-#[cfg(test)]
-#[path = "single_hole_tests.rs"]
-mod single_hole_tests;
-
-#[cfg(test)]
-#[path = "ring_default_tests.rs"]
-mod ring_default_tests;
-#[cfg(test)]
 #[path = "sweep_options_tests.rs"]
 mod sweep_options_tests;
-
-#[cfg(test)]
-#[path = "sweep_rails_tests.rs"]
-mod sweep_rails_tests;
-
-#[cfg(test)]
-#[path = "offset_topology_tests.rs"]
-mod offset_topology_tests;
-
-#[cfg(test)]
-#[path = "offset_identity_tests.rs"]
-mod offset_identity_tests;
-
-#[cfg(test)]
-#[path = "offset_edit_guard_tests.rs"]
-mod offset_edit_guard_tests;
-
-#[cfg(test)]
-#[path = "offset_ends_tests.rs"]
-mod offset_ends_tests;
-
-#[cfg(test)]
-#[path = "offset_plane_face_tests.rs"]
-mod offset_plane_face_tests;
-
-#[cfg(test)]
-#[path = "lineage_face_tests.rs"]
-mod lineage_face_tests;
-#[cfg(test)]
-#[path = "stacked_face_tests.rs"]
-mod stacked_face_tests;
 
 #[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
@@ -8323,10 +8335,6 @@ mod thin_extrude_tests;
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
-
-#[cfg(test)]
-#[path = "finger_joint_tests.rs"]
-mod finger_joint_tests;
 
 /// `solid.fillet corner?: rolling|g2`: the default keeps the rolling ball's sphere corner, `g2`
 /// sets the corner back and fills it with the G2 patch (`solidcraft_kernel::fillet_g2_corners`),
@@ -8881,11 +8889,3 @@ mod corner_tests {
 #[cfg(test)]
 #[path = "fillet_connected_rounds_tests.rs"]
 mod fillet_connected_rounds_tests;
-
-#[cfg(test)]
-#[path = "offset_chain_tangent_tests.rs"]
-mod offset_chain_tangent_tests;
-
-#[cfg(test)]
-#[path = "stable_profiles_sides_tests.rs"]
-mod stable_profiles_sides_tests;

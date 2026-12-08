@@ -778,7 +778,7 @@ impl State<'_> {
             } else {
                 segment.closest_param(self.p(p))
             };
-            return segment.derivative(at).normalized();
+            return cad_geom::sketch::seg_unit_tangent(&segment, at);
         }
         match self.sk.curves.get(c).map(|c| &c.kind)? {
             CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
@@ -991,7 +991,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 let (p0, p1) = s.line(l);
                 if la && lb && (s.lay.biarc.curve(a).is_some() || s.lay.biarc.curve(b).is_some()) {
                     let (q0, q1) = s.line(c);
-                    out.push((p1 - p0).normalized().zip((q1 - q0).normalized()).map_or(f64::INFINITY, |(u, v)| u.cross(v) * 10.0));
+                    out.push(cad_geom::constraint::line_direction_residual([p0, p1], [q0, q1], 10.0));
                 } else {
                     let (cc, r) = s.round(c);
                     out.push(line_dist(cc, p0, p1).abs() - r);

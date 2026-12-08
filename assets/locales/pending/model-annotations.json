@@ -37,6 +37,25 @@
     "cmd.annotation.list": "سرد التعليقات",
     "cmd.sketch.dimension_tolerance": "تفاوت البُعد"
   },
+  "de": {
+    "cmd.annotation.plane.add": "Anmerkungsebene hinzufügen",
+    "cmd.annotation.plane.edit": "Anmerkungsebene bearbeiten",
+    "cmd.annotation.plane.delete": "Anmerkungsebene löschen",
+    "cmd.annotation.plane.list": "Anmerkungsebenen auflisten",
+    "cmd.annotation.frame.add": "Toleranzrahmen am Modell hinzufügen",
+    "cmd.annotation.frame.edit": "Toleranzrahmen am Modell bearbeiten",
+    "cmd.annotation.frame.delete": "Toleranzrahmen am Modell löschen",
+    "cmd.annotation.frame.inspect": "Toleranzrahmen am Modell prüfen",
+    "cmd.annotation.datum.add": "Bezugselement am Modell hinzufügen",
+    "cmd.annotation.datum.edit": "Bezugselement am Modell bearbeiten",
+    "cmd.annotation.datum.delete": "Bezugselement am Modell löschen",
+    "cmd.annotation.datum.inspect": "Bezugselement am Modell prüfen",
+    "cmd.annotation.standard": "Anmerkungsnorm festlegen",
+    "cmd.annotation.check": "Anmerkungen prüfen",
+    "cmd.annotation.choices": "Anmerkungsoptionen",
+    "cmd.annotation.list": "Anmerkungen auflisten",
+    "cmd.sketch.dimension_tolerance": "Maßtoleranz"
+  },
   "he": {
     "cmd.annotation.plane.add": "הוספת מישור הערות",
     "cmd.annotation.plane.edit": "עריכת מישור הערות",
@@ -74,6 +93,25 @@
     "cmd.annotation.choices": "注記の選択肢",
     "cmd.annotation.list": "注記の一覧",
     "cmd.sketch.dimension_tolerance": "寸法公差"
+  },
+  "ko": {
+    "cmd.annotation.plane.add": "주석 평면 추가",
+    "cmd.annotation.plane.edit": "주석 평면 편집",
+    "cmd.annotation.plane.delete": "주석 평면 삭제",
+    "cmd.annotation.plane.list": "주석 평면 목록",
+    "cmd.annotation.frame.add": "모델 기하공차 프레임 추가",
+    "cmd.annotation.frame.edit": "모델 기하공차 프레임 편집",
+    "cmd.annotation.frame.delete": "모델 기하공차 프레임 삭제",
+    "cmd.annotation.frame.inspect": "모델 기하공차 프레임 검사",
+    "cmd.annotation.datum.add": "모델 데이텀 형체 추가",
+    "cmd.annotation.datum.edit": "모델 데이텀 형체 편집",
+    "cmd.annotation.datum.delete": "모델 데이텀 형체 삭제",
+    "cmd.annotation.datum.inspect": "모델 데이텀 형체 검사",
+    "cmd.annotation.standard": "주석 표준 설정",
+    "cmd.annotation.check": "주석 검사",
+    "cmd.annotation.choices": "주석 선택 항목",
+    "cmd.annotation.list": "주석 목록",
+    "cmd.sketch.dimension_tolerance": "치수 공차"
   },
   "vi": {
     "cmd.annotation.plane.add": "Thêm mặt phẳng chú thích",

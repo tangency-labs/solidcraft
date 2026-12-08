@@ -28,10 +28,7 @@ pub trait PlaneGeom {
 
 impl PlaneGeom for Plane {
     fn new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
-        let x = x.normalized()?;
-        let n = x.cross(y).normalized()?;
-        let y = n.cross(x).normalized()?;
-        origin.is_finite().then_some(Plane { origin, x, y })
+        cad_geom::sketch::plane_new(origin, x, y)
     }
     fn from_normal(origin: Vec3, n: impl Into<Vec3>) -> Option<Plane> {
         let n = n.into().normalized()?;
@@ -44,13 +41,13 @@ impl PlaneGeom for Plane {
         if about_y { Plane { x: -self.x, ..*self } } else { Plane { y: -self.y, ..*self } }
     }
     fn normal(&self) -> Vec3 {
-        self.x.cross(self.y)
+        cad_geom::sketch::plane_normal(self)
     }
     fn to_world(&self, p: Vec2) -> Vec3 {
-        self.origin + self.x * p.x + self.y * p.y
+        cad_geom::sketch::plane_to_world(self, p)
     }
     fn dir_to_world(&self, d: Vec2) -> Vec3 {
-        self.x * d.x + self.y * d.y
+        cad_geom::sketch::plane_dir_to_world(self, d)
     }
     fn to_local(&self, p: Vec3) -> Vec2 {
         let d = p - self.origin;

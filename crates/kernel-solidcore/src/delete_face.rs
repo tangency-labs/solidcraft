@@ -24,7 +24,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Frame, Loop, Surface};
 use solidcraft_geom::Aabb3;
 
-use crate::assemble::{AFace, AUse, Assembly};
+use crate::assemble::{AFace, AUse, Assembly, Finish};
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side, faces_of};
 use crate::offset::{Surf, surf_of};

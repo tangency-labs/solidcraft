@@ -1577,6 +1577,10 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     }
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
+    for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
+        let err = s.execute("doc.open", &json!({"path": dir.join(missing_native).to_string_lossy()})).unwrap_err().to_string();
+        assert!(!err.contains("can't open") && !err.contains("Preferences › Plugins"), "{missing_native}: {err}");
+    }
     // A design that was copied under another name opens as it did.
     let mut saved = Session::default();
     let design = dir.join("design.sc");

@@ -15,7 +15,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
-use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past;
 use solidcraft_feature_sheet_metal::{
@@ -500,9 +500,9 @@ impl SurfaceSheet {
     }
 
     fn bend_for_edge(&self, body: &crate::ModelBody, edge: usize) -> Option<usize> {
-        let [first, second] = body.body.record().edges.get(edge)?.uses.as_slice() else { return None };
-        let first = &self.parts.get(first.face as usize)?.as_ref()?.part;
-        let second = &self.parts.get(second.face as usize)?.as_ref()?.part;
+        let [first, second] = body.body.topology().edge_face_pair(edge)?;
+        let first = &self.parts.get(first as usize)?.as_ref()?.part;
+        let second = &self.parts.get(second as usize)?.as_ref()?.part;
         let part = match (first, second) {
             (SheetPart::Cap { panel, .. }, SheetPart::Bend { panel: bent, outer: false }) if panel == bent => second,
             (SheetPart::Bend { panel: bent, outer: false }, SheetPart::Cap { panel, .. }) if panel == bent => first,

@@ -8,6 +8,8 @@
 //! The plane-frame helpers that take solidcore's `Frame` stay in the kernel.
 
 use crate::det;
+use crate::vec_geom::Vec2Geom;
+use cad_values::Vec2;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Most unknowns one constraint reads: three coordinates of each of its points.
@@ -319,6 +321,17 @@ pub fn plane_angle_residual<T: Num>(
     }
 }
 
+/// Signed sine of the angle from the directed line `a` to `b`, scaled by `weight`.
+/// Each direction is normalized separately, so a collapsed or non-finite direction gives
+/// infinity rather than satisfying tangency by shortening a line to nothing.
+#[must_use]
+pub fn line_direction_residual([a0, a1]: [Vec2; 2], [b0, b1]: [Vec2; 2], weight: f64) -> f64 {
+    (a1 - a0)
+        .normalized()
+        .zip((b1 - b0).normalized())
+        .map_or(f64::INFINITY, |(u, v)| u.cross(v) * weight)
+}
+
 /// Why two segments that share an end have no corner an arc can round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCorner {
@@ -499,5 +512,47 @@ pub mod values {
             [point.x, point.y],
         );
         Vec3::new(x, y, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 3-4-5 direction has sine 3/5 against +Y, so weight 10 gives 6. Reversing the order
+    /// reverses the sign, parallel lines give zero, and the coordinate axes give ±10.
+    #[test]
+    fn line_direction_residual_keeps_sine_sign_and_undefined_directions() {
+        let a = [Vec2::ZERO, Vec2::new(3.0, 4.0)];
+        let b = [Vec2::new(7.0, 8.0), Vec2::new(7.0, 10.0)];
+        assert_eq!(line_direction_residual(a, b, 10.0), 6.0);
+        assert_eq!(line_direction_residual(b, a, 10.0), -6.0);
+        assert_eq!(
+            line_direction_residual(a, [Vec2::new(1.0, 2.0), Vec2::new(7.0, 10.0)], 10.0),
+            0.0
+        );
+        assert_eq!(
+            line_direction_residual([Vec2::ZERO, Vec2::X], [Vec2::ZERO, Vec2::Y], 10.0),
+            10.0
+        );
+        assert_eq!(
+            line_direction_residual([Vec2::ZERO, Vec2::Y], [Vec2::ZERO, Vec2::X], 10.0),
+            -10.0
+        );
+        for end in [
+            Vec2::ZERO,
+            Vec2::new(crate::vec_geom::EPS, 0.0),
+            Vec2::new(f64::NAN, 0.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ] {
+            assert_eq!(
+                line_direction_residual([Vec2::ZERO, end], b, 10.0),
+                f64::INFINITY
+            );
+            assert_eq!(
+                line_direction_residual(b, [Vec2::ZERO, end], 10.0),
+                f64::INFINITY
+            );
+        }
     }
 }

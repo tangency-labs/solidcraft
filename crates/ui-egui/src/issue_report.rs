@@ -1900,7 +1900,7 @@ mod tests {
         help::run(&mut app, &ctx, "report");
         let draft = app.issue_report.draft.as_ref().unwrap();
         assert!(draft.description.is_empty(), "user answers start empty, without template instructions");
-        assert!(draft.body.contains(help::COMMIT));
+        assert!(draft.body.contains(help::commit()));
         assert!(draft.body.contains("combine") && draft.body.contains("keep_tools") && draft.body.contains("Cutter"));
         assert!(pending(&app), "Help must request real evidence, not just copy generic text");
         assert_eq!(before, (app.session.doc.to_json(), app.session.undo.len(), app.session.redo.len(), app.cam));

@@ -403,10 +403,13 @@ pub enum CheckKind {
     DuplicateDatum,
     /// A frame or datum feature on a face or edge of a body of another component.
     OtherComponent,
+    /// A frame or datum feature on a plane dimension that measures no feature of size: a
+    /// location, a pitch, a length along an arc, or two faces that face the same way.
+    NotASize,
 }
 
 impl CheckKind {
-    pub const ALL: [CheckKind; 9] = [
+    pub const ALL: [CheckKind; 10] = [
         CheckKind::Lost,
         CheckKind::Ambiguous,
         CheckKind::Suppressed,
@@ -416,6 +419,7 @@ impl CheckKind {
         CheckKind::InvalidFrame,
         CheckKind::DuplicateDatum,
         CheckKind::OtherComponent,
+        CheckKind::NotASize,
     ];
 }
 

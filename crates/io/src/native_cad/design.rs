@@ -638,6 +638,7 @@ impl Builder {
             symmetric,
             convention: RevolveConvention::SketchNormal,
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         };
         let id = self.add(kind, name)?;

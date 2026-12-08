@@ -55,6 +55,7 @@ solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
 solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
 solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
+solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

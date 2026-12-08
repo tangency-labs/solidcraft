@@ -259,6 +259,7 @@ impl Modelling for Occt {
             RevolveSides::AsDrawn => (None, false),
             RevolveSides::JoinFreeForm(f) => (Some(f), false),
             RevolveSides::JoinArcs => (None, true),
+            RevolveSides::JoinArcsAndFreeForm(f) => (Some(f), true),
         };
         let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve).map_err(refused)?;
         plans
@@ -489,6 +490,14 @@ impl Modelling for Occt {
 
     fn loft_to_point_tangent(&self, _plane: &Plane, _section: &Loop2, _apex: Vec3) -> Result<Shape, BackendError> {
         unsupported("a loft to a point with a tangent tip")
+    }
+
+    fn assemble(
+        &self,
+        _assembly: &solidcraft_kernel_api::assembly::Assembly,
+        _from: Option<(&Shape, Vec<solidcore_record::brep::history::FaceProv>)>,
+    ) -> Result<Shape, BackendError> {
+        unsupported("a body built face by face")
     }
 }
 

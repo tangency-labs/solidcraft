@@ -43,6 +43,7 @@
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::math::det;
+use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
@@ -814,12 +815,24 @@ fn plan_with_floor(
     if points.iter().any(|p| surface.depth(*p) <= 1e3 * tol) {
         return Ok(None);
     }
-    // the box: the edges' box grown by four times the reach and a margin
+    // the box: the edges' box grown by four times the reach and a margin. Each edge's own box,
+    // not its sample points: an arc reaches past the points between them (a circle's quarter
+    // points on its diagonals are 0.29 r short of it along each axis).
     let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in &points {
-        lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-        hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    let whole = BoundingBoxRequest {
+        normal: true,
+        ..Default::default()
+    };
+    for &e in edges {
+        let Some(edge_box) =
+            crate::query::edge::calculate_bounding_box(k, b, e, whole, false)?.normal
+        else {
+            return Ok(None);
+        };
+        let (a, z) = (edge_box.min, edge_box.max);
+        lo = Point3::new(lo.x.min(a.x), lo.y.min(a.y), lo.z.min(a.z));
+        hi = Point3::new(hi.x.max(z.x), hi.y.max(z.y), hi.z.max(z.z));
     }
     let grow = 4.0 * reach + size * 1e-3;
     let pad = Vec3::new(grow, grow, grow);

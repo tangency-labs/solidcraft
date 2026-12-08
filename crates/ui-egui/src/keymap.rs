@@ -2646,6 +2646,11 @@ mod tests {
         let (message, _, error) = h.app.status.clone().expect("Repeat says why");
         assert!(!error && message.contains("no sketch is being edited"), "{message} {error}");
         assert!(h.app.tool.is_none() && h.app.dialog.is_none());
+        // On the ANNOTATE tab Dimension works without a sketch, so it still repeats.
+        let tab = std::mem::replace(&mut h.app.ui.tab, "ANNOTATE".into());
+        h.app.last_command = Some(("sketch.dimension".into(), "Dimension".into()));
+        assert_eq!(h.app.repeat_refusal(), None);
+        h.app.ui.tab = tab;
         // A 3D sketch tool is refused the same way, and a face's menu keeps Repeat, greyed.
         h.app.last_command = Some(("sketch.line3d".into(), "3D Line".into()));
         assert!(h.app.repeat_refusal().is_some());

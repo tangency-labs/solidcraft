@@ -695,7 +695,7 @@ fn keeps_far_edge(body: &Body, long: &Body, cut: &Body, tol: f64) -> Result<bool
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib extend: {what}"), e)
+    crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
 
 #[cfg(test)]

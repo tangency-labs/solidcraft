@@ -44,7 +44,6 @@ use std::f64::consts::FRAC_PI_2;
 
 use cad_values::Vec3;
 use solidcraft_kernel::api::FaceHit;
-use solidcraft_kernel::api::record::brep::Loop;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, DomeRefusal, DomeShape, KernelError, PointClass, affine};
 
@@ -182,19 +181,13 @@ fn v3(p: [f64; 3]) -> Vec3 {
 
 /// The edges of each loop of record face `face`, its outer loop first.
 fn face_loops(b: &Body, face: usize) -> Vec<Vec<usize>> {
-    let Some(f) = b.record().faces.get(face) else { return Vec::new() };
-    f.loops
-        .iter()
-        .filter_map(|l| match l {
-            Loop::Edges { edges } => Some(edges.iter().map(|e| e.edge as usize).collect()),
-            Loop::Vertex { .. } => None,
-        })
-        .collect()
+    let Some(loops) = b.topology().face_edge_loops(face) else { return Vec::new() };
+    loops.into_iter().map(|l| l.into_iter().map(|(edge, _)| edge as usize).collect()).collect()
 }
 
 /// The faces that use record edge `edge`.
 fn edge_faces(b: &Body, edge: usize) -> Vec<usize> {
-    b.record().edges.get(edge).map_or(Vec::new(), |e| e.uses.iter().map(|u| u.face as usize).collect())
+    b.topology().edge_uses(edge).map_or(Vec::new(), |uses| uses.map(|u| u.face as usize).collect())
 }
 
 /// Where a line down from `at` (against `up`) meets the faces of `b`, nearest first. The line
@@ -222,10 +215,10 @@ fn edge_middle(b: &Body, edge: usize) -> Result<[f64; 3]> {
 fn curves(b: &Body, edges: &[usize]) -> Result<Vec<Curve>> {
     let mut out = Vec::new();
     for &e in edges {
-        let Some(edge) = b.record().edges.get(e) else {
+        let Some(edge) = b.edge_exact(e) else {
             return Err(PlugRefusal::Invalid("an edge the record does not have"));
         };
-        out.extend(profiles::curve_pieces(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval)?);
+        out.extend(profiles::curve_pieces(edge.parameters(), edge.interval)?);
     }
     Ok(out)
 }

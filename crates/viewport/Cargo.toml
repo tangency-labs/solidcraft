@@ -12,6 +12,7 @@ workspace = true
 image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 cad-mesh = { workspace = true }
 solidcraft-color = { workspace = true }

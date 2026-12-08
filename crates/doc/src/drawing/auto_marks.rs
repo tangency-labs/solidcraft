@@ -126,7 +126,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
     // The record's edge indices are the mesh's: a rim edge a bore names is one of `named`'s.
     // A body the kernel cannot read the bores of is marked by its complete rims alone.
     let mut bore_of = std::collections::BTreeMap::new();
-    for (bore, found) in solidcraft_feature_holes::hole_stacks_route::hole_bores(body.body.record()).unwrap_or_default().into_iter().enumerate() {
+    for (bore, found) in solidcraft_feature_holes::hole_stacks_route::hole_bores(&body.body).unwrap_or_default().into_iter().enumerate() {
         if found.slot.is_none() {
             for rim in found.rims {
                 bore_of.insert(rim, bore);

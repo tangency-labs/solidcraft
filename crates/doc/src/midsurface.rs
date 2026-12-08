@@ -353,7 +353,7 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
     let mut joints: Vec<Joint> = Vec::new();
     let mut ends: Vec<RoundEnd> = Vec::new();
     let tol = (body.size() * 1e-6).max(1e-6);
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let on = q.edge_faces(e);
         let [fa, fb] = on.as_slice() else { continue };
         let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
@@ -931,7 +931,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     // Every edge's exact points, read once, each with its edge: what the blocking test looks for
     // between two faces.
     let mut samples: Vec<([f64; 3], usize)> = Vec::new();
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let Some([t0, t1]) = q.edge_interval(e) else { continue };
         for k in 0..=8 {
             if let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) {
@@ -2670,7 +2670,7 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
     let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     // For each pair of pairs that meet, whether each one's sheet was joined along some edge.
     let mut meets: Vec<(usize, usize, bool)> = Vec::new();
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let on = q.edge_faces(e);
         let [fa, fb] = on.as_slice() else { continue };
         let ends = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0)));

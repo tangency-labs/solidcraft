@@ -1,12 +1,10 @@
 //! Directed stations on the accepted native Form Surface routes and cells.
 use super::*;
 use crate::kernel::{Body, DisplayGuidePoint};
-use solidcraft_geom::{
-    brep::eval::{CurveEval, SurfaceEval},
-    tess::EvalSurface,
-};
+use solidcraft_geom::tess::EvalSurface;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
+use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
 
 const MAX_FACES: usize = 256;
 const MAX_GUIDES: usize = 544;
@@ -55,7 +53,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     // Legacy display-only cells may give exact guides on a different body.
     // They cannot confer selectable cell ownership on the unpartitioned skin.
-    if std::ptr::eq(body.record(), native.body.record())
+    if body.same_shape(&native.body)
         && let Some(owners) = owners.filter(|owners| owners.len() == body.face_count())
     {
         let mut cells = BTreeMap::new();

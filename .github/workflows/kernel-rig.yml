@@ -3,7 +3,7 @@
 # when a file its tests/kernel-cases/<area>/PATHS lists changes, or one of its cases; every area
 # runs when the shared core in tests/kernel-cases/PATHS-ALL changes, including the vendored
 # SolidCore source in solidcore; the ladder runs whenever any
-# area does. One job then builds solidcraft-cli once (release), checks that every
+# area does. One job then builds solidcraft-cli once (the profiling profile: release without LTO), checks that every
 # registry command has a case or an exemption (tests/kernel-cases/EXEMPT), and hands the CLI to a
 # matrix of shards as an artifact, one per selected area plus the ladder, in parallel, so the
 # wall time is the build plus the slowest shard. See tests/kernel-cases/README.md.
@@ -79,7 +79,7 @@ env:
   CARGO_TERM_COLOR: always
   # The build job keeps target/ on a Blacksmith sticky disk that main's pushes write, as ci.yml's
   # build jobs do (WARM_TARGET there); change it to start the disk afresh.
-  WARM_TARGET: target-v1
+  WARM_TARGET: target-v2
   SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
@@ -312,16 +312,19 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
           echo "::warning::The speed and quality gate is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
-      - name: Build the CLI (release) and the rig's runner
+      # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
+      # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
+      # results were the same as the release build's, with 2 percent more instructions.
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
         run: |
-          cargo build --release --locked -p solidcraft-cli
+          cargo build --profile profiling --locked -p solidcraft-cli
           cargo build --locked -p xtask
       # A tar keeps the executable bits, which an artifact drops. xtask finds the repository from
       # the path it was built in (CARGO_MANIFEST_DIR), which is the same checkout path in every
       # job of this workflow.
       # Every registry command is used by a case or listed in tests/kernel-cases/EXEMPT.
       - name: Every command has a case
-        run: target/debug/xtask kernel-cases --coverage --cli target/release/solidcraft-cli
+        run: target/debug/xtask kernel-cases --coverage --cli target/profiling/solidcraft-cli
       - name: Seal the build directory
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -329,7 +332,7 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target release/solidcraft-cli debug/xtask
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
           # Main's recorded results for the speed and quality gate, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -400,7 +403,7 @@ jobs:
             else
               set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
             fi
-            target/debug/xtask kernel-cases "$@" --cli target/release/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
+            target/debug/xtask kernel-cases "$@" --cli target/profiling/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
               || failed="$failed $area"
             echo "::endgroup::"
           done

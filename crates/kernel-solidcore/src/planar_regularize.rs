@@ -23,7 +23,7 @@ fn edge_middle(e: &brep::Edge) -> Option<Vec3> {
 }
 
 fn failed(e: impl crate::Cause) -> KernelError {
-    KernelError::smlib("SMLib planar regularization", e)
+    crate::smlib_error("SMLib planar regularization", e)
 }
 
 impl Body {

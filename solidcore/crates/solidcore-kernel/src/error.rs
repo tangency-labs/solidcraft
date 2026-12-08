@@ -124,7 +124,7 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
-pub use solidcore_failure::{ErrorKind, Response};
+pub use solidcore_failure::{Bound, ErrorKind, FitMeasure, Response};
 
 use crate::math::Point3;
 use crate::topology::{
@@ -747,80 +747,17 @@ impl core::fmt::Display for Site {
     }
 }
 
-/// What a failure's [`Fit`] sizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum FitMeasure {
-    /// A round's radius, or an equal chamfer's offset.
-    Radius,
-    /// A factor on a chamfer's two offsets.
-    Scale,
-    /// A chord round's width.
-    Chord,
-    /// A corner's setback.
-    Setback,
-    /// An offset's wall (its distance).
-    Wall,
-    /// A distance (an extension's, a chamfer's).
-    Distance,
-    /// A weld bead's leg (#15129): from the joint line to the toe, straight.
-    Leg,
-    /// A weld bead's sagitta (#15129): how far the arc's middle may stand off the chord.
-    Sagitta,
-}
+/// The size that builds where a refusal computed one ([`solidcore_failure::Fit`]), for the
+/// blend of an edge of the caller's body.
+pub type Fit = solidcore_failure::Fit<TargetEdge>;
 
-impl FitMeasure {
-    /// The measure's name, as a message words it.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Radius => "radius",
-            Self::Scale => "scale",
-            Self::Chord => "chord",
-            Self::Setback => "setback",
-            Self::Wall => "wall",
-            Self::Distance => "distance",
-            Self::Leg => "leg",
-            Self::Sagitta => "sagitta",
-        }
-    }
-}
+/// What to do about a failure ([`solidcore_failure::Remedy`], [`Failure::remedy`]), naming
+/// the edges of the caller's body.
+pub type Remedy = solidcore_failure::Remedy<TargetEdge>;
 
-impl From<blend::FitKind> for FitMeasure {
-    fn from(kind: blend::FitKind) -> Self {
-        use crate::error::blend::FitKind;
-        match kind {
-            FitKind::Radius => Self::Radius,
-            FitKind::Scale => Self::Scale,
-            FitKind::Chord => Self::Chord,
-        }
-    }
-}
-
-/// The size that builds where a refusal computed one: the largest (a radius, a scale, a
-/// chord, a wall, a distance) or, for a setback, the least.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct Fit {
-    /// The size: `> 0`, or `0` when no size builds.
-    pub size: f64,
-    /// What it sizes.
-    pub measure: FitMeasure,
-    /// The edge of the caller's body whose blend it sizes, when it is one's.
-    pub edge: Option<TargetEdge>,
-}
-
-impl Fit {
-    /// A fit of `size`, measured as `measure`, for the blend of `edge` when there is one.
-    #[must_use]
-    pub const fn new(size: f64, measure: FitMeasure, edge: Option<TargetEdge>) -> Self {
-        Self {
-            size,
-            measure,
-            edge,
-        }
-    }
-}
+/// The part of the input to change ([`solidcore_failure::InputChange`]), naming the edges of
+/// the caller's body.
+pub type InputChange = solidcore_failure::InputChange<TargetEdge>;
 
 /// Where a [`Failure`] was built in solidcore's source (`#[track_caller]`): a diagnostic, so
 /// a reported defect can be traced without a debugger. It is compile-time data (file, line,
@@ -962,6 +899,20 @@ impl Failure {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.reason.kind()
+    }
+
+    /// What to do about this failure ([`ErrorKind::remedy`]), derived and never stored. The
+    /// error that decides the failure's class decides its remedy too, with that error's own
+    /// fit: the deepest classed error in the chain of its causes, as for
+    /// [`SolidError::is_defect`] and [`SolidError::sized`], so a stage failure kept over a
+    /// refusal has the refusal's remedy. With no classed cause it is the remedy of the
+    /// failure's own kind and fit.
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        match self.cause.as_ref().and_then(SolidError::deciding) {
+            Some(cause) => cause.kind().remedy(cause.fit()),
+            None => self.kind().remedy(self.fit),
+        }
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
@@ -1793,13 +1744,18 @@ impl SolidError {
     /// ([`blend::BlendFailure::is_phrase`]) is neither until its site is converted, whatever
     /// its status's kind; `None` when no error in the chain is classed.
     fn deciding_class(&self) -> Option<ErrorKind> {
+        self.deciding().map(Self::kind)
+    }
+
+    /// The error in this error's cause chain whose kind decides its class: the deepest classed
+    /// one, a blend phrase cause not counting ([`SolidError::is_defect`]).
+    fn deciding(&self) -> Option<&Self> {
         std::iter::successors(Some(self), |e| e.cause())
             .filter(|e| {
                 !e.blend_failure()
                     .is_some_and(blend::BlendFailure::is_phrase)
             })
-            .map(Self::kind)
-            .filter(|k| k.is_defect() || k.is_refusal())
+            .filter(|e| e.kind().is_defect() || e.kind().is_refusal())
             .last()
     }
 

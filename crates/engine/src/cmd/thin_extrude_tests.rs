@@ -540,3 +540,50 @@ fn a_thin_groove_with_spline_corner_walls_chamfers_past_its_rim() {
     let bound = d * d / 2.0 * (island_floor_loop_length(19.75) + std::f64::consts::TAU * d);
     assert!(added < bound, "added {added}, bound {bound}");
 }
+
+/// A thin wall along a fit spline: its offsets on each side are fitted in many cubic pieces, and
+/// each side is one face, named by the spline and the side. A wall saved before keeps a face per
+/// piece.
+#[test]
+fn a_thin_wall_along_a_spline_has_one_face_a_side() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let mut whole = setup();
+    run(&mut whole, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5, "name": "Wall"}));
+    // Two sides along the spline, two square ends, two caps.
+    assert_eq!(faces(&whole), vec![6]);
+    let world = whole.world_state().unwrap();
+    let names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    for side in ["left", "right"] {
+        assert!(names.iter().any(|n| n == &format!("F2:wall:s1:{side}")), "{names:?}");
+    }
+    let mut pieces = setup();
+    run(&mut pieces, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5, "whole_curves": false}));
+    assert!(faces(&pieces)[0] > 6 + 2, "{:?}", faces(&pieces));
+    // The same outline either way: the same volume.
+    let (v_whole, v_pieces) = (volume(&mut whole), volume(&mut pieces));
+    assert!((v_whole - v_pieces).abs() <= 1e-9 * v_pieces, "{v_whole} vs {v_pieces}");
+    // A design saved before the field keeps a face per piece, also through Edit Feature.
+    let mut old: Value = serde_json::from_str(&whole.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if let Some(thin) = feature.get_mut("thin").and_then(Value::as_object_mut) {
+            thin.remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&pieces), "a wall saved before keeps its faces");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Wall", "command": "solid.extrude", "params": {"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5}}),
+    );
+    assert_eq!(faces(&reopened), faces(&pieces), "Edit Feature keeps the faces the wall has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&whole.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&whole));
+}

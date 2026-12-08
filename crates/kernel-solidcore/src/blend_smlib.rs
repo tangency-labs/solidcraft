@@ -156,7 +156,7 @@ mod imp {
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}: {step}"), e)
+        crate::smlib_error(format!("SMLib {what}: {step}"), e)
     }
 
     /// How far a pick may lie from its edge.

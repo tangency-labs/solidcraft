@@ -195,6 +195,7 @@ pub struct CameraAnim {
     pub start: f64,
     pub duration: f64,
     screen_up_turn: Option<f64>,
+    pivot: Option<Vec3>,
 }
 
 impl CameraAnim {
@@ -211,7 +212,7 @@ impl CameraAnim {
             2.0 * from.orientation().dot(to.orientation()).abs().clamp(0.0, 1.0).acos()
         };
         let k = if turn.is_finite() { (turn / std::f64::consts::FRAC_PI_2).clamp(1.0, 2.0) } else { 1.0 };
-        CameraAnim { from, to, start: now, duration: CameraAnim::DURATION * k, screen_up_turn: None }
+        CameraAnim { from, to, start: now, duration: CameraAnim::DURATION * k, screen_up_turn: None, pivot: None }
     }
     /// Animate a signed turn about screen up, as measured by the caller's kernel service.
     /// `None` retains ordinary interpolation. A duration multiplier already applied by the
@@ -225,6 +226,14 @@ impl CameraAnim {
         let previous = self.screen_up_turn.map_or_else(|| Self::new(self.from, self.to, self.start).duration, duration);
         self.duration *= duration(angle) / previous;
         self.screen_up_turn = Some(angle);
+        self
+    }
+    /// Keep `pivot` where it is on screen for the whole move (#27674). The two cameras of a turn
+    /// about a point show that point at the same place, but the straight line between their
+    /// targets does not: halfway through a half turn it runs through the point's own axis, so
+    /// the model swung to one side and back. `None` moves the target in a straight line.
+    pub fn about(mut self, pivot: Option<Vec3>) -> Self {
+        self.pivot = pivot.filter(|pivot| pivot.is_finite());
         self
     }
     /// Whether this move keeps the screen's vertical axis fixed.
@@ -248,6 +257,12 @@ impl CameraAnim {
             camera.yaw = orientation.yaw;
             camera.pitch = orientation.pitch;
             camera.roll = orientation.roll;
+        }
+        if let Some(pivot) = self.pivot
+            && eased > 0.0
+        {
+            let (from, to) = (self.from.frame_coords(pivot), self.to.frame_coords(pivot));
+            camera.place(pivot, from + (to - from) * eased);
         }
         (camera, false)
     }
@@ -1302,6 +1317,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #27674: a half turn about a point away from the camera's target keeps that point where
+    /// it is on screen at every frame, not only at the two ends.
+    #[test]
+    fn a_half_turn_about_a_pivot_keeps_the_pivot_in_place_at_every_frame() {
+        use std::f64::consts::PI;
+        let pivot = Vec3::new(40.0, -25.0, 10.0);
+        for (pitch, roll) in [(0.6, 0.0), (0.0, 0.0), (-0.9, 0.4)] {
+            let from = Camera { target: Vec3::new(4.0, 8.0, -3.0), distance: 120.0, yaw: 0.3, pitch, roll, ..Default::default() };
+            let coords = from.frame_coords(pivot);
+            let mut to = from;
+            to.rotate_in_view(Vec3::new(0.0, PI, 0.0));
+            to.place(pivot, coords);
+            let plain = CameraAnim::new(from, to, 0.0).around_screen_up(Some(PI));
+            let anim = plain.about(Some(pivot));
+            assert_eq!(anim.sample(0.0), (from, false));
+            assert_eq!(anim.sample(anim.duration), (to, true));
+            let mut swing: f64 = 0.0;
+            for frame in 1..60 {
+                let now = anim.duration * f64::from(frame) / 60.0;
+                let (at, done) = anim.sample(now);
+                let old = plain.sample(now).0;
+                assert!(!done && at.is_valid());
+                assert!(at.frame_coords(pivot).dist(coords) < 1e-9, "pitch {pitch}, roll {roll}, frame {frame}");
+                assert_eq!((at.yaw, at.pitch, at.roll, at.distance), (old.yaw, old.pitch, old.roll, old.distance));
+                swing = swing.max(old.frame_coords(pivot).dist(coords));
+            }
+            assert!(swing > 10.0, "without the pivot the point leaves its place: {swing}");
+        }
+        let from = Camera::default();
+        let anim = CameraAnim::new(from, Camera { yaw: 1.0, ..from }, 0.0);
+        assert_eq!(anim.about(Some(Vec3::new(f64::NAN, 0.0, 0.0))), anim, "a pivot that is no point is left out");
     }
 
     #[test]

@@ -11202,6 +11202,78 @@ fn external_mcp_document_selector_targets_background_tab_without_switching_activ
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn in_app_assistant_document_selector_targets_background_tab_without_switching_active_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-in-app-doc-selector-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("bg_part.solidcraft");
+    save_box_design(&part_path, 40.0);
+
+    let (mut app, tools_tx) = app_in_a_turn();
+    let ctx = egui::Context::default();
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.agent_allowed_paths = vec![dir.to_string_lossy().into_owned()];
+    app.session.doc_mut().name = "FrontPart".into();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    let mut bg = solidcraft_engine::Session::default();
+    bg.execute("doc.open", &json!({"path": part_path})).unwrap();
+    bg.doc_mut().name = "BackPart".into();
+    let bg_doc_id = bg.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, bg).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            pump_tools(app);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for assistant tool reply");
+            std::thread::yield_now();
+        }
+    };
+
+    // Inspect background tab by document_id through the Assistant's own tool channel.
+    let inspected = pump(&mut app, ask(&tools_tx, "document.inspect", json!({"document": bg_doc_id, "measure": false})));
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    assert_eq!(inspected["result"]["name"], "BackPart", "{inspected}");
+    assert_eq!(app.docs.active, 0);
+
+    // Execute modeling command on background tab by title without mutating active tab.
+    let mut_step = boxed(80.0);
+    let added = pump(
+        &mut app,
+        ask(&tools_tx, "engine.execute", json!({"document": "BackPart", "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(app.docs.active, 0, "active tab must stay on FrontPart");
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart unchanged");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "BackPart updated in background");
+
+    // Batch on background tab by file path.
+    let batched = pump(&mut app, ask(&tools_tx, "engine.batch", json!({"document": part_path, "commands": [boxed(120.0)]})));
+    assert_eq!(batched["ok"], true, "{batched}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 3);
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart still unchanged");
+    assert_eq!(app.docs.active, 0);
+
+    // Unknown document returns an error without running on the active tab.
+    let missing = pump(
+        &mut app,
+        ask(&tools_tx, "engine.execute", json!({"document": "DoesNotExist", "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart must not receive misrouted write");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     let dir = std::env::temp_dir().join(format!("solidcraft-linked-hierarchy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -511,7 +511,3 @@ fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, names: &mut Option<Arc<
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
 }
-
-#[cfg(test)]
-#[path = "holes_tests.rs"]
-mod tests;

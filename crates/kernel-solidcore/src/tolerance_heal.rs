@@ -414,6 +414,10 @@ pub struct GapRepair {
     /// Vertices whose tolerances were grown to cover certified vertex gaps or incident edge
     /// tolerances.
     pub grown_vertices: usize,
+    /// Edges whose 3D curve endpoints were snapped onto their vertices (with rebuilt UV trims).
+    pub snapped_edges: usize,
+    /// Edgeuses whose stale UV trim curves were rebuilt on failing loops.
+    pub rebuilt_trims: usize,
     /// The largest certified gap covered, mm.
     pub largest_gap: f64,
     /// The largest entity record tolerance set, mm.
@@ -439,6 +443,12 @@ impl GapRepair {
         if self.grown_vertices > 0 {
             done.push(format!("{} vertices covered", self.grown_vertices));
         }
+        if self.snapped_edges > 0 {
+            done.push(format!("{} edges snapped", self.snapped_edges));
+        }
+        if self.rebuilt_trims > 0 {
+            done.push(format!("{} trims rebuilt", self.rebuilt_trims));
+        }
         format!(
             "{} (largest certified gap {:.2e} mm, largest tolerance {:.2e} mm); SMLib's check fails {} tests, was {}",
             done.join(", "),
@@ -456,9 +466,24 @@ pub(crate) enum GapRepairOutcome {
     Unchanged { refused: Vec<String> },
 }
 
-/// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `body` up to `max_gap` (`opts.gap`), keeping
-/// the result only when SMLib takes it and its SMLib check fails fewer tests than both the
-/// deciding solidcore check and SMLib's own check of `body`, with zero regressed test classes.
+fn gap_or_trim_failure_summary(check: Option<&CheckFailure>) -> Option<String> {
+    let check = check?;
+    let tests: Vec<String> = check
+        .tests
+        .iter()
+        .filter(|t| {
+            (t.name.starts_with("SmBrep::Test #") && matches!(t.number, Some(0..=4 | 61)))
+                || (t.name.starts_with("SmTrimmingTools::Test #") && matches!(t.number, Some(0..=2)))
+        })
+        .map(|t| format!("{} ({}x)", t.name, t.times))
+        .collect();
+    (!tests.is_empty()).then(|| format!("could not repair {}", tests.join("; ")))
+}
+
+/// Repairs `SmBrep::Test #0–#4 Bad Gap`, `SmBrep::Test #61`, and `SmTrimmingTools::Test #0–#2`
+/// defects on `body` up to `max_gap` (`opts.gap`), keeping the result only when SMLib takes it and
+/// its SMLib check fails fewer tests than both the deciding solidcore check and SMLib's own check of
+/// `body`, with zero regressed test classes.
 pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<GapRepairOutcome> {
     let Some(form) = body.ops_body() else {
         return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
@@ -469,13 +494,34 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         Some(token) => solidcore_ops::cancel::within(&token, repair),
         None => repair(),
     };
-    let (repaired, report) = repaired.map_err(|e| match e {
+    let (repaired, mut report) = repaired.map_err(|e| match e {
         solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("gap repair: {m}")),
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
     let Some(repaired) = repaired else {
+        if report.refused.is_empty() {
+            if let Some(why) = report.why_not.as_deref().filter(|w| !matches!(*w, "the body passes the check" | "no bad gap could be repaired")) {
+                report.refused.push(why.to_string());
+            } else {
+                let checked;
+                let own_ref = match own {
+                    Some(o) => Some(o),
+                    None => {
+                        checked = crate::validation::failing_check(body).map_err(|e| match e {
+                            e @ KernelError::Internal(_) => e,
+                            _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                            e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+                        })?;
+                        checked.as_ref()
+                    }
+                };
+                if let Some(summary) = gap_or_trim_failure_summary(own_ref) {
+                    report.refused.push(summary);
+                }
+            }
+        }
         log::debug!(
             target: "repair",
             "bad-gap repair not kept: {:?} ({} refused: {:?})",
@@ -492,6 +538,9 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
+        if report.refused.is_empty() {
+            report.refused.push(format!("SMLib refuses the repaired body: {}", refused.why));
+        }
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let check = crate::validation::failing_check(&out).map_err(|e| match e {
@@ -502,6 +551,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     if let Some(why) = worse(before, check.as_ref()) {
         if report.refused.is_empty() {
             log::debug!(target: "repair", "bad-gap repair not kept: {why}");
+            report.refused.push(why);
         } else {
             log::debug!(
                 target: "repair",
@@ -537,6 +587,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     {
         if report.refused.is_empty() {
             log::debug!(target: "repair", "bad-gap repair not kept: {why}");
+            report.refused.push(why);
         } else {
             log::debug!(
                 target: "repair",
@@ -560,6 +611,8 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         moved_vertices: report.moved_vertices,
         grown_edges: report.grown_edges,
         grown_vertices: report.grown_vertices,
+        snapped_edges: report.snapped_edges,
+        rebuilt_trims: report.rebuilt_trims,
         largest_gap: report.largest_gap,
         largest_tolerance: 2.0 * report.largest_tolerance,
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],

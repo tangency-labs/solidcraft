@@ -214,8 +214,8 @@ impl Model<'_> {
         Ok(out)
     }
 
-    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or the fill
-    /// itself (taken certified: `true`).
+    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or whether the
+    /// fill itself is certified at some degree (`true`; [`Probe::certify_only`]).
     fn run(
         &self,
         k: f64,
@@ -228,6 +228,7 @@ impl Model<'_> {
         let tol = 1.0e-9 * (1.0 + k * self.size);
         let mut as_fill = Probe {
             fill: true,
+            certify_only: true,
             ..Probe::default()
         };
         let is_probe = probe.is_some();
@@ -480,7 +481,8 @@ mod tests {
     }
 
     /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`):
-    /// degree 9 first, then up from the least degree. An attempt whose degree 9 proves the
+    /// degree 9 first, then up from the least degree, and gives the same verdict; one that
+    /// certifies stops at its first certified degree. An attempt whose degree 9 proves the
     /// sector conditions unmet stops there with that one programme, its verdict that of every
     /// degree by degree raising (from the least degree up, each failing attempt of the first
     /// corner solved five, and on aarch64 one of degree 7 took 120,513 steps).
@@ -512,8 +514,17 @@ mod tests {
                 search.solves, search.qp_steps, own.solves, own.qp_steps
             );
             assert_eq!(fill.is_ok(), certifies, "scale {k}");
-            assert_eq!(search.solves, own.solves, "scale {k}");
-            assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+            if certifies {
+                // the attempt asks only whether a degree certifies (`Probe::certify_only`):
+                // it stops at the first that does, degree 9 where it is, and the corner's
+                // own fill goes on to its least certified degree, so the attempt does the
+                // same programmes up to there and none after
+                assert!(search.solves <= own.solves, "scale {k}");
+                assert!(search.qp_steps <= own.qp_steps, "scale {k}");
+            } else {
+                assert_eq!(search.solves, own.solves, "scale {k}");
+                assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+            }
             if !certifies {
                 assert_eq!(search.solves, 1, "degree 9's proof ends the attempt");
             }

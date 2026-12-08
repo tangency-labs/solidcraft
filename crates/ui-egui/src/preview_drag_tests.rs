@@ -331,3 +331,49 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     assert!(pv.running.is_none(), "the run for the old spacing is left behind");
     drop(tx);
 }
+
+/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
+/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
+/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
+/// built, the job ends within moments, so the drag's latest value need not wait for it: the
+/// check stops at its next patch, not after it ran out its budget.
+#[test]
+fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
+    let mut s = Session::new(solidcraft_engine::doc::Document::new("Folding loft"));
+    for step in [
+        ("sketch.create", json!({"name":"Base", "plane":"XY"})),
+        ("sketch.rectangle.two_point", json!({"p0":[-10,-10], "p1":[10,10]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"name":"Top", "plane":{"origin":[0,0,40], "x_dir":[1,0,0], "y_dir":[0,1,0]}})),
+        ("sketch.circle.center", json!({"center":[0,0], "radius":6})),
+        ("sketch.finish", json!({})),
+    ] {
+        s.execute(step.0, &step.1).unwrap();
+    }
+    let turned = json!({"angle":-60, "strength":2.9});
+    let cmds = vec![("solid.loft".to_string(), json!({"sections":[{"sketch":"Base"}, {"sketch":"Top"}], "leave":[turned, turned]}))];
+    let (key, stream) = (job_key(&cmds, s.revision, colors()), stream_key(&cmds, s.revision, colors()));
+    assert!(stream.is_some() && shapes_loft(&cmds), "a loft's end arrows stream");
+    let mut pv = PreviewState::default();
+    let progress = Arc::new(Progress::default());
+    spawn(&mut pv, key, s.scratch(), cmds, colors(), false, PreviewWork { progress: progress.clone(), ..PreviewWork::default() });
+    let Some((_, rx)) = pv.running.take() else { panic!("the preview did not start") };
+    // Into the loft, the last feature, then a little into its kernel work.
+    let t0 = std::time::Instant::now();
+    while !matches!(progress.features(), (done, total) if total > 0 && done + 1 >= total) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    progress.cancel();
+    let cancelled = std::time::Instant::now();
+    let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
+    let stopped = cancelled.elapsed();
+    let error = match &job {
+        Ok(built) => built.error.clone(),
+        Err(e) => Some(e.clone()),
+    };
+    let error = error.expect("a cancelled loft builds nothing");
+    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
+}

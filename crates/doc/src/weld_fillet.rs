@@ -357,8 +357,7 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
 
 /// The exact length of record edge `edge` of `part`, along its own curve.
 fn edge_length(part: &Body, edge: usize) -> Result<f64> {
-    let record = part.record();
-    let e = record.edges.get(edge).ok_or(FilletRefusal::Invalid("the joint's edge is not in the part"))?;
+    let e = part.edge_exact(edge).ok_or(FilletRefusal::Invalid("the joint's edge is not in the part"))?;
     solidcraft_kernel::curves::arc_length(e.parameters(), Some(e.interval))
         .ok()
         .filter(|l| positive(*l))

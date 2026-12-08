@@ -4684,7 +4684,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         SpaceBezier::new(&ctrl).unwrap()
     };
     let flat = span(0.0);
-    let n = PathSeg::plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
     assert!(n.cross(Vec3::Z).len() < 1e-9, "{n:?}");
     let peak = (0..=4000).map(|i| flat.point(i as f64 / 4000.0).unwrap().z.abs()).fold(0.0, f64::max);
     assert!(peak == 0.0);
@@ -4697,7 +4697,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let d = bowed.derivative(k as f64 / 8.0).unwrap();
         assert!(d.z.abs() <= 1e-9 * d.len(), "level at {k}/8: {d:?}");
     }
-    assert_eq!(PathSeg::plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
     let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
@@ -4712,9 +4712,9 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let b = tilted(lift);
         vec![PathSeg::Bezier(b), PathSeg::Line { a: b.end(), b: at(30.0, 10.0, 0.0) }]
     };
-    let n = PathSeg::plane_normal(&path(0.0), 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
-    assert_eq!(PathSeg::plane_normal(&path(1e-3), 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
 /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked

@@ -34,7 +34,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w", "h"],
+        "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -151,6 +151,8 @@ pub struct WeldSettings {
     pub both_sides: bool,
     pub staggered: bool,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -242,6 +244,7 @@ impl Default for WeldSettings {
             both_sides: false,
             staggered: false,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -349,7 +352,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {

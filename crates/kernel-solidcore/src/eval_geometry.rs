@@ -2,11 +2,11 @@
 use crate::{Body, KernelError, Result};
 
 mod trim_orientation;
+use crate::services::brep::eval::CurveEval;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve, Loop};
 use solidcraft_geom::{
-    brep::eval::CurveEval,
     prelude::*,
     tess::{EvalCurve, EvalSurface},
 };

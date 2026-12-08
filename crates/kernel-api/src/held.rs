@@ -416,6 +416,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The bytes the kernel keeps for the body's geometry: its surfaces, curves and points (a
+    /// spline its knots, weights and control points), for the evaluation cache's byte budget,
+    /// which charges the body its topology besides. A body with large spline faces (a modelled
+    /// thread) must cost what its splines hold, or the budget binds far from where the memory
+    /// goes. `None`: the kernel gives no figure, and the body is charged its topology alone.
+    fn geometry_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// The body's triangles, no facet standing off its surface by more than `chord` (mm), nor
     /// turning more than `angle` (radians) where one is given. `None`: the router meshes the
     /// record.

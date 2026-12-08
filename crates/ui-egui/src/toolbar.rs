@@ -3373,6 +3373,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || app.viewport.text_drag.is_some()
         || crate::sketch_biarc_edit::dragging(app)
         || crate::occurrence_drag::active(app)
+        || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
 }
 
@@ -3384,6 +3385,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::sketch_text_move::cancel_drag(app)
         || crate::sketch_biarc_edit::cancel(app)
         || crate::occurrence_drag::cancel(app)
+        || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
     {
         return true;
@@ -3462,6 +3464,19 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             drop_shortcut_events(ctx, &ran, &[]);
+        }
+        app.last_escape = None;
+        app.viewport.key_hold = None;
+        return;
+    }
+    // A modal card such as "Save changes?" has the keyboard: its arrows, Enter and Escape, and its
+    // buttons' first letters when that preference is on. No shortcut reaches the design behind it,
+    // and none takes a letter's text the card answers to (S was Search Commands, not Save).
+    if ui_kit::Container::modal_input_blocked(ctx) {
+        // The click or Escape that answers the card still ends the Browser's folder target.
+        crate::browser::update_folder_pick(app, ctx);
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            app.escape_owner = Some(crate::EscapeOwner::Overlay);
         }
         app.last_escape = None;
         app.viewport.key_hold = None;
@@ -3546,7 +3561,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.escape_owner = Some(crate::EscapeOwner::Overlay);
         return;
     }
-    // Select Other is above the underlying editor and has first refusal.
+    // Select Other is above the underlying editor and has first refusal, and so is the pen wheel.
+    if crate::pen_wheel::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::context_menu::close(app);
+        app.esc_handled = true;
+        app.escape_owner = Some(crate::EscapeOwner::Overlay);
+        app.last_escape = None;
+        return;
+    }
     if crate::select_other::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         crate::select_other::close(app);
         app.esc_handled = true;
@@ -3860,6 +3882,22 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 {
                     app.last_escape = None;
                     if let Err(why) = app.run("annotation.finish", json!({})) {
+                        app.set_status(why, true);
+                    }
+                    continue;
+                }
+                // And Assemble mode, as Annotate mode.
+                if again
+                    && !repeat
+                    && app.tool.is_none()
+                    && app.dialog.is_none()
+                    && crate::workspace::focused_sketch(app).is_none()
+                    && app.session.assembling()
+                    // A part still being dragged or turned is cancelled first.
+                    && !unfinished(app)
+                {
+                    app.last_escape = None;
+                    if let Err(why) = app.run("assemble.finish", json!({})) {
                         app.set_status(why, true);
                     }
                     continue;

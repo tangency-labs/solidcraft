@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod edge_place;
-pub mod run;
 pub mod symbol_drawing;
 pub mod symbol_mark;
 pub mod symbol_place;

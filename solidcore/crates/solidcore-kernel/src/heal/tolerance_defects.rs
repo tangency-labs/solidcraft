@@ -397,13 +397,29 @@ fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
 /// through its other end, any other curve's trimmed B-spline form with that end's control
 /// point moved onto `p`. `None` for a curve with neither.
 fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Result<Option<Curve>> {
+    re_ended_ends(k, b, n, at_start.then_some(p), (!at_start).then_some(p))
+}
+
+/// Edge `n`'s curve with its start and/or end re-ended at the given 3D points: a line rebuilt
+/// through its endpoints, or any other curve's trimmed B-spline form with its end control
+/// points moved. `None` when the curve has no supported form or fewer than two control points.
+pub(super) fn re_ended_ends(
+    k: &Kernel,
+    b: &Brep,
+    n: EdgeId,
+    start_pt: Option<Point3>,
+    end_pt: Option<Point3>,
+) -> Result<Option<Curve>> {
     let c = curve_of(b, n)?;
     let ivl = edge::interval(b, n)?;
     if let CurveKind::Line(_) = c.kind() {
-        let (start, end) = if at_start {
-            (p, c.evaluate_point(k, ivl.max())?)
-        } else {
-            (c.evaluate_point(k, ivl.min())?, p)
+        let start = match start_pt {
+            Some(p) => p,
+            None => c.evaluate_point(k, ivl.min())?,
+        };
+        let end = match end_pt {
+            Some(p) => p,
+            None => c.evaluate_point(k, ivl.max())?,
         };
         return Ok(Line::create_line_segment(3, start, end, None)
             .ok()
@@ -416,15 +432,20 @@ fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Resul
         return Ok(None);
     };
     let count = s.control_points()?.len();
-    let Some(last) = count.checked_sub(1) else {
-        return Ok(None);
-    };
-    let index = if at_start { 0 } else { last };
-    let (_, w) = s.control_point(ControlPointForm::EuclideanRational, index)?;
-    if !positive(w) {
+    if count < 2 {
         return Ok(None);
     }
-    s.set_control_point(ControlPointForm::EuclideanRational, index, p, w)?;
+    let last = count - 1;
+    for (index, pt) in [(0, start_pt), (last, end_pt)] {
+        let Some(p) = pt else {
+            continue;
+        };
+        let (_, w) = s.control_point(ControlPointForm::EuclideanRational, index)?;
+        if !positive(w) {
+            return Ok(None);
+        }
+        s.set_control_point(ControlPointForm::EuclideanRational, index, p, w)?;
+    }
     Ok(Some(t))
 }
 
@@ -553,7 +574,7 @@ fn certified_neighbours(
 /// The plane of `surface` over `domain` as an affine map: its point at the domain's lower
 /// corner and its two parameter derivatives; `None` for a surface that is not a plane, or
 /// whose points at the domain's corners are not that map's (to a relative 1e-12).
-fn plane_map(
+pub(super) fn plane_map(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
@@ -587,7 +608,7 @@ fn plane_map(
 /// The trim of curve `c` on a plane given as an affine map ([`plane_map`]): its control points
 /// mapped into the plane's parameters, on its own knots and weights, so the trim's points are
 /// the curve's points projected onto the plane.
-fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
+pub(super) fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
     let Some(s) = b_spline_of(c) else {
         return Ok(None);
     };

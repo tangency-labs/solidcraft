@@ -1,10 +1,8 @@
 //! Derived guide routing on the native quilt, preserving original rim provenance.
 use super::*;
 use kernel::history::{BodyHistory, EdgeOrigin, History};
-use solidcraft_geom::{
-    brep::eval::CurveEval,
-    tess::{from_kernel, from_kernel3, to_kernel, uv},
-};
+use solidcraft_geom::tess::{from_kernel, from_kernel3, to_kernel, uv};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::brep;
 use solidcraft_kernel::curves::pcurve_eval;
 
@@ -617,7 +615,8 @@ impl Atlas<'_> {
             if parameter < edge.interval[0] || parameter > edge.interval[1] {
                 continue;
             }
-            let on = CurveEval::new(edge.parameters())
+            let on = solidcraft_kernel::record_eval()
+                .curve(edge.parameters())
                 .map_err(|error| unsupported(&error.to_string()))?
                 .point(parameter)
                 .ok_or_else(|| unsupported("edge does not evaluate"))?;
@@ -680,7 +679,8 @@ impl Atlas<'_> {
         let (left, right, _) = self.transition_feet(a, b)?;
         let (lp, rp) = (edge_parameter(&left_use.pcurve, left.uv)?, edge_parameter(&right_use.pcurve, right.uv)?);
         let parameter = (0.5 * lp + 0.5 * rp).clamp(edge.interval[0], edge.interval[1]);
-        let point = CurveEval::new(edge.parameters())
+        let point = solidcraft_kernel::record_eval()
+            .curve(edge.parameters())
             .map_err(|error| unsupported(&error.to_string()))?
             .point(parameter)
             .ok_or_else(|| unsupported("transition curve failed"))?;

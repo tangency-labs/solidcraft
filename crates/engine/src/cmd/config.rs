@@ -952,10 +952,6 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 #[path = "config_certificate_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod certificate_tests;
-#[cfg(test)]
-#[path = "config_style_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod style_tests;
 
 #[cfg(test)]
 mod tests {

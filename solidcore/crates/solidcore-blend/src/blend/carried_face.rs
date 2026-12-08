@@ -195,6 +195,46 @@ pub fn past_edge_outline(
     Ok(band(length, ends, from, to))
 }
 
+/// How far the regions that keep a carried-on blend's added material reach, for added
+/// material whose exact box runs from `fill_min` to `fill_max` on a body of size `size`. That
+/// material touches the edge, so it stands no further off the face's plane or the edge's line
+/// than its own box is across: the room is that diagonal and a margin more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepRoom {
+    /// How far from the face's plane and from the edge's line the kept regions reach: the box's
+    /// diagonal, plus a thousandth of the body's size, plus 1.
+    pub room: f64,
+    /// The thickness the face's sheet is thickened by, to both sides: twice the room.
+    pub thickness: f64,
+    /// The box past the edge's line runs from this (minus the room) to the room along the
+    /// face's normal.
+    pub below: f64,
+    /// The box the room around the added material's box spans: its corners, the room further
+    /// out each way.
+    pub block: [[f64; 3]; 2],
+}
+
+/// The [`KeepRoom`] of added material whose exact box runs from `fill_min` to `fill_max`, on a
+/// body of size `size`.
+#[must_use]
+pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom {
+    let [x, y, z] = [
+        fill_min[0] - fill_max[0],
+        fill_min[1] - fill_max[1],
+        fill_min[2] - fill_max[2],
+    ];
+    let room = (x * x + y * y + z * z).sqrt() + size * 1e-3 + 1.0;
+    KeepRoom {
+        room,
+        thickness: 2.0 * room,
+        below: -room,
+        block: [
+            [fill_min[0] - room, fill_min[1] - room, fill_min[2] - room],
+            [fill_max[0] + room, fill_max[1] + room, fill_max[2] + room],
+        ],
+    }
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).

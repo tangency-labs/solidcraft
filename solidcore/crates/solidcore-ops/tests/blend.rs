@@ -16815,7 +16815,19 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
     assert!(full.0.is_empty(), "{:?}", full.0);
 
     let body = spline_prism_rim_rounded(2.0);
-    solidcore_ops::session::with_body("gap samples", &body, |k, b| {
+    solidcore_ops::session::with_body("gap samples", &body, |session, b| {
+        // the blend checked its result (solidcore#3370): the gaps it measured are stored on the
+        // edge uses, and its faces are clean in the session's memos. A kernel with memos of its
+        // own, the stored gaps dropped, reads the round as a body no check has seen.
+        let k = &mut Kernel {
+            fixes: session.fixes,
+            certify_geometry: session.certify_geometry,
+            ..Kernel::default()
+        };
+        let all: Vec<EdgeuseId> = b.edgeuses().iter().map(|(eu, _)| eu).collect();
+        for eu in all {
+            b.edgeuse_mut(eu)?.max_edge_face_gap = solidcore::heal::gap::EdgeFaceGap::new();
+        }
         let samples = eu1::blend_gap_samples(k, b, 2, false)?;
         // every edge use on a round: its two rails and the edges across it
         let mut uses = Vec::new();

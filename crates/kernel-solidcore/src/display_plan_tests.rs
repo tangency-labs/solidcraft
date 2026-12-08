@@ -16,7 +16,7 @@ use crate::{Body, BoolOp};
 /// The mesher's plan of `b` at chord tolerance `tol` and, when given, a facet angle: its public
 /// entry with the tolerance as given (a size of 0 leaves the chord as it is).
 fn plan(b: &solidcore_record::brep::Brep, tol: f64, angle: Option<f64>) -> crate::Result<(TessPlan, PlanStats)> {
-    Ok(solidcore_tess::plan(b, &crate::MeshTolerance { chord: tol, angle }, 0.0)?)
+    solidcore_tess::plan(b, &crate::MeshTolerance { chord: tol, angle }, 0.0).map_err(crate::tess_error)
 }
 
 /// Every triangle edge, with vertices merged by exact position, is shared by exactly two

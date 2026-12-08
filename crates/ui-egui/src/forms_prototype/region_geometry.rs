@@ -595,7 +595,8 @@ mod tests {
     }
 
     fn primitive_region_matrix(ui_default_tolerance: bool) {
-        use solidcraft_engine::{doc::forms::Definition, geom::subdivision::primitives::Parameters};
+        use solidcraft_engine::doc::forms::Definition;
+        use solidcraft_feature_forms::primitives::Parameters;
         let mut failures = Vec::new();
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

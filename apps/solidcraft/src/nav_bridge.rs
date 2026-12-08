@@ -7,16 +7,21 @@
 //! object per line (docs/3d-mouse.md). The reader thread only sums the motion; the egui thread
 //! hands it to the view once per frame (`space_mouse::bridge_frame`). A device the app says it
 //! reads is left to it by the 3D mouse reader ([`Claim`]), so the view doesn't move twice.
+//!
+//! A device app may also send a 3D mouse's own input, `motion` (the cap's six axes) and `button`
+//! (its keys). From the first of them on a connection, the app's device is the 3D mouse read: its
+//! motion goes through `space_mouse::navigate_frame` and its keys through `buttons_hook`, as a 3D
+//! mouse's do, so every 3D mouse preference applies to it.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::Context;
 use serde_json::{Value, json};
 use solidcraft_ui_egui::SolveApp;
-use solidcraft_ui_egui::space_mouse::{BRIDGE_VIEWS, BridgeMotion, bridge_frame, bridge_step};
+use solidcraft_ui_egui::space_mouse::{BRIDGE_VIEWS, BridgeMotion, ButtonSet, Buttons, bridge_device, bridge_frame, bridge_step, cap_shares_frame};
 
 /// The longest line read; a longer one is skipped to its end.
 const MAX_LINE: usize = 4096;
@@ -33,6 +38,26 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// In zoom mode, a motion of this many points along Y is one zoom step: with 8 % a step, the 1 %
 /// a point that a zoom drag moves.
 const POINTS_PER_ZOOM_STEP: f64 = 8.0;
+/// How long a device app's last `motion` holds. Past this with nothing new it reads as rest, so an
+/// app that stops sending without a `rest` doesn't keep the view turning.
+const MOTION_HOLD: Duration = Duration::from_millis(500);
+/// The six axes of a `motion` message, in the order of a 3D mouse's reading.
+const MOTION_AXES: [&str; 6] = ["tx", "ty", "tz", "rx", "ry", "rz"];
+
+/// A device app's 3D mouse, from the first `motion` or `button` it sent on this connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cap {
+    /// The last `motion`, as shares of full deflection; zeros at rest.
+    shares: [f64; 6],
+    /// When it came; none before the first.
+    at: Option<Instant>,
+    /// Whether a `motion` or `rest` came since the egui thread last looked.
+    arrived: bool,
+    /// The keys down, by number from 1.
+    down: ButtonSet,
+    /// The keys pressed since the egui thread last looked, even when let go again before it.
+    taps: ButtonSet,
+}
 
 /// What the device's motion drives, as the device app last said (`mode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +81,21 @@ struct Shared {
     motion: BridgeMotion,
     /// Standard views asked for since then.
     views: Vec<String>,
+    /// The app's 3D mouse, once it sent `motion` or `button`.
+    cap: Option<Cap>,
+    /// Counts connections, so keys held across a reconnect are not pressed again.
+    generation: u32,
+}
+
+impl Shared {
+    /// The 3D mouse key the connected app's device is read and saved under, while it sends a 3D
+    /// mouse's input and the bridge is wanted.
+    fn cap_device(&self) -> Option<String> {
+        self.cap?;
+        self.wanted?;
+        let name = self.device.clone().or_else(|| self.connected.clone())?;
+        Some(bridge_device(&name))
+    }
 }
 
 fn lock(shared: &Mutex<Shared>) -> Option<MutexGuard<'_, Shared>> {
@@ -77,6 +117,11 @@ fn number(msg: &Value, key: &str) -> f64 {
 /// Takes one line from the device app into `shared`. Lines that aren't a message this version
 /// knows are ignored. Returns whether the view has something new to show.
 fn consume(line: &[u8], mode: &mut Mode, shared: &mut Shared) -> bool {
+    consume_at(line, mode, shared, Instant::now())
+}
+
+/// [`consume`], for a line that came at `now`.
+fn consume_at(line: &[u8], mode: &mut Mode, shared: &mut Shared, now: Instant) -> bool {
     let Ok(msg) = serde_json::from_slice::<Value>(line) else { return false };
     let add = |shared: &mut Shared, motion: BridgeMotion| {
         shared.motion = shared.motion.plus(motion);
@@ -113,6 +158,26 @@ fn consume(line: &[u8], mode: &mut Mode, shared: &mut Shared) -> bool {
                 }
                 _ => false,
             }
+        }
+        Some(kind @ ("motion" | "rest")) => {
+            let cap = shared.cap.get_or_insert_default();
+            cap.shares = if kind == "motion" { MOTION_AXES.map(|axis| number(&msg, axis)) } else { [0.0; 6] };
+            cap.at = Some(now);
+            cap.arrived = true;
+            true
+        }
+        Some("button") => {
+            let Some(key) = msg.get("key").and_then(Value::as_u64).and_then(|key| u8::try_from(key).ok()).filter(|key| *key != 0) else {
+                return false;
+            };
+            let cap = shared.cap.get_or_insert_default();
+            if msg.get("down").and_then(Value::as_bool).unwrap_or(false) {
+                cap.down.insert(key);
+                cap.taps.insert(key);
+            } else {
+                cap.down.remove(key);
+            }
+            true
         }
         Some("hello") => {
             shared.connected = name(msg.get("server")).or_else(|| shared.connected.clone());
@@ -175,6 +240,7 @@ fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>
     log::info!("navigation bridge: connected to 127.0.0.1:{port}");
     if let Some(mut shared) = lock(shared) {
         shared.connected = Some("?".into());
+        shared.generation = shared.generation.wrapping_add(1);
     }
     ctx.request_repaint();
     let (mut lines, mut mode) = (Lines::default(), Mode::default());
@@ -199,7 +265,7 @@ fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>
         }
     }
     if let Some(mut shared) = lock(shared) {
-        *shared = Shared { wanted: shared.wanted, ..Shared::default() };
+        *shared = Shared { wanted: shared.wanted, generation: shared.generation, ..Shared::default() };
     }
     ctx.request_repaint();
 }
@@ -237,13 +303,15 @@ impl Claim {
 
 pub struct NavBridge {
     shared: Arc<Mutex<Shared>>,
+    /// When the last frame ran, for the time the app's 3D mouse motion stands for.
+    last_frame: Option<Instant>,
 }
 
 impl NavBridge {
     /// Headless lifecycle tests do not start the device-app reader.
     #[cfg(test)]
     pub fn inactive() -> Self {
-        Self { shared: Arc::new(Mutex::new(Shared::default())) }
+        Self { shared: Arc::new(Mutex::new(Shared::default())), last_frame: None }
     }
 
     pub fn start(ctx: &Context) -> Self {
@@ -252,7 +320,7 @@ impl NavBridge {
         if let Err(error) = std::thread::Builder::new().name("solidcraft-nav-bridge".into()).spawn(move || reader(worker_ctx, worker_state)) {
             log::warn!("navigation bridge: reader could not start: {error}");
         }
-        Self { shared }
+        Self { shared, last_frame: None }
     }
 
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -260,19 +328,55 @@ impl NavBridge {
         Claim(Arc::clone(&self.shared))
     }
 
+    /// Whether the connected device app sends a 3D mouse's input (`motion` or `button`), so its
+    /// device is the 3D mouse read and the 3D mouse reader waits until it goes.
+    pub fn reads_3d_mouse(&self) -> bool {
+        lock(&self.shared).is_some_and(|shared| shared.cap_device().is_some())
+    }
+
+    /// The keys of the device app's 3D mouse, for `buttons_hook`, while it is the one read.
+    pub fn buttons(&self) -> Option<Buttons> {
+        let mut shared = lock(&self.shared)?;
+        let device = shared.cap_device()?;
+        let generation = shared.generation;
+        let cap = shared.cap.as_mut()?;
+        Some(Buttons { device: Some(device), down: cap.down, taps: std::mem::take(&mut cap.taps), generation, ..Default::default() })
+    }
+
     /// Each frame: passes the preferences to the reader, and the motion and views since the last
     /// frame to the view. Motion that arrived while the window had no focus is dropped with it.
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &Context) {
+        self.tick_at(app, ctx, Instant::now());
+    }
+
+    fn tick_at(&mut self, app: &mut SolveApp, ctx: &Context, now: Instant) {
         let wanted = Some(app.preferences.nav_bridge_port).filter(|port| app.preferences.nav_bridge_enabled && *port != 0);
-        let Some((motion, views, connected)) = lock(&self.shared).map(|mut shared| {
+        let Some((motion, views, connected, cap)) = lock(&self.shared).map(|mut shared| {
             shared.wanted = wanted;
-            (std::mem::take(&mut shared.motion), std::mem::take(&mut shared.views), shared.connected.clone())
+            let cap = shared.cap_device().zip(shared.cap.as_mut().map(|cap| (cap.shares, cap.at, std::mem::take(&mut cap.arrived))));
+            (std::mem::take(&mut shared.motion), std::mem::take(&mut shared.views), shared.connected.clone(), cap)
         }) else {
             return;
         };
         app.space_mouse.bridge = connected.filter(|_| wanted.is_some());
         if !motion.is_still() || !views.is_empty() {
             bridge_frame(app, ctx, motion, &views);
+        }
+        // `navigate_frame` takes a long gap as a short frame, so the first frame of motion moves too.
+        let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
+        self.last_frame = Some(now);
+        match cap {
+            Some((device, (shares, at, arrived))) => {
+                let fresh = at.is_some_and(|at| now.saturating_duration_since(at) < MOTION_HOLD);
+                cap_shares_frame(app, ctx, device, if fresh { shares } else { [0.0; 6] }, arrived, seconds);
+            }
+            None => {
+                // The app went (or stopped being read): a 3D mouse reader names its own device each
+                // frame, and without one there is none.
+                if app.space_mouse.device.as_deref().is_some_and(|device| device.starts_with(solidcraft_ui_egui::space_mouse::BRIDGE_DEVICE_PREFIX)) {
+                    app.space_mouse.device = None;
+                }
+            }
         }
     }
 }
@@ -309,6 +413,110 @@ mod tests {
         // Roll adds up in points, whatever the mode.
         feed(&mut shared, &mut mode, "{\"t\":\"roll\",\"d\":10}\n{\"t\":\"roll\",\"d\":-4}\n");
         assert_eq!(shared.motion.roll, 6.0);
+    }
+
+    #[test]
+    fn motion_rest_and_keys_are_a_3d_mouses_input() {
+        let (mut shared, mut mode) = (Shared::default(), Mode::default());
+        assert!(shared.cap.is_none(), "no 3D mouse before the app sends its input");
+        assert!(feed(&mut shared, &mut mode, "{\"t\":\"motion\",\"tx\":0.5,\"rx\":-0.25,\"rz\":\"x\"}\n"));
+        let cap = shared.cap.unwrap_or_default();
+        assert_eq!(cap.shares, [0.5, 0.0, 0.0, -0.25, 0.0, 0.0], "an axis left out or not a number is 0");
+        assert!(cap.at.is_some() && cap.arrived);
+        // Each motion replaces the last: it is the cap's deflection, not a distance.
+        feed(&mut shared, &mut mode, "{\"t\":\"motion\",\"ry\":0.1}\n");
+        assert_eq!(shared.cap.unwrap_or_default().shares, [0.0, 0.0, 0.0, 0.0, 0.1, 0.0]);
+        feed(&mut shared, &mut mode, "{\"t\":\"rest\"}\n");
+        assert_eq!(shared.cap.unwrap_or_default().shares, [0.0; 6]);
+        assert!(shared.motion.is_still(), "none of it is drag-like motion");
+        // Keys by number from 1: down and up, a tap kept until the frame takes it.
+        feed(&mut shared, &mut mode, "{\"t\":\"button\",\"key\":3,\"down\":true}\n{\"t\":\"button\",\"key\":3,\"down\":false}\n");
+        let cap = shared.cap.unwrap_or_default();
+        assert!(!cap.down.contains(3) && cap.taps.contains(3));
+        for bad in ["{\"t\":\"button\",\"key\":0,\"down\":true}", "{\"t\":\"button\",\"key\":256,\"down\":true}", "{\"t\":\"button\",\"key\":-1}"] {
+            assert!(!feed(&mut shared, &mut mode, &format!("{bad}\n")), "{bad}");
+        }
+        assert_eq!(shared.cap.unwrap_or_default().taps, ButtonSet::of(3));
+    }
+
+    /// A focused app with a document open, the bridge on and a device app connected that reads `device`.
+    fn connected_app(bridge: &NavBridge) -> (SolveApp, Context) {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        app.preferences.nav_bridge_enabled = true;
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
+        let mut shared = bridge.shared.lock().unwrap();
+        shared.wanted = Some(app.preferences.nav_bridge_port);
+        shared.connected = Some("Rotatrix".into());
+        drop(shared);
+        (app, ctx)
+    }
+
+    /// `motion` over the bridge hands the view what the same values from a 3D mouse on HID do, with
+    /// every 3D mouse preference applied, and the app's device is the 3D mouse read.
+    #[test]
+    fn a_device_apps_motion_reaches_the_view_as_a_3d_mouses_would() {
+        use solidcraft_ui_egui::prefs::SpaceMouseMotion;
+        use solidcraft_ui_egui::space_mouse::{Axes, DriverMapping, navigate_frame};
+        let line = "{\"t\":\"motion\",\"tx\":0.5,\"ty\":-0.25,\"tz\":0.1,\"rx\":0.4,\"ry\":-0.3,\"rz\":0.2}\n";
+        let cap = Axes { translation: [185, -103, 53], rotation: [152, -119, 86] };
+        for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
+            for reverse in [[false; 6], [false, true, false, false, false, true]] {
+                let mut bridge = NavBridge::inactive();
+                let (mut app, ctx) = connected_app(&bridge);
+                let (mut hid, _) = connected_app(&NavBridge::inactive());
+                for app in [&mut app, &mut hid] {
+                    app.preferences.space_mouse_motion = model;
+                    app.preferences.space_mouse_reverse = reverse;
+                    app.preferences.space_mouse_axis_speed = [1.0, 2.0, 1.0, 0.5, 1.0, 1.0];
+                }
+                assert!(!bridge.reads_3d_mouse());
+                let start = Instant::now();
+                bridge.tick_at(&mut app, &ctx, start);
+                assert_eq!(app.space_mouse.device, None, "drag-like messages alone are no 3D mouse");
+                {
+                    let mut shared = bridge.shared.lock().unwrap();
+                    let mut mode = Mode::default();
+                    Lines::default().feed(line.as_bytes(), |l| {
+                        consume_at(l, &mut mode, &mut shared, start);
+                    });
+                }
+                assert!(bridge.reads_3d_mouse());
+                let now = start + Duration::from_millis(16);
+                bridge.tick_at(&mut app, &ctx, now);
+                hid.space_mouse.device = Some("hid 046d:c62b".into());
+                navigate_frame(&mut hid, &ctx, DriverMapping::object_mode(), cap, 0.016);
+                assert_eq!(app.space_mouse.device.as_deref(), Some("bridge Rotatrix"));
+                let handed = app.space_mouse.motion.expect("the motion reached the view");
+                let expected = hid.space_mouse.motion.expect("the cap's motion reached the view");
+                assert_eq!(handed.motion, expected.motion, "{model:?} {reverse:?}");
+                assert!((handed.seconds - expected.seconds).abs() < 1e-9);
+                assert_eq!(app.viewport.device_motion, Some(handed), "as a 3D mouse's, not as a drag");
+                // Held without anything new past the hold, it reads as rest.
+                bridge.tick_at(&mut app, &ctx, now + MOTION_HOLD);
+                assert_eq!(app.space_mouse.motion, None, "an app that went quiet doesn't keep the view turning");
+            }
+        }
+    }
+
+    /// The app's keys go to the Buttons section under its device, and a reconnect is a new connection.
+    #[test]
+    fn a_device_apps_keys_are_its_3d_mouses_buttons() {
+        let bridge = NavBridge::inactive();
+        let _ = connected_app(&bridge);
+        assert_eq!(bridge.buttons(), None, "not a 3D mouse until it sends its input");
+        {
+            let mut shared = bridge.shared.lock().unwrap();
+            shared.device = Some("Rotatrix ball".into());
+            feed(&mut shared, &mut Mode::default(), "{\"t\":\"button\",\"key\":2,\"down\":true}\n");
+        }
+        let seen = bridge.buttons().unwrap();
+        assert_eq!(seen.device.as_deref(), Some("bridge Rotatrix ball"), "the device it named, else the app");
+        assert_eq!((seen.down, seen.taps), (ButtonSet::of(2), ButtonSet::of(2)));
+        assert_eq!(bridge.buttons().unwrap().taps, ButtonSet::EMPTY, "a tap is taken once");
+        bridge.shared.lock().unwrap().wanted = None;
+        assert_eq!(bridge.buttons(), None, "the bridge switched off reads nothing");
     }
 
     #[test]
@@ -447,7 +655,7 @@ mod tests {
         app.home.open = false;
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
-        let mut bridge = NavBridge { shared: Arc::new(Mutex::new(Shared::default())) };
+        let mut bridge = NavBridge::inactive();
         let queue = |bridge: &NavBridge| {
             let mut shared = bridge.shared.lock().unwrap();
             shared.connected = Some("MAKMOUSE".into());

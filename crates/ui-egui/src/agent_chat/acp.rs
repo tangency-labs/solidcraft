@@ -379,9 +379,10 @@ On a drawing, make section views and their section lines with `drawing.view.sect
 view, cannot be selected as section lines or dimensions, and do not update the model. If a drawing object has no command, say so \
 and explain the limitation instead of drawing an imitation. Keep answers short.";
 
-/// The most of the user's custom instructions (#8220) a session gets, in characters: the
-/// Preferences field takes no more, and a longer text from an edited settings file is cut here.
-pub const INSTRUCTIONS_LIMIT: usize = 4000;
+/// The most of the user's custom instructions (#8220, raised in #28300) a session gets, in
+/// characters: the Preferences field takes no more, and a longer text from an edited settings
+/// file is cut here.
+pub const INSTRUCTIONS_LIMIT: usize = 8_000;
 
 /// [`SYSTEM_NOTE`] with the user's custom instructions (#8220) after it. Blank instructions leave
 /// the note as it is.
@@ -1200,6 +1201,8 @@ mod tests {
         let note = system_note("\n  Use M3 screws.\nPrint flat side down.  \n");
         assert!(note.starts_with(SYSTEM_NOTE), "{note}");
         assert!(note.ends_with("preferences:\nUse M3 screws.\nPrint flat side down."), "{note}");
+        let over_old_limit = system_note(&"ż".repeat(6_000));
+        assert_eq!(over_old_limit.chars().filter(|c| *c == 'ż').count(), 6_000);
         let note = system_note(&"ż".repeat(INSTRUCTIONS_LIMIT + 10));
         assert_eq!(note.chars().filter(|c| *c == 'ż').count(), INSTRUCTIONS_LIMIT);
     }

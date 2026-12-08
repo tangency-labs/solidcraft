@@ -3,8 +3,10 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
+use crate::assembly::Assembly;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -144,6 +146,10 @@ pub enum RevolveSides<'a> {
     /// Each run of free-form segments the predicate calls one curve turned as that curve into
     /// one face.
     JoinFreeForm(OneCurve<'a>),
+    /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
+    /// of one circle joined, and each run of free-form segments the predicate calls one curve
+    /// turned as that curve into one face.
+    JoinArcsAndFreeForm(OneCurve<'a>),
 }
 
 impl std::fmt::Debug for RevolveSides<'_> {
@@ -152,6 +158,7 @@ impl std::fmt::Debug for RevolveSides<'_> {
             RevolveSides::AsDrawn => "AsDrawn",
             RevolveSides::JoinArcs => "JoinArcs",
             RevolveSides::JoinFreeForm(_) => "JoinFreeForm",
+            RevolveSides::JoinArcsAndFreeForm(_) => "JoinArcsAndFreeForm",
         })
     }
 }
@@ -428,4 +435,10 @@ pub trait Modelling: Backend {
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
+    /// with the history over its one operand when `from` gives it and the provenance of each of
+    /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the
+    /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
+    /// where its two faces meet; with none otherwise.
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
 }

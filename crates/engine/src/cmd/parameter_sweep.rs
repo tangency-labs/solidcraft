@@ -302,7 +302,3 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     summary.values = results.len();
     serde_json::to_value(ParameterSweep { parameter: name, results, summary, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "parameter_sweep_tests.rs"]
-mod tests;

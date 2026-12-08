@@ -453,6 +453,15 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         }
     }
 
+    /// Whether nothing was built into this cache yet: no tree and no implanted edge-use or
+    /// polygon-edge geometry.
+    #[must_use]
+    pub fn is_unbuilt(&self) -> bool {
+        self.base.tree().is_none()
+            && self.edgeuse_curves.is_empty()
+            && self.poly_edge_geometry.is_empty()
+    }
+
     /// The `SmSurfaceCache` base.
     #[must_use]
     pub const fn base(&self) -> &SurfaceCache<O> {

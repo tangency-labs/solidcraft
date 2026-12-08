@@ -120,6 +120,7 @@ mod tests {
                 "tangent_chain",
                 "weld_type",
                 "wps",
+                "wrap_corners",
             ],
         );
         let mut s = Session { param_check: ParamCheck::Warn, ..Default::default() };
@@ -316,6 +317,10 @@ pub struct WeldCreateParams {
     /// sharp mitre. Default: false.
     #[serde(default)]
     pub sharp_mitre: Option<bool>,
+    /// wrap corners (an edge weld's cap round its path's corners, not following the material).
+    /// Default: false.
+    #[serde(default)]
+    pub wrap_corners: Option<bool>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,

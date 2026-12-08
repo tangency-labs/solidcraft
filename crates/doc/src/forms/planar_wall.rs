@@ -62,7 +62,8 @@ pub(crate) fn build(body: &kernel::Body, thickness: f64, symmetric: bool) -> Res
     let mut remaining = MAX_CONTROLS;
     let mut side_edges = Vec::new();
     let mut sides = Vec::new();
-    for (index, _) in body.record().edges.iter().enumerate().filter(|(_, edge)| edge.uses.len() == 1) {
+    let topology = body.topology();
+    for index in (0..topology.edge_count()).filter(|&edge| topology.edge_uses(edge).is_some_and(|uses| uses.len() == 1)) {
         let edge = kernel::edge_geometry(body, &[index])?.into_iter().next().ok_or_else(|| invalid("missing planar Form boundary"))?;
         sides.push(edge.planar_wall_strip(offsets, &mut remaining)?);
         side_edges.push(index);

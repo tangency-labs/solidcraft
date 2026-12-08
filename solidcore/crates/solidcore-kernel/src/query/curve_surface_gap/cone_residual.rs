@@ -1108,7 +1108,8 @@ pub(super) fn cone_net_residual(k: &Kernel, cone: &Cone, net: &Nurbs) -> Result<
 /// does not meet the net's (a bound over the whole net holds over any part of it).
 ///
 /// A bound found is kept in the kernel's certificates ([`Proof::ConeNetResidual`]) under the
-/// cone, its out-of-bounds flag, the net and the window, with the kernel's tolerances (the
+/// cone, its out-of-bounds flag, the net and the window's sweep range (all the sweep reads of
+/// the window), with the kernel's tolerances (the
 /// seam's reach reads its zone tolerance), and given back for the same inputs: a face move
 /// carries every trim of its body again, and each trim's bound asks for this residual before
 /// it looks for its own kept answer, so a plate's later holes swept the cylinder nets of every
@@ -1144,7 +1145,7 @@ pub(super) fn cone_net_residual_within(
 /// The key [`cone_net_residual_within`] keeps its bound under: everything the sweep reads
 /// (the cone's content, its out-of-bounds flag, which the content leaves out as a solve's
 /// scope and which decides the clamp, the net's degrees, counts, knots and control points,
-/// and the window), with the kernel's tolerances and fixes. `None` for a kernel that keeps no
+/// and the window's sweep range), with the kernel's tolerances and fixes. `None` for a kernel that keeps no
 /// memo or a cone with no digest.
 fn residual_key(
     k: &Kernel,
@@ -1170,8 +1171,15 @@ fn residual_key(
         for numbers in [u, v, pw] {
             d.f64s(numbers);
         }
+        // (of the window, the sweep reads only its sweep range: [`enclose`] takes the pieces of
+        // the whole net's sweep partition that meet it and keeps the linear direction's whole
+        // range. So boxes that differ only along the linear direction, the trims of a thread's
+        // turns on its cylinder, share one bound)
         d.bool(window.is_some());
-        for [lo, hi] in window.into_iter().flatten() {
+        if let Some([u, v]) = window {
+            let swap = cone.rev.swap_uv;
+            let [lo, hi] = if swap { v } else { u };
+            d.bool(swap);
             d.f64(lo);
             d.f64(hi);
         }
@@ -2165,8 +2173,9 @@ mod tests {
                 c.rev.is_out_of_bounds_enabled(),
                 "{name}"
             );
-            for cone in [c, &flipped, &scoped] {
-                for n in [&net, &lifted] {
+            let mut asked = Vec::new();
+            for (ci, cone) in [c, &flipped, &scoped].into_iter().enumerate() {
+                for (ni, n) in [&net, &lifted].into_iter().enumerate() {
                     for w in windows {
                         let swept = super::cone_net_residual_within(&keeps_none, cone, n, w);
                         let swept = swept.unwrap();
@@ -2176,7 +2185,19 @@ mod tests {
                         let sweeps = k.work_counters.cone_net_residuals() - before;
                         assert_eq!(bits(first), bits(swept), "{name} {w:?}");
                         assert_eq!(bits(again), bits(swept), "{name} {w:?}");
-                        let expected = if swept.is_some() { 1 } else { 2 };
+                        // (a window is keyed by its sweep range: one whose sweep range an
+                        // earlier window of this cone and net had reads that one's bound)
+                        let sweep = w.map(|[u, v]| {
+                            let [lo, hi] = if cone.rev.swap_uv { v } else { u };
+                            [lo.to_bits(), hi.to_bits()]
+                        });
+                        let seen = asked.contains(&(ci, ni, sweep));
+                        asked.push((ci, ni, sweep));
+                        let expected = match swept {
+                            Some(_) if seen => 0,
+                            Some(_) => 1,
+                            None => 2,
+                        };
                         assert_eq!(sweeps, expected, "{name} {w:?}: {swept:?}");
                         checked += 1;
                     }
@@ -2200,5 +2221,61 @@ mod tests {
             matches!(&stopped, Err(e) if e.is_cancelled()),
             "{name}: {stopped:?}"
         );
+    }
+
+    /// check-once: windows that differ only along the net's linear direction (the trims of a
+    /// thread's turns on its cylinder, one turn above the other) read one kept residual. The
+    /// sweep reads only the window's sweep range ([`super::enclose`]), so the second window's
+    /// answer is bit for bit what a kernel that keeps nothing sweeps for it, with no second
+    /// sweep; a window with another sweep range is swept on its own.
+    #[test]
+    fn windows_along_the_linear_direction_share_one_residual() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let keeps_none = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let bits = |b: Option<f64>| b.map(f64::to_bits);
+        let mut checked = 0;
+        for (name, s, _, _) in &cones(&k) {
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let (net, _) = nets(&k, s, 1.0e-3);
+            let (u0, u1) = (net.u[net.p], net.u[net.nu]);
+            let (v0, v1) = (net.v[net.q], net.v[net.nv]);
+            let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            // the same sweep range, two ranges along the linear direction
+            let (low, high) = if c.rev.swap_uv {
+                ([[u0, um], [v0, vm]], [[um, u1], [v0, vm]])
+            } else {
+                ([[u0, um], [v0, vm]], [[u0, um], [vm, v1]])
+            };
+            let first = super::cone_net_residual_within(&k, c, &net, Some(low)).unwrap();
+            if first.is_none() {
+                continue;
+            }
+            let before = k.work_counters.cone_net_residuals();
+            let read = super::cone_net_residual_within(&k, c, &net, Some(high)).unwrap();
+            assert_eq!(
+                k.work_counters.cone_net_residuals(),
+                before,
+                "{name}: no second sweep"
+            );
+            let swept = super::cone_net_residual_within(&keeps_none, c, &net, Some(high)).unwrap();
+            assert_eq!(bits(read), bits(swept), "{name}");
+            assert_eq!(bits(first), bits(swept), "{name}");
+            // another sweep range is swept on its own
+            let other = if c.rev.swap_uv {
+                [[u0, u1], [vm, v1]]
+            } else {
+                [[um, u1], [v0, v1]]
+            };
+            super::cone_net_residual_within(&k, c, &net, Some(other)).unwrap();
+            assert_eq!(k.work_counters.cone_net_residuals(), before + 1, "{name}");
+            checked += 1;
+        }
+        assert!(checked > 0, "some cone's residual was found");
     }
 }

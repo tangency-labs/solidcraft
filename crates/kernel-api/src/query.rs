@@ -5,7 +5,7 @@
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
 use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 
 use crate::Backend;
 
@@ -162,4 +162,9 @@ pub trait Queries: Backend {
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
+    /// The point of the record surface `surface` at the parameters `uv`, exactly (the surface's
+    /// own closed form or its basis functions, weights divided out). `None` where it has none
+    /// there (`uv` not finite or outside a closed form's range). Refused where the kernel cannot
+    /// evaluate the record.
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused>;
 }

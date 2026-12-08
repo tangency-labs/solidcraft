@@ -934,9 +934,19 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
 
             // Trace an intersection curve onto m_vCurvePoints.
             let input_trace_direction = self.base.curve_trace_direction;
-            let traced_ok = ignored(self.base.trace_curve(k, start, &out.curves_3d))?;
+            self.base.boundary_start = Some(start);
+            let traced = self.base.trace_curve(k, start, &out.curves_3d);
+            self.base.boundary_start = None;
+            let traced_ok = ignored(traced)?;
             // (the bound is no status upstream ignores)
             self.base.check_trace_budget()?;
+            if traced_ok.is_none() {
+                // Not upstream: a failed trace flushes no curve, so its points are dropped
+                // here. Left in the curve, the next trace went on from its last point, and
+                // the curve it flushed began with all of them.
+                self.base.curve_points.clear();
+                self.base.lone_start_on_found_curve = None;
+            }
             if traced_ok.is_some() {
                 // StartPoint's UVTangent is tangent to the Surface domain boundary:
                 // trace the curve in both directions
@@ -1324,6 +1334,71 @@ mod tests {
 
     fn corner(u: f64, v: f64) -> Extent2d {
         Extent2d::from_bounds(u - 0.1, v - 0.1, u + 0.1, v + 0.1)
+    }
+
+    /// The cut of fuzz seed 141 (SolidCraft's boolean regression): a R10 sphere about
+    /// (22.5, -10, -12.5) against a R22.5 cylinder about z whose seam is at +x. They meet in a
+    /// closed curve that touches the seam at (22.5, 0, -12.5) and stays inside the domain. Its
+    /// trace starts there, at a boundary point, and the step that comes back round lands on it
+    /// exactly. The trace never tested for that and went round until it stopped at 5,000
+    /// points, which then began the curve the interior trace flushed. Now it closes there: one
+    /// curve, once round (about 60.2 long), on a trace of about 150 points.
+    #[test]
+    fn a_closed_curve_touching_the_seam_is_traced_once_round() {
+        let k = &Kernel::default();
+        let mut c = crate::surface::cone::Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -27.5),
+            Vec3::X,
+            Vec3::Y,
+            22.5,
+            0.0,
+            360.0,
+            27.5,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(k).unwrap();
+        let cylinder = Surface::from(c);
+        let sphere = Surface::from(
+            Sphere::new(
+                k,
+                Vec3::new(22.5, -10.0, -12.5),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                10.0,
+                crate::surface::sphere::SphereOptions::default(),
+            )
+            .unwrap(),
+        );
+        let d1 = cylinder.natural_uv_domain_with_nurb(k).unwrap();
+        let d2 = sphere.natural_uv_domain_with_nurb(k).unwrap();
+        let out =
+            do_intersection(k, &cylinder, &d1, &sphere, &d2, [true, true], None, None).unwrap();
+        let lengths: Vec<(f64, usize)> = out
+            .curves_3d
+            .iter()
+            .map(|c| {
+                let i = c.natural_interval();
+                let n = 20_000;
+                let at = |j: usize| {
+                    c.evaluate_point(k, i.min() + (i.max() - i.min()) * j as f64 / n as f64)
+                        .unwrap()
+                };
+                ((0..n).map(|j| at(j).distance(at(j + 1))).sum(), n)
+            })
+            .collect();
+        let long: Vec<f64> = lengths
+            .iter()
+            .map(|&(l, _)| l)
+            .filter(|&l| l > 1.0)
+            .collect();
+        assert_eq!(long.len(), 1, "one closed curve: {lengths:?}");
+        assert!(
+            (long[0] - 60.2).abs() < 0.1,
+            "once round, about 60.2 long: {lengths:?}"
+        );
     }
 
     #[test]

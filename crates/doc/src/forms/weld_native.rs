@@ -3,8 +3,8 @@ use super::edge_curve::{rim_curve, rim_pieces};
 use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source, edge_curve};
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
+use solidcraft_feature_forms::hierarchy::FreeRimSide;
 use solidcraft_geom::bspline::CurveN;
-use solidcraft_geom::subdivision::hierarchy::FreeRimSide;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::record::brep::{Curve, Shell};
 use solidcraft_kernel::curves::{rational_rim_gap, rational_rim_to_native_gap};
@@ -148,7 +148,7 @@ impl<'a> Rim<'a> {
             || body.face_count() != operand.owners.len()
             || body.face_count() > MAX_TOPOLOGY
             || body.edge_count() > MAX_TOPOLOGY
-            || body.record().vertices.len() > MAX_TOPOLOGY
+            || body.vertex_count() > MAX_TOPOLOGY
             || !(3..=256).contains(&side_count)
         {
             return Err(invalid("refined Weld requires bounded, independently fitted single-shell skins"));
@@ -268,7 +268,7 @@ fn check_history(
         || !wires.is_empty()
         || body.face_count() > 2 * MAX_TOPOLOGY
         || body.edge_count() > 2 * MAX_TOPOLOGY
-        || body.record().vertices.len() > 2 * MAX_TOPOLOGY
+        || body.vertex_count() > 2 * MAX_TOPOLOGY
         || shell.len() != body.face_count()
     {
         return Err(invalid("refined Weld did not produce one bounded closed native shell"));

@@ -304,7 +304,15 @@ fn report_kernel(kernel: &str) {
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
 }
 
+/// The commit this program was built from, `"unknown"` without Git (build_stamp.rs).
+pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
+/// The short commit, with `+` when the tree had uncommitted changes (build_stamp.rs).
+pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
+/// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
+pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+
 pub fn run() -> ExitCode {
+    solidcraft_engine::io::set_source_commit(COMMIT);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
