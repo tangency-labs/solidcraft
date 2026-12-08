@@ -2601,7 +2601,7 @@ fn extent_type_to_next_is_kept_on_an_edit() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.extra.get("to_next"), Some(&json!(true)));
     let (_, p) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
-    assert_eq!(p.get("to_next"), Some(&json!(true)), "{p}");
+    assert_eq!(p["params"].get("to_next"), Some(&json!(true)), "{p}");
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none());
     assert!(extent(&h).to_next, "OK keeps To Next");

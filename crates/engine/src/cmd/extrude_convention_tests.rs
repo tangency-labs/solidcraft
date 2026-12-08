@@ -635,7 +635,8 @@ fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     // Refused: a cut that starts in air (it would end on the first face and cut nothing), a
     // profile beside every body, and To Next with an extent it does not go with.
     let refused = |s: &mut Session, p: Value| s.execute("solid.extrude", &p).unwrap_err().to_string();
-    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"operation":"cut","targets":["Slab"]}));
+    rect_at(&mut s, "Air", 10.0, [[-4.0, -4.0], [-1.0, -1.0]]);
+    let e = refused(&mut s, json!({"sketch":"Air","to_next":true,"operation":"cut","targets":["Slab"]}));
     assert!(e.contains("cuts nothing"), "{e}");
     rect_at(&mut s, "Aside", 0.0, [[30.0, 0.0], [40.0, 10.0]]);
     let e = refused(&mut s, json!({"sketch":"Aside","to_next":true,"operation":"new"}));
