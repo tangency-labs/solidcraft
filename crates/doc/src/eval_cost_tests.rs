@@ -15006,13 +15006,23 @@ fn plate_of_rounded_holes(count: usize) -> Document {
 
 /// #27889: a pattern's copies of a round that cannot meet are blended in one call after the
 /// first, not one after the other, and the body is the one the copy-by-copy blends make: the
-/// same faces, face names, volume and warnings. Each blend rebuilds the whole body, so one per
+/// same faces, each under the same name (a name and the centre of the face it names, compared
+/// pair by pair, so two copies that swapped names would fail), volume and warnings. Each blend rebuilds the whole body, so one per
 /// copy grew with the copies (96 copies of a hole's round took 85 s). Blending one copy at a time
 /// (the together path switched off) is the reference; the count of copies blended together tells
 /// the two paths apart, as the shape alone would not.
 #[test]
 fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
     type Shape = (Vec<(String, usize, i64, Vec<String>)>, Vec<(Option<String>, Option<String>)>);
+    // Each face's name with the centre of the face it names, so a name is compared with its face.
+    let named = |m: &Model| -> Vec<(String, Vec3)> {
+        let b = &m.state().bodies[0];
+        let (names, centres) = (crate::naming::face_names(b), crate::naming::face_centres(b).unwrap());
+        assert_eq!(names.len(), centres.len());
+        let mut v: Vec<(String, Vec3)> = names.iter().cloned().zip(centres).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
     let shape = |m: &Model| -> Shape {
         let bodies = m
             .state()
@@ -15031,11 +15041,11 @@ fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
         let mut m = Model::new();
         m.evaluate(doc);
         super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
-        (shape(&m), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
+        (shape(&m), named(&m), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
     };
     let doc = plate_of_rounded_holes(5);
-    let (one_by_one, none) = run(&doc, usize::MAX);
-    let (together, blended) = run(&doc, super::FILLET_COPIES_TOGETHER);
+    let (one_by_one, one_by_one_faces, none) = run(&doc, usize::MAX);
+    let (together, together_faces, blended) = run(&doc, super::FILLET_COPIES_TOGETHER);
     assert!(one_by_one.1.iter().all(|(e, _)| e.is_none()), "{:?}", one_by_one.1);
     assert_eq!(none, 0);
     // Five holes, the original and four copies: the first copy on its own, the other three together.
@@ -15049,6 +15059,12 @@ fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
         s
     };
     assert_eq!(sorted(&together), sorted(&one_by_one));
+    // and each name on the same face: its centre where one by one puts it (within 0.05 mm of the
+    // meshed centroid), so names swapped between copies fail here
+    assert_eq!(together_faces.len(), one_by_one_faces.len());
+    for ((name, at), (_, want)) in together_faces.iter().zip(&one_by_one_faces) {
+        assert!((*at - *want).length() < 0.05, "`{name}` names the face at {at:?}, one by one at {want:?}");
+    }
     // Each copy rounded its hole's floor: one face per round more than the holes alone make.
     let holes_only = {
         let mut d = doc.clone();
@@ -15063,9 +15079,13 @@ fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
     // in the face order (`F4:face:12`), which the order of the blends changes.
     let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
     let hole = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Hole { .. })).unwrap().id;
+    // Copy k's round is the face at copy k's hole (12 mm along per copy), so its name leads a
+    // saved pick to that copy and no other.
     for k in 1..=4 {
         let want = format!("F{pattern}:blend(F{hole}:bore:base@F{pattern}.{k}|F{hole}:bore:side:0@F{pattern}.{k})");
-        assert!(together.0[0].3.contains(&want), "no `{want}` in {:?}", together.0[0].3);
+        let at = together_faces.iter().find(|(n, _)| *n == want).map(|(_, c)| *c);
+        let hole_at = Vec3::new(10.0 + 12.0 * f64::from(k), 10.0, 0.0);
+        assert!(at.is_some_and(|c| (Vec3::new(c.x, c.y, 0.0) - hole_at).length() < 0.2), "`{want}` at {at:?}, not at copy {k}'s hole");
     }
     assert!(!together.0[0].3.iter().any(|n| n.contains(":face:")), "{:?}", together.0[0].3);
 }
