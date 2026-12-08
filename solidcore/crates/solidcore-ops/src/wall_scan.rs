@@ -405,14 +405,13 @@ fn wall(
     };
     // the hollow between one pair of faces is tested once for the points and once a line
     let pair = (exit.face, next.face);
-    let enclosed = match f.hollows.get(&pair) {
-        Some(&e) => e,
-        None => {
-            let hollow = point_along_line(start, f.z, middle(exit.distance, next.distance));
-            let e = hollow.is_some_and(|h| enclosed(p, f, h));
-            f.hollows.insert(pair, e);
-            e
-        }
+    let enclosed = if let Some(e) = f.hollows.get(&pair).copied() {
+        e
+    } else {
+        let hollow = point_along_line(start, f.z, middle(exit.distance, next.distance));
+        let e = hollow.is_some_and(|h| enclosed(p, f, h));
+        f.hollows.insert(pair, e);
+        e
     };
     if !enclosed {
         return open;
@@ -474,10 +473,9 @@ fn outward(p: &mut Probe<'_>, f: &mut Frame, face: usize, at: [f64; 3]) -> Optio
         return Some(n);
     }
     let n = p.outward_normal(face, at)?;
-    if !f.planes.contains_key(&face) {
-        let plane = p.planar(face).then_some(n);
-        f.planes.insert(face, plane);
-    }
+    f.planes
+        .entry(face)
+        .or_insert_with(|| p.planar(face).then_some(n));
     Some(n)
 }
 
@@ -527,7 +525,7 @@ fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], entry: Option<f64>) -
             WallVerdict::Off
         }));
     }
-    let wall = nearest_back(f, on).map_or(skin(f.tol), |(d, _)| middle(0.0, d));
+    let wall = nearest_back(f, on).map_or_else(|| skin(f.tol), |(d, _)| middle(0.0, d));
     let depth = entry.map_or(wall, |e| wall.min(middle(0.0, e)));
     let behind = point_along_line(on, f.z, depth)?;
     for (s, t) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
