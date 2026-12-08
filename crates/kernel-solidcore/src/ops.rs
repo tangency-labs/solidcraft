@@ -72,6 +72,23 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
     })
 }
 
+/// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
+/// mirror image in the plane through `origin` square to `normal`
+/// ([`solidcore_ops::symmetry::mirror_symmetric`]). A mesh body is refused.
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<bool> {
+    const WHAT: &str = "mirror symmetry";
+    let failed = |e| crate::body::ops_failure(WHAT, e);
+    let copies = parts
+        .iter()
+        .map(|b| {
+            let form = b.ops_body_result(WHAT, || KernelError::Invalid("a mesh body has no exact symmetry".into()))?;
+            form.0.copy().map_err(failed)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    solidcraft_smlib::start();
+    solidcore_ops::symmetry::mirror_symmetric(copies, [origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]).map_err(failed)
+}
+
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
 /// record's tolerance (as [`union_apart`] takes them), do not meet. Never for a mesh body. The
 /// way to skip work on bodies that cannot meet: a mesh's box is not the body's.

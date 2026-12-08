@@ -3501,6 +3501,125 @@ fn a_variable_round_runs_from_its_start() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// tangency-labs/solidcore#3486: a variable round on an upright edge of a drafted boss. The
+/// boss is the 20 x 20 square about (20, 20) extruded 40 up with a 2 degree inward draft, alone
+/// or joined to the 40 x 40 x 10 plate under it, as the issue's design builds it; its edge
+/// through (10, 10, 0) is rounded from 2 at its top to `end` at its foot (the plate's top, or
+/// the boss's floor). The same rounds of the upright boss build; these were refused with status
+/// 1001 ("Fillet Surface Computation Failure").
+///
+/// The round takes no less than the constant round of its smallest radius and no more than that
+/// of its largest on the same edge: between two planes the region a ball of radius r cuts off
+/// at the edge grows with r. The body has the upright boss's faces, edges and vertices; the round
+/// is one face, which carries the round's definition as the upright boss's round does: a law
+/// that runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves
+/// the upright round a skin held to the tolerance (#15256) without its definition too (that is
+/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it.
+#[test]
+fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let boss = |draft: f64, plate: bool| {
+        let p = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], 0.0],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], 0.0],
+            })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            40.0,
+            draft.to_radians(),
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if !plate {
+            return b;
+        }
+        let under = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+        boolean(b, under, BooleanOp::Union).unwrap().unwrap()
+    };
+    let on_edge = |draft: f64, z: f64| {
+        let run = z * det::tan(draft.to_radians());
+        [10.0 + run, 10.0 + run, z]
+    };
+    let edge = |b: &Body, draft: f64| edge_at(b, on_edge(draft, 25.0));
+    // the variable round from 2 to `end`: the volume it removes, whether each of its faces
+    // carries its definition, and the body's faces, edges and vertices
+    let round = |draft: f64, plate: bool, end: f64| {
+        let b = boss(draft, plate);
+        let before = volume(&b);
+        let top = on_edge(draft, 40.0);
+        let case = format!("draft {draft}, plate {plate}, 2 to {end}");
+        fillet_variable_from(
+            &b,
+            edge(&b, draft),
+            top,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[2.0, end],
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let (_, made) = kernel_copy(&b);
+        let defined: Vec<bool> = made
+            .face_list()
+            .iter()
+            .map(|&f| made.face(f).unwrap().surface.as_ref().unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
+            .map(|s| s.procedural_blend().is_some())
+            .collect();
+        let counts = (
+            made.face_list().len(),
+            made.edge_list().len(),
+            made.vertex_list().len(),
+        );
+        (before - volume(&b), defined, counts)
+    };
+    for (plate, end) in [
+        (true, 0.0),
+        (true, 0.1),
+        (true, 1.0),
+        (false, 0.0),
+        (false, 1.0),
+    ] {
+        let case = format!("plate {plate}, 2 to {end}");
+        let removed_by_constant = |r: f64| {
+            let b = boss(2.0, plate);
+            let before = volume(&b);
+            blend(
+                &b,
+                Blend::Round,
+                &[edge(&b, 2.0)],
+                &[r],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: the constant round of {r}: {e:?}"));
+            before - volume(&b)
+        };
+        let (removed, defined, counts) = round(2.0, plate, end);
+        let least = if end > 0.0 {
+            removed_by_constant(end)
+        } else {
+            0.0
+        };
+        let most = removed_by_constant(2.0);
+        assert!(
+            removed > least && removed < most,
+            "{case}: removed {removed}, not between {least} and {most}"
+        );
+        let (_, upright, upright_counts) = round(0.0, plate, end);
+        assert_eq!(defined.len(), 1, "{case}: the round's faces");
+        assert_eq!(defined, upright, "{case}: the round's definition");
+        assert_eq!(counts, upright_counts, "{case}: faces, edges, vertices");
+    }
+}
+
 /// #14405: a variable round's definition net is certified on wide pieces. Over a piece of
 /// the round the touch circle's rows are bounded by Taylor models in s as well as by
 /// interval series, which take the rails and the ball's centre (they move together) as
