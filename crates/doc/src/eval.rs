@@ -24834,33 +24834,40 @@ fn replay_planned(
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             let picks = PickFrames::new(doc, st, own, src);
-            // Copies that cannot meet: blended together, not one by one (#27889).
-            let together = match (&src.kind, st.fitted.get(&src.id).cloned()) {
-                // At the radii the original was fitted to, each copy's edge with its radius.
-                (FeatureKind::Fillet { turn, .. }, Some(used)) => {
-                    let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                    fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
-                        let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                        Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                    })?
-                }
-                (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
-                    let all = each_r.as_deref().unwrap_or(&[]);
-                    let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                    fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
-                        let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                        Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                    })?
-                }
-                // The same blend at every copy's edges: only where the copy reads nothing from its
-                // place (no radius law start, no corner setbacks), and it must keep the radius and
-                // taper nothing, as one copy alone does not either.
-                (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
-                    let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
-                    Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
-                })?,
-                _ => false,
-            };
+            // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
+            // since (`blend_copies_together`). Its copies' rounds are named after the edges they
+            // round on either path, so a switch between them renames nothing. An older pattern
+            // blends them one by one and names them as before: by their place in the body, which
+            // a joint blend would change, so every saved pick of them finds the same face.
+            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
+            let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            let together = copies_together
+                && match (&src.kind, st.fitted.get(&src.id).cloned()) {
+                    // At the radii the original was fitted to, each copy's edge with its radius.
+                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                        let all = each_r.as_deref().unwrap_or(&[]);
+                        let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    // The same blend at every copy's edges: only where the copy reads nothing from its
+                    // place (no radius law start, no corner setbacks), and it must keep the radius and
+                    // taper nothing, as one copy alone does not either.
+                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                        let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
+                        Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
+                    })?,
+                    _ => false,
+                };
             if together {
                 continue;
             }

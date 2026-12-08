@@ -516,10 +516,11 @@ impl<'a> OperandNames<'a> {
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
-            // A stage's edges are named after its faces' names from its history: the stand-in body
-            // has no names of its own. Without meshing (`no_mesh`, a cache entry's names) that
-            // samples every edge, so a stage then keeps to the cached names, as before.
-            Operand::Stage(_) if !self.no_mesh => {
+            // A stage of a pattern that blends its copies together (#27889) names its edges after
+            // its faces' names from its history: the stand-in body has no names of its own. Without
+            // meshing (`no_mesh`, a cache entry's names) that samples every edge, so a stage then
+            // keeps to the cached names, as before; so does any other stage.
+            Operand::Stage(stage) if stage.edge_names && !self.no_mesh => {
                 let body = self.body.as_ref()?;
                 let names = self.edges.get_or_init(|| crate::naming::edge_names_from(body, &self.names.faces));
                 let verified = !body.body.is_mesh()

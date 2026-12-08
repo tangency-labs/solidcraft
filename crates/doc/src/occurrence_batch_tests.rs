@@ -276,6 +276,7 @@ fn an_inactive_pattern_placement_does_not_count() {
             components: vec![a],
             occurrences: vec![copy],
             join: false,
+            blend_copies_together: false,
         };
         let pattern = doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
         if let Some(f) = doc.feature_mut(pattern) {

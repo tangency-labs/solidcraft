@@ -79,6 +79,32 @@ pub(crate) struct Stage {
     pub body: crate::ModelBody,
     pub lineage: Lineage,
     pub names: OnceLock<Arc<crate::history_names::Names>>,
+    /// Its edges are named after its faces' names (`F2:bore:base|F2:bore:side:0`), so that a blend
+    /// of one is named after the edge it rounds: set by [`Traced::then`] in a pattern that blends
+    /// its copies together (#27889). Otherwise its edges keep the names they had, as before.
+    pub edge_names: bool,
+}
+
+thread_local! {
+    /// Whether [`Traced::then`] names the blends of copied edges after those edges: while a pattern
+    /// that blends its copies together (#27889) replays a fillet or chamfer, see [`CopiedBlendNames`].
+    static NAME_COPIED_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`Traced::then`] names the blends of edges a pattern copied after the edges they
+/// round (`on`), or as before; dropped, it puts back what was set.
+pub(crate) struct CopiedBlendNames(bool);
+
+impl CopiedBlendNames {
+    pub(crate) fn on(on: bool) -> Self {
+        Self(NAME_COPIED_BLENDS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for CopiedBlendNames {
+    fn drop(&mut self) {
+        NAME_COPIED_BLENDS.with(|c| c.set(self.0));
+    }
 }
 
 /// The history of a body over operands that can be named.
@@ -202,7 +228,7 @@ impl Lineage {
             return vec![Some(lineage.clone()); pieces.len()];
         }
         let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new() })));
+        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
         pieces
             .iter()
             .map(|piece| {
@@ -222,7 +248,7 @@ impl Lineage {
             .map(|piece| {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-                let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new() })));
+                let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
                 (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
             })
             .collect()
@@ -240,7 +266,12 @@ impl Lineage {
                 Operand::Stage(stage) => {
                     let mut lineage = stage.lineage.clone();
                     lineage.prefix_roles(prefix);
-                    *operand = Arc::new(Operand::Stage(Box::new(Stage { body: stage.body.clone(), lineage, names: OnceLock::new() })));
+                    *operand = Arc::new(Operand::Stage(Box::new(Stage {
+                        body: stage.body.clone(),
+                        lineage,
+                        names: OnceLock::new(),
+                        edge_names: stage.edge_names,
+                    })));
                 }
                 _ => {}
             }
@@ -390,10 +421,13 @@ impl Traced {
     /// give (an edge of a tool the feature copied: a pattern's copy of a hole's round, #27889),
     /// this body is a stage of the feature, its faces and edges named as a whole first. Its blends
     /// are then named after the edges they round, as any blend is, not by their place in the
-    /// body's face order, which the order of the blends changes.
+    /// body's face order, which the order of the blends changes. The second case only in a pattern
+    /// that blends its copies together ([`CopiedBlendNames`]): an older pattern's copies keep the
+    /// names by place they were saved with.
     pub fn then(&self, result: Body) -> Traced {
+        let named = NAME_COPIED_BLENDS.with(std::cell::Cell::get);
         let step = Traced::step(result.clone(), &[self]);
-        if step.lineage.as_ref().is_some_and(Lineage::names_its_blended_edges) {
+        if step.lineage.as_ref().is_some_and(|l| !named || l.names_its_blended_edges()) {
             return step;
         }
         let staged = self.lineage.as_ref().and_then(|l| {
@@ -402,7 +436,7 @@ impl Traced {
                 return None;
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
-            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new() })));
+            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
             Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
