@@ -138,7 +138,7 @@ fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
 
 /// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
 /// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
-/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (Bad CurveCusp), a failure despite
+/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (`Bad CurveCusp`), a failure despite
 /// the word "Warning" in its text (`labels.rs`, `WARNINGS`). `union_all` must give a valid
 /// body or refuse with the test the result fails, never return a body the check refuses.
 #[test]
