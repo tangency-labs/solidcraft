@@ -4762,8 +4762,15 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn draw_transcript_in_scope(ctx: &egui::Context, chat: &mut AgentChat, view: &PanelView, scope_key: &str, size: egui::Vec2) -> (f32, bool) {
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+    fn draw_transcript_with_events(
+        ctx: &egui::Context,
+        chat: &mut AgentChat,
+        view: &PanelView,
+        scope_key: &str,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (f32, bool) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
         let mut repaint = false;
         let mut output = ctx.run_ui(input, |ui| {
             ui.scope_builder(
@@ -4777,6 +4784,11 @@ mod tests {
         output.textures_delta.clear();
         let offset_y = chat.scroll_state.map_or(0.0, |s| s.clamped_offset().y);
         (offset_y, repaint)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_transcript_in_scope(ctx: &egui::Context, chat: &mut AgentChat, view: &PanelView, scope_key: &str, size: egui::Vec2) -> (f32, bool) {
+        draw_transcript_with_events(ctx, chat, view, scope_key, size, Vec::new())
     }
 
     /// #28309: Switching design tabs in a shared conversation keeps bottom stickiness and current
@@ -4848,11 +4860,26 @@ mod tests {
         // #28309: `last_scroll_area_id` must match `ScrollArea`'s own persistent state key so
         // mid-transcript (non-bottom) offsets restore cleanly across conversations sharing a host.
         let scroll_key = chat_a.last_scroll_area_id.expect("scroll_id recorded");
-        let mut mid_state = egui::scroll_area::State::load(&ctx, scroll_key).expect("scroll_id must match ScrollArea::id_salt state");
-        mid_state.offset.y = 80.0;
-        mid_state.store(&ctx, scroll_key);
+        assert!(egui::scroll_area::State::load(&ctx, scroll_key).is_some(), "scroll_id must match ScrollArea::id_salt state");
+        let _ = draw_transcript_with_events(
+            &ctx,
+            &mut chat_a,
+            &view,
+            "shared-host",
+            size,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(size.x * 0.5, size.y * 0.5)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: vec2(0.0, 120.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
         let (a_mid, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
-        assert!((a_mid - 80.0).abs() < 1.0, "expected scrolled-up chat A at 80.0, got={a_mid}");
+        assert!(a_mid > 0.0 && a_mid < a_bottom - 20.0, "expected scrolled-up chat A offset below {a_bottom}, got={a_mid}");
 
         let mut chat_c = AgentChat::default();
         seed_long_conversation(&mut chat_c, 20);
