@@ -750,3 +750,43 @@ fn dragging_stepped_slider_pixel_by_pixel_reaches_odd_steps() {
         assert!(seen.contains(&target), "pixel drag skipped step {:.3}; reached {:?}", f64::from(target) / 1000.0, seen);
     }
 }
+
+/// Integer mode overrides an explicit fractional step to `1.0`, and integral value types
+/// round typed fractions to the nearest integer instead of truncating (`#28681`).
+#[test]
+fn integer_and_integral_sliders_use_effective_step_and_round_typed_values() {
+    use crate::test_support::*;
+    // 1. f64 slider with `integer: true` and fractional `step: Some(0.8)`:
+    //    `widget.integer()` sets effective step to `1.0`, so typing "1.3" stores 1.0 (not 2.0).
+    let ctx = context();
+    let mut f_val: f64 = 0.0;
+    let mut draw_f = |ui: &mut Ui| {
+        slider(ui, &mut f_val, 0.0..=10.0, Slider { step: Some(0.8), integer: true, ..Default::default() });
+    };
+    frame(&ctx, vec![], &mut draw_f);
+    let track = registry::rect_of("dialog:slider_track:").expect("f64 slider track");
+    let at = pos2(track.right() + 30.0, track.center().y);
+    frame(&ctx, pointer(at, true), &mut draw_f);
+    frame(&ctx, pointer(at, false), &mut draw_f);
+    frame(&ctx, vec![egui::Event::Text("1.3".into())], &mut draw_f);
+    frame(&ctx, key(egui::Key::Enter), &mut draw_f);
+    frame(&ctx, vec![], &mut draw_f);
+    assert_eq!(f_val, 1.0, "integer: true must snap to effective step 1.0, not 0.8");
+
+    // 2. Integral `u32` slider with `Slider::default()`:
+    //    typing "1.9" rounds to 2 (matching egui's implicit integer mode) instead of truncating to 1.
+    let ctx_u = context();
+    let mut u_val: u32 = 0;
+    let mut draw_u = |ui: &mut Ui| {
+        slider(ui, &mut u_val, 0..=10, Slider::default());
+    };
+    frame(&ctx_u, vec![], &mut draw_u);
+    let track_u = registry::rect_of("dialog:slider_track:").expect("u32 slider track");
+    let at_u = pos2(track_u.right() + 30.0, track_u.center().y);
+    frame(&ctx_u, pointer(at_u, true), &mut draw_u);
+    frame(&ctx_u, pointer(at_u, false), &mut draw_u);
+    frame(&ctx_u, vec![egui::Event::Text("1.9".into())], &mut draw_u);
+    frame(&ctx_u, key(egui::Key::Enter), &mut draw_u);
+    frame(&ctx_u, vec![], &mut draw_u);
+    assert_eq!(u_val, 2, "u32 slider must round 1.9 to 2 instead of truncating");
+}

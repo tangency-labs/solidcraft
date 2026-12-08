@@ -2517,8 +2517,11 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         if options.show_value {
             let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
             let suffix = format_suffix(options.format);
-            let step = options.step;
-            let integer = options.integer;
+            // Match egui's effective step and integer mode: `Slider::new` enables integer
+            // mode (`step = 1.0`) for integral `T`, `step_by` overrides that unless
+            // `options.integer` later calls `widget.integer()` (which sets `step = 1.0`).
+            let integer = options.integer || T::INTEGRAL;
+            let step = if options.integer { Some(1.0) } else { options.step.or(T::INTEGRAL.then_some(1.0)) };
             widget = widget
                 .custom_formatter(move |v, _| {
                     let text = (options.format)(v);
