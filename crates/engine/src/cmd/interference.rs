@@ -114,8 +114,17 @@ enum Answer {
     Apart,
     /// A pair with an open body that its contact test does not clear: listed as not checked.
     Open,
-    /// Intersected exactly: what the two share, `None` when that does not count.
-    Intersected(Option<Shared>),
+    /// Intersected exactly: what the two share, `None` when that does not count, and the time the
+    /// check took.
+    Intersected(Option<Shared>, Took),
+}
+
+/// The time an exact check took when it ran: a pair taken from [`PairCache`] is listed with it in
+/// `slowest` and the kernel times, as the reply listed it then.
+#[derive(Clone, Copy)]
+struct Took {
+    ms: f64,
+    kernel: KernelTimes,
 }
 
 /// The numbers of an [`Overlap`], without the names: they are the call's.
@@ -149,7 +158,7 @@ impl Shared {
 /// taken from [`PairCache`].
 enum Answered {
     Now(Option<Done>),
-    Before(Option<Shared>),
+    Before(Option<Shared>, Took),
 }
 
 pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
@@ -271,8 +280,9 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
     // measures a volume, which such a body does not enclose, so an empty result proves nothing.
     let mut open_pairs: Vec<(String, String)> = Vec::new();
-    // The pairs intersected by an earlier call, with their names and what the two share.
-    let mut reused: Vec<(usize, (String, String), Option<Shared>)> = Vec::new();
+    // The pairs intersected by an earlier call, with their names, what the two share and the
+    // time their check took.
+    let mut reused: Vec<(usize, (String, String), Option<Shared>, Took)> = Vec::new();
     // The answers this call completes, by pair, kept for the next call.
     let mut fresh: Vec<(usize, Answer)> = Vec::new();
     for (k, (&(i, j), cached)) in pairs.iter().zip(&known).enumerate() {
@@ -288,8 +298,8 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 open_pairs.push((a.name.clone(), b.name.clone()));
                 continue;
             }
-            (Some(Answer::Intersected(shared)), _) => {
-                reused.push((k, (a.name.clone(), b.name.clone()), *shared));
+            (Some(Answer::Intersected(shared, took)), _) => {
+                reused.push((k, (a.name.clone(), b.name.clone()), *shared, *took));
                 continue;
             }
             (None, Some(exact)) => exact,
@@ -356,7 +366,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .zip(done)
         .map(|(k, (names, d))| (k, names, Answered::Now(d)))
-        .chain(reused.into_iter().map(|(k, names, shared)| (k, names, Answered::Before(shared))))
+        .chain(reused.into_iter().map(|(k, names, shared, took)| (k, names, Answered::Before(shared, took))))
         .collect();
     answered.sort_unstable_by_key(|x| x.0);
 
@@ -370,10 +380,23 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (mut hits, mut timed) = (Vec::new(), Vec::new());
     let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
+    // The kernel time of the checks run now, for the profile: a pair taken from the cache took none.
+    let mut spent = KernelTimes::default();
+    let pair_time = |a: &str, b: &str, took: Took| PairTime {
+        a: a.to_string(),
+        b: b.to_string(),
+        ms: round_ms(took.ms),
+        boolean_ms: round_ms(took.kernel.boolean_ms),
+        tessellate_ms: round_ms(took.kernel.tessellate_ms),
+    };
     for (k, (a, b), answer) in answered {
         let d = match answer {
-            // Taken from the cache: no time spent on it now.
-            Answered::Before(shared) => {
+            // Taken from the cache: listed in `slowest` and the kernel times with the time its
+            // check took, as that call listed it.
+            Answered::Before(shared, took) => {
+                boolean_ms += took.kernel.boolean_ms;
+                tessellate_ms += took.kernel.tessellate_ms;
+                timed.push((took.ms, pair_time(&a, &b, took)));
                 if let Some(shared) = shared {
                     let overlap = shared.overlap(a, b);
                     hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap });
@@ -393,22 +416,18 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
             }));
             continue;
         };
+        let took = Took { ms: d.ms, kernel: d.kernel };
         boolean_ms += d.kernel.boolean_ms;
         tessellate_ms += d.kernel.tessellate_ms;
-        let time = PairTime {
-            a: a.clone(),
-            b: b.clone(),
-            ms: round_ms(d.ms),
-            boolean_ms: round_ms(d.kernel.boolean_ms),
-            tessellate_ms: round_ms(d.kernel.tessellate_ms),
-        };
-        timed.push((d.ms, time));
+        spent.boolean_ms += d.kernel.boolean_ms;
+        spent.tessellate_ms += d.kernel.tessellate_ms;
+        timed.push((d.ms, pair_time(&a, &b, took)));
         match d.outcome {
             Outcome::Hit(overlap) => {
-                fresh.push((k, Answer::Intersected(Some(Shared::of(&overlap)))));
+                fresh.push((k, Answer::Intersected(Some(Shared::of(&overlap)), took)));
                 hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap });
             }
-            Outcome::Clear => fresh.push((k, Answer::Intersected(None))),
+            Outcome::Clear => fresh.push((k, Answer::Intersected(None, took))),
             // Not kept: a check stopped part way, or a boolean that could not tell, is tried again.
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -430,9 +449,9 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     // A timing profile of the command (`--profile`) counts the kernel time the workers spent,
     // shared out over the time this thread waited for them (on the calling thread it is counted
     // already).
-    if threads > 0 && boolean_ms + tessellate_ms > 0.0 {
-        let share = (waited_ms / (boolean_ms + tessellate_ms)).min(1.0);
-        solidcraft_kernel::profile::credit(KernelTimes { boolean_ms: boolean_ms * share, tessellate_ms: tessellate_ms * share });
+    if threads > 0 && spent.boolean_ms + spent.tessellate_ms > 0.0 {
+        let share = (waited_ms / (spent.boolean_ms + spent.tessellate_ms)).min(1.0);
+        solidcraft_kernel::profile::credit(KernelTimes { boolean_ms: spent.boolean_ms * share, tessellate_ms: spent.tessellate_ms * share });
     }
     timed.sort_by(|x, y| y.0.total_cmp(&x.0));
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();

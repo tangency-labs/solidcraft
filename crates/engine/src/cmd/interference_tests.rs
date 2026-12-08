@@ -1208,7 +1208,7 @@ fn old(s: &mut Session, p: &Value) -> Value {
 }
 
 /// The reply without what timing decides (how long things took and the threads the checks ran
-/// on: a pair taken from the cache took no time), as text, so numbers compare to the bit.
+/// on), as text, so numbers compare to the bit.
 fn answer(v: &Value) -> String {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
@@ -1336,6 +1336,15 @@ fn a_repeated_call_runs_no_contact_test_and_no_boolean() {
         "{v}"
     );
     assert_eq!(kept(&s), 3);
+    // `slowest` lists the pairs taken from the cache as the old handler lists them, with the time
+    // their check took.
+    let names = |v: &Value| {
+        let mut n: Vec<String> = v["slowest"].as_array().into_iter().flatten().map(|t| format!("{} {}", t["a"], t["b"])).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&v), names(&old(&mut s, &json!({}))), "{v}");
+    assert_eq!(names(&v).len(), 2, "{v}");
 }
 
 /// A 4 × 4 grid of 10 mm cubes 8 mm apart, each overlapping its eight neighbours: 42 pairs. A
