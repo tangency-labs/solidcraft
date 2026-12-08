@@ -46,17 +46,17 @@ use std::f64::consts::TAU;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
-    index, reverse, spline_curve, spline_surface, transposed, unsupported, v3, Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS,
-    MAX_TOLERANCE, VERTEX_GAP_MARGIN,
+    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, reverse, spline_curve,
+    spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::Trims;
-use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
 use solidcore_record::Vec3;
+use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
 
-use crate::geom::{cross, dot, norm, scale, sub, BSplineCurve, BSplineSurface, Curve, Placement, Transform, P3};
+use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
-use crate::read::{Reader, R};
+use crate::read::{R, Reader};
 use crate::units;
 use solidcore::math::det;
 
@@ -405,11 +405,7 @@ fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
 /// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
 fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
     let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
-    if narrowest < shortest {
-        (narrowest, "faces as narrow as")
-    } else {
-        (shortest, "edges as short as")
-    }
+    if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
 }
 
 /// Whether a solid read at a finer tolerance than its file states still tells its smallest
@@ -483,11 +479,7 @@ fn narrowest_strip(brep: &Brep) -> f64 {
                 // about its normal, and an edge starts at its interval's min.
                 let leaving = |e: &brep::Edge, frame: &Frame| {
                     let tangent = cross(cross(frame.x_axis, frame.y_axis), sub(v.point, frame.origin));
-                    if e.vertices[0] == at {
-                        tangent
-                    } else {
-                        scale(tangent, -1.0)
-                    }
+                    if e.vertices[0] == at { tangent } else { scale(tangent, -1.0) }
                 };
                 if dot(leaving(ea, fa), leaving(eb, fb)) <= 0.0 {
                     continue;
@@ -2096,13 +2088,8 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
                 if !ok {
                     continue;
                 }
-                let pt_at = |idx: usize| -> Option<Vec3> {
-                    if idx > lo && idx < hi {
-                        patch.get(idx - lo - 1).map(point)
-                    } else {
-                        line.get(idx).map(point)
-                    }
-                };
+                let pt_at =
+                    |idx: usize| -> Option<Vec3> { if idx > lo && idx < hi { patch.get(idx - lo - 1).map(point) } else { line.get(idx).map(point) } };
                 // Find the last non-rounding step ending at or before `lo` without rescanning the full line.
                 let mut prev_dir: Option<Vec3> = None;
                 for idx in (0..lo).rev() {
@@ -2463,11 +2450,7 @@ struct Mapped {
 
 fn angle_of(a: f64, b: f64) -> f64 {
     let t = det::atan2(b, a);
-    if t < 0.0 {
-        t + TAU
-    } else {
-        t
-    }
+    if t < 0.0 { t + TAU } else { t }
 }
 
 /// The angle in [0, 2π) of the point of the ellipse `(r0 cos t, r1 sin t)` nearest the point
@@ -2523,11 +2506,7 @@ fn ellipse_angle(x: f64, y: f64, [r0, r1]: [f64; 2]) -> f64 {
 /// `x` reduced to [0, 2π).
 fn turn(x: f64) -> f64 {
     let r = x.rem_euclid(TAU);
-    if r >= TAU {
-        0.0
-    } else {
-        r
-    }
+    if r >= TAU { 0.0 } else { r }
 }
 
 /// Place the vertices on the support line and retain the segment between their projections.

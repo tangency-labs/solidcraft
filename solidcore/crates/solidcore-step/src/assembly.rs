@@ -30,11 +30,11 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
+use solidcore_record::Vec3;
 use solidcore_record::brep::{
     self, Brep, Curve as BCurve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, Natural, OrientedEdge, OrientedFace, Region, Shell,
     Surface as BSurface, Vertex,
 };
-use solidcore_record::Vec3;
 
 use crate::geom::P3;
 use crate::read::R;
@@ -1658,13 +1658,8 @@ impl<'t> Assembly<'t> {
             brep = completed;
             edge_origin = Vec::new();
         }
-        solidcore_ops::record_check::validate_file(&brep, self.source_bytes).map_err(|e| {
-            if e.contains("the file is valid but too large") {
-                e
-            } else {
-                format!("the record is invalid: {e}")
-            }
-        })?;
+        solidcore_ops::record_check::validate_file(&brep, self.source_bytes)
+            .map_err(|e| if e.contains("the file is valid but too large") { e } else { format!("the record is invalid: {e}") })?;
         cover_use_ends(&mut brep, self.stated);
         // A disagreement on a face names the file's face too, so a reader can leave it out.
         solidcore_ops::record_check::agreement(&brep).map_err(|e| {
@@ -1765,11 +1760,7 @@ impl<'t> Assembly<'t> {
             for &(e, _) in es {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                 let [a, b] = edge.vertices;
-                if a == b {
-                    closed.push(e)
-                } else {
-                    open.push(e)
-                }
+                if a == b { closed.push(e) } else { open.push(e) }
             }
             let [x, y] = open.as_slice() else { continue };
             let (ex, ey) = (self.edges.get(*x as usize).ok_or("edge reference")?, self.edges.get(*y as usize).ok_or("edge reference")?);

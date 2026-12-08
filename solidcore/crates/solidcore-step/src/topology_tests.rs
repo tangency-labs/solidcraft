@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::assembly::{face_domain, onto_form, onto_knots, onto_seam, seams, OPEN_DOMAIN_SPAN};
+use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, onto_form, onto_knots, onto_seam, seams};
 use crate::p21;
 use crate::write::{GeomWriter, Writer};
 use solidcore::math::det;
@@ -110,11 +110,7 @@ fn parse(data: &str) -> p21::Exchange {
 }
 
 fn b(x: bool) -> &'static str {
-    if x {
-        ".T."
-    } else {
-        ".F."
-    }
+    if x { ".T." } else { ".F." }
 }
 fn list(ids: &[u64]) -> String {
     ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",")
@@ -376,7 +372,7 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
 
 #[test]
 fn cancelling_step_import_interrupts_the_shell_volume_check() {
-    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::cancel::{CancelToken, within};
 
     let ex = cube(BoxStyle::default());
     let solid = one_solid(&ex);
@@ -577,11 +573,7 @@ fn a_loop_through_three_vertices_at_one_point_joins_all_three() {
             .iter()
             .map(|&(e, fwd)| {
                 let [s, t] = b.asm.edges[e as usize].vertices;
-                if fwd {
-                    [s, t]
-                } else {
-                    [t, s]
-                }
+                if fwd { [s, t] } else { [t, s] }
             })
             .collect();
         for (k, e) in ends.iter().enumerate() {
@@ -755,11 +747,7 @@ fn quarter_rod(curveless: &[&str], alone: bool) -> p21::Exchange {
     let a_bot = arc(&mut w, a0, b0, 0.0, "bottom arc");
     let a_top = arc(&mut w, a1, b1, h, "top arc");
     let line = |w: &mut W, a: (u64, V), b: (u64, V), name: &str| {
-        if curveless.contains(&name) {
-            w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", a.0, b.0))
-        } else {
-            w.line_edge(a, b, true, 1.0)
-        }
+        if curveless.contains(&name) { w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", a.0, b.0)) } else { w.line_edge(a, b, true, 1.0) }
     };
     let (oa0, ob0, oa1, ob1) = (line(&mut w, o0, a0, ""), line(&mut w, o0, b0, ""), line(&mut w, o1, a1, ""), line(&mut w, o1, b1, ""));
     let (oo, aa, bb) = (line(&mut w, o0, o1, ""), line(&mut w, a0, a1, "wall line"), line(&mut w, b0, b1, ""));
@@ -855,11 +843,7 @@ fn half_rim_frustum(curveless: &[usize], top_normal: V) -> p21::Exchange {
     let b1 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[0], vb[1]));
     let b2 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[1], vb[0]));
     let top = |k: usize| {
-        if curveless.contains(&k) {
-            "$".to_string()
-        } else {
-            format!("#{ct}")
-        }
+        if curveless.contains(&k) { "$".to_string() } else { format!("#{ct}") }
     };
     let t1 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[0], vt[1], top(0)));
     let t2 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[1], vt[0], top(1)));
