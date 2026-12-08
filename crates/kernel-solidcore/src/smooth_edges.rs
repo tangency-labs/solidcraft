@@ -12,10 +12,10 @@
 //! at every station and its faces are of one kind ([`one_kind`]: both analytic, or both
 //! freeform), so a G2 round's boundary on a plane or a cylinder stays drawn. It is a crease
 //! where the normals differ by more than the evaluation can account for anywhere (a crease far
-//! too small to see is both). Smoothness is
-//! display-only: the edge keeps its identity, stays pickable and stays in the wireframe, and its
-//! faces stay apart (pieces of one surface are [`crate::topo::seam_flags`]'s business). Unknown
-//! geometry (a station that does not evaluate) keeps its existing presentation.
+//! too small to see is both). Smoothness is display-only: the edge keeps its identity, stays
+//! pickable and stays in the wireframe, and its faces stay apart (pieces of one surface are
+//! [`crate::topo::seam_flags`]'s business). Unknown geometry (a station that does not evaluate)
+//! keeps its existing presentation.
 //!
 //! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
 //! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
@@ -732,6 +732,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A line running into a cubic with one tangent and one curvature (the cubic's first three
+    /// control points are collinear), extruded: the side faces are a plane and a freeform face
+    /// that meet with G2. They are of two kinds, so the join is drawn, as a G1 one always was.
+    #[test]
+    fn a_g2_line_to_spline_join_is_drawn() {
+        let (a, b, c, d) = (Vec2::ZERO, Vec2::new(20., 0.), Vec2::new(30., 10.), Vec2::new(0., 10.));
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a, b },
+                Seg2::Cubic { p0: b, p1: Vec2::new(24., 0.), p2: Vec2::new(28., 0.), p3: c },
+                Seg2::Line { a: c, b: d },
+                Seg2::Line { a: d, b: a },
+            ],
+        };
+        let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 5.).unwrap().remove(0);
+        let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+        let joins: Vec<usize> = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                line.first().zip(line.last()).is_some_and(|(p, q)| (p.x - 20.).abs() < 1e-6 && p.y.abs() < 1e-6 && (p.z - q.z).abs() > 4.9)
+            })
+            .collect();
+        assert_eq!(joins.len(), 1, "the one upright edge where the line meets the spline");
+        let i = joins[0];
+        assert!(!mesh.sharp_edges[i] && mesh.shaded_edge_visible(i) && mesh.edge_pickable(i), "edge {i}: G2 across two kinds is drawn");
     }
 
     #[test]
