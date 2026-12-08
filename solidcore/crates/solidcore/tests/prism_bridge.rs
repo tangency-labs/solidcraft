@@ -237,7 +237,7 @@ fn a_bridge_the_walls_cannot_take_is_refused() {
     assert!(fit < 5.0 && fit > 5.0 - 1e-4, "{fit}");
     // circles of radius 2^40 touching at the origin, the line touching both at x = 2^40: there a
     // step of the root's depth (2^-12) outweighs the tolerance, and the fit still meets the check
-    let big = 2.0_f64.powi(40);
+    let big = det::powi(2.0, 40);
     let walls = [round(0.0, -big, big), round(0.0, big, big)];
     let side = Vec2::new(1.0, 0.0);
     let far = bridge(&k, &walls[0], &walls[1], side, big).unwrap_err();
