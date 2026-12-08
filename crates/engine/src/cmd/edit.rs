@@ -2848,16 +2848,14 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
     let line = crate::kernel::edge_line(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let items: Vec<Sel> = (0..rec.edges.len())
-        .filter_map(|i| {
-            let edge = crate::kernel::edge_line(rec, i)?;
-            crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
-                body: name.clone(),
-                index: i,
-                point: edge.start.lerp(edge.end, 0.5),
+    let items: Vec<Sel> =
+        (0..rec.edges.len())
+            .filter_map(|i| {
+                let edge = crate::kernel::edge_line(rec, i)?;
+                cad_geom::affine::directions_parallel(edge.direction.into(), line.direction.into(), cad_geom::affine::PARALLEL_ANGLE)
+                    .then(|| Sel::Edge { body: name.clone(), index: i, point: edge.start.lerp(edge.end, 0.5) })
             })
-        })
-        .collect();
+            .collect();
     select_set(s, &json!({"items": items}))
 }
 

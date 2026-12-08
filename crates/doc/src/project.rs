@@ -2752,7 +2752,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
-    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+    let stations = cad_geom::endpoint_incidence::EndpointIncidence2::new(
         geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
         tol,
     );

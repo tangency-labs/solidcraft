@@ -439,7 +439,7 @@ fn far_faces(tool: &kernel::Body, part: &kernel::Body, others: &[&kernel::Body],
     let mut faces = Vec::new();
     for k in 0..tool.face_count() {
         let Some(face) = tool.planar_face(k) else { continue };
-        if !kernel::directions_aligned(face.normal().into(), toward.into(), 0.5, false) || kernel::reaches_past_plane(part, &face, 1e-6)? {
+        if !cad_geom::vector::directions_aligned(face.normal().into(), toward.into(), 0.5, false) || kernel::reaches_past_plane(part, &face, 1e-6)? {
             continue;
         }
         let mut past = false;

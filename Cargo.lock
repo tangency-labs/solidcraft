@@ -6257,6 +6257,7 @@ dependencies = [
 name = "solidcore-sweep"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
 ]
 
