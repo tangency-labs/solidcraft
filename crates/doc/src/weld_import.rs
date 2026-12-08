@@ -206,7 +206,8 @@ fn point(row: usize, cells: &[String], columns: &[(usize, &'static str)]) -> Res
     };
     let (x, y, z, diameter) = (number("x_mm"), number("y_mm"), number("z_mm"), number("diameter_mm"));
     let mut text = |name: &str| -> Option<String> {
-        let value = cell(name);
+        // A quoted cell keeps the spaces inside its quotes: an id or a name never has them around it.
+        let value = cell(name).trim();
         if value.len() > MAX_TEXT_BYTES || value.chars().any(char::is_control) {
             err(name, format!("the text must be at most {MAX_TEXT_BYTES} bytes, with no control characters"));
             return None;

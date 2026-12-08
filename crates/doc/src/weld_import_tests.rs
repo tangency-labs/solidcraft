@@ -16,6 +16,11 @@ fn a_file_of_points_reads_in_any_column_order() {
     assert_eq!(points[0].point, [25.0, 40.0, 2.0]);
     assert_eq!((points[0].top_sheet.as_deref(), points[0].sheets.clone()), (Some("Outer"), vec!["Inner".to_string(), "Brace".to_string()]));
     assert_eq!(points[0].external_id, None);
+    // spaces round an id or a name are not part of it, in a quoted cell either
+    let spaced = "external_id,x_mm,y_mm,z_mm,diameter_mm,top_sheet,sheets\n\" SP007 \", 1 , 2 ,3,5,\" Outer \",\" Inner ; Brace \"\n";
+    let points = read_points(spaced.as_bytes()).unwrap();
+    assert_eq!((points[0].external_id.as_deref(), points[0].top_sheet.as_deref()), (Some("SP007"), Some("Outer")));
+    assert_eq!((points[0].sheets.clone(), points[0].point), (vec!["Inner".to_string(), "Brace".to_string()], [1.0, 2.0, 3.0]));
 }
 
 #[test]
