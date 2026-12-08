@@ -1,5 +1,23 @@
 {
   "en": {
     "ui.weld.notice.stops_at_gap": "The bead stops at a gap in the joint (a hole, cope or notch): built in {stretches} stretches, {length} mm in all."
+  },
+  "ar": {
+    "ui.weld.notice.stops_at_gap": "تتوقف الدرزة عند فجوة في الوصلة (ثقب أو تجويف أو شق): أُنشئت في {stretches} مقاطع، بطول {length} مم إجمالًا."
+  },
+  "de": {
+    "ui.weld.notice.stops_at_gap": "Die Raupe endet an einer Lücke in der Verbindung (Bohrung, Ausklinkung oder Kerbe): in {stretches} Abschnitten erzeugt, insgesamt {length} mm."
+  },
+  "he": {
+    "ui.weld.notice.stops_at_gap": "התפר נעצר בפער במחבר (חור, חריץ קצה או מגרעת): נוצר ב-{stretches} מקטעים, {length} מ״מ בסך הכול."
+  },
+  "ja": {
+    "ui.weld.notice.stops_at_gap": "ビードは継手の途切れ（穴、切り欠き、ノッチ）で止まります：{stretches} 区間で作成、合計 {length} mm。"
+  },
+  "vi": {
+    "ui.weld.notice.stops_at_gap": "Đường hàn dừng tại một khe hở trên mối nối (lỗ, vết khoét hoặc rãnh khía): được tạo thành {stretches} đoạn, tổng cộng {length} mm."
+  },
+  "zh": {
+    "ui.weld.notice.stops_at_gap": "焊道在接头的间断处（孔、切口或缺口）停止：分 {stretches} 段生成，共 {length} mm。"
   }
 }
