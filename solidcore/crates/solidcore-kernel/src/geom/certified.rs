@@ -33,7 +33,7 @@ fn rounded_pair(x: f64) -> (f64, f64) {
     (next_down(x), next_up(x))
 }
 
-/// Outward bounds for the exact sum of two finite doubles. When TwoSum is
+/// Outward bounds for the exact sum of two finite doubles. When `TwoSum` is
 /// safe, its residual determines which side actually needs enlargement.
 #[must_use]
 pub fn sum_bounds(a: f64, b: f64) -> (f64, f64) {
