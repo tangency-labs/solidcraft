@@ -6790,7 +6790,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-image-orientation"
-version = "0.58.3"
+version = "0.59.0"
 dependencies = [
  "image",
  "png",
