@@ -13,6 +13,9 @@
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
 /// the same type.
 pub use cad_geom::UnitVec3;
+/// The spacing of copies along a path by a straight line (a Pattern on Path's chain links) is
+/// `cad-geom`'s, named here as the other path maths.
+pub use cad_geom::chord_step;
 /// The profile and sketch-plane maths and the profile numbering are `cad-geom`'s, named here
 /// until this crate's callers name them there.
 pub use cad_geom::numbered;
