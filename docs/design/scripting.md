@@ -233,7 +233,7 @@ The runtime has no permissions of its own. Each caller gets exactly what that ca
 
 | Caller | Commands it can reach | Effect on the design | Starting limits |
 |---|---|---|---|
-| Generators | None. Parameters in, a configuration out; the host builds the part. | None while the script runs | 100k operations, 100 ms |
+| Generators | None. Parameters in, a configuration out; the host builds the part. | None while the script runs | 100k operations, 10k host calls; a 5 s wall-time backstop only |
 | Plugins | Ungrouped commands, plus the sensitive groups the plugin was granted, filtered by its entry's effect (RFC 0002 §6c.3) | The entry's declared effect | From the manifest budget (below) |
 | scx (`script.run`) | Everything the connected agent can already call over MCP | Edit; the whole script applies as one step | 10M operations, 60 s, Stop |
 
