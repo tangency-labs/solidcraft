@@ -46,9 +46,15 @@ pub mod simplify;
 pub mod spline_space;
 pub mod stderr;
 pub mod step_text;
-pub mod subdivision;
 pub mod surface_texture;
 pub mod table;
+/// The kernel services' Form maths (cages, stencils, Match, pipes, guide curves), for
+/// `solidcraft-feature-forms`, which sits beside the kernel adapter and takes kernel services only
+/// through geom. Each module goes as its maths moves out of solidcore into that crate
+/// (docs/design/kernel-layer.md §12).
+pub mod form_services {
+    pub use solidcraft_kernel_services::{form_cage, form_curves, form_match, form_pipe, form_subdivision};
+}
 /// The plan evaluator and the display plan, solidcore-tess's (RFC 0003, items 1.1 and 1.8;
 /// `solidcore_tess::eval`), under their old path: the kernel services' plan glue
 /// (`solidcraft_kernel_services::plan_glue`, docs/design/kernel-layer.md §12 step 6).
@@ -78,6 +84,7 @@ pub use blend::hermite_bezier;
 pub use bvh::Bvh;
 pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
+pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
 pub use grid::Grid;
 pub use mesh::Aabb3;

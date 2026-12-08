@@ -84,7 +84,11 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
         return;
     }
     let Some((Hit::Edge { body, index, point, .. }, sel)) = edge_near(app, proj, at) else { return };
-    let Some(out) = app.session.world_state().ok().and_then(|st| st.body(&body).and_then(|b| crate::canvas::edge_bisector(&b.mesh(), index, point)))
+    let Some(out) = app
+        .session
+        .world_state()
+        .ok()
+        .and_then(|st| st.body(&body).and_then(|b| crate::canvas::edge_bisector(&crate::canvas::edge_sides(&b.mesh(), index, point)?)))
     else {
         return;
     };
