@@ -2753,8 +2753,16 @@ impl Curve {
                     });
                 }
 
-                // Set surface guess for next iteration.
-                guess_uv = Some(uv);
+                // Set surface guess for next iteration. (not upstream, #28764) unless the
+                // drop is on a pole: there the collapsed parameter can come back as anything,
+                // and a guess on the wrong side of the face keeps the next drops at the pole
+                // when it is a local minimum (a blunt nose turned about its axis), measuring
+                // a gap where the curve lies on the surface.
+                guess_uv = if on_pole(k, surface, domain, uv)? {
+                    None
+                } else {
+                    Some(uv)
+                };
             }
         }
 
@@ -3228,6 +3236,63 @@ fn surface_knot_count<S: SurfaceEvaluate>(k: &Kernel, surface: &S, v: bool) -> R
 
 /// `SmSurface::DropPoint`: the surface parameters and distance of the drop, `None`
 /// when it failed.
+/// Not upstream (#28764): whether `uv` is on a pole of `surface` over `domain`: on an edge
+/// of the domain whose row collapses to one point (its ends and middle within
+/// `EFF_ZERO_SQRT` of `uv`'s point, scaled by its size), so that the parameter along that
+/// edge says nothing about where on the surface a drop landed. A point that cannot be
+/// evaluated is not on a pole.
+fn on_pole<S: SurfaceEvaluate>(
+    k: &Kernel,
+    surface: &S,
+    domain: &Extent2d,
+    uv: Point2,
+) -> Result<bool> {
+    let on_edge = |x: f64, lo: f64, hi: f64| {
+        let slack = EFF_ZERO * (1.0 + lo.abs().max(hi.abs()));
+        (x - lo).abs() <= slack || (x - hi).abs() <= slack
+    };
+    let at_v_edge = on_edge(uv.y, domain.min.y, domain.max.y);
+    let at_u_edge = on_edge(uv.x, domain.min.x, domain.max.x);
+    if !at_u_edge && !at_v_edge {
+        return Ok(false);
+    }
+    let Some(p) = surface.evaluate_point_written(k, uv)? else {
+        return Ok(false);
+    };
+    let tol = EFF_ZERO_SQRT * (1.0 + p.max_dimension());
+    let collapses = |k: &Kernel, row: [Point2; 3]| -> Result<bool> {
+        for q in row {
+            match surface.evaluate_point_written(k, q)? {
+                Some(r) if r.distance(p) <= tol => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    let (u0, u1, v0, v1) = (domain.min.x, domain.max.x, domain.min.y, domain.max.y);
+    if at_v_edge {
+        let row = [
+            Point2::new(u0, uv.y),
+            Point2::new(0.5 * (u0 + u1), uv.y),
+            Point2::new(u1, uv.y),
+        ];
+        if collapses(k, row)? {
+            return Ok(true);
+        }
+    }
+    if at_u_edge {
+        let row = [
+            Point2::new(uv.x, v0),
+            Point2::new(uv.x, 0.5 * (v0 + v1)),
+            Point2::new(uv.x, v1),
+        ];
+        if collapses(k, row)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn surface_drop_point<S: SurfaceEvaluate>(
     k: &Kernel,
     surface: &S,
