@@ -1908,7 +1908,7 @@
   "cmd.render_library_environment_apply": "Apply Built-in HDR Environment",
   "cmd.render_library_list": "Browse Render Library",
   "cmd.render_library_physical_prepare": "Prepare Physical Reference",
-  "cmd.render_library_preview": "Inspect Original Surface Map",
+  "cmd.render_library_preview": "Inspect Render Library Source",
   "cmd.render_library_studio_apply": "Apply Authored Studio Lights",
   "cmd.render_library_studio_prepare": "Prepare Authored Studio Lights",
   "cmd.render_library_surface_bind": "Save Surface Binding",
