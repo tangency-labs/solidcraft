@@ -9981,7 +9981,7 @@ impl Synthetic {
             let start = usize::from(k > 0);
             for j in start..4 {
                 let x = xs[j];
-                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2s[j]]);
+                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).det_sin(), h + c * x2s[j]]);
                 weights.push(ws[j]);
             }
         }
