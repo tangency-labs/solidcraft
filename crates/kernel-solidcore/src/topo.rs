@@ -426,27 +426,14 @@ pub fn running_on_vertices(b: &Body) -> Vec<u32> {
     out
 }
 
-/// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
-/// [`running_on_vertices`]: where a pick or a vertex marker finds no vertex, though two pieces
-/// of one edge end there. A display edge is the record's edge of its index, its polyline from
-/// start to end.
-#[derive(Clone, Debug, Default)]
-pub struct RunningOn(Vec<[bool; 2]>);
+pub use solidcraft_kernel_api::op_values::RunningOn;
 
-impl RunningOn {
-    /// Body `b`'s.
-    pub fn of(b: &Body) -> Self {
-        let inside = running_on_vertices(b);
-        let topology = b.topology();
-        let ends = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default());
-        Self(ends.map(|vs| vs.map(|v| inside.binary_search(&v).is_ok())).collect())
-    }
-
-    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
-    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
-    pub fn at(&self, edge: usize, end: usize) -> bool {
-        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
-    }
+/// Body `b`'s [`RunningOn`]: per record edge, which of its ends are [`running_on_vertices`].
+pub fn running_on(b: &Body) -> RunningOn {
+    let inside = running_on_vertices(b);
+    let topology = b.topology();
+    let ends = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default());
+    RunningOn::new(ends.map(|vs| vs.map(|v| inside.binary_search(&v).is_ok())).collect())
 }
 
 /// Does [`whole_edge`] gather edge `a` with other pieces: a piece of a longer edge

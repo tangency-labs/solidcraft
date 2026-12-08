@@ -1814,3 +1814,11 @@ pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a,
 pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Body> {
     refused("boundary surface")
 }
+
+/// Body `b`'s ends that run on into another piece of one edge: none known, in the stub build.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn running_on(_b: &Body) -> solidcraft_kernel_api::op_values::RunningOn {
+    unanswered("running_on", solidcraft_kernel_api::op_values::RunningOn::default())
+}

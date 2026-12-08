@@ -638,7 +638,7 @@ impl ModelBody {
     /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
     /// points leave them out, as [`ModelBody::whole_edge`] takes those pieces for one edge.
     pub fn running_on(&self) -> Arc<kernel::RunningOn> {
-        let work = || Arc::new(kernel::RunningOn::of(&self.body));
+        let work = || Arc::new(kernel::running_on(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
     }

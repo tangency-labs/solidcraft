@@ -820,6 +820,7 @@ pub use topo::cylinder_face;
 pub use topo::cylinder_face_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
+pub use topo::running_on;
 pub use topo::running_on_vertices;
 pub use topo::seam_flags;
 pub use topo::whole_edge;

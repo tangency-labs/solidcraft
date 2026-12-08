@@ -3924,7 +3924,7 @@ fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
     assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
     assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
 
-    let ends = RunningOn::of(&along_y);
+    let ends = crate::running_on(&along_y);
     let record = along_y.record();
     for y in [7.0407, -7.0407] {
         let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
