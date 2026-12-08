@@ -4939,6 +4939,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     {
         return keys.get(index).copied();
     }
+    if matches!(d.kind, Kind::Mirror) && index == 1 {
+        return Some("plane");
+    }
     if matches!(d.kind, Kind::Section { .. }) && index == 0 {
         return Some("plane");
     }
@@ -8000,6 +8003,11 @@ fn hole_defaults(s: &Session) -> Kind {
 
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
+    start_sketch_in_view(app, sel, None)
+}
+
+/// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
+pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
     let mut params = match sel {
         Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
         Sel::Face { .. } => json!({
@@ -8012,6 +8020,9 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
         && let Some(flip) = flip_toward_viewer(app, name)
     {
         params["flip"] = json!(flip);
+    }
+    if let Some(view) = view {
+        params["view"] = json!(view);
     }
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
@@ -8051,24 +8062,33 @@ fn flip_toward_viewer(app: &SolveApp, name: &str) -> Option<&'static str> {
 }
 
 /// The origin plane `name` as the viewport and the browser show it and the user picks it: the
-/// design's, in the world, written out for `sketch.create`, which puts it into the active
-/// component's frame once. By name it would be the active component's own plane, and once that
-/// component has moved (a stood-up import is turned a quarter about X) its XY is the world's XZ:
-/// the sketch, the view turning to it and the extrude all went the wrong way. `None` while the
-/// active component sits at the origin (the name says the same) or for a construction plane.
+/// design's, in the world, written out for a command authored in the active component's frame
+/// (`sketch.create`, `construct.plane.offset`, `solid.mirror`), which puts it into that frame
+/// once. By name it would be the component's own plane, and once that component has moved (a
+/// stood-up import is turned a quarter about X) its XY is the world's XZ: the sketch, mirror or
+/// offset plane would use the wrong frame. `None` while the component sits at the origin (the
+/// name says the same) or for a construction plane.
 fn shown_origin_plane(app: &SolveApp, name: &str) -> Option<Value> {
+    shown_origin_plane_for(app, name, app.session.active_component)
+}
+
+fn shown_origin_plane_for(app: &SolveApp, name: &str, component: u64) -> Option<Value> {
     // A construction feature named exactly like a datum item keeps its precedence, the order every
     // other resolver pins: the datum branch only runs when no feature carries the name.
     if app.session.doc.find_feature(name).is_none()
         && let Some((path, item)) = solidcraft_engine::origins::item(name)
     {
-        let active = app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(app.session.active_component));
-        if path == active {
+        let target = if component == app.session.active_component {
+            app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(component))
+        } else {
+            app.session.doc.first_path(component)
+        };
+        if path == target {
             return Some(json!(item));
         }
     }
     let p = cad_values::Plane::named(name)?;
-    if app.session.doc.find_feature(name).is_some() || solidcraft_engine::doc::is_identity(&app.session.active_component_frame()) {
+    if app.session.doc.find_feature(name).is_some() || solidcraft_engine::doc::is_identity(&feature_frame(&app.session, component)) {
         return None;
     }
     Some(json!({"origin": [0.0, 0.0, 0.0], "x_dir": pt(p.x), "y_dir": pt(p.y)}))
@@ -9547,12 +9567,19 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         }
         Kind::Mirror => {
             need(0, "objects")?;
-            need(1, "the mirror plane")?;
-            let plane = match sels(d, 1).first() {
-                Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
-                sel => plane_value(s, sel),
-            }
-            .ok_or("the mirror plane must be a plane or a planar face")?;
+            let plane = match d.extra.get("plane") {
+                Some(saved) => saved.clone(),
+                None => {
+                    need(1, "the mirror plane")?;
+                    let target = d.editing.and_then(|(id, _)| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
+                    match sels(d, 1).first() {
+                        Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
+                        Some(Sel::Plane { name }) => Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(name))),
+                        sel => plane_value(s, sel),
+                    }
+                    .ok_or("the mirror plane must be a plane or a planar face")?
+                }
+            };
             let mut p = json!({"plane": plane});
             pattern_objects(s, sels(d, 0), false, &mut p);
             ("solid.mirror", p)
@@ -11870,14 +11897,14 @@ pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     }
 }
 
-/// Refill Offset Plane in the feature's authoring frame. A fixed plane is not a nearby face;
+/// Refill a plane input in the feature's authoring frame. A fixed plane is not a nearby face;
 /// keep its explicit world geometry until a replacement pick clears the saved input.
-fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
+fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef, input_index: usize, extra_key: &str) {
     let pick = match base {
         PlaneRef::Custom { plane } => {
             let frame = feature_frame(s, component);
             d.extra.insert(
-                "base".into(),
+                extra_key.into(),
                 json!({
                     "origin": pt(solidcraft_engine::doc::apply_point(&frame, plane.origin)),
                     "x_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.x)),
@@ -11894,7 +11921,7 @@ fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             } else {
                 s.doc.first_path(component)
             };
-            d.extra.insert("base".into(), json!(name));
+            d.extra.insert(extra_key.into(), json!(name));
             let item = match name.to_ascii_uppercase().as_str() {
                 "TOP" => "XY",
                 "FRONT" => "XZ",
@@ -11904,14 +11931,18 @@ fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             Some(Sel::Plane { name: if path.is_empty() { name.clone() } else { solidcraft_engine::origins::key(&path, item) } })
         }
         PlaneRef::Datum { datum } => {
-            d.extra.insert("base".into(), json!(datum.key()));
+            d.extra.insert(extra_key.into(), json!(datum.key()));
             Some(Sel::Plane { name: datum.key() })
         }
         _ => plane_sel(s, base),
     };
-    if let Some(input) = d.inputs.first_mut() {
+    if let Some(input) = d.inputs.get_mut(input_index) {
         input.items = pick.into_iter().collect();
     }
+}
+
+fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
+    refill_plane_input(s, d, component, base, 0, "base");
 }
 
 pub(crate) fn op_index(o: &Operation) -> usize {
@@ -12898,9 +12929,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     inp.items = st.bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| Sel::Body { name: b.name.clone() }).collect();
                 }
             }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = plane_sel(s, plane).into_iter().collect();
-            }
+            refill_plane_input(s, &mut d, f.component, plane, 1, "plane");
             // Body copies are a new body or joined to their source; a feature replay keeps its own operation.
             if !as_features {
                 d.extra.insert("combine".into(), json!(combine));
