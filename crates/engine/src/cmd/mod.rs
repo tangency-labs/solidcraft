@@ -166,6 +166,7 @@ pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
+pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 pub(crate) use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};

@@ -675,7 +675,7 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
                 return Err(bad(cmd, "the profile sketch must not be the frame sketch"));
             }
             let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| "Member".into());
-            (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_profiles(p, cmd)? }, name)
+            (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_sketch_profiles(s, p, id, cmd)? }, name)
         }
         _ => return Err(bad(cmd, "give `profile` (a built-in profile) or `profile_sketch` (a sketch), one of them")),
     };

@@ -527,7 +527,7 @@ fn a_profiles_list_can_mix_curve_and_point_picks() {
     assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
 }
 
-/// An index may sit beside a curve pick too; the points of the list can come first.
+/// An index may sit beside a point pick too; the points of the list can come first.
 #[test]
 fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
@@ -552,4 +552,50 @@ fn a_mixed_profiles_list_with_a_point_outside_every_region_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("contains the point"), "{err}");
     assert!(volumes(&s).is_empty());
+}
+
+/// A mixed list builds what the list of the same regions in one form builds, and is saved as
+/// that list is: an index beside a curve pick is the index list of both regions.
+#[test]
+fn a_mixed_profiles_list_is_saved_as_the_list_of_one_form() {
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [25, 5]}, {"point": [5, 5]}], "distance": 5}));
+    let points = extrude_kind(&s);
+    let mut t = two_squares();
+    run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [["b4", "b1", "b2", "b3"], {"point": [5, 5]}], "distance": 5}));
+    assert_eq!(extrude_kind(&t), points);
+}
+
+/// One region picked twice, once by its curves and once by a point, is refused, as a list of
+/// indices or of points refuses a repeat; so is a curve pick that bounds no profile.
+#[test]
+fn a_mixed_profiles_list_that_names_a_region_twice_is_refused() {
+    let mut s = two_squares();
+    let err = s
+        .execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [5, 5]}], "distance": 5}))
+        .unwrap_err();
+    assert!(err.to_string().contains("same profile"), "{err}");
+    let err =
+        s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "b2"]}, {"point": [5, 5]}], "distance": 5})).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    let err =
+        s.execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, 99], "distance": 5})).unwrap_err();
+    assert!(err.to_string().contains("no profile 99"), "{err}");
+    assert!(volumes(&s).is_empty());
+}
+
+/// The other commands that take `profiles` with a sketch read a mixed list too (a surface
+/// extrude here), and so does a redefine of the feature.
+#[test]
+fn a_mixed_profiles_list_works_for_surfaces_and_in_a_redefine() {
+    let mut s = two_squares();
+    run(&mut s, "surface.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}], "distance": 5}));
+    assert!(s.doc.features.last().is_some_and(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+
+    let mut t = two_squares();
+    run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [5, 5]}], "distance": 5, "name": "Bay"}));
+    assert!((volumes(&t).iter().sum::<f64>() - 500.0).abs() < 1e-3, "{:?}", volumes(&t));
+    run(&mut t, "timeline.edit", json!({"feature": "Bay", "set": {"profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}]}}));
+    assert_eq!(last_error(&t), None);
+    assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
 }

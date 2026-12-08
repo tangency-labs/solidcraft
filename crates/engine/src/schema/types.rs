@@ -1296,14 +1296,14 @@ impl JsonSchema for ThinSideParam {
 }
 
 /// Which sketch profiles a feature uses. Accepted exactly when `features::profiles` accepts
-/// it; kept as the raw value for the handler.
+/// it or `features::mixed_picks` reads it as a mixed list; kept as the raw value for the handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfilesParam(pub Value);
 
 impl<'de> Deserialize<'de> for ProfilesParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        // A list that mixes forms is read with the sketch, by the features that take one.
+        // A list that mixes forms is read with the feature's sketch (`features::sketch_profiles`).
         match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles")
             .map(drop)
             .or_else(|e| if matches!(crate::cmd::mixed_profile_picks(&v, "profiles"), Ok(Some(_))) { Ok(()) } else { Err(e) })
@@ -1350,17 +1350,30 @@ impl JsonSchema for ProfilesParam {
             "type": "object", "properties": {"loops": loops}, "required": ["loops"], "not": {"required": ["curves"]}
         });
         let curve_list = json!({
-            "type": "array", "minItems": 1, "maxItems": 10000, "items": {"anyOf": [curves, curve_object, loops_object]},
+            "type": "array", "minItems": 1, "maxItems": 10000, "items": {"anyOf": [curves.clone(), curve_object.clone(), loops_object.clone()]},
+            "not": {"items": {"type": "object", "required": ["point"]}}
+        });
+        // A list that mixes forms is read with the feature's sketch: each item an index, a point
+        // object (one with `curves` or `loops` is a curve selection) or a curve selection. A list
+        // whose items all have `point` is points, as above.
+        let point_object = json!({
+            "type": "object", "properties": {"point": point}, "required": ["point"],
+            "not": {"anyOf": [{"required": ["curves"]}, {"required": ["loops"]}]}
+        });
+        let mixed_list = json!({
+            "type": "array", "minItems": 1, "maxItems": 10000,
+            "items": {"anyOf": [index.clone(), point_object, curves, curve_object, loops_object]},
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}). Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
                 list(index),
                 list(json!({"type": "object", "properties": {"point": point}, "required": ["point"]})),
                 curve_list,
+                mixed_list,
                 {
                     "description": "Internal selections written by the app.",
                     "anyOf": [

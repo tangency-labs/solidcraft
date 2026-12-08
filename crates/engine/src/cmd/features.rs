@@ -563,7 +563,7 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         return Some((ss.plane.to_world(q), ss.plane.normal()));
     }
     let ps = &ss.profiles;
-    let q = match profiles(p, "Extrude").ok()? {
+    let q = match sketch_profiles(s, p, sid, "Extrude").ok()? {
         ProfileSel::All => ps.first()?.region.interior_point(),
         ProfileSel::Indices { indices } => ps.get(*indices.first()?)?.region.interior_point(),
         ProfileSel::Points { points } => *points.first()?,
@@ -1812,64 +1812,99 @@ pub(crate) enum MixedPick {
     Curves(Vec<String>),
 }
 
-/// The entries of a `profiles` list that mixes index, `{point}` and curve picks, in order; `None`
-/// for any other value (including a list of one form), which [`profiles`] reads.
+/// Whether one entry of a `profiles` list is a curve pick as [`profiles`] reads a curve list: a
+/// list of ids, or an object with `curves` or `loops` (either wins over a `point` beside it).
+fn is_curve_entry(x: &Value) -> bool {
+    x.is_array() || x.get("curves").is_some() || x.get("loops").is_some()
+}
+
+/// The entries of a `profiles` list that mixes forms (index, `{point}` and curve picks), in order;
+/// `None` for any other value, which [`profiles`] reads (a list of one form, and a curve list
+/// whose entries also carry a `point`, read as before).
 pub(crate) fn mixed_picks(v: &Value, cmd: &str) -> Result<Option<Vec<MixedPick>>> {
     let Value::Array(a) = v else { return Ok(None) };
     if a.is_empty() || a.len() > 10_000 || a.iter().all(Value::is_u64) || a.iter().all(|x| x.get("point").is_some()) {
         return Ok(None);
     }
-    if !a.iter().any(|x| x.is_u64() || x.get("point").is_some()) {
+    if !a.iter().any(|x| x.is_u64() || (x.get("point").is_some() && !is_curve_entry(x))) {
         return Ok(None);
     }
     let mut picks = Vec::with_capacity(a.len());
     for x in a {
         picks.push(if let Some(i) = x.as_u64() {
             MixedPick::Index(usize::try_from(i).map_err(|_| bad(cmd, format!("there is no profile {i}")))?)
-        } else if x.get("point").is_some() {
-            MixedPick::Point(x.get("point").and_then(vec2).ok_or_else(|| bad(cmd, "profile point must be [x, y]"))?)
-        } else {
+        } else if is_curve_entry(x) || x.get("point").is_none() {
             MixedPick::Curves(curve_entry_ids(cmd, x)?)
+        } else {
+            MixedPick::Point(x.get("point").and_then(vec2).ok_or_else(|| bad(cmd, "profile point must be [x, y]"))?)
         });
     }
     Ok(Some(picks))
 }
 
-/// A mixed `profiles` list as curve loops: each index or point pick becomes the curves around
-/// the region it names in the sketch as now solved, so the list builds like the all-curves one.
+/// A mixed `profiles` list as the indices of the regions it names in the sketch as now solved:
+/// an index as it is, a point the region it lies in, a curve pick the one region its curves
+/// bound. The feature then keeps them as it keeps a list of indices ([`stable_profiles`]), by the
+/// curves around each region, so nothing new is saved. A region named twice is refused, as a
+/// list of indices or of points refuses it.
 fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &str) -> Result<ProfileSel> {
     use solidcraft_doc::sketch::profile_at_point;
     let st = s.model.state();
-    let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not solved yet"))?;
-    let mut loops = Vec::with_capacity(picks.len());
+    let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch's profiles are not known yet (is it past the history marker?)"))?;
+    // Offset roles are named by their offset and keep their repeats, as `stable_profiles` reads them.
+    let reserved: std::collections::BTreeSet<&str> = ss
+        .sketch
+        .offsets
+        .iter()
+        .filter_map(|offset| offset.topology.as_ref())
+        .flat_map(|topology| topology.roles.iter().map(|role| role.output.as_str()))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut indices = Vec::with_capacity(picks.len());
     for pick in picks {
         let index = match pick {
-            MixedPick::Curves(ids) => {
-                loops.push(ids);
-                continue;
+            MixedPick::Index(i) => {
+                if i >= ss.profiles.len() {
+                    return Err(bad(cmd, format!("there is no profile {i} in {} (it has {})", ss.name, ss.profiles.len())));
+                }
+                i
             }
-            MixedPick::Index(i) => i,
-            MixedPick::Point(q) => {
-                profile_at_point(&ss.profiles, q).ok_or_else(|| bad(cmd, format!("no profile of {} contains the point {q:?}", ss.name)))?
+            MixedPick::Point(q) => profile_at_point(&ss.profiles, q)
+                .ok_or_else(|| bad(cmd, format!("no profile of {} contains the point [{}, {}]", ss.name, q.x, q.y)))?,
+            MixedPick::Curves(mut ids) => {
+                if !ids.iter().any(|id| reserved.contains(id.as_str())) {
+                    let mut once = std::collections::BTreeSet::new();
+                    ids.retain(|id| once.insert(id.clone()));
+                }
+                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
+                    .map_err(|e| bad(cmd, e.to_string()))?;
+                match found.as_slice() {
+                    [one] => *one,
+                    _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
+                }
             }
         };
-        match solidcraft_doc::capture_profile_selection(ss, &[index])? {
-            ProfileSel::Curves { loops: named, .. } if named.len() == 1 => loops.extend(named),
-            _ => {
-                return Err(bad(cmd, format!("profile {index} of {} cannot be named by its curves; list it with its curve ids instead", ss.name)));
-            }
+        if !seen.insert(index) {
+            return Err(bad(cmd, format!("two picks name the same profile ({index}) of {}", ss.name)));
         }
+        indices.push(index);
     }
-    Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+    Ok(ProfileSel::Indices { indices })
+}
+
+/// A feature's `profiles` as given, read with its sketch: a list that mixes forms
+/// ([`mixed_picks`]) becomes the indices of the regions it names; anything else is read by
+/// [`profiles`], as before.
+pub(crate) fn sketch_profiles(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
+    profiles(p, cmd).or_else(|e| match p.get("profiles").map(|v| mixed_picks(v, cmd)).transpose()?.flatten() {
+        Some(picks) => resolve_mixed_picks(s, sketch, picks, cmd),
+        None => Err(e),
+    })
 }
 
 /// A solid feature's `profiles`: as given, or, when omitted, what an extrude takes (#14395).
 fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
-    let Some(v) = p.get("profiles") else { return Ok(default_extrude_profiles(s, sketch)) };
-    match mixed_picks(v, cmd)? {
-        Some(picks) => resolve_mixed_picks(s, sketch, picks, cmd),
-        None => profiles(p, cmd),
-    }
+    if p.get("profiles").is_none() { Ok(default_extrude_profiles(s, sketch)) } else { sketch_profiles(s, p, sketch, cmd) }
 }
 
 /// The profiles an extrude takes when `profiles` is omitted: even-odd nesting over what was drawn,
