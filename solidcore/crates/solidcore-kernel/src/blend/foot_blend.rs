@@ -8177,7 +8177,7 @@ impl FootBlend {
     /// stretch of the edge); [`BlendFailure::NotCertified`], with no size, where its sign is
     /// not decided over a piece after the halvings; those of the evaluations.
     fn prove_rise(&self, k: &Kernel, segment: [f64; 2]) -> Result<()> {
-        use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+        use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
         let [one, two] = &self.sides;
         let (Some(first), Some(second)) = (
             ProofSupport::of(k, &one.surface)?,
@@ -8205,7 +8205,13 @@ impl FootBlend {
                 self.root_normal_over(k, &second, &leader, lo, hi)?,
             );
             let sign = if let (Some(n1), Some(n2)) = normals {
-                let over = curve_derivs_over(&leader, Ivl::new(lo, hi), 1, None)?;
+                // the rate alone, enclosed about the piece's joint point ([`joint_point`])
+                let Some(about) = joint_point(&leader, 0.5 * (lo + hi))? else {
+                    return Err(defect(
+                        "the leader's point at a piece of its own interval is not finite",
+                    ));
+                };
+                let over = curve_derivs_over_about(&leader, Ivl::new(lo, hi), 1, None, about)?;
                 let Some(&d) = over.get(1) else {
                     return Err(defect("the leader's derivatives over a piece of its own interval came back without the first"));
                 };
@@ -8269,8 +8275,11 @@ impl FootBlend {
         let Some(held) = Self::root_box(k, support, leader, [from, to], [lo, hi])? else {
             return Ok(None);
         };
+        let Some(about) = joint_point(leader, 0.5 * (lo + hi))? else {
+            return Ok(None);
+        };
         Ok(support
-            .partials(held, 1)?
+            .partials_shifted(held, 1, Some(about))?
             .map(|p| icross(p.at(1, 0), p.at(0, 1))))
     }
 
@@ -8296,7 +8305,7 @@ impl FootBlend {
         ends: [Point3; 2],
         piece: [f64; 2],
     ) -> Result<Option<[Ivl; 2]>> {
-        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::V3;
         use crate::geom::krawczyk::{inverse_of_columns2, krawczyk_region};
         let ([from, to], [lo, hi]) = (ends, piece);
@@ -8315,15 +8324,19 @@ impl FootBlend {
         let dt = Ivl::new(lo, hi) - Ivl::from(tm);
         let mid = [0.5 * (ua.x + ub.x), 0.5 * (ua.y + ub.y)];
         let slope = [(ub.x - ua.x) / span, (ub.y - ua.y) / span];
-        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
-        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 1, None)?;
+        // the joint and the support about the joint's point at t̃ ([`joint_point`])
+        let Some(about) = joint_point(leader, tm)? else {
+            return Ok(None);
+        };
+        let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 1, None, about)?;
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 1, None, about)?;
         let (Some(&em), Some(&rate_e)) = (at_mid.first(), over.get(1)) else {
             return Ok(None);
         };
         let [m0, m1] = mid.map(Ivl::from);
         let [s0, s1] = slope.map(Ivl::from);
         // the two fixed directions: the form's partials at the path's middle
-        let Some(here) = support.partials([m0, m1], 1)? else {
+        let Some(here) = support.partials_shifted([m0, m1], 1, Some(about))? else {
             return Ok(None);
         };
         let fixed = |v: V3<Ivl>| V3 {
@@ -8346,11 +8359,11 @@ impl FootBlend {
         // box the path sweeps with δ
         let centred = |delta: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 4]>> {
             let [d0, d1] = delta;
-            let Some(at) = support.partials([m0 + d0, m1 + d1], 0)? else {
+            let Some(at) = support.partials_shifted([m0 + d0, m1 + d1], 0, Some(about))? else {
                 return Ok(None);
             };
             let swept = [m0 + d0 + s0 * dt, m1 + d1 + s1 * dt];
-            let Some(p) = support.partials(swept, 1)? else {
+            let Some(p) = support.partials_shifted(swept, 1, Some(about))? else {
                 return Ok(None);
             };
             let (su, sv) = (p.at(1, 0), p.at(0, 1));
@@ -9460,7 +9473,7 @@ impl FootBlend {
         sagitta: f64,
         tol: f64,
     ) -> Result<Chord> {
-        use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+        use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         let leader = NurbsCurve::of(&self.leader)?;
@@ -9490,7 +9503,15 @@ impl FootBlend {
                 let Some(feet) = self.feet_series(k, legs, lo, hi)? else {
                     return Ok(Chord::NotEnclosed);
                 };
-                let d = curve_derivs_over(&leader, Ivl::new(lo, hi), FEET_SERIES_ORDER + 1, None)?;
+                // the leader's rates alone are read: enclosed about c₀ (T348), as narrow far
+                // from the origin as near it
+                let d = curve_derivs_over_about(
+                    &leader,
+                    Ivl::new(lo, hi),
+                    FEET_SERIES_ORDER + 1,
+                    None,
+                    [about.x, about.y, about.z],
+                )?;
                 // a span too long for its rows' enclosure: more stations
                 let Some(r) = arc_rows_series(&feet, &d, side, sagitta, about)? else {
                     return Ok(Chord::Over(f64::INFINITY));
@@ -9652,7 +9673,7 @@ fn foot_series_over(
     x: [Ivl; 2],
     w0: crate::blend::fillet_section::series::V3<Ivl>,
 ) -> Result<Option<FootSeries>> {
-    use crate::blend::fillet_section::certificate::curve_derivs_over;
+    use crate::blend::fillet_section::certificate::curve_derivs_over_about;
     use crate::blend::fillet_section::series::{Ser, Trunc, VSer, V3};
     use crate::geom::krawczyk::inverse_of_columns2;
     const N: usize = FEET_SERIES_ORDER;
@@ -9662,10 +9683,15 @@ fn foot_series_over(
         y: Ivl::from(0.0),
         z: Ivl::from(0.0),
     };
-    let Some(p) = support.partials(x, N)? else {
+    // the form and the leader about the joint's point at t's middle ([`joint_point`]): `w`
+    // reads their difference; the foot's own series has the point added back below
+    let Some(about) = joint_point(leader, t.mid())? else {
         return Ok(None);
     };
-    let d = curve_derivs_over(leader, t, N + 1, None)?;
+    let Some(p) = support.partials_shifted(x, N, Some(about))? else {
+        return Ok(None);
+    };
+    let d = curve_derivs_over_about(leader, t, N + 1, None, about)?;
     // the leader e and its rate e′ as series: e_k = D_k / k!, e′_k = D_(k+1) / k!
     let mut e = VSer::constant(zero);
     let mut de = VSer::constant(zero);
@@ -9774,6 +9800,15 @@ fn foot_series_over(
             x: sx.at(kk, 0),
             y: sy.at(kk, 0),
             z: sz.at(kk, 0),
+        };
+    }
+    // the foot itself: `S − about` plus `about`
+    if let Some(o) = out.first_mut() {
+        let [ax, ay, az] = about.map(Ivl::from);
+        *o = V3 {
+            x: o.x + ax,
+            y: o.y + ay,
+            z: o.z + az,
         };
     }
     Ok(Some(out))
