@@ -48,16 +48,16 @@ path = "tests/panic_fuzz.rs"
 [features]
 # The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
 # written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
-profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-offset/profile", "solidcore-blend/profile"]
-# The kernel's test helpers (solidcore-kernel's `test-support`), for the unit tests of the crates
-# built on solidcore. Off by default: a build that is not a test has none of them.
-test-support = ["solidcore-kernel/test-support"]
+profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-offset/profile", "solidcore-blend/profile", "solidcore-forms/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
 solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
+solidcore-forms = { version = "1.0.1", path = "../solidcore-forms" }
 solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
+solidcore-deform = { version = "1.0.1", path = "../solidcore-deform" }
+solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
