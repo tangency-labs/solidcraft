@@ -501,6 +501,8 @@ pub struct ViewportState {
     pub edit_dimensions: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// Single sketch curve selected by a pen or finger: its quick size label.
+    pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -11872,6 +11874,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                crate::dim_view::tap_size::note_selection(app, ui.ctx());
             }
         }
         // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
@@ -12495,6 +12498,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
     }
+    crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);

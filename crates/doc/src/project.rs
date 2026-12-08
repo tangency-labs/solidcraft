@@ -3800,14 +3800,17 @@ fn planar_faces(body: &solidcraft_kernel::Body) -> Option<Vec<Option<Plane>>> {
 /// winding distinguishes holes from material: outer loops are CCW, inner loops CW in the face's
 /// natural B-rep frame. Neither a display triangle nor a display polyline decides this.
 fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<Vec<Vec3>> {
-    let record = body.record().faces.get(face)?;
-    let frame = match &record.surface {
+    // Only a plane's native frame is read: a free-form surface is never copied for it.
+    if solidcraft_kernel::face_label(body, face) != solidcraft_kernel::FaceLabel::Plane {
+        return None;
+    }
+    let frame = match body.face_exact(face)?.surface {
         solidcraft_kernel::api::record::brep::Surface::Plane { origin, u_axis, v_axis } => {
-            let o = Vec3::from(*origin);
-            (o, o + Vec3::from(*u_axis), o + Vec3::from(*v_axis))
+            let o = Vec3::from(origin);
+            (o, o + Vec3::from(u_axis), o + Vec3::from(v_axis))
         }
         solidcraft_kernel::api::record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
-            (Vec3::from(*origin), Vec3::from(*u_point), Vec3::from(*v_point))
+            (Vec3::from(origin), Vec3::from(u_point), Vec3::from(v_point))
         }
         _ => return None,
     };
@@ -3815,8 +3818,12 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     let (u, v) = plane_point(native, at)?;
     let mut loops = Vec::new();
     let mut work = 0usize;
-    for lp in &record.loops {
-        let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = lp else { continue };
+    let shapes = body.topology().face_loops(face)?;
+    let pcurves = body.face_pcurves(face).ok()?;
+    for (shape, edges) in shapes.iter().zip(&pcurves) {
+        if matches!(shape, solidcraft_kernel::api::topology::TopoLoop::Vertex(_)) {
+            continue;
+        }
         work = work.checked_add(edges.len())?;
         if work > HOLE_MAX_EDGES || edges.is_empty() || edges.len() > HOLE_MAX_LOOP_EDGES {
             return None;
@@ -3830,7 +3837,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     // containing loop must be a positive material boundary. This also allows nested holes
     // and islands without relying on producer loop ordering.
     loops.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
-    let containing: Vec<(f64, &[solidcraft_kernel::api::record::brep::OrientedEdge])> =
+    let containing: Vec<(f64, &[solidcraft_kernel::api::body_values::UsePcurve])> =
         loops.iter().filter(|(_, edges)| loop_contains(edges, u, v)).map(|(area, edges)| (*area, edges.as_slice())).collect();
     let (&(area, edges), enclosing) = containing.split_first()?;
     if area >= 0.0 || enclosing.first().is_none_or(|(outer_area, _)| *outer_area <= 0.0) {
@@ -3840,9 +3847,9 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     edges
         .iter()
         .map(|used| {
-            let edge = body.record().edges.get(usize::try_from(used.edge).ok()?)?;
-            let [t0, t1] = edge.interval;
-            solidcraft_kernel::record_eval().curve(edge.parameters()).ok()?.point(t0.midpoint(t1)).filter(|p| p.is_finite())
+            let curve = body.edge_curve(usize::try_from(used.edge).ok()?)?;
+            let [t0, t1] = curve.interval();
+            curve.point(t0.midpoint(t1)).filter(|p| p.is_finite())
         })
         .collect::<Option<Vec<_>>>()
         .filter(|points| !points.is_empty())
@@ -3865,7 +3872,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge]) -> Option<f64> {
+fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {
@@ -3880,7 +3887,7 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
-fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
+fn pcurve_spans(used: &solidcraft_kernel::api::body_values::UsePcurve, work: &mut usize) -> Option<Vec<f64>> {
     use solidcraft_geom::bspline::{HPoint, insert_to_multiplicity, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
@@ -3978,7 +3985,7 @@ fn rational_area(control: &[solidcraft_geom::bspline::HPoint]) -> Option<f64> {
 
 /// Exact B-rep pcurve crossing containment. This follows the kernel's isoparametric face clipping:
 /// samples only bracket crossings; bisection then solves each one on the pcurve itself.
-fn loop_contains(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge], u: f64, v: f64) -> bool {
+fn loop_contains(edges: &[solidcraft_kernel::api::body_values::UsePcurve], u: f64, v: f64) -> bool {
     let mut cuts = Vec::new();
     for used in edges {
         let Some([t0, t1]) = used.pcurve.interval() else { return false };
@@ -6159,7 +6166,7 @@ mod exact_loop_tests {
     #[test]
     fn a_full_rational_circle_has_an_exact_signed_area() {
         let c = std::f64::consts::FRAC_1_SQRT_2;
-        let edge = solidcraft_kernel::api::record::brep::OrientedEdge {
+        let edge = solidcraft_kernel::api::body_values::UsePcurve {
             edge: 0,
             forward: true,
             pcurve: Curve2::RationalSpline {

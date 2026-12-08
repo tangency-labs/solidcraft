@@ -326,6 +326,37 @@ fn a_railed_loft_to_a_point_cuts_joins_and_takes_its_sections_either_way_round()
     }
 }
 
+/// A circle lofted to a sketch point along three and along four straight 3D-sketch rails from the
+/// circle to the apex is the cone, π · 10² · 40 / 3 (more than two rails were refused).
+#[test]
+fn a_loft_to_a_point_follows_three_or_four_rails() {
+    let cone = PI * 100.0 * 40.0 / 3.0;
+    for n in [3, 4] {
+        let mut s = setup();
+        apex_sketches(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails3d"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let rails: Vec<Value> = (0..n)
+            .map(|k| {
+                let a = f64::from(k) * 2.0 * PI / f64::from(n);
+                let pts: Vec<[f64; 3]> =
+                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.cos(), 10.0 * (1.0 - f) * a.sin(), 40.0 * f]).collect();
+                let id = run(&mut s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string();
+                json!({"sketch": "Rails3d", "curves": [id]})
+            })
+            .collect();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": "Railed", "rails": rails}),
+        );
+        let m = measure(&s, "Railed");
+        assert!((m.volume - cone).abs() < 1e-3 * cone, "{n} rails: volume {} vs {cone}", m.volume);
+        assert!((m.bbox.max.z - 40.0).abs() < 1e-6, "{n} rails: {:?}", m.bbox);
+    }
+}
+
 /// Six 3D-sketch spline rails around the circles of `Base` and `Top`, each bulging out to
 /// radius 15 halfway up: solid.loft follows all six (the rails' solid of revolution, volume
 /// 4500π + 8000 to the splines' fit of the sine), and seventeen are refused.

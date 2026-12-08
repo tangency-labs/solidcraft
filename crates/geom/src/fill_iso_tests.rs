@@ -17,6 +17,13 @@ impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
     fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
         self.0.partials(u, v)
     }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
 }
 
 /// A homogeneous point of an edge.
