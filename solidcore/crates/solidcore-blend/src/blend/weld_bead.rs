@@ -1087,6 +1087,48 @@ pub fn bead_body_with_notices(
     ))
 }
 
+/// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
+/// 2), each bead at its sizes `sizes` (`ChamferSize::Distances`, as [`beads_among`] takes them)
+/// over the spans `spans` ([`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
+/// in `joints` and the part whose hole lies under its toe. A bead of another size tells nothing.
+/// The parts are only read.
+///
+/// # Errors
+///
+/// Those of each bead's foot blend and of [`FootBlend::strips_over_holes`].
+///
+/// [`FootBlend::strips_over_holes`]: crate::blend::foot_blend::FootBlend::strips_over_holes
+pub fn holes_under(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    spans: &[BeadSpan],
+) -> Result<Vec<(usize, usize)>> {
+    let mut found = Vec::new();
+    for (i, joint) in joints.iter().enumerate() {
+        let Some(ChamferSize::Distances(legs)) = sizes.get(i) else {
+            continue;
+        };
+        let blend = joint.blend(k, parts)?;
+        let within = span_parameters(k, &blend, spans)?;
+        let over = match joint {
+            BeadJoint::Edge { body, .. } => {
+                blend.strips_over_holes_on(k, part(parts, *body)?, *legs, &within)?
+            }
+            BeadJoint::Faces { bodies: [a, b], .. } => {
+                blend.strips_over_holes(k, [part(parts, *a)?, part(parts, *b)?], *legs, &within)?
+            }
+        };
+        for (side, body) in joint.bodies().into_iter().enumerate() {
+            if over.get(side).copied().unwrap_or(false) && !found.contains(&(i, body)) {
+                found.push((i, body));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Where one bead of [`beads_among`] lies.
 #[derive(Debug, Clone)]
 pub enum BeadJoint {
