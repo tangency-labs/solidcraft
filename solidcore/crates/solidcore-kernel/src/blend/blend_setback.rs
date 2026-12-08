@@ -429,7 +429,7 @@ pub fn ease_surface_of(
     ramps: &[EaseRamp],
 ) -> Result<BSplineSurface> {
     let part = |s: &Surface| -> Result<BSplineSurface> {
-        Ok(crate::topology::brep::p3::with_nurb(k, s)?
+        Ok(nurb_form(k, s)?
             .ok_or_else(|| {
                 SolidError::blend(
                     OP,
@@ -1028,6 +1028,16 @@ pub struct Setbacks {
     pub least: Vec<f64>,
 }
 
+/// The setback just past rails that cross `least` along an edge from its corner: a millionth
+/// of `least` past it (of a unit, below one). A setback at the crossing leaves the rails
+/// crossing at their ends, with no corner region between them, and the corner's graph finds
+/// the crossing from the rails as traced, to their accuracy: one a millionth past it is the
+/// least to try for a corner refused as short of the crossing.
+#[must_use]
+pub fn past_crossing(least: f64) -> f64 {
+    least + 1.0e-6 * least.abs().max(1.0)
+}
+
 /// `SmBlendSetback::Distances`: each edge's setback, the owner's rule: the larger of `1.5 r`
 /// and its least setback plus `0.25 r`. Its least setback is the farthest along it, over its
 /// two faces, that its rail crosses the rail of the other edge on that face: a round between
@@ -1367,7 +1377,7 @@ fn round_jets(
     };
     // Copy, then SM_CAST_PTR(SmBSplineSurface, pCopy) (NER): an analytic round's NURB, a
     // procedural blend's net
-    let mut s = crate::topology::brep::p3::with_nurb(kernel, round.surface)?
+    let mut s = nurb_form(kernel, round.surface)?
         .ok_or_else(|| {
             Refusal::from(
                 Failure::new(
@@ -2370,6 +2380,11 @@ pub struct Probe {
     /// certificate holds by more than its own rounding bound, so that the same corner built
     /// afresh is certified too (the growth names its setback so).
     pub rounding_margin: bool,
+    /// With `fill`, between planes: only whether some degree is certified. The search
+    /// stops at the first degree that is (9, tried first, where it is) and gives back an
+    /// empty fill: the scale search's attempts read nothing else, and the fill at the
+    /// least degree is built once, where the setbacks are taken.
+    pub certify_only: bool,
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the
@@ -2406,6 +2421,29 @@ impl FillStats {
         self.qp_peak_rows_held = self.qp_peak_rows_held.max(work.peak_rows_held);
         self.qp_steps = self.qp_steps.saturating_add(work.steps);
     }
+}
+
+/// Whether two round surfaces have the same NURBS form, number for number (degrees, knots,
+/// points and weights): all a setback fill's rule takes of a round's surface
+/// ([`SetbackFill::holds`](crate::surface::procedural_blend::corner::SetbackFill::holds)).
+/// False where either has none.
+///
+/// # Errors
+/// Those of making a surface's NURBS form.
+pub fn same_nurb_form(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+    Ok(match (nurb_form(k, a)?, nurb_form(k, b)?) {
+        (Some(a), Some(b)) => crate::surface::procedural_blend::corner::same_form(&a, &b),
+        _ => false,
+    })
+}
+
+/// A round surface's NURBS form (the B-rep layer's `with_nurb`): this module's
+/// one way in to it.
+fn nurb_form<'a>(
+    k: &Kernel,
+    s: &'a Surface,
+) -> Result<Option<std::borrow::Cow<'a, BSplineSurface>>> {
+    crate::topology::brep::p3::with_nurb(k, s)
 }
 
 /// `SmBlendSetback::FillHoleProbe`: the G1 fill (order 1) probed as `probe` asks, or built

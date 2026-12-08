@@ -11,7 +11,10 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["mesh-convert"]
+default = ["mesh-convert", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (through
 # solidcraft-feature-mesh-fit's `mesh-convert`). The workspace dependency leaves it off; the app
 # roots turn it on (through solidcraft-engine's `mesh-convert`), and the kernel stub build does
@@ -33,9 +36,11 @@ solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
+cad-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }

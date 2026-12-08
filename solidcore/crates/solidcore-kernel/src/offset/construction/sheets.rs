@@ -801,10 +801,8 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
     Ok(Some((pole, n_hat)))
 }
 
-/// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
-/// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
-/// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
-/// the way to the pole.
+/// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
+#[cfg(test)]
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -816,62 +814,163 @@ fn point_and_normal(
         .get(span_of(ub, u))
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?;
-    let (s, t) = local(patch.range, u, v);
-    if let Some((side, pole)) = detect_pole(patch) {
-        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
-        let p_v1 = side.to_v1_vec(&p_shifted);
-        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
-        if let Some(q) = div_v1_3(&p_v1) {
-            let (sc, tc) = side.to_v1_uv(s, t);
-            let l = 1.0 - tc;
-            let qv_pt = eval3(&q, sc, tc);
-            let qu = eval3(&deriv_u3(&q), sc, tc);
-            let qdv = eval3(&deriv_v3(&q), sc, tc);
-            let (point, au_tilde, av) = match &w_v1 {
-                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
-                Some(w) => {
-                    let wv = w.eval(sc, tc);
-                    let wu = w.deriv_u().eval(sc, tc);
-                    let wdv = w.deriv_v().eval(sc, tc);
-                    (
-                        pole + qv_pt * (l / wv),
-                        qu * wv - qv_pt * wu,
-                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
-                    )
-                }
+    PatchEval::of(patch).point_and_normal(u, v)
+}
+
+/// [`PatchEval::point_and_normal`] on the patch holding `(u, v)`, its [`PatchEval`] made once
+/// for every point a net samples on it.
+fn point_and_normal_in(
+    ub: &[f64],
+    vb: &[f64],
+    evals: &[Vec<PatchEval>],
+    u: f64,
+    v: f64,
+) -> Result<(Vec3, Vec3)> {
+    evals
+        .get(span_of(ub, u))
+        .and_then(|r| r.get(span_of(vb, v)))
+        .ok_or_else(|| invalid("no patch at the parameter"))?
+        .point_and_normal(u, v)
+}
+
+/// A rational patch's weight and its two first derivatives.
+type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
+
+/// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
+/// derivative patches, and on a patch with a pole the shifted patch divided by the vanishing
+/// parameter.
+struct PatchEval {
+    range: [f64; 4],
+    /// The patch's own form; the error a pole's shift gives, returned at every point of the
+    /// patch as before.
+    form: Result<PatchForm>,
+}
+
+enum PatchForm {
+    /// A pole at `side`, in its `V1` coordinates: `q`, `q_u`, `q_v`, and the weight's.
+    Pole {
+        side: PoleSide,
+        pole: Vec3,
+        q: Bernstein3,
+        qu: Bernstein3,
+        qdv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+    /// `P`, `P_u`, `P_v`, and the weight's.
+    Plain {
+        p: Bernstein3,
+        pu: Bernstein3,
+        pv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+}
+
+impl PatchEval {
+    fn of(patch: &Patch) -> Self {
+        let weight = |w: &Bernstein2| (w.clone(), w.deriv_u(), w.deriv_v());
+        let pole_form = || -> Result<Option<PatchForm>> {
+            let Some((side, pole)) = detect_pole(patch) else {
+                return Ok(None);
             };
-            let n = au_tilde.cross(av) * side.normal_sign();
-            let len = n.length();
-            if !positive(len) {
-                return Err(SolidError::Degenerate {
-                    operation: OP,
-                    entity: None,
-                });
-            }
-            return Ok((point, n * (1.0 / len)));
+            let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+            let p_v1 = side.to_v1_vec(&p_shifted);
+            let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+            Ok(div_v1_3(&p_v1).map(|q| PatchForm::Pole {
+                side,
+                pole,
+                qu: deriv_u3(&q),
+                qdv: deriv_v3(&q),
+                q,
+                w: w_v1.as_ref().map(weight),
+            }))
+        };
+        let form = pole_form().map(|f| {
+            f.unwrap_or_else(|| PatchForm::Plain {
+                pu: deriv_u3(&patch.p),
+                pv: deriv_v3(&patch.p),
+                p: patch.p.clone(),
+                w: patch.w.as_ref().map(weight),
+            })
+        });
+        Self {
+            range: patch.range,
+            form,
         }
     }
-    let p = eval3(&patch.p, s, t);
-    let pu = eval3(&deriv_u3(&patch.p), s, t);
-    let pv = eval3(&deriv_v3(&patch.p), s, t);
-    let (point, au, av) = match &patch.w {
-        None => (p, pu, pv),
-        Some(w) => {
-            let wv = w.eval(s, t);
-            let wu = w.deriv_u().eval(s, t);
-            let wdv = w.deriv_v().eval(s, t);
-            (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
-        }
-    };
-    let n = au.cross(av);
-    let len = n.length();
-    if !positive(len) {
-        return Err(SolidError::Degenerate {
+
+    /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
+    /// on this patch. On a patch with a collapsed boundary side (order-1 pole), factors out
+    /// the vanishing boundary parameter so the exact limit normal is evaluated all the way to
+    /// the pole.
+    fn point_and_normal(&self, u: f64, v: f64) -> Result<(Vec3, Vec3)> {
+        let (s, t) = local(self.range, u, v);
+        let degenerate = || SolidError::Degenerate {
             operation: OP,
             entity: None,
-        });
+        };
+        match self.form.as_ref().map_err(Clone::clone)? {
+            PatchForm::Pole {
+                side,
+                pole,
+                q,
+                qu,
+                qdv,
+                w,
+            } => {
+                let (sc, tc) = side.to_v1_uv(s, t);
+                let l = 1.0 - tc;
+                let qv_pt = eval3(q, sc, tc);
+                let qu = eval3(qu, sc, tc);
+                let qdv = eval3(qdv, sc, tc);
+                let (point, au_tilde, av) = match w {
+                    None => (*pole + qv_pt * l, qu, qdv * l - qv_pt),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(sc, tc);
+                        let wu = wu.eval(sc, tc);
+                        let wdv = wdv.eval(sc, tc);
+                        (
+                            *pole + qv_pt * (l / wv),
+                            qu * wv - qv_pt * wu,
+                            (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                        )
+                    }
+                };
+                let n = au_tilde.cross(av) * side.normal_sign();
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+            PatchForm::Plain { p, pu, pv, w } => {
+                let p = eval3(p, s, t);
+                let pu = eval3(pu, s, t);
+                let pv = eval3(pv, s, t);
+                let (point, au, av) = match w {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(s, t);
+                        let wu = wu.eval(s, t);
+                        let wdv = wdv.eval(s, t);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+        }
     }
-    Ok((point, n * (1.0 / len)))
+}
+
+/// Each patch's [`PatchEval`], as `ps` is laid out.
+fn patch_evals(ps: &[Vec<Patch>]) -> Vec<Vec<PatchEval>> {
+    ps.iter()
+        .map(|row| row.iter().map(PatchEval::of).collect())
+        .collect()
 }
 
 /// A certified offset: the B-spline and the bound on its distance from the exact
@@ -2261,6 +2360,70 @@ pub(crate) fn offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
+    use crate::geom::certificates::{proved_once, Rigor};
+    // check-once: a pure function of these numbers (it reads no tolerance), proved once where the
+    // sheet is built and read back by the record's writer and reader and by every later stage
+    // that meets the same numbers, on any kernel sharing the certificates
+    let key = offset_net_key(k, s, g, map, d);
+    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
+    proved_once(k, key, Rigor::Proved, || {
+        prove_offset_net_bound(k, s, g, map, d)
+    })
+}
+
+/// The key [`offset_net_bound`] keeps its answer under in the kernel's certificates
+/// ([`crate::geom::certificates::Proof::OffsetNet`]): the two nets' content, the map and the
+/// distance. A builder that already holds the bound of a net it made (the bound its last round
+/// took on every patch) keeps it under this key ([`keep_offset_net_bound`]), so the record's
+/// writer and reader read it instead of proving it.
+pub(crate) fn offset_net_key(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::certificates::{key_of_content, Proof};
+    let [(ua, us), (va, vs)] = map;
+    // A net with a weight of exactly one on every point is keyed as the polynomial net the
+    // proof reads it as (no number changes): a body read back from its record holds its sheets'
+    // nets with unit weights where the builder held them without any (solidcore#3551). A net
+    // with another weight is refused by the proof and keyed as it is (nothing is kept).
+    let held = polynomial_form(g);
+    let keyed = held.as_deref().unwrap_or(g);
+    key_of_content(k, Proof::OffsetNet, &[s, keyed], &[ua, us, va, vs, d])
+}
+
+/// Keeps `bound`, the value [`offset_net_bound`] gives for these numbers bit for bit, as its
+/// answer: for a builder that reached it while building the net.
+pub(crate) fn keep_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+    bound: f64,
+) {
+    use crate::geom::certificates::{lock, Certificate, Rigor};
+    if let Some(key) = offset_net_key(k, s, g, map, d) {
+        lock(k).keep(
+            key,
+            Certificate {
+                value: bound,
+                rigor: Rigor::Proved,
+            },
+        );
+    }
+}
+
+/// [`offset_net_bound`] proved now.
+fn prove_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
@@ -2405,12 +2568,12 @@ pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(Certifi
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
+/// `InvalidInput` for a distance that is not finite; those of [`PatchEval::point_and_normal`].
 #[allow(clippy::too_many_arguments)]
 fn sampled_patch_bound(
     ub: &[f64],
     vb: &[f64],
-    ps: &[Vec<Patch>],
+    evals: &[Vec<PatchEval>],
     sub: [f64; 4],
     gpatch: &Bernstein3,
     d: f64,
@@ -2428,7 +2591,7 @@ fn sampled_patch_bound(
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
             let v = c + (e - c) * t;
-            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
             *o = point + n * d;
             let gap = (eval3(gpatch, s, t) - *o).length();
             if !gap.is_finite() {
@@ -2479,6 +2642,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
     let (svb, svb_mults) = breakpoints(s.v_knots(), q)?;
     let (ub, vb, ps) = patches(s)?;
+    let evals = patch_evals(&ps);
     // the joints at multiplicity p (q) proved tangent continuous (an exact extension's)
     let smooth = |mults: &[usize], deg: usize, along_u: bool| -> Result<Vec<bool>> {
         mults
@@ -2531,7 +2695,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 let pt = if let Some(q) = clamped {
                     q
                 } else {
-                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    let (point, n) = point_and_normal_in(&ub, &vb, &evals, u, v)?;
                     point + n * d
                 };
                 row.push(pt);
@@ -2568,9 +2732,16 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         proofs.push(proof);
                         (proof.bound, proof.splits)
                     }
-                    Judge::Sampled => {
-                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
-                    }
+                    Judge::Sampled => sampled_patch_bound(
+                        &ub,
+                        &vb,
+                        &evals,
+                        [a, bb, c, e],
+                        gpatch,
+                        d,
+                        tol,
+                        (um, vm),
+                    )?,
                 };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
@@ -4702,6 +4873,47 @@ mod tests {
         // a sampled net states its sampled bound: no record bound is taken from it
         let (sampled, was) = sampled_offset(&k, &parabola(false), 2.0, 1e-7).unwrap();
         assert!(!was || sampled.record_bound.is_none());
+    }
+
+    /// solidcore#3551: a sheet's net read back with a weight of exactly one on every point is
+    /// the polynomial net it was built as, so its proof is found, not run again; a net with
+    /// another weight is not that net (the proof refuses it and nothing is kept).
+    #[test]
+    fn a_net_read_back_with_unit_weights_finds_its_proof() {
+        use crate::geom::certificates::lock;
+        let k = Kernel::default();
+        let identity = [(0.0, 1.0), (0.0, 1.0)];
+        let s = parabola(false);
+        let d = 2.0;
+        let g = certified_offset(&k, &s, d, 1e-7).unwrap().surface;
+        let weighted = |w: &dyn Fn(usize) -> f64| {
+            let rows = g
+                .cpts()
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .map(|c| CPoint::new(c.x, c.y, c.z, w(i)))
+                        .collect()
+                })
+                .collect();
+            Nurb::new(
+                rows,
+                g.p(),
+                g.q(),
+                g.u_knots().to_vec(),
+                g.v_knots().to_vec(),
+            )
+            .unwrap()
+        };
+        let built = offset_net_bound(&k, &s, &g, identity, d).unwrap();
+        let (hits, proofs) = lock(&k).counts();
+        let read_back = offset_net_bound(&k, &s, &weighted(&|_| 1.0), identity, d).unwrap();
+        assert_eq!(read_back.to_bits(), built.to_bits());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
+        let other = weighted(&|i| if i == 0 { 0.5 } else { 1.0 });
+        assert!(offset_net_bound(&k, &s, &other, identity, d).is_err());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
     }
 
     /// A certificate is a maximum of per-patch minima. Once a patch establishes

@@ -416,10 +416,29 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The bytes the kernel keeps for the body's geometry: its surfaces, curves and points (a
+    /// spline its knots, weights and control points), for the evaluation cache's byte budget,
+    /// which charges the body its topology besides. A body with large spline faces (a modelled
+    /// thread) must cost what its splines hold, or the budget binds far from where the memory
+    /// goes. `None`: the kernel gives no figure, and the body is charged its topology alone.
+    fn geometry_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// The body's triangles, no facet standing off its surface by more than `chord` (mm), nor
     /// turning more than `angle` (radians) where one is given. `None`: the router meshes the
     /// record.
     fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        None
+    }
+
+    /// The body's display plan at the same tolerances as [`HeldBody::tessellate`]: every face's
+    /// triangulation in its own parameters with the surfaces to evaluate it on
+    /// ([`cad_mesh::DisplayPlan`]), so a GPU viewport evaluates the surfaces itself. Faces are
+    /// numbered as the record the body exports numbers them; a plan of a kernel that names
+    /// faces by its own ids ([`HeldBody::topology`]) is not used. `None`: the kernel gives no
+    /// plan, and the viewport draws the body's triangles.
+    fn display_plan(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<std::sync::Arc<dyn cad_mesh::DisplayPlan>, BackendError>> {
         None
     }
 
@@ -552,6 +571,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
     fn backend(&self) -> BackendId;
+
+    /// The continuity orders this kernel builds exactly for `by`. A dialog offers these; an order
+    /// outside them (a saved design's) the router hands to solidcore and counts, or refuses naming
+    /// this kernel and the order. A kernel that says nothing builds up to tangent (G1).
+    fn continuity_levels(&self, by: crate::Construction) -> crate::ContinuityLevels {
+        crate::ContinuityLevels::default_for(by)
+    }
 
     /// The kernel's version, as a bug or crash report records it beside its name
     /// (`docs/design/kernel-layer.md` §5). `None`: the report says "unknown".
