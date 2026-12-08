@@ -1,0 +1,568 @@
+# Synthetic STEP corpus, l1 tier: 93 files covering every surface kind, kind mix, body and face count level and import outcome of
+# the sweep, plus the heaviest single plate.
+# Every file is written entity by entity from formulas. MIT OR Apache-2.0. Regenerate and check:
+#     python3 tools/synthetic-step/generate.py OUT --tier tools/synthetic-step/l1.toml
+# then point a run at OUT/manifest.toml (dir is relative to it).
+
+[[source]]
+name = "synthetic"
+dir = "step"
+licence = "MIT OR Apache-2.0"
+
+[[file]]
+name = "cr_mix_0033"
+source = "synthetic"
+path = "cr_mix_0033.step"
+sha256 = "71a96d3b8f731370fff56e39c4b841cfe44a7619fcdad54102285b438b38e061"
+
+[[file]]
+name = "cr_mix_0034"
+source = "synthetic"
+path = "cr_mix_0034.step"
+sha256 = "4d97b20ef639834e5d6f995488f8cd85fd636755ca1e19715b8b7e08ada76777"
+
+[[file]]
+name = "cr_mix_0035"
+source = "synthetic"
+path = "cr_mix_0035.step"
+sha256 = "5bdbc3df6f3a632bf1946df7baaddf391ebc9d78675cf8319587c6d571c5a508"
+
+[[file]]
+name = "cr_mix_0036"
+source = "synthetic"
+path = "cr_mix_0036.step"
+sha256 = "da13dc67c8e00afefc3baf95e896caafa1fffb43ed9b4fbc03c240187b274c88"
+
+[[file]]
+name = "cr_mix_0037"
+source = "synthetic"
+path = "cr_mix_0037.step"
+sha256 = "9b75577482ef8806fe8346970f8cfc82b3209a451cdc10ac3e7ab42cbf7f9720"
+
+[[file]]
+name = "cr_mix_0038"
+source = "synthetic"
+path = "cr_mix_0038.step"
+sha256 = "76b42ee8e69f45b54c48ef4d42f0fdc206495bf4844620ef4c13ffe623c22635"
+
+[[file]]
+name = "cr_mix_0039"
+source = "synthetic"
+path = "cr_mix_0039.step"
+sha256 = "0a5a84dda4c547b3638339f1401df9f61d8e6332aa976547ad5c94fbd120efb2"
+
+[[file]]
+name = "cr_mix_0040"
+source = "synthetic"
+path = "cr_mix_0040.step"
+sha256 = "9523a6dc29f2f42ff286714b3318b73d0c9cea0be0fa9463ddfc2e9aa8e36188"
+
+[[file]]
+name = "cr_mix_0041"
+source = "synthetic"
+path = "cr_mix_0041.step"
+sha256 = "017923b9afeecb9dabde1a3cf0a2fb9e3054a8205d02bb9fef3c98403acc7d22"
+
+[[file]]
+name = "cr_mix_0042"
+source = "synthetic"
+path = "cr_mix_0042.step"
+sha256 = "28a40af5c0dc67392bb2ba797ca6af7aa371db82db111de57b6212e01cf4a935"
+
+[[file]]
+name = "cr_mix_0043"
+source = "synthetic"
+path = "cr_mix_0043.step"
+sha256 = "d2ee83bf869dccee38d4f15aeccac06d0de9ffdeb6df6f2f3ffb583a0eba00ad"
+
+[[file]]
+name = "cr_mix_0044"
+source = "synthetic"
+path = "cr_mix_0044.step"
+sha256 = "85f8dedb5d7934835fdf6c0c9e5b1de34a1fb9e2fb9e04dfd27028aa395605a2"
+
+[[file]]
+name = "cr_mix_0045"
+source = "synthetic"
+path = "cr_mix_0045.step"
+sha256 = "3e4841df057ed3ce56e26b8567a30cd15c91068d7d7be123160ae04fa9dda53d"
+
+[[file]]
+name = "cr_mix_0046"
+source = "synthetic"
+path = "cr_mix_0046.step"
+sha256 = "7b05ee81d0565f0021e85b73d0171f89f5c6c81038f06c57390d85c9c29c7839"
+
+[[file]]
+name = "cr_mix_0047"
+source = "synthetic"
+path = "cr_mix_0047.step"
+sha256 = "4fea9bfd4e07ddebfb0294ce74308d7c808aede3d04861e467737bce2db72bf6"
+
+[[file]]
+name = "cr_mix_0048"
+source = "synthetic"
+path = "cr_mix_0048.step"
+sha256 = "5a4f40e6792441be2d9280865b0e6d27e44701706009403de08957fe4001da8f"
+
+[[file]]
+name = "cr_mix_0049"
+source = "synthetic"
+path = "cr_mix_0049.step"
+sha256 = "8cb85e3707f5824b41690e49afad082d67c080060dd7416f0625a236cb55dea0"
+
+[[file]]
+name = "cr_mix_0050"
+source = "synthetic"
+path = "cr_mix_0050.step"
+sha256 = "7077cc772c47bf5b2f4488c3b3614e67386f06a38548b11d4843c1be7b97930f"
+
+[[file]]
+name = "cr_mix_0051"
+source = "synthetic"
+path = "cr_mix_0051.step"
+sha256 = "b2934e70a4eb812406f7478fa3120d1802d6858c34236c4d310b5529ac6d7307"
+
+[[file]]
+name = "cr_mix_0052"
+source = "synthetic"
+path = "cr_mix_0052.step"
+sha256 = "5297f6c6a33a63dbb67c11499bf824145bf74ecad5592eadc41b40e6e4a3a6f5"
+
+[[file]]
+name = "cr_mix_0053"
+source = "synthetic"
+path = "cr_mix_0053.step"
+sha256 = "ba595bf1956f465eceb83ead15c5b37f24026017c4317929920556b0c2cd001f"
+
+[[file]]
+name = "cr_mix_0054"
+source = "synthetic"
+path = "cr_mix_0054.step"
+sha256 = "716e7751646f83d80bfd290ef86532e9eb57906e8e1b1feac7f34d1d9570b45e"
+
+[[file]]
+name = "cr_mix_0055"
+source = "synthetic"
+path = "cr_mix_0055.step"
+sha256 = "dddcbbd15de4df74d010e38823a3e0985e892b7886c2e0113529269476de754a"
+
+[[file]]
+name = "cr_mix_0056"
+source = "synthetic"
+path = "cr_mix_0056.step"
+sha256 = "f1b5dbfb9cd126e6696612f37a8a4622ada3a539b7a84b1fe89020c801fb6a3e"
+
+[[file]]
+name = "cr_mix_0057"
+source = "synthetic"
+path = "cr_mix_0057.step"
+sha256 = "a4391c28752b3a07e32d2c3aa131ddb89ef8be459a16ccfcc3cf11fd482bee72"
+
+[[file]]
+name = "cr_mix_0058"
+source = "synthetic"
+path = "cr_mix_0058.step"
+sha256 = "c8c8dbee9d1f0f77e3c2ddac39e64eacff74f353cbe666366c506b42612fe1ab"
+
+[[file]]
+name = "cr_mix_0059"
+source = "synthetic"
+path = "cr_mix_0059.step"
+sha256 = "fccaff0996c2e707f9eacb3800f28ad009a5b01d50713459a734d706cb672d47"
+
+[[file]]
+name = "cr_mix_0060"
+source = "synthetic"
+path = "cr_mix_0060.step"
+sha256 = "1d9d825565dc4459d23df9912c490f27f688c9f8ae9ce9a86a80974e82b04a23"
+
+[[file]]
+name = "cr_mix_0061"
+source = "synthetic"
+path = "cr_mix_0061.step"
+sha256 = "251824dfee65f14e9cb4a17f24781836a29bb9ee9384cbf06f294eba51529037"
+
+[[file]]
+name = "cr_mix_0062"
+source = "synthetic"
+path = "cr_mix_0062.step"
+sha256 = "e5c96562f3aa1ddf9524d97efe1d50891ac0d4ee5b4fd3fc2f23a267b9b1f1c4"
+
+[[file]]
+name = "cr_mix_0063"
+source = "synthetic"
+path = "cr_mix_0063.step"
+sha256 = "93fad2278894b8b81854cfda0b0abb6c19764e2ccabdd89d77955de0a06849b3"
+
+[[file]]
+name = "cr_mix_0064"
+source = "synthetic"
+path = "cr_mix_0064.step"
+sha256 = "689285a176759cbc433aa3e1168809e908883441ea95d68e96085e635fa25ea6"
+
+[[file]]
+name = "cr_mix_0065"
+source = "synthetic"
+path = "cr_mix_0065.step"
+sha256 = "ae31ccd604a93554064296713922535021ae2b1a0cf45af8ffdc0c909f1ca4ca"
+
+[[file]]
+name = "cr_mix_0066"
+source = "synthetic"
+path = "cr_mix_0066.step"
+sha256 = "2cbefafcec3e8db7b43fa5ded0ba444b5dcd22f30281ee8f1471877e25a91189"
+
+[[file]]
+name = "cr_mix_0067"
+source = "synthetic"
+path = "cr_mix_0067.step"
+sha256 = "7cc012acfdbd44e4e8e35544368a846e8f5b0be131d9302cf2ba2e5ba24d49f0"
+
+[[file]]
+name = "cr_mix_0068"
+source = "synthetic"
+path = "cr_mix_0068.step"
+sha256 = "19886545b68a60459d3fdc239656b3c427482a7ee64c614391f9b8bc7ffb396b"
+
+[[file]]
+name = "cr_mix_0069"
+source = "synthetic"
+path = "cr_mix_0069.step"
+sha256 = "2ddfb0481b0115367382121683776a754ecaae6b15dd6c4d2a6dc55497eb6f44"
+
+[[file]]
+name = "cr_mix_0070"
+source = "synthetic"
+path = "cr_mix_0070.step"
+sha256 = "7033fa39c7d6b9446ea8860903e10a2dd3dc17a134a7eda2e008550760906a70"
+
+[[file]]
+name = "cr_mix_0072"
+source = "synthetic"
+path = "cr_mix_0072.step"
+sha256 = "f57177acfe5a6e6a56b6457e36baeb952de74d5f50ef887d90d7697f4bfcf646"
+
+[[file]]
+name = "cr_mix_0073"
+source = "synthetic"
+path = "cr_mix_0073.step"
+sha256 = "edd60e2dd77fe8438b6406d4a724472ae5b5e3af343559a894fd153b2f28685f"
+
+[[file]]
+name = "cr_mix_0074"
+source = "synthetic"
+path = "cr_mix_0074.step"
+sha256 = "14d3b0417ae22cad67e0a8220018293d8cf9bf0b41bf41b2a0dc2b204b7f374e"
+
+[[file]]
+name = "cr_mix_0075"
+source = "synthetic"
+path = "cr_mix_0075.step"
+sha256 = "8d890bbe17e0512a337445fc0d98ca002707784402cdfcfae35f31bd6bfb1c00"
+
+[[file]]
+name = "cr_mix_0076"
+source = "synthetic"
+path = "cr_mix_0076.step"
+sha256 = "dbee3af3f69185f28f59ab1ac381a4b713b21e535be4f4ea13d24391307b4286"
+
+[[file]]
+name = "cr_mix_0078"
+source = "synthetic"
+path = "cr_mix_0078.step"
+sha256 = "a452e1f368472f9ca8df46236195f87b5a77849b571662ba6abf467739585c02"
+
+[[file]]
+name = "cr_mix_0079"
+source = "synthetic"
+path = "cr_mix_0079.step"
+sha256 = "8223c60210a553190178feb6401a0537274552e5d485d9ed19740b95dee79ce1"
+
+[[file]]
+name = "cr_mix_0081"
+source = "synthetic"
+path = "cr_mix_0081.step"
+sha256 = "608a10c5772c4f135236f742d6f7b0cd9f2114000636003b8d119fa702620892"
+
+[[file]]
+name = "cr_mix_0082"
+source = "synthetic"
+path = "cr_mix_0082.step"
+sha256 = "8f4ea0bba32f9f20f1e635c49f6e7411b2a7fcafb09021b6ec38f06eb59ce10f"
+
+[[file]]
+name = "cr_mix_0083"
+source = "synthetic"
+path = "cr_mix_0083.step"
+sha256 = "1dc45681d5c968cf4bfdab9a8cdc15bfc93504e695d8b05e54b435e40eb2d9b2"
+
+[[file]]
+name = "cr_mix_0084"
+source = "synthetic"
+path = "cr_mix_0084.step"
+sha256 = "1a8cf6d486e2f9a4d4e6daeccf2f22a14114bfa173e6079d8701563a0ce1e9d0"
+
+[[file]]
+name = "cr_mix_0085"
+source = "synthetic"
+path = "cr_mix_0085.step"
+sha256 = "b84b08c4b7a726159cb0aa50069db680315c5990a9de91e5247fcaceb60844de"
+
+[[file]]
+name = "cr_mix_0086"
+source = "synthetic"
+path = "cr_mix_0086.step"
+sha256 = "d81dd3c27a147640b028fcb6088504c933a6d04221302403a069563a2314e803"
+
+[[file]]
+name = "cr_mix_0088"
+source = "synthetic"
+path = "cr_mix_0088.step"
+sha256 = "851d0790d7df0d11eca6becacedeef5c054673ec4881b493e70e74d4cc8dde5b"
+
+[[file]]
+name = "cr_mix_0089"
+source = "synthetic"
+path = "cr_mix_0089.step"
+sha256 = "cffc9b72aa6106863db5f79b4989fdee8906359cacb2f9cc890c171f311d3949"
+
+[[file]]
+name = "cr_mix_0090"
+source = "synthetic"
+path = "cr_mix_0090.step"
+sha256 = "2df925fc73cf4b57308ff3c26fc54d01e77df7b9093b63b7dc600934b902bb71"
+
+[[file]]
+name = "cr_mix_0091"
+source = "synthetic"
+path = "cr_mix_0091.step"
+sha256 = "d6c936e68c86c20eb22055767a9c67a3bec30532c4fb3fd267f15d42e8ed82a0"
+
+[[file]]
+name = "cr_mix_0092"
+source = "synthetic"
+path = "cr_mix_0092.step"
+sha256 = "dceaf543dceecb4107afd6b6a54c8b8c5317e4dfc5228b6fb71c369832ffb74b"
+
+[[file]]
+name = "cr_mix_0093"
+source = "synthetic"
+path = "cr_mix_0093.step"
+sha256 = "935869d59b35da827816260d460ef9c849f961d23ec466c7bc8da498bf8e9534"
+
+[[file]]
+name = "cr_mix_0094"
+source = "synthetic"
+path = "cr_mix_0094.step"
+sha256 = "5408eb347ffdbcd2ae69b5931c01071bead95b627eae183e4fe8832e01e64317"
+
+[[file]]
+name = "cr_mix_0095"
+source = "synthetic"
+path = "cr_mix_0095.step"
+sha256 = "4b462bd96198b7a87eb0f92ddb794cd0b104eb594d7bc54ea4fb698afaba2eaf"
+
+[[file]]
+name = "cr_mix_0096"
+source = "synthetic"
+path = "cr_mix_0096.step"
+sha256 = "0410397fc0c1a902074c307e53318e0d9403f9c12cc16609315f2cd46ae21118"
+
+[[file]]
+name = "cr_mix_0097"
+source = "synthetic"
+path = "cr_mix_0097.step"
+sha256 = "34c34a125b40c08fdbe6f26bcfdfdbfb431994b340f980b89d67441064745541"
+
+[[file]]
+name = "cr_mix_0098"
+source = "synthetic"
+path = "cr_mix_0098.step"
+sha256 = "bf27ddc871dd4e1b7d2c51130203787d199e744d08d71087ee16c0d59c7cc5db"
+
+[[file]]
+name = "cr_mix_0099"
+source = "synthetic"
+path = "cr_mix_0099.step"
+sha256 = "7c235fe5edcebe4c8d8de2c708666ed716df4deb27f6a6e1037bf5a68e35791a"
+
+[[file]]
+name = "cr_mix_0100"
+source = "synthetic"
+path = "cr_mix_0100.step"
+sha256 = "4989c868767e8720046a232dfb3d06ca19dd41831415c0811b71a0e457c1b492"
+
+[[file]]
+name = "cr_mix_0101"
+source = "synthetic"
+path = "cr_mix_0101.step"
+sha256 = "4399c3a89b3197c9f7f2b41cac2b4f9628fcd9c7a6c4a30994671d40cd7eab33"
+
+[[file]]
+name = "cr_mix_0102"
+source = "synthetic"
+path = "cr_mix_0102.step"
+sha256 = "828dff372ee59e018480d9546c406113f947d6fc44d8ddd2b33a8cdee54c4ac9"
+
+[[file]]
+name = "cr_mix_0103"
+source = "synthetic"
+path = "cr_mix_0103.step"
+sha256 = "bdd08b626278097f2cf4534bbdf34a0b3b7bc76dc0cb2705b50e5b3ac70104d7"
+
+[[file]]
+name = "cr_mix_0104"
+source = "synthetic"
+path = "cr_mix_0104.step"
+sha256 = "cc8f9ddfe62fe6e0205bbe2c4d6efcf9034cd24b9e482563cbe3bc82e56132d0"
+
+[[file]]
+name = "cr_mix_0105"
+source = "synthetic"
+path = "cr_mix_0105.step"
+sha256 = "14e3183fa3330199d4f43a5b989d2ac7e0dc28c5432aee1687ae2653a3853beb"
+
+[[file]]
+name = "cr_mix_0106"
+source = "synthetic"
+path = "cr_mix_0106.step"
+sha256 = "9a6e1d327592d1a4d87d2ea44e24bd6114d21bc6f8bf270130aad5f3aedfca44"
+
+[[file]]
+name = "cr_mix_0108"
+source = "synthetic"
+path = "cr_mix_0108.step"
+sha256 = "07c260e8ada7c03fdccfae34e316d5b1bc10fd1fae3e028e8f40549b26b6f627"
+
+[[file]]
+name = "cr_mix_0109"
+source = "synthetic"
+path = "cr_mix_0109.step"
+sha256 = "f3d15f919205e84e3427b347ce00159fd939e6f3fed47980226dee032f21d712"
+
+[[file]]
+name = "cr_mix_0112"
+source = "synthetic"
+path = "cr_mix_0112.step"
+sha256 = "e8e87c3034ab94c2e2e1fcd1a27b70df732f0dd8c7938d0dc83b03044d5177f6"
+
+[[file]]
+name = "cr_mix_0113"
+source = "synthetic"
+path = "cr_mix_0113.step"
+sha256 = "2ca4e568c5cd1a867de6d410b73bac2027c0d0e6214488a4965d898b53d8e0c0"
+
+[[file]]
+name = "cr_mix_0114"
+source = "synthetic"
+path = "cr_mix_0114.step"
+sha256 = "3d5b080491712224abf673924bdb787815d87af8b8b1492e08a5bf4e44a34860"
+
+[[file]]
+name = "cr_mix_0116"
+source = "synthetic"
+path = "cr_mix_0116.step"
+sha256 = "175b1a2e5f03428b3350a99d64bb0b8b6e5b682d9ddec5c327a3d531e550ac93"
+
+[[file]]
+name = "cr_mix_0117"
+source = "synthetic"
+path = "cr_mix_0117.step"
+sha256 = "2e66ac6881add6863895baff96cd2f7d14bd1fb7b0f52c198a852b3fb2df2da8"
+
+[[file]]
+name = "cr_mix_0118"
+source = "synthetic"
+path = "cr_mix_0118.step"
+sha256 = "155b0693c1a87a2a32cecd57268092aff7c30ec1497c554e790b3bf490a512ca"
+
+[[file]]
+name = "cr_mix_0123"
+source = "synthetic"
+path = "cr_mix_0123.step"
+sha256 = "d7378cc5fc3e200301dc6ba4369d98c27dadfb2a3a0362b4d45bfa9383dbdce3"
+
+[[file]]
+name = "cr_mix_0124"
+source = "synthetic"
+path = "cr_mix_0124.step"
+sha256 = "43fe7abd8f7387a1785e862e027d3ff255468ce68ea0a454f1726814951d1936"
+
+[[file]]
+name = "cr_mix_0126"
+source = "synthetic"
+path = "cr_mix_0126.step"
+sha256 = "49042b7bf07c7a769f91a625c573f60544ba770124a2009a45862a2be66eb7ca"
+
+[[file]]
+name = "cr_mix_0127"
+source = "synthetic"
+path = "cr_mix_0127.step"
+sha256 = "298a79a64c19948954aab880d5cdeb7239a2906fefd2bac8de60ba4605c3fb64"
+
+[[file]]
+name = "cr_mix_0128"
+source = "synthetic"
+path = "cr_mix_0128.step"
+sha256 = "ab0b51f99be3d73f74073f8cdef5da1bcdcd2a392ccae4c81262a50e78a4af0f"
+
+[[file]]
+name = "cr_mix_0131"
+source = "synthetic"
+path = "cr_mix_0131.step"
+sha256 = "d0ea4d4a8be4efc3d349faf9fe0d77a9f94b7107f2a5efd8a41b7f125b3e427b"
+
+[[file]]
+name = "cr_mix_0132"
+source = "synthetic"
+path = "cr_mix_0132.step"
+sha256 = "1a6f4f17204faebee97b098e0bea9f7afe1aa14dacaf880006f434c8283c26ad"
+
+[[file]]
+name = "cr_mix_0134"
+source = "synthetic"
+path = "cr_mix_0134.step"
+sha256 = "d72769e7c6bc9d02be36c82b0b44613603cb95af654341e80daafc7bda784739"
+[[file]]
+name = "cr_plate_0018"
+source = "synthetic"
+path = "cr_plate_0018.step"
+sha256 = "a4a3b9245946b873b9f686d0c1de902aff54586ab82d573927f7e9ff6c65651c"
+
+[[file]]
+name = "cr_shaft_0005"
+source = "synthetic"
+path = "cr_shaft_0005.step"
+sha256 = "96c79e39c575727b41ddc9a61a431fe958b16bc78823ae39dd3b2e2f7d6b8acc"
+
+[[file]]
+name = "cr_shaft_0029"
+source = "synthetic"
+path = "cr_shaft_0029.step"
+sha256 = "3b2d75203f2ed5b65d572c6dfff68c8b61f18b7c82864506d495ec0c3110a96f"
+
+[[file]]
+name = "cr_spline_block_0020"
+source = "synthetic"
+path = "cr_spline_block_0020.step"
+sha256 = "5059ad0be0be30a2548a39c7e5e7888412671647088bbbfca970ad9ba9187fbc"
+
+[[file]]
+name = "cr_spline_block_0024"
+source = "synthetic"
+path = "cr_spline_block_0024.step"
+sha256 = "aee08f322c85ca4f81eed5f47187439be1996329c79d077c37662cc3edbf3443"
+
+[[file]]
+name = "cr_spline_block_0026"
+source = "synthetic"
+path = "cr_spline_block_0026.step"
+sha256 = "0a44be21dc167626b3dbd823c120177769ed19b16cc7e6b41e048774fd4800a3"
+
+[[file]]
+name = "cr_washer_0008"
+source = "synthetic"
+path = "cr_washer_0008.step"
+sha256 = "8130064d3e160af3acdcaa2db6f225f1896d395fdf92fe17b900c0654381ea83"
+
