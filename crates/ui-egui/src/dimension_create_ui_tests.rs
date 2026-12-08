@@ -2624,6 +2624,26 @@ fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
     crate::feature_dims::clicked(&mut h.app, None, None);
     assert_eq!(h.app.viewport.edit_dimensions, None, "a click on nothing hides them");
 
+    // A feature picked whole (its row, or the Features selection mode) shows what a click on
+    // one of its faces does: its values and its sketch's dimensions.
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: extrude }), None);
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the extrude's values");
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "and its sketch's dimensions");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_some(), "with the Distance's arrowhead");
+    h.app.run("select.mode", json!({"mode": "features"})).unwrap();
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None);
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Feature { .. }]), "{:?}", h.app.session.selection);
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "a click in the Features mode shows them too");
+    h.app.run("select.mode", json!({"mode": "faces"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "Esc hides them");
+
     // The row again turns it off: the click only selects.
     let row = dimensions_on_click_row(&h);
     h.app.run(&row.id, row.params.clone().unwrap_or_default()).unwrap();

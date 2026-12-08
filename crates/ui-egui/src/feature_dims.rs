@@ -450,7 +450,8 @@ pub(crate) fn cancel() {
 /// A plain click picked `sel` in the view: a face shows the values of the feature that made it
 /// and the dimensions of that feature's sketch, as Edit Dimensions does (#6642); a finished
 /// sketch's curve, point or profile (`sketch`, the sketch the hit was on), or the sketch itself,
-/// shows that sketch's dimensions; anything else hides them. Nothing shows while a window, a
+/// shows that sketch's dimensions; a feature picked whole shows what a click on its face does;
+/// anything else hides them. Nothing shows while a window, a
 /// tool or a sketch is open. In an assembly (two or more components, `template::is_assembly`) a
 /// click on a component picks it to move and join, so only a face or a sketch of the active
 /// component shows them; Edit Dimensions in a face's menu still shows any.
@@ -482,6 +483,15 @@ pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, 
                 .body(body)
                 .filter(|b| !assembly || (active != 0 && doc.model_body_component(b) == active))
                 .and_then(|b| crate::context_menu::face_feature(app, b, *index));
+            match crate::context_menu::feature_and_sketch(app, feature) {
+                (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
+                _ => None,
+            }
+        }
+        // A feature picked whole (its Browser or history row, or the Features selection mode):
+        // its values and its sketch's dimensions, as a click on one of its faces shows.
+        Some(solidcraft_engine::Sel::Feature { id }) => {
+            let feature = doc.feature(*id).filter(|f| !f.suppressed && (!assembly || f.component == active)).map(|f| f.id);
             match crate::context_menu::feature_and_sketch(app, feature) {
                 (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
                 _ => None,

@@ -1238,6 +1238,8 @@ fn select_one(app: &mut SolveApp, id: u64) {
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = Some(anchor_key(id));
     let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
+    // Its dimensions on the model, as a click on one of its faces shows them (#6642).
+    crate::feature_dims::clicked(app, Some(&solidcraft_engine::Sel::Feature { id }), None);
 }
 
 /// Ctrl+click on a feature: add it to the selection, or take it out.

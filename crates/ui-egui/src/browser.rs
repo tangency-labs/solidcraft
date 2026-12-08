@@ -1353,10 +1353,9 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
         app.tree.picked_components.clear();
         app.tree.picked_joints.clear();
         let _ = app.run("select.set", json!({ "items": [sel.clone()] }));
-        // A sketch's row shows its dimensions on the model, as a click on it there does (#6642).
-        if let Sel::Feature { id } = sel
-            && app.session.doc.sketch(id).is_ok()
-        {
+        // A sketch's or a feature's row shows its dimensions on the model, as a click on it
+        // there does (#6642).
+        if let Sel::Feature { .. } = sel {
             crate::feature_dims::clicked(app, Some(&sel), None);
         }
     }
