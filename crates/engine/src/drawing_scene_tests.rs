@@ -1024,6 +1024,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -2683,6 +2684,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3080,6 +3082,7 @@ fn a_views_box_is_what_it_draws() {
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3334,6 +3337,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             why: None,
             hatches: Vec::new(),
             chord_mm: None,
+            fonts: Vec::new(),
         },
     )
 }
@@ -3677,6 +3681,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -3731,6 +3736,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -3845,6 +3851,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -7511,6 +7518,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -7688,6 +7696,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -10394,6 +10403,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             why: None,
             hatches: Vec::new(),
             chord_mm: Some(CHORD_MM),
+            fonts: Vec::new(),
         }
     };
     let centre = Vec2::new(150.0, 150.0);
