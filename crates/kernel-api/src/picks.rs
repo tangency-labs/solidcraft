@@ -9,7 +9,6 @@ use cad_values::Vec3;
 
 use crate::Backend;
 use crate::modelling::SplitTool;
-use crate::vec_maths::VecMaths;
 
 /// A cylindrical face of a body: where its axis is, which way, its radius, the extent of the face
 /// along the axis (from the axis point), and whether it is a hole (the material outside the
@@ -25,12 +24,11 @@ pub struct CylinderFace {
 }
 
 impl CylinderFace {
-    /// How far `p` is from the face: off its cylinder, and past its ends along the axis.
+    /// How far `p` is from the face: off its cylinder, and past its ends along the axis
+    /// (`cad-geom`'s [`cad_geom::surf::off_cylinder_face`]).
     #[must_use]
     pub fn off(&self, p: Vec3) -> f64 {
-        let v = p - self.axis_point;
-        let along = v.dot(*self.axis);
-        ((v - *self.axis * along).len() - self.radius).abs() + (self.start - along).max(along - self.end).max(0.0)
+        cad_geom::surf::off_cylinder_face(self.axis_point, *self.axis, self.radius, [self.start, self.end], p)
     }
 }
 
