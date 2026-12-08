@@ -99,7 +99,7 @@ pub struct OpenAxis {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    /// When the last frame handed the ball's turn on, for the time it stands for.
+    /// When the last frame took the ball's turn, for the time the next one stands for.
     last_frame: Option<Instant>,
 }
 
@@ -161,15 +161,15 @@ impl OpenAxis {
         if app.space_mouse.bridge.is_none() {
             app.space_mouse.bridge = server;
         }
+        // The turn taken above is what came since the last frame, read or not.
+        let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
+        self.last_frame = Some(now);
         let Some(device) = reading else {
-            self.last_frame = None;
             if app.space_mouse.device.as_deref().is_some_and(|device| device.starts_with(OPENAXIS_DEVICE_PREFIX)) {
                 app.space_mouse.device = None;
             }
             return;
         };
-        let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
-        self.last_frame = Some(now);
         cap_shares_frame(app, ctx, device, shares(turned, seconds), arrived, seconds);
     }
 }
