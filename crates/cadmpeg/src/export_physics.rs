@@ -24,7 +24,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use cadmpeg_ir::design::construction::{Construction, ConstructionInput, FrameAxis, FrameValue, InputReference, InputRole, PostStep, Relation, Subject};
+use cadmpeg_ir::design::construction::{
+    Construction, ConstructionInput, FrameAxis, FrameValue, InputReference, InputRole, PostStep, Relation, Subject,
+};
 use cadmpeg_ir::design::container::{Container, UnorderedKind};
 use cadmpeg_ir::design::dimension::Dimension;
 use cadmpeg_ir::design::feature::{Feature, FeatureDefinition, FeatureOperation};
@@ -161,7 +163,13 @@ fn connector(path: Option<Vec<OccurrenceId>>, frame: Transform) -> JointConnecto
 }
 
 /// A `Joint` feature named `name`, of the root definition `root`.
-fn joint_feature(n: usize, name: String, kind: DesignKind, connectors: [JointConnector; 2], root: Option<&ProductDefinitionId>) -> Result<Feature, String> {
+fn joint_feature(
+    n: usize,
+    name: String,
+    kind: DesignKind,
+    connectors: [JointConnector; 2],
+    root: Option<&ProductDefinitionId>,
+) -> Result<Feature, String> {
     let joint = DesignJoint { connectors, kind, alignment: None, native_options: BTreeMap::new(), source_settings: BTreeMap::new() };
     Ok(Feature {
         id: id::<FeatureId>("joint", n)?,
@@ -281,7 +289,13 @@ pub(crate) fn build(
             continue;
         };
         let connectors = [connector(None, world), connector(Some(route), Transform::identity())];
-        let joint = joint_feature(out.joints.len(), format!("{} grounded", name.replace('/', "_")), motion(JointMotion::Rigid, Vec::new()), connectors, root.as_ref())?;
+        let joint = joint_feature(
+            out.joints.len(),
+            format!("{} grounded", name.replace('/', "_")),
+            motion(JointMotion::Rigid, Vec::new()),
+            connectors,
+            root.as_ref(),
+        )?;
         out.joints.push(joint);
     }
     // Every written placement of a component with mass moves as a rigid body, joined or not
@@ -325,7 +339,12 @@ pub(crate) fn build(
             material: None,
         });
     }
-    out.scenes.push(PhysicsScene { id: id::<PhysicsSceneId>("scene", 0)?, name: Some("PhysicsScene".into()), gravity_direction: None, gravity_magnitude: None });
+    out.scenes.push(PhysicsScene {
+        id: id::<PhysicsSceneId>("scene", 0)?,
+        name: Some("PhysicsScene".into()),
+        gravity_direction: None,
+        gravity_magnitude: None,
+    });
     Ok(out)
 }
 
@@ -436,7 +455,14 @@ pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, Joi
         _ => Err(format!("its ratio {} has no PhysX form", link.ratio)),
     };
     let joints = |a: &FeatureId, b: &FeatureId| {
-        let pick = |f: &FeatureId| Picked { target: PickTarget::Feature(f.clone()), context: None, native: None, domain: None, witness: None, resolved: None };
+        let pick = |f: &FeatureId| Picked {
+            target: PickTarget::Feature(f.clone()),
+            context: None,
+            native: None,
+            domain: None,
+            witness: None,
+            resolved: None,
+        };
         Members::new(vec![pick(a), pick(b)])
             .map(|members| Selection { at: Anchor::Current, picks: Picks::Named(members), native: None })
             .map_err(|_| "its joints are not two".to_string())
@@ -502,11 +528,19 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         JointKind::Rigid => motion(JointMotion::Rigid, Vec::new()),
         JointKind::Revolute => motion(
             JointMotion::Revolute { axis },
-            range(0).and_then(|(min, max)| bounds(min, max, Angle::new)).map(|b| AxisLimits::Rotation { axis, limits: Some(b), rest: None }).into_iter().collect(),
+            range(0)
+                .and_then(|(min, max)| bounds(min, max, Angle::new))
+                .map(|b| AxisLimits::Rotation { axis, limits: Some(b), rest: None })
+                .into_iter()
+                .collect(),
         ),
         JointKind::Slider => motion(
             JointMotion::Slider { axis },
-            range(0).and_then(|(min, max)| bounds(min, max, Length::new)).map(|b| AxisLimits::Translation { axis, limits: Some(b), rest: None }).into_iter().collect(),
+            range(0)
+                .and_then(|(min, max)| bounds(min, max, Length::new))
+                .map(|b| AxisLimits::Translation { axis, limits: Some(b), rest: None })
+                .into_iter()
+                .collect(),
         ),
         JointKind::Cylindrical => {
             unlimited("cylindrical");
