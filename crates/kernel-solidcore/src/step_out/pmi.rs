@@ -21,6 +21,9 @@
 //! - an angle between two features is an `ANGULAR_LOCATION` with its value and limits as
 //!   plane angles in the export's angle unit, `.SMALL.` for an angle under 180°, `.LARGE.` for a
 //!   reflex one and `.EQUAL.` for a straight one;
+//! - a size of several like features (`4X Ø6`) is a `DIMENSIONAL_SIZE` on a
+//!   `COMPOSITE_GROUP_SHAPE_ASPECT` described as `pattern of features`, related by a
+//!   `SHAPE_ASPECT_RELATIONSHIP` to one shape aspect per feature (RP 4.1, §6.4.1);
 //! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
 //!   with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
@@ -214,6 +217,9 @@ impl PmiSize {
 pub enum PmiMeasured {
     /// A size of one feature (`DIMENSIONAL_SIZE`), on its faces or edges.
     Size { size: PmiSize, items: Vec<PmiItem> },
+    /// One size of two or more like features (`4X Ø6`): a `DIMENSIONAL_SIZE` on a pattern of
+    /// features, each feature given by its faces or edges.
+    PatternSize { size: PmiSize, features: Vec<Vec<PmiItem>> },
     /// A linear distance between two features (`DIMENSIONAL_LOCATION`, `linear distance`).
     Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
     /// An angle between two features (`ANGULAR_LOCATION`): the dimension's value and deviations
@@ -523,6 +529,22 @@ pub fn write_pmi(
                     (feature, rep)
                 }
             },
+            PmiMeasured::PatternSize { size, features } => {
+                if d.datum.is_some() {
+                    return Err(invalid("a pattern of features establishing a datum is not written"));
+                }
+                if features.len() < 2 {
+                    return Err(invalid("a pattern of features needs two features or more"));
+                }
+                let group = out.add(&format!("COMPOSITE_GROUP_SHAPE_ASPECT('','pattern of features',{},.T.)", r(pds)));
+                let mut rep = 0;
+                for items in features {
+                    let (member, member_rep) = aspect(&mut out, items)?;
+                    out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(group), r(member)));
+                    rep = member_rep;
+                }
+                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(group), string(size.name()))), rep)
+            }
             PmiMeasured::Distance { .. } | PmiMeasured::Angle { .. } if d.datum.is_some() => {
                 return Err(invalid("only a size's feature can establish a datum"));
             }

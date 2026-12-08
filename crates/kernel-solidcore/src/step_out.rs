@@ -1057,6 +1057,52 @@ mod tests {
         }
     }
 
+    /// One size of like features is a `DIMENSIONAL_SIZE` on a `COMPOSITE_GROUP_SHAPE_ASPECT`
+    /// described as `pattern of features`, related to one shape aspect per feature, each with its
+    /// face's usage (CAx-IF PMI recommended practice 4.1, §6.4 and §6.4.1).
+    #[test]
+    fn a_size_of_like_features_is_written_on_a_pattern_of_features() {
+        let side = |p: &StepPmi| match &p.dimensions[0].measured {
+            PmiMeasured::Size { items, .. } => items.clone(),
+            _ => panic!("the first dimension is a size"),
+        };
+        let pattern = move |p: &mut StepPmi| {
+            let pin = side(p);
+            let face = vec![PmiItem::Face(PmiFace { body: 0, face: 0 })];
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin, face] };
+        };
+        let text = dimension_export(pattern).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let groups = named("COMPOSITE_GROUP_SHAPE_ASPECT");
+        let [(group, g)] = groups.as_slice() else { panic!("one pattern\n{text}") };
+        assert_eq!(g.params()[1].as_str(), Some("pattern of features"));
+        let members: Vec<u64> = named("SHAPE_ASPECT_RELATIONSHIP")
+            .iter()
+            .filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group))
+            .map(|(_, r)| r.params()[3].as_ref_id().unwrap())
+            .collect();
+        assert_eq!(members.len(), 2, "{text}");
+        for m in &members {
+            assert_eq!(ex.get(*m).unwrap().name(), "SHAPE_ASPECT");
+            let usages = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(*m)).count();
+            assert_eq!(usages, 1, "{text}");
+        }
+        let sizes: Vec<_> = named("DIMENSIONAL_SIZE").into_iter().map(|(_, d)| d.params()[0].as_ref_id()).collect();
+        assert!(sizes.contains(&Some(*group)), "{text}");
+        // One feature is no pattern, and a pattern does not establish a datum here.
+        let one = move |p: &mut StepPmi| {
+            let pin = side(p);
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin] };
+        };
+        assert!(matches!(dimension_export(one).2, Err(KernelError::Invalid(_))));
+        let datum = move |p: &mut StepPmi| {
+            pattern(p);
+            p.dimensions[0].datum = Some("A".into());
+        };
+        assert!(matches!(dimension_export(datum).2, Err(KernelError::Invalid(_))));
+    }
+
     fn collect_refs(p: &[p21::Param], out: &mut Vec<u64>) {
         for x in p {
             match x {
