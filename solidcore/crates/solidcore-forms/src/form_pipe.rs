@@ -1,8 +1,8 @@
 //! Arc-length sampling and branch clearances of sampled Form pipe paths.
 
-use crate::eval::vec::VecExt;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+use solidcore_kernel::eval::vec::VecExt;
+use solidcore_kernel::math::det;
+use solidcore_kernel::{Result, SolidError, Vec3};
 
 pub mod junction;
 pub mod sweep;
