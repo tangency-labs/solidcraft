@@ -290,6 +290,23 @@ fn a_box_with_every_edge_rounded_has_eight_g2_corners() {
     assert_eq!(m.faces, 6 + 12 + 8);
 }
 
+/// The sewn G2 corners' check reads the volume's sign from which way the shell faces, not from
+/// integrating it: the same verdict as the full check, on the rounded box, and on the box turned
+/// inside out (its faces facing in: refused either way).
+#[test]
+fn the_facing_check_gives_the_full_checks_verdict() {
+    let (body, edges) = box_corner();
+    let g2 = fillet_g2_corners(&body, &edges, 5.0, &[]).unwrap();
+    assert!(g2.validity_facing_out().is_empty(), "{:?}", g2.validity_facing_out());
+    assert_eq!(g2.validity_facing_out(), g2.validity());
+    let all: Vec<(usize, bool)> = (0..body.face_count()).map(|f| (f, true)).collect();
+    let flipped = crate::surfaces::taken(&body, body.record(), &all).unwrap();
+    let full = flipped.validity();
+    eprintln!("the box turned inside out: {full:?}");
+    assert!(!full.is_empty());
+    assert_eq!(flipped.validity_facing_out(), full);
+}
+
 /// What the G2 corner cannot do is refused: a setback naming no corner, one that does not reach
 /// past where the rounds meet; two rounded edges at a corner are no G2 corner, the plain fillet.
 #[test]
@@ -416,9 +433,9 @@ fn issue_20961_corner() -> Body {
 /// off the face, it bends to under 1 mm, which refused every wall past 0.979. A 1.25 wall now
 /// builds one valid solid whose wall is at most the kept faces' area times its thickness (each
 /// point of the wall is within the thickness of a kept face, none of which curves tighter),
-/// and a 2 wall is refused as folding at once, naming the largest wall that works between the
-/// two (the face's least radius: on the face, near where a round's section ends on the side,
-/// the patch bends to about 1.46); a wall just under it builds.
+/// and a 2 wall is refused as folding at once, naming the bound the wall must be under between
+/// the two (the face's least radius: on the face, near where a round's section ends on the side,
+/// the patch bends to about 1.46, rounded up); a wall just under it builds.
 #[test]
 fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let g2 = issue_20961_corner();
@@ -431,10 +448,10 @@ fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let upper = 1.25 * (solid.area - bottom);
     assert!(m.volume > 0.0 && m.volume <= upper, "wall volume {} (at most {upper})", m.volume);
     let refused = shell(&g2, &open, 2.0).unwrap_err().to_string();
-    // the largest wall the fold test names, and a wall just under it (as a thinner wall was
-    // tried before the refusal named the bound at once) builds
+    // the bound the fold test names, and a wall just under it (as a thinner wall was tried
+    // before the refusal named the bound at once) builds
     let named: f64 = refused
-        .split("the largest wall that works on that side is ")
+        .split("on that side the wall must be thinner than ")
         .nth(1)
         .and_then(|w| w.split(" mm").next())
         .and_then(|w| w.parse().ok())

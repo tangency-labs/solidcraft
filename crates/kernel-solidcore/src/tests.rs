@@ -806,28 +806,43 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     assert!((m.volume - 59989.479992).abs() < 1e-6, "{}", m.volume);
     assert_eq!(s.record().shells.len(), 2);
     let e = shell(&b, &[], 12.5).unwrap_err().to_string();
-    for words in ["the wall is too thick: it leaves no room inside the body", "a wall of 12.5 mm needs a point more than 12.50005 mm in"] {
+    for words in [
+        "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
+        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+    ] {
         assert!(e.contains(words), "{e}");
     }
     let deepest = e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
     assert!(deepest.is_some_and(|d| d > 12.499 && d <= 12.5), "{e}");
-    // the words for each kind of answer the room test gives: the kernel says which
+    // the words for each kind of answer the room test gives: the kernel says which. None of them
+    // proves there is no room, so all four share the one heading that says the wall may be too
+    // thick, the sizes, and the remedy; only what the search found differs.
     let words = |deepest, unproved| {
         let e = solidcraft_smlib::Error::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest, unproved };
         crate::offset_backend::refused("shell", Some(2.0), e).to_string()
     };
-    assert!(
-        words(Some(1.5), false).ends_with(
-            "a wall of 2 mm needs a point more than 2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); the deepest point the search found is 1.5 mm in"
-        ),
-        "{}",
-        words(Some(1.5), false)
-    );
+    let full = |found: &str| {
+        format!(
+            "invalid input: shell: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of 2 mm needs a point more than \
+             2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); {found}; try a thinner wall"
+        )
+    };
+    assert_eq!(words(Some(1.5), false), full("the deepest point the search found is 1.5 mm in"));
     // found past what was needed but not proved, and found short of it but between `wall` and
     // `needs` (no longer worded by comparing the two here)
-    assert!(words(Some(2.5), true).ends_with("; a point 2.5 mm in was found, but its distance from the faces could not be proved"));
-    assert!(words(Some(2.00002), false).ends_with("; the deepest point the search found is 2.00002 mm in"));
-    assert!(words(None, false).ends_with("; the search reached no point inside it"));
+    assert_eq!(words(Some(2.5), true), full("a point 2.5 mm in was found, but its distance from the faces could not be proved"));
+    assert_eq!(words(Some(2.00002), false), full("the deepest point the search found is 2.00002 mm in"));
+    assert_eq!(words(None, false), full("the search reached no point inside the body"));
+    // the bare refusals (no sizes) keep the same claim: "may", with the remedy
+    let bare = |op: &str| crate::offset_backend::refused(op, None, solidcraft_smlib::Error::NoRoom).to_string();
+    assert_eq!(
+        bare("thicken"),
+        "invalid input: thicken: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"
+    );
+    assert_eq!(
+        bare("offset faces"),
+        "invalid input: offset faces: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+    );
 }
 
 /// #14346: a loft through three sections whose corners lie on straight lines has flat sides.
@@ -3020,8 +3035,9 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
     }
 }
 
-/// The cache-budget estimate counts faces and edge uses on the record: 2048 bytes a face and
-/// 512 + 96 an edge use.
+/// The cache-budget estimate counts faces and edge uses on the record, 2048 bytes a face and
+/// 512 + 96 an edge use, and adds what the record holds on the heap and the record itself
+/// (#19629).
 #[test]
 fn retained_bytes_matches_the_iterator_counts() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
@@ -3031,8 +3047,25 @@ fn retained_bytes_matches_the_iterator_counts() {
         let r = body.record();
         let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
         let walked = r.faces.len() * 2048 + uses * (512 + 96);
-        assert_eq!(body.retained_bytes(), walked);
+        assert_eq!(body.retained_bytes(), walked + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
     }
+}
+
+/// A body with a spline wall is charged its spline (#19629): the loft over the arch has a
+/// B-spline wall, and its charge is the topology's plus exactly what its record holds.
+#[test]
+fn retained_bytes_charges_a_spline_wall_by_its_record() {
+    let secs = [(Plane::XY, arch_section(1.0, &[])), (Plane::XY.offset(30.0), arch_section(0.6, &[]))];
+    let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+    let loft = crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale).unwrap();
+    let r = loft.record();
+    assert!(r.faces.iter().any(|f| matches!(
+        f.nurbs.as_ref().unwrap_or(&f.surface),
+        solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+    )));
+    let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
+    let topology = r.faces.len() * 2048 + uses * (512 + 96);
+    assert_eq!(loft.retained_bytes(), topology + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
@@ -3782,7 +3815,7 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
 fn edge_near(b: &Body, p: Vec3) -> usize {
     let record = b.record();
     let off = |e: &solidcore_record::brep::Edge| {
-        let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=1024).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 1024.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -4266,11 +4299,21 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
+    // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
+    // refusal says where and why and names no size, rather than one that does not build.
     for r in [8.0, 5.0] {
-        let Err(KernelError::TooLarge(why)) = fillet(&body, &chain, r) else { panic!("{r}: refused as too large") };
+        let start = std::time::Instant::now();
+        let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
+        let alone = start.elapsed();
+        let start = std::time::Instant::now();
+        let refused = fillet(&body, &chain, r);
+        eprintln!("foot round r {r}: estimate alone {alone:?}, with its one build {:?}", start.elapsed());
+        assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
+        let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert_eq!(named_fit(&why), None, "{r}: {why}");
     }
+    assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.
@@ -4377,18 +4420,19 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
 
 #[test]
 fn iso_line_across_a_round_hole_stops_at_both_sides() {
-    use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_ops::eval_surface::ExactSurface;
     let region = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
     let body = extrude(&Plane::XY, &[region], 0.0, 5.0).unwrap().pop().unwrap();
     let (fi, face) = body.record().faces.iter().enumerate().find(|(_, f)| f.loops.len() == 2).unwrap();
-    let surface = SurfaceEval::new(face.parameters()).unwrap();
+    let surface = ExactSurface::new(face.parameters()).unwrap();
     let center = Vec3::new(20.0, 15.0, surface.point([0.0, 0.0]).unwrap().z);
     let uv = surface.project(center, None, 1e-7).unwrap();
     let dir = surface.partials(uv[0], uv[1]).unwrap()[1][0].normalized().unwrap();
     let sections = iso_curves(&body, fi, center + dir * 8.0, true).unwrap();
     assert_eq!(sections.len(), 2);
     for ((curve, range), end) in sections.iter().zip([1, 0]) {
-        let point = CurveEval::new(curve).unwrap().point(range[end]).unwrap();
+        let point = ExactCurve::read(curve).unwrap().point(range[end]).unwrap();
         assert!((point.dist(center) - 5.0).abs() < 1e-7);
     }
 }
@@ -4641,7 +4685,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         SpaceBezier::new(&ctrl).unwrap()
     };
     let flat = span(0.0);
-    let n = PathSeg::plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
     assert!(n.cross(Vec3::Z).len() < 1e-9, "{n:?}");
     let peak = (0..=4000).map(|i| flat.point(i as f64 / 4000.0).unwrap().z.abs()).fold(0.0, f64::max);
     assert!(peak == 0.0);
@@ -4654,7 +4698,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let d = bowed.derivative(k as f64 / 8.0).unwrap();
         assert!(d.z.abs() <= 1e-9 * d.len(), "level at {k}/8: {d:?}");
     }
-    assert_eq!(PathSeg::plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
     let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
@@ -4669,9 +4713,9 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let b = tilted(lift);
         vec![PathSeg::Bezier(b), PathSeg::Line { a: b.end(), b: at(30.0, 10.0, 0.0) }]
     };
-    let n = PathSeg::plane_normal(&path(0.0), 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
-    assert_eq!(PathSeg::plane_normal(&path(1e-3), 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
 /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
@@ -4730,5 +4774,38 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
-    assert!(no_room.to_string().contains("the face moves in too far"), "{no_room}");
+    assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
+}
+
+/// #27978: cutting a blind cylinder through an extruded wall tilted ~2.7e-7 rad from the
+/// cylinder axis produces a very eccentric plane-cylinder intersection ellipse (`rx ≈ 1.67e7`).
+/// Re-importing the boolean result through `check_decoded` must pass `SmEllipse::Test #1`
+/// rather than keeping stale affine-angle endpoints from the record.
+#[test]
+fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
+    let p0 = Vec2::new(4.000_000_344_917_806, -15.0);
+    let p1 = Vec2::new(4.0, -16.282_48);
+    let p2 = Vec2::new(10.0, -16.282_48);
+    let p3 = Vec2::new(10.0, -15.0);
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: p1, b: p2 }, Seg2::Line { a: p2, b: p3 }, Seg2::Line { a: p3, b: p0 }],
+        },
+        holes: vec![],
+    };
+    let slab = crate::build::extrude(&Plane::XY, &[region], -200.0, 200.0).unwrap().remove(0);
+    let cyl = crate::build::cylinder(Vec3::new(0.01, -26.0, 174.99), Vec3::Y, 4.5, 15.0).unwrap();
+    let body = crate::ops::boolean(&slab, &cyl, crate::BoolOp::Cut).unwrap().expect("non-empty cut");
+    match crate::validation::check_decoded("SMLib boolean", body.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("decoded check refused: {detail}"),
+    }
+    let dy = 16.282_48 - 15.0;
+    let slab_vol = 400.0 * dy * (6.0 - 0.5 * (p0.x - p1.x));
+    let r = 4.5_f64;
+    let d = 3.99_f64;
+    let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let expected_vol = slab_vol - seg_area * dy;
+    let vol = body.volume_at(1e-6).unwrap();
+    assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }

@@ -3,24 +3,42 @@
 //! kernel that stops with it (a sketch solve), and the code of the kernel's last failed call.
 
 use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::runtime::Runtime;
 
 pub use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode};
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::Stub;
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel whose runtime this is.
+#[cfg(feature = "solidcore")]
 fn kernel() -> Solidcore {
     match which(OpKind::Runtime) {
         Which::Solidcore => Solidcore,
     }
 }
 
+/// The stub kernel, whose runtime this is in the stub build.
+#[cfg(not(feature = "solidcore"))]
+fn kernel() -> Stub {
+    match which(OpKind::Runtime) {
+        Which::Stub => Stub,
+    }
+}
+
 /// A shared, cooperative stop: clones share it, cancelling any clone stops every one, and work
 /// polls it at points fixed by the work itself, never by a clock.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(<Solidcore as Runtime>::CancelToken);
+pub struct CancelToken(TokenForm);
+
+#[cfg(feature = "solidcore")]
+type TokenForm = <Solidcore as Runtime>::CancelToken;
+#[cfg(not(feature = "solidcore"))]
+type TokenForm = crate::stub::Token;
 
 impl CancelToken {
     /// A token that is not cancelled.

@@ -1465,9 +1465,10 @@ fn end_passing_over_end_face(
         operation,
         crate::error::blend::BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
     )
-    .with_fit(crate::error::Fit::new(
+    .with_fit(crate::error::Fit::closed(
         fit,
         crate::error::FitMeasure::Radius,
+        crate::error::Bound::AtMost,
         edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
     ));
     if let Some(v) = vertex {
@@ -3719,6 +3720,24 @@ impl<'target> FilletSession<'target> {
     pub fn set_roll_over_pass(&mut self, ends: Vec<VertexId>) {
         self.executive.set_roll_over_pass(!ends.is_empty());
         self.objects.roll_over_ends = ends;
+    }
+
+    /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
+    /// adds material) whose rail runs off its face across convex rims is trimmed by the
+    /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
+    /// overflow. On by default; the ops blend turns it off only to build again a blend that
+    /// took the trim ([`Self::took_concave_overflow_trim`]) and then failed, so it gets the
+    /// refusal it had before the trim. Set it before [`Self::do_filleting`].
+    pub fn set_concave_overflow_trim(&mut self, on: bool) {
+        self.executive.concave_overflow_trim = on;
+    }
+
+    /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
+    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
+    /// outcome.
+    #[must_use]
+    pub fn took_concave_overflow_trim(&self) -> bool {
+        self.executive.took_concave_overflow_trim
     }
 
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
@@ -6940,6 +6959,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
         self.classification()
             .classify(k, target, pseudo, face, class)
     }
+    fn trims_concave_overflow(&self) -> bool {
+        self.executive.concave_overflow_trim
+    }
     fn continued_cliff(&self, vertex: VertexId, edge: EdgeId) -> Option<FaceId> {
         use crate::blend::blend_corner::BlendCornerEvent;
         let corner = session_corner_of_vertex(self.executive, vertex)?;
@@ -7260,7 +7282,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        if corner.corner_type() != FilletCornerType::NByTwo || !corner.is_mitre() {
+        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
+        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        let coupled = corner.tight_corner.is_some()
+            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+        if !coupled {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;
@@ -10442,9 +10468,10 @@ impl SessionObjects<'_> {
             crate::blend::fillet_executive::p3::FitKind::Radius,
         );
         let mut failure = crate::error::Failure::new(OP_JOIN, BlendFailure::NoRoom(reason))
-            .with_fit(crate::error::Fit::new(
+            .with_fit(crate::error::Fit::closed(
                 fit,
                 crate::error::FitMeasure::Radius,
+                crate::error::Bound::AtMost,
                 edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
             ));
         if let Some(v) = vertex {

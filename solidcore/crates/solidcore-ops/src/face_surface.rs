@@ -484,43 +484,66 @@ pub fn analytic_on_written_form(
     }
 }
 
-/// Whether every face beside the planar face `face` of `record` is a straight wall square to it:
-/// a plane square to it, a cylinder whose axis runs along its normal, or a B-spline surface that
-/// is a straight extrusion along its normal. Those are the walls a loft end square to the face
-/// meets with G1, G2 and G3 exactly: the end's prism is the wall itself. A drafted wall, a cone,
-/// a round or any other face is not. The kernel decides (`query::walls_square`); this reads the
-/// faces beside `face` off the record's edge uses. `None` when `face` is past the record's or is
-/// not a plane.
+use solidcore::query::walls_square::Wall;
+
+/// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)
+/// follows the faces beside it: the kernel's [`walls_draft`](solidcore::query::walls_square::walls_draft)
+/// of each face beside it, along every edge they share, with the two faces' outward normals at
+/// that edge's middle ([`crate::Body::face_normal_at_edge`]). A normal the kernel cannot give
+/// there (no side faces out, a pole) makes it [`Draft::Other`]. `None` when `face` is past the
+/// record's or is not a plane.
 #[must_use]
-pub fn walls_square_to(record: &Brep, face: usize) -> Option<bool> {
-    use solidcore::query::walls_square::walls_square;
+pub fn walls_draft_to(
+    body: &crate::Body,
+    order: &crate::order::Order,
+    record: &Brep,
+    face: usize,
+) -> Option<Draft> {
+    use solidcore::query::walls_square::{walls_draft, WallAt};
     let f = record.faces.get(face)?;
-    let mut beside: Vec<usize> = f
-        .loops
-        .iter()
-        .flat_map(|l| match l {
-            Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
-            Loop::Vertex { .. } => Vec::new(),
-        })
-        .filter_map(|e| record.edges.get(e))
-        .flat_map(|e| e.uses.iter().map(|u| u.face as usize))
-        .filter(|g| *g != face)
-        .collect();
-    beside.sort_unstable();
-    beside.dedup();
-    let walls: Vec<_> = beside
-        .iter()
-        .map(|g| {
-            record
-                .faces
-                .get(*g)
-                .map_or(Wall::Other, |w| wall(&w.surface))
-        })
-        .collect();
-    walls_square(&wall(&f.surface), &walls)
+    if !matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) {
+        return None;
+    }
+    let mut beside = Vec::new();
+    for e in f.loops.iter().flat_map(|l| match l {
+        Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
+        Loop::Vertex { .. } => Vec::new(),
+    }) {
+        let Some(edge) = record.edges.get(e) else {
+            return Some(Draft::Other);
+        };
+        for g in edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .filter(|g| *g != face)
+        {
+            let at = (|| {
+                let normal = body.face_normal_at_edge(order, e, g).ok()?.value;
+                let face_normal = body.face_normal_at_edge(order, e, face).ok()?.value;
+                let wall = record
+                    .faces
+                    .get(g)
+                    .map_or(Wall::Other, |w| wall(&w.surface));
+                Some(WallAt {
+                    wall,
+                    normal,
+                    face_normal,
+                })
+            })();
+            match at {
+                Some(at) => beside.push(at),
+                None => return Some(Draft::Other),
+            }
+        }
+    }
+    walls_draft(&wall(&f.surface), &beside)
 }
 
-use solidcore::query::walls_square::Wall;
+pub use solidcore::query::walls_square::Draft;
 
 /// A record surface as the kernel's [`walls_square`](solidcore::query::walls_square::walls_square)
 /// takes it.
@@ -540,6 +563,10 @@ fn wall(s: &Surface) -> Wall {
             v_point: *v_point,
         },
         Surface::Cylinder { frame, .. } => Wall::Cylinder {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Cone { frame, .. } => Wall::Cone {
             x: frame.x_axis,
             y: frame.y_axis,
         },

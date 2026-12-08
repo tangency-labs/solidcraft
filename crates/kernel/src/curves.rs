@@ -1,59 +1,131 @@
 //! The router's curves and fitting ([`solidcraft_kernel_api::Curves`]), as
 //! `solidcraft_kernel::curves`: free curves queried, fit and control splines checked and fitted,
 //! pcurves evaluated, point lists matched.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Curves;
+use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::curves::{RationalCurveRef, RimPiece};
 use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::{Curves, OpKind};
 
-pub use solidcraft_kernel_api::curves::{CurveRefused, CurveSample};
+pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::NO_KERNEL;
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// A certified upper bound on the gap between two complete fitted rims, each its pieces in order:
+/// a rational restriction and the interval of the rim it covers. Each flag reverses the
+/// corresponding rim. `None` means the tolerance could not be certified.
+pub fn rational_rim_gap(
+    first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_gap(first, second, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
+    }
+}
+
+/// Certify the fitted rim against a native unit-domain B-spline, accounting for rounding
+/// while inserting knots. Debits the caller's remaining work allowance.
+pub fn rational_rim_to_native_gap(
+    fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    native: RationalCurveRef<'_>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_to_native_gap(fitted, native, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
+    }
+}
 
 /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
 pub fn piece_plane_crossings(pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.piece_plane_crossings(pieces, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// Where `curve` over `interval` meets `plane`: lying in it, or its isolated points and parts.
 pub fn plane_section(curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<PlaneSection, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_section(curve, interval, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The point of `curve` nearest `p`, within `tolerance`; `None` where the solve finds none.
 pub fn closest_point(curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.closest_point(curve, p, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The isolated points where `curve` over `interval` crosses `plane`.
 pub fn plane_crossings(curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_crossings(curve, interval, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// Where `a` and `b` cross within `tolerance`, in space or as seen `along` a direction.
 pub fn crossings(a: &Curve, b: &Curve, along: Option<[f64; 3]>, tolerance: f64) -> Result<Vec<Crossing>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.crossings(a, b, along, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// `a` followed by `b` as one curve, their meeting ends within `tolerance`.
 pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.join_curves(a, b, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The elliptical arc a rational quadratic conic runs on, or `None`
+/// ([`Curves::conic_ellipse_arc`]).
+pub fn conic_ellipse_arc(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.conic_ellipse_arc(a, apex, b, w),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -62,35 +134,63 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
 /// ([`Curves::join_bezier_pieces`]).
 pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.join_bezier_pieces(pieces, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Loose planar Bézier `pieces` sorted into the chains that run on smoothly, each joined into
+/// one spline with the joints it does not need taken out ([`Curves::join_bezier_chains`]).
+pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.join_bezier_chains(pieces, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            pieces.iter().enumerate().map(|(i, _)| BezierChain { pieces: vec![(i, false)], curve: Err(CurveRefused(NO_KERNEL.into())) }).collect()
+        }
     }
 }
 
 /// `curve` with the joints it does not need taken out ([`Curves::without_smooth_joints`]).
 pub fn without_smooth_joints(curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.without_smooth_joints(curve, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The cubic Bézier through `points` as pieces a model keeps, each with its standing.
 pub fn cubic_pieces(points: [[f64; 3]; 4]) -> Result<Vec<CubicPiece>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.cubic_pieces(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The arc from `points[0]` through `points[1]` to `points[2]`.
 pub fn arc_through(points: [[f64; 3]; 3]) -> Result<Curve, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_through(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The point of `curve` nearest the ray from `origin` along `direction`, within `tolerance`.
 pub fn closest_to_ray(curve: &Curve, origin: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<Option<CurveRayPoint>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.closest_to_ray(curve, origin, direction, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
@@ -98,7 +198,10 @@ pub fn closest_to_ray(curve: &Curve, origin: [f64; 3], direction: [f64; 3], tole
 /// same span in `curve`'s own parameter. `None` where the two forms cannot be matched.
 pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.curve_interval(curve, nurbs, interval),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -112,14 +215,20 @@ pub fn edge_curve_interval(edge: &solidcraft_kernel_api::record::brep::Edge) -> 
 /// intersection curve too). `None` where `t` is not finite or the curve does not evaluate there.
 pub fn curve_point(curve: &Curve, t: f64) -> Option<solidcraft_kernel_api::record::Vec3> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.curve_points(curve, &[t])?.pop()?.map(solidcraft_kernel_api::record::Vec3::from),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
 /// Exact arc length of `curve` over `interval` (or its natural range when `None`).
 pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_length(curve, interval),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
@@ -127,21 +236,41 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, Curv
 /// its start (or from its end when `from_end` is `true`).
 pub fn point_at_arc_length(curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.point_at_arc_length(curve, interval, from_end, distance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// `curve` at the parameter `t`, differentiated as far as `order` asks; `None` where it has no
+/// such value there (see [`solidcraft_kernel_api::Curves::curve_at`]).
+pub fn curve_at(curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curve_at(curve, t, order),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
 pub fn fit_spline_bounds(pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.fit_spline_bounds(pieces, near),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// Splines through `p` (closed when `periodic`), each at most `limit` points.
 pub fn fit_splines(p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.fit_splines(p, periodic, limit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
@@ -149,7 +278,10 @@ pub fn fit_splines(p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<Plana
 /// make a spline, at most `limit` points.
 pub fn check_control(n: usize, degree: usize, knots: &[f64], weights: &[f64], limit: usize) -> Result<(), CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.check_control(n, degree, knots, weights, limit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
@@ -157,14 +289,22 @@ pub fn check_control(n: usize, degree: usize, knots: &[f64], weights: &[f64], li
 /// without changing the curve.
 pub fn homogeneous_controls(p: &[Vec2], weights: &[f64]) -> Result<Vec<[f64; 4]>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.homogeneous_controls(p, weights),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// A spline's knots and weights for its reversed curve, its knot spacings kept exactly.
 pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reversed_metadata(knots, weights),
+        #[cfg(not(feature = "solidcore"))]
+        // Until cad-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
+        // does: the knots reversed and negated, the weights reversed.
+        Which::Stub => (knots.iter().rev().map(|k| -k).collect(), weights.iter().rev().copied().collect()),
     }
 }
 
@@ -172,28 +312,40 @@ pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>)
 /// for a planar curve.
 pub fn linear_image(p: &[Vec2], degree: usize, knots: &[f64], weights: &[f64], roundoff: f64) -> Result<Option<[Vec2; 2]>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.linear_image(p, degree, knots, weights, roundoff),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// Whether `p` closes, with distinct samples and regular chords, as a cyclic fit needs.
 pub fn check_periodic(p: &[Vec2]) -> Result<(), CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.check_periodic(p),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The cubic Bézier pieces of the spline through `p` (closed when `periodic`).
 pub fn fit_beziers(p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.fit_beziers(p, periodic),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
 pub fn natural_spans(p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.natural_spans(p),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
@@ -209,7 +361,10 @@ pub fn bspline_closest(
     q: Vec2,
 ) -> Option<PlanarBsplineClosest> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.bspline_closest(ctrl, degree, periodic, knots, weights, q),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -218,7 +373,10 @@ pub fn bspline_closest(
 #[must_use]
 pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.seg_ctrl_aabb_dist2(seg, q),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => 0.0,
     }
 }
 
@@ -226,14 +384,20 @@ pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
 /// includes an ambiguous match and exhausted work; it never means the two are equal.
 pub fn ordered_nearby_points(old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.ordered_nearby_points(old, new, within, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The point of pcurve `c` at `t`; `None` outside its interval or for a malformed record.
 pub fn pcurve_eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.pcurve_eval(c, t),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -245,20 +409,32 @@ pub fn pcurve_eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
 /// The kernel's refusal of the placed curve, in its words.
 pub fn seg_curve(seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.seg_curve(seg, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// A planar B-spline (unweighted, in a plane) in the form of the kernel that holds it, for
 /// repeated calls.
 #[derive(Clone, Debug)]
-pub struct Spline(<Solidcore as Curves>::Spline);
+pub struct Spline(SplineForm);
+
+#[cfg(feature = "solidcore")]
+type SplineForm = <Solidcore as Curves>::Spline;
+/// The stub kernel holds no spline, so a [`Spline`] never exists in the stub build.
+#[cfg(not(feature = "solidcore"))]
+type SplineForm = crate::stub::Never;
 
 /// The highest degree the kernel holds a spline of.
 #[must_use]
 pub fn spline_max_degree() -> usize {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.spline_max_degree(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => 0,
     }
 }
 
@@ -268,26 +444,44 @@ pub fn spline_max_degree() -> usize {
 /// The kernel's refusal of the degree, knots or points.
 pub fn spline(degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<Spline, CurveRefused> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.spline(degree, knots, control).map(Spline),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
 }
 
 /// The spline's degree.
 #[must_use]
 pub fn spline_degree(s: &Spline) -> usize {
-    Solidcore.spline_degree(&s.0)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_degree(&s.0)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline's knots.
 #[must_use]
 pub fn spline_knots(s: &Spline) -> Vec<f64> {
-    Solidcore.spline_knots(&s.0)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_knots(&s.0)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline's control points.
 #[must_use]
 pub fn spline_control(s: &Spline) -> Vec<[f64; 2]> {
-    Solidcore.spline_control(&s.0)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_control(&s.0)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline's point at `u` (`from_left`: at a knot, the span that starts there rather than the
@@ -296,7 +490,12 @@ pub fn spline_control(s: &Spline) -> Vec<[f64; 2]> {
 /// # Errors
 /// The kernel's refusal: `u` outside the knot range.
 pub fn spline_point(s: &Spline, u: f64, from_left: bool) -> Result<[f64; 2], CurveRefused> {
-    Solidcore.spline_point(&s.0, u, from_left)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_point(&s.0, u, from_left)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The derivatives of the spline at `u`, orders 0 (the point) to `order`.
@@ -304,7 +503,12 @@ pub fn spline_point(s: &Spline, u: f64, from_left: bool) -> Result<[f64; 2], Cur
 /// # Errors
 /// The kernel's refusal: `u` outside the knot range, or an order past its largest.
 pub fn spline_derivatives(s: &Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>, CurveRefused> {
-    Solidcore.spline_derivatives(&s.0, u, order, from_left)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_derivatives(&s.0, u, order, from_left)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The knot span of `degree` that `knots` hold `u` in (the end spans for a parameter at or past an
@@ -312,7 +516,10 @@ pub fn spline_derivatives(s: &Spline, u: f64, order: usize, from_left: bool) -> 
 #[must_use]
 pub fn knot_span(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.knot_span(degree, knots, u, from_left),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -321,7 +528,10 @@ pub fn knot_span(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Optio
 #[must_use]
 pub fn basis_functions(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)> {
     match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.basis_functions(degree, knots, u, from_left),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -331,7 +541,12 @@ pub fn basis_functions(degree: usize, knots: &[f64], u: f64, from_left: bool) ->
 /// # Errors
 /// The kernel's refusal: knots not clamped, different domains, a bound past the floating range.
 pub fn spline_distance_bound(a: &Spline, b: &Spline) -> Result<f64, CurveRefused> {
-    Solidcore.spline_distance_bound(&a.0, &b.0)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_distance_bound(&a.0, &b.0)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match a.0 {}
 }
 
 /// The spline's polynomial pieces between knots, each a Bezier spline, in order.
@@ -339,7 +554,12 @@ pub fn spline_distance_bound(a: &Spline, b: &Spline) -> Result<f64, CurveRefused
 /// # Errors
 /// The kernel's refusal of the decomposition.
 pub fn spline_bezier_pieces(s: &Spline) -> Result<Vec<Spline>, CurveRefused> {
-    Ok(Solidcore.spline_bezier_pieces(&s.0)?.into_iter().map(Spline).collect())
+    #[cfg(feature = "solidcore")]
+    {
+        Ok(Solidcore.spline_bezier_pieces(&s.0)?.into_iter().map(Spline).collect())
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline over `range` only, each end held `degree + 1` times by the knots.
@@ -347,7 +567,12 @@ pub fn spline_bezier_pieces(s: &Spline) -> Result<Vec<Spline>, CurveRefused> {
 /// # Errors
 /// The kernel's refusal of the bounds.
 pub fn spline_clamped(s: &Spline, range: [f64; 2]) -> Result<Spline, CurveRefused> {
-    Solidcore.spline_clamped(&s.0, range).map(Spline)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_clamped(&s.0, range).map(Spline)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline cut at `u` into the part before and the part after.
@@ -355,17 +580,27 @@ pub fn spline_clamped(s: &Spline, range: [f64; 2]) -> Result<Spline, CurveRefuse
 /// # Errors
 /// The kernel's refusal of `u`.
 pub fn spline_split(s: &Spline, u: f64) -> Result<(Spline, Spline), CurveRefused> {
-    let (a, b) = Solidcore.spline_split(&s.0, u)?;
-    Ok((Spline(a), Spline(b)))
+    #[cfg(feature = "solidcore")]
+    {
+        let (a, b) = Solidcore.spline_split(&s.0, u)?;
+        Ok((Spline(a), Spline(b)))
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
 /// The spline reduced by one degree, whatever it moves; `None` where the kernel gives none.
 #[must_use]
 pub fn spline_degree_reduced(s: &Spline) -> Option<Spline> {
-    Solidcore.spline_degree_reduced(&s.0).map(Spline)
+    #[cfg(feature = "solidcore")]
+    {
+        Solidcore.spline_degree_reduced(&s.0).map(Spline)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    match s.0 {}
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 

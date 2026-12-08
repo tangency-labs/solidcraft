@@ -18,12 +18,12 @@ fn kernel() -> String {
 }
 
 /// An error when `SOLIDCRAFT_KERNEL` names a kernel this build has none of: the cases would run
-/// on solidcore under that kernel's name. The router's own (solidcore, the loopback, Open
-/// CASCADE) and the kernels this binary is built with ([`crate::compiled_kernels`]) are known.
+/// on solidcore under that kernel's name. The router's own this build has (solidcore always, the
+/// loopback and Open CASCADE with their features: `held_kernel::built_in`) and the kernels this
+/// binary is built with ([`crate::compiled_kernels`]) are known.
 fn kernel_known() -> Result<(), String> {
     let name = kernel();
-    let built_in = ["solidcore", "loopback", "occt"].contains(&name.as_str());
-    if built_in || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
+    if solidcraft_engine::kernel::held_kernel::built_in(&name) || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
         return Ok(());
     }
     Err(format!("kernel-cases: SOLIDCRAFT_KERNEL={name}: this build has no such kernel, so the cases would run on solidcore"))
@@ -95,6 +95,77 @@ impl MeshTally {
             "over_shared_edges": self.over_shared_edges, "unmeshed": self.unmeshed,
         })
     }
+}
+
+/// FNV-1a over the bytes written: a digest that is the same in every build and toolchain, so two
+/// builds' results compare.
+struct Fnv(u64);
+
+impl Fnv {
+    const START: u64 = 0xcbf2_9ce4_8422_2325;
+
+    fn add(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.add(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Each feature's result, in timeline order, for the result-version check of the speed and quality
+/// gate (xtask/src/kernel_perf.rs): its name, its fingerprint (its inputs), its tag (the kernel
+/// families it used, with this build's number for each; `null` when not known) and `digest`, a
+/// digest of the bodies after it (their records, exactly). Read from the results the commands
+/// already computed: nothing is evaluated again. A body shared by several features' states is
+/// digested once.
+fn feature_results(s: &solidcraft_engine::Session) -> Value {
+    let mut bodies: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let features: Vec<Value> = s
+        .model
+        .results
+        .iter()
+        .map(|r| {
+            let mut h = Fnv(Fnv::START);
+            for b in &r.state.bodies {
+                let record = b.body.record();
+                let one = *bodies.entry(std::ptr::from_ref(record).addr()).or_insert_with(|| {
+                    let mut one = Fnv(Fnv::START);
+                    one.add(&[u8::from(b.body.is_mesh())]);
+                    // A record that does not serialize digests as its kind alone: it still compares.
+                    let _ = serde_json::to_writer(&mut one, record);
+                    one.0
+                });
+                h.add(&one.to_le_bytes());
+            }
+            let tag = r.result_tag().map(|t| t.into_iter().map(|(f, v)| (f.to_string(), json!(v))).collect::<serde_json::Map<_, _>>());
+            json!({
+                "name": r.name,
+                "fingerprint": format!("{:016x}", r.fingerprint()),
+                "results": tag,
+                "digest": format!("{:016x}", h.0),
+            })
+        })
+        .collect();
+    json!(features)
+}
+
+/// The profiler is one switch for the whole process. Tests that run in parallel threads take this
+/// lock around any use of it (a case's recording here, a `read_session` that must not see it on),
+/// so one test never reads the switch while another has it on.
+#[cfg(test)]
+pub(crate) fn profiler_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The work a case's commands did, as the profiler counted it: `spans`, how many times each span
@@ -803,6 +874,8 @@ fn check_case_in(
     s.set_validation(validation);
     // The commands' work as the profiler counts it (see `work`); recording costs one span per
     // kernel call, well under the run's timing noise.
+    #[cfg(test)]
+    let profiler = profiler_lock();
     let recording = solidcraft_engine::profile::enabled();
     solidcraft_engine::profile::set_enabled(true);
     let mark = solidcraft_engine::profile::mark();
@@ -838,6 +911,8 @@ fn check_case_in(
     // Grading is not the commands' work: recording stops here unless it was on before the case.
     let spent = mark.report();
     solidcraft_engine::profile::set_enabled(recording);
+    #[cfg(test)]
+    drop(profiler);
     if let Some(w) = work(&spent) {
         out["work"] = w;
     }
@@ -889,6 +964,13 @@ fn check_case_in(
             return out;
         }
     };
+    out["features"] = feature_results(&s);
+    // This build's number for every family, which a saved tag's numbers are held against.
+    out["result_versions"] = solidcraft_engine::kernel::result_versions::RESULT_VERSIONS
+        .iter()
+        .map(|(f, v)| (f.name().to_string(), json!(v)))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
     let mut bodies = Vec::new();
     let mut c = Checks { list: Vec::new(), pass: true };
     let want_valid = want["valid"].as_bool().unwrap_or(true);
