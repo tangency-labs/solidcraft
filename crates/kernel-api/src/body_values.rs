@@ -2,10 +2,12 @@
 //! bodies ([`BodyDistance`]) and the faces or edges a measurement is on ([`Members`]), where a
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
-//! ([`MaterialSides`]). Moved unchanged from solidcore's adapter, which re-exports them, so a build
+//! ([`MaterialSides`]), and a face or edge as the application sees it ([`FaceInfo`], [`EdgeInfo`]).
+//! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
 use cad_values::Vec3;
+use serde::Serialize;
 
 /// The minimum distance between two bodies and the points where it is reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,4 +62,25 @@ pub struct MaterialSides {
     pub negative: bool,
     /// Material lies immediately on the `+normal` side.
     pub positive: bool,
+}
+
+/// A B-rep edge as seen by the rest of the application.
+#[derive(Clone, Debug, Serialize)]
+pub struct EdgeInfo {
+    pub index: usize,
+    /// Polyline approximation.
+    pub points: Vec<Vec3>,
+    /// Point halfway along the polyline (used to re-find the edge).
+    pub mid: Vec3,
+    pub length: f64,
+}
+
+/// A B-rep face.
+#[derive(Clone, Debug, Serialize)]
+pub struct FaceInfo {
+    pub index: usize,
+    pub area: f64,
+    pub centroid: Vec3,
+    /// Unit normal if the face is planar.
+    pub plane_normal: Option<Vec3>,
 }
