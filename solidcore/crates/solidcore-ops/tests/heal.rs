@@ -2759,7 +2759,6 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
-
 #[test]
 fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
     // 1. Early geometric proof refusal on left riser keeps right riser squeeze.
@@ -3854,9 +3853,9 @@ fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
             vertex: 1.0e-5,
         },
     );
-    // Pull an edge endpoint 0.35 mm off its vertex (exceeds max_gap = 0.1 mm).
+    // Pull an edge endpoint 0.35 mm off its vertex along the edge direction (stays on incident faces, exceeds max_gap = 0.1 mm).
     if let Curve::Line { start, .. } = &mut rec.edges[0].curve {
-        start[0] += 0.35;
+        start[1] += 0.35;
     } else {
         panic!("expected line edge");
     }
@@ -3864,8 +3863,514 @@ fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
     let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.1).unwrap();
     assert!(res.is_none() && !rep.kept, "{rep:?}");
     assert!(
-        !rep.refused.is_empty(),
-        "expected non-empty refused reasons for unrepairable #61/#0 gap: {rep:?}"
+        rep.refused
+            .iter()
+            .any(|r| r.starts_with("edge left:") && r.contains("exceeds repair limit")),
+        "expected edge endpoint-limit refusal for unrepairable #61 gap: {rep:?}"
+    );
+}
+
+/// A closed circle shared by a cylinder and a 45-degree cone whose rational NURBS form has a
+/// tiny fifth quarter past 180 degrees (`SmBSplineCurve::Test #15` and cascading
+/// `SmPolarConversion::Test #3 / #1`): the healer rebuilds it as a clean canonical circle aligned
+/// at the seam vertex, certifies its gaps analytically against both surfaces, passes all checks
+/// with zero tolerance growth, and preserves volume.
+#[test]
+fn a_closed_circle_with_a_hair_fifth_quarter_is_rebuilt_clean() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{make_cone, make_cylinder};
+    use solidcore_record::brep::Frame;
+
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 2.35, 10.0).unwrap();
+    let cone = make_cone([0.0, 0.0, 10.0], 2.35, 1.0, 1.35).unwrap();
+    let solid = boolean(cyl, cone, BooleanOp::Union).unwrap().unwrap();
+    let want_vol = solid.volume(1e-9).unwrap();
+    let (mut rec, _) = solid.to_record().unwrap();
+
+    // Locate the shared closed circle edge at z = 10, radius 2.35 between cylinder and cone.
+    let ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(
+                e.curve,
+                Curve::Circle { ref frame, radius }
+                    if (radius - 2.35).abs() < 1e-6 && (frame.origin[2] - 10.0).abs() < 1e-6
+            )
+        })
+        .expect("shared z=10 circle edge");
+
+    let Curve::Circle { frame, radius } = rec.edges[ei].curve.clone() else {
+        unreachable!()
+    };
+    // Orient the circle's frame opposite the seam vertex so the joint lies near 180 deg, and
+    // build a 5-quarter rational NURBS form with a 2e-11 rad fifth quarter (< PIECE_POLE_TOL).
+    let v_idx = rec.edges[ei].vertices[0] as usize;
+    let delta_rad = 2.0e-11_f64;
+    let vp = rec.vertices[v_idx].point;
+    let dir_v = unit(sub(vp, frame.origin));
+    let x_rot = [-dir_v[0], -dir_v[1], -dir_v[2]];
+    let y_rot = cross([0.0, 0.0, 1.0], x_rot);
+
+    let pt_at = |ang: f64, w: f64| -> [f64; 4] {
+        let (c, s) = (ang.cos(), ang.sin());
+        let p = [
+            frame.origin[0] + (radius / w) * (c * x_rot[0] + s * y_rot[0]),
+            frame.origin[1] + (radius / w) * (c * x_rot[1] + s * y_rot[1]),
+            frame.origin[2] + (radius / w) * (c * x_rot[2] + s * y_rot[2]),
+        ];
+        [w * p[0], w * p[1], w * p[2], w]
+    };
+    let q = std::f64::consts::FRAC_PI_2;
+    let th = [
+        std::f64::consts::PI + delta_rad,
+        std::f64::consts::PI + q,
+        2.0 * std::f64::consts::PI,
+        2.0 * std::f64::consts::PI + q,
+        3.0 * std::f64::consts::PI,
+        3.0 * std::f64::consts::PI + delta_rad,
+    ];
+    let mut bad_h = vec![pt_at(th[0], 1.0)];
+    for arc in th.windows(2) {
+        let (a, b) = (arc[0], arc[1]);
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        bad_h.push(pt_at(mid, half.cos()));
+        bad_h.push(pt_at(b, 1.0));
+    }
+    let [t0, t1] = rec.edges[ei].interval;
+    let bad_knots: Vec<f64> = [
+        0.0,
+        0.0,
+        0.0,
+        0.25,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        0.75,
+        1.0 - 1e-11,
+        1.0 - 1e-11,
+        1.0,
+        1.0,
+        1.0,
+    ]
+    .into_iter()
+    .map(|u| t0 + u * (t1 - t0))
+    .collect();
+    rec.edges[ei].curve = Curve::Circle {
+        frame: Frame {
+            origin: frame.origin,
+            x_axis: x_rot,
+            y_axis: y_rot,
+        },
+        radius,
+    };
+    rec.edges[ei].nurbs = Some(Curve::RationalSpline {
+        knots: bad_knots,
+        homogeneous: bad_h,
+    });
+    rec.edges[ei].tolerance = 1e-4;
+    rec.vertices[v_idx].tolerance = 1e-4;
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&15) && before.contains(&3) && before.contains(&1),
+        "expected Test #15 and PolarConversion #3/#1 before heal, got {before:?}"
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed.unwrap();
+    assert_eq!(failed(&healed.body), [0_u32; 0]);
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!(
+        (vol - want_vol).abs() <= 1e-6 * want_vol,
+        "{vol} vs {want_vol}"
+    );
+}
+
+/// Rational B-splines with varying positive weights and degenerate clamped first/last C0 spans
+/// are cut cleanly within edge tolerance, leaving no failed checks and preserving volume.
+#[test]
+fn a_rational_bspline_and_end_span_degenerate_pieces_are_cut() {
+    let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let (p, q) = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let e = rec
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a, end: b } = rec.edges[e].curve.clone() else {
+        unreachable!()
+    };
+    let pt = |t: f64, w: f64| {
+        [
+            w * (a[0] + t * (b[0] - a[0])),
+            w * (a[1] + t * (b[1] - a[1])),
+            w * (a[2] + t * (b[2] - a[2])),
+            w,
+        ]
+    };
+    let dt = 1e-12_f64;
+    // Clamped first span collapsed at a (t in [0, dt]), active middle span, clamped last span collapsed at b.
+    let hom = vec![
+        pt(0.0, 1.0),
+        pt(0.3 * dt, 1.4),
+        pt(0.6 * dt, 0.8),
+        pt(dt, 1.2),
+        pt(0.33, 0.9),
+        pt(0.66, 1.3),
+        pt(1.0 - dt, 1.1),
+        pt(1.0 - 0.6 * dt, 0.7),
+        pt(1.0 - 0.3 * dt, 1.5),
+        pt(1.0, 1.0),
+    ];
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    rec.edges[e].curve = Curve::RationalSpline {
+        knots: knots.clone(),
+        homogeneous: hom.clone(),
+    };
+    rec.edges[e].interval = [0.0, 1.0];
+    for u in rec.edges[e].uses.clone() {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv_h: Vec<[f64; 3]> = hom
+            .iter()
+            .map(|&[xw, yw, zw, w]| {
+                let pt3 = [xw / w, yw / w, zw / w];
+                let d = sub(pt3, origin);
+                [w * dot(d, u_axis), w * dot(d, v_axis), w]
+            })
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: uv_h,
+        };
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&15),
+        "expected Test #15 before heal: {before:?}"
+    );
+    let (healed_opt, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed_opt.unwrap();
+    let chk = healed.body.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "expected 0 failures after heal, got: {chk}");
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!((vol - 1000.0).abs() <= 1e-6, "{vol}");
+}
+
+/// Non-C0 internal poles (knot multiplicity < degree) and coincident end control points on
+/// non-tangent faces are both healed cleanly without tolerance growth.
+#[test]
+fn a_non_c0_internal_pole_and_coincident_start_cpts_are_healed() {
+    // 1. Non-C0 internal pole: interior multiplicity-2 knots bounding a degenerate span.
+    let mut rec_pole = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let (p, q) = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let e = rec_pole
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a, end: b } = rec_pole.edges[e].curve.clone() else {
+        unreachable!()
+    };
+    let at = |t: f64| {
+        [
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        ]
+    };
+    // Exact straight-line degree-3 B-spline with multiplicity-2 interior knots bracketing
+    // a 1e-11 span around t = 0.5 (Greville abscissae keep all 4 active control points
+    // within 2e-10 mm < PIECE_POLE_TOL).
+    let d = 1.0e-11_f64;
+    let knots_pole = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.5 - d,
+        0.5 - d,
+        0.5,
+        0.5,
+        0.5 + d,
+        0.5 + d,
+        0.5 + 2.0 * d,
+        0.5 + 2.0 * d,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    let n_cpts = knots_pole.len() - 4;
+    let pts_pole: Vec<[f64; 3]> = (0..n_cpts)
+        .map(|i| at((knots_pole[i + 1] + knots_pole[i + 2] + knots_pole[i + 3]) / 3.0))
+        .collect();
+    rec_pole.edges[e].curve = Curve::Spline {
+        knots: knots_pole.clone(),
+        points: pts_pole.clone(),
+    };
+    rec_pole.edges[e].interval = [0.0, 1.0];
+    for u in rec_pole.edges[e].uses.clone() {
+        let face = &mut rec_pole.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts_pole
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots_pole.clone(),
+            points: uv,
+        };
+    }
+    let (body_pole, _) = Body::from_record(&rec_pole, true).unwrap();
+    assert!(failed(&body_pole).contains(&15));
+    heals(&rec_pole, [6, 12, 8]);
+
+    // 2. Coincident start control points on a box edge (adjacent faces meet at 90 degrees).
+    let mut rec_end = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let e2 = rec_end
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a2, end: b2 } = rec_end.edges[e2].curve.clone() else {
+        unreachable!()
+    };
+    let at2 = |t: f64| {
+        [
+            a2[0] + t * (b2[0] - a2[0]),
+            a2[1] + t * (b2[1] - a2[1]),
+            a2[2] + t * (b2[2] - a2[2]),
+        ]
+    };
+    let pts_end = vec![a2, a2, at2(0.5), b2];
+    let knots_end = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    rec_end.edges[e2].curve = Curve::Spline {
+        knots: knots_end.clone(),
+        points: pts_end.clone(),
+    };
+    rec_end.edges[e2].interval = [0.0, 1.0];
+    for u in rec_end.edges[e2].uses.clone() {
+        let face = &mut rec_end.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts_end
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots_end.clone(),
+            points: uv,
+        };
+    }
+    let (body_end, _) = Body::from_record(&rec_end, true).unwrap();
+    assert!(!failed(&body_end).is_empty());
+    heals(&rec_end, [6, 12, 8]);
+}
+
+/// A body whose 3D curves are clean lines while one 2D UV trim has a degenerate piece of no
+/// length: `clean_degenerate_trims` fixes the trim without touching tolerances.
+#[test]
+fn a_degenerate_2d_uv_trim_is_cleaned_without_growing_tolerances() {
+    let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let u = rec.edges[0].uses[0];
+    let Curve::Line { start: a, end: b } = rec.edges[0].curve else {
+        unreachable!()
+    };
+    let face = &mut rec.faces[u.face as usize];
+    let Surface::Plane {
+        origin,
+        u_axis,
+        v_axis,
+    } = face.surface
+    else {
+        unreachable!()
+    };
+    let uv_at = |t: f64| {
+        let pt = [
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        ];
+        [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)]
+    };
+    let dt = 1e-12;
+    let pts = vec![
+        uv_at(0.0),
+        uv_at(1.0 / 6.0),
+        uv_at(2.0 / 6.0),
+        uv_at(0.5),
+        uv_at(0.5 + 0.3 * dt),
+        uv_at(0.5 + 0.6 * dt),
+        uv_at(0.5 + dt),
+        uv_at(4.0 / 6.0),
+        uv_at(5.0 / 6.0),
+        uv_at(1.0),
+    ];
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+        unreachable!()
+    };
+    edges[u.position as usize].pcurve = Curve2::Spline { knots, points: pts };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert_eq!(failed(&body), [15]);
+    let (healed_opt, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed_opt.unwrap();
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!((vol - 1000.0).abs() <= 1e-6, "{vol}");
+}
+
+/// Refusal: a coincident start control-point pair whose trim would move the curve past a tight
+/// `edge_tol` (`1e-7`) is refused cleanly and leaves the body untouched.
+#[test]
+fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
+    let tiny = Tols {
+        body: 1e-7,
+        edge: 1e-7,
+        vertex: 1e-7,
+    };
+    let mut rec = polyhedron(
+        &box_corners(100_000.0, 100_000.0, 100_000.0),
+        BOX_CYCLES,
+        tiny,
+    );
+    let e = 0;
+    let Curve::Line { start: a, end: b } = rec.edges[e].curve else {
+        unreachable!()
+    };
+    let mid = [
+        0.5 * (a[0] + b[0]),
+        0.5 * (a[1] + b[1]),
+        0.5 * (a[2] + b[2]),
+    ];
+    // Minimum 1e-6 trim on [a, a, mid, b] shifts by ~1.5e-7 > 1e-7.
+    let pts = vec![a, a, mid, b];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    rec.edges[e].curve = Curve::Spline {
+        knots: knots.clone(),
+        points: pts.clone(),
+    };
+    rec.edges[e].interval = [0.0, 1.0];
+    for u in rec.edges[e].uses.clone() {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots.clone(),
+            points: uv,
+        };
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&3),
+        "expected Test #3 (coincident start control points) before heal, got {before:?}"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let over_budget = report
+        .refused
+        .iter()
+        .find_map(|msg| {
+            let rest = msg.strip_prefix(
+                "short edge left: cutting a piece of no length out of the edge's curve moves it ",
+            )?;
+            rest.strip_suffix(" mm")?.parse::<f64>().ok()
+        })
+        .unwrap_or_else(|| panic!("expected PieceTooLong refusal, got {:?}", report.refused));
+    assert!(
+        over_budget > 1e-7,
+        "expected over-budget bound > 1e-7, got {over_budget:e}"
     );
 }
 

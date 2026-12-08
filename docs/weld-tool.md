@@ -5,8 +5,15 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Weld graphics are saved separately from timeline features and bodies. They do
-not create bead solids or change mass properties. The panel builds the symbol from the same settings for fillet and butt welds.
+Welds are saved separately from timeline features. A weld whose picks place it
+builds its bead as a body of the design, after every feature: `W1 bead` (or the
+weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
+`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
+own, and they count in mass properties and go into exports like any
+other body. No feature is built on a bead. A weld that does not build (its part or
+face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
+weld is built again only when its settings or the parts its picks name change.
+The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
 The first app integration leaves the panel's Where chips local: their strings

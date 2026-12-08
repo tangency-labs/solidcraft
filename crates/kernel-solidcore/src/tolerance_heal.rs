@@ -211,7 +211,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
     let Some(healed) = healed else {
-        log::debug!(target: "repair", "tolerance heal not kept: {:?}", report.why_not);
+        log::debug!(target: "repair", "tolerance heal not kept: {:?} ({} refused: {:?})", report.why_not, report.refused.len(), report.refused);
         return Ok(None);
     };
     // A healed body comes with the check that decided it (solidcore-ops checks the body only
@@ -466,8 +466,7 @@ pub(crate) enum GapRepairOutcome {
     Unchanged { refused: Vec<String> },
 }
 
-fn gap_or_trim_failure_summary(check: Option<&CheckFailure>) -> Option<String> {
-    let check = check?;
+pub(crate) fn gap_or_trim_failure_summary(check: &CheckFailure) -> Option<String> {
     let tests: Vec<String> = check
         .tests
         .iter()
@@ -504,22 +503,8 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         if report.refused.is_empty() {
             if let Some(why) = report.why_not.as_deref().filter(|w| !matches!(*w, "the body passes the check" | "no bad gap could be repaired")) {
                 report.refused.push(why.to_string());
-            } else {
-                let checked;
-                let own_ref = match own {
-                    Some(o) => Some(o),
-                    None => {
-                        checked = crate::validation::failing_check(body).map_err(|e| match e {
-                            e @ KernelError::Internal(_) => e,
-                            _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-                            e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
-                        })?;
-                        checked.as_ref()
-                    }
-                };
-                if let Some(summary) = gap_or_trim_failure_summary(own_ref) {
-                    report.refused.push(summary);
-                }
+            } else if let Some(summary) = own.and_then(gap_or_trim_failure_summary) {
+                report.refused.push(summary);
             }
         }
         log::debug!(
