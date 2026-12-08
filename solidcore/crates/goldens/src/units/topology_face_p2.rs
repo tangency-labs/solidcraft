@@ -2338,8 +2338,8 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let known =
-            crate::golden::known_failing(&crate::golden::default_dir(), "topology.face_p2").unwrap();
+        let known = crate::golden::known_failing(&crate::golden::default_dir(), "topology.face_p2")
+            .unwrap();
         // the dither's largest size in rows, and its rounding (the draw's floor is exact;
         // the subtraction, the product and the quotient round)
         let half = (RAND_MAX / 2.0).floor();
@@ -2430,7 +2430,10 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{name}: normal {p}: {e:?}"));
                 assert_eq!(r.pv[2 * p + 1], nrm, "{name}: normal {p}");
             }
-            assert!(!known.contains_key(name), "{name}: certified but listed known failing");
+            assert!(
+                !known.contains_key(name),
+                "{name}: certified but listed known failing"
+            );
             covered.insert(name.clone());
         }
         println!("POINTS_GRID covered {}: {covered:?}", covered.len());

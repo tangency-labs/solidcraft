@@ -169,7 +169,11 @@ pub fn field(found: &[Soundness]) -> Option<serde_json::Value> {
     if found.is_empty() {
         return None;
     }
-    let unsound: Vec<String> = found.iter().filter(|s| !s.sound()).map(Soundness::line).collect();
+    let unsound: Vec<String> = found
+        .iter()
+        .filter(|s| !s.sound())
+        .map(Soundness::line)
+        .collect();
     Some(serde_json::json!({
         "bodies": found.len(),
         "unsound": unsound.len(),

@@ -1065,7 +1065,8 @@ mod tests {
         };
         let cases = Runner.cases(&ctx).unwrap();
         let known =
-            crate::golden::known_failing(&crate::golden::default_dir(), "topology.api_files").unwrap();
+            crate::golden::known_failing(&crate::golden::default_dir(), "topology.api_files")
+                .unwrap();
         let mut covered = Vec::new();
         let mut lossy = Vec::new();
         for case in &cases {
@@ -1114,7 +1115,10 @@ mod tests {
             if loses {
                 lossy.push(name.clone());
             }
-            assert!(!known.contains_key(name), "{name}: certified but listed known failing");
+            assert!(
+                !known.contains_key(name),
+                "{name}: certified but listed known failing"
+            );
             covered.push(name.clone());
         }
         println!("ASCII_EXACT covered {}: {covered:?}", covered.len());
