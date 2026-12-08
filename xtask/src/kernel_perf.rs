@@ -658,6 +658,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let mut findings = Vec::new();
     // Whether any case was graded on main's build of the base: the report's note says so.
     let mut checked_any = false;
+    // Whether any differing case could not be graded there (main's build did not run it to its end).
+    let mut unchecked_any = false;
     let mut runs = Vec::new();
     for ((case, pr), b) in list.iter().zip(results).zip(&base_owned) {
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
@@ -681,7 +683,10 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
                     (finding, b, base_runs) = (checked, base_first, runs_there);
                     checked_any = true;
                 }
-                None => unchecked(&mut finding, &rel(case)),
+                None => {
+                    unchecked(&mut finding, &rel(case));
+                    unchecked_any = true;
+                }
             }
         }
         finding.case = rel(case);
@@ -703,7 +708,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // the recorded results; the explanation says so.
     let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded && !recheck, blocking);
     if checked_any {
-        md = format!("{RECHECK_NOTE}\n\n{md}");
+        let note = if unchecked_any { format!("{RECHECK_NOTE} {RECHECK_PARTIAL}") } else { RECHECK_NOTE.to_string() };
+        md = format!("{note}\n\n{md}");
     }
     for c in unknown {
         pass = false;
@@ -735,6 +741,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
 const RECHECK_NOTE: &str = "_Main's last recorded run is of an older main commit, and main has changed kernel code since, so CI also \
      built main at the commit this change is merged onto. Every case that differs from the recorded run was run again on that \
      build and on this change's, alternating, and is graded on those runs: what it shows is this change's own._";
+
+/// Added to [`RECHECK_NOTE`] when main's build could not run some differing case to its end.
+const RECHECK_PARTIAL: &str = "_Main's build did not run every such case to its end: those are marked \"not checked\",      shown and not graded, as a difference there may be main's own._";
 
 /// A case that differs from main's recorded run of an older commit, run again on main's build of the
 /// base (`base_one`) and on this build (`pr_one`), alternating, and compared on those runs, so that
@@ -1279,7 +1288,7 @@ echo 'RESULT'
         let (slow, pr_runs, base_runs) = run(&[3.0], &[1.0], "slow");
         let slow = slow.unwrap_err();
         assert!(slow.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{slow}");
-        assert!(slow.starts_with(RECHECK_NOTE), "{slow}");
+        assert!(slow.starts_with(RECHECK_NOTE) && !slow.contains(RECHECK_PARTIAL), "{slow}");
         // Its explanation is of the comparison made: with main's build, not main's recorded results.
         assert!(slow.contains("builds with your branch and with main, on the same machine") && !slow.contains("what main recorded"), "{slow}");
         // 4 runs against the recorded run, then 4 more alternating with the base build's 4.
@@ -1316,6 +1325,62 @@ echo 'RESULT'
         let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
         assert!(same.is_ok(), "{same:?}");
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("1", ""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One run where main's build of the base checks one differing case and cannot run another to
+    /// its end: the checked one is graded (and fails), the other is shown as not checked, and the
+    /// report's note says that not every differing case was graded there.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_with_a_checked_and_an_unchecked_difference_says_which_was_graded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kernel-perf-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for c in ["area/graded", "area/ungraded"] {
+            std::fs::create_dir_all(dir.join(c)).unwrap();
+        }
+        let list = vec![dir.join("area/graded"), dir.join("area/ungraded")];
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let recorded = dir.join("main-results.json");
+        let rows = json!([{"area": "area", "case": "graded", "status": "pass", "seconds": 1.0, "mesh": mesh},
+                          {"area": "area", "case": "ungraded", "status": "pass", "seconds": 1.0, "mesh": mesh}]);
+        std::fs::write(&recorded, rows.to_string()).unwrap();
+        let pr = fake_cli(&dir, "pr", &[3.0], &json!({}));
+        let base_runs = fake_cli(&dir, "base-runs", &[1.0], &json!({}));
+        let base_stops = fake_cli(&dir, "base-stops", &[1.0], &json!({"status": "error"}));
+        // main's build: runs the graded case, does not run the other to its end
+        let base = dir.join("base");
+        std::fs::write(
+            &base,
+            format!(
+                "#!/bin/sh
+case \"$*\" in *ungraded*) exec {base_stops} \"$@\";; *) exec {base_runs} \"$@\";; esac
+"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base = base.to_string_lossy().to_string();
+        let args = [
+            "--cli",
+            pr.as_str(),
+            "--base-cli",
+            base.as_str(),
+            "--base-results",
+            recorded.to_str().unwrap(),
+            "--accepted-base",
+            "/nonexistent",
+            "--jobs",
+            "1",
+        ];
+        let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join("out"));
+        let results = crate::kernel_cases::run_all(&o, &list);
+        let md = gate(&o, &list, &results).unwrap_err();
+        assert!(md.starts_with(&format!("{RECHECK_NOTE} {RECHECK_PARTIAL}")), "{md}");
+        assert!(md.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{md}");
+        assert!(md.contains(", not checked: the case did not run to its end on main's build of the base"), "{md}");
+        assert!(md.contains("1 dramatically slower or worse") && md.contains("1 warnings"), "{md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
