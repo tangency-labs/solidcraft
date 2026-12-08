@@ -20,12 +20,13 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::Starts;
 use solidcore_record::brep::{self, Frame, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::bspline::HPoint;
-use solidcraft_geom::tess::uv::Starts;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::history::{EdgeOrigin, FaceOrigin, History};
@@ -374,7 +375,7 @@ fn face_patch(body: &Body, face: usize) -> Result<Patch> {
         Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. } => f.parameters(),
         s => s,
     };
-    let dom = SurfaceEval::new(surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?.domain();
+    let dom = ExactSurface::new(surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?.domain();
     let range = |k: usize| dom.range[k].map_or(ALL, |(a, b)| [a, b]);
     Ok(Patch { surface: surface.clone(), domain: [range(0), range(1)], flip: !forward })
 }
@@ -520,7 +521,7 @@ fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], sweep: Vec3, reach: &Aabb3) 
 
 /// One patch ready to measure points against: its surface prepared once.
 struct Measured {
-    eval: SurfaceEval,
+    eval: ExactSurface,
     starts: Starts,
     domain: [[f64; 2]; 2],
     sign: f64,
@@ -528,7 +529,7 @@ struct Measured {
 
 impl Measured {
     fn new(p: &Patch) -> Result<Measured> {
-        let eval = SurfaceEval::new(&p.surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?;
+        let eval = ExactSurface::new(&p.surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?;
         Ok(Measured { eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
     }
 
@@ -715,7 +716,7 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         .collect::<Result<_>>()?;
     let tol = (split.size() * 2e-3).max(1e-4);
     let along = |e: &brep::Edge| -> bool {
-        let Ok(c) = CurveEval::new(e.parameters()) else { return false };
+        let Ok(c) = ExactCurve::read(e.parameters()) else { return false };
         let [t0, t1] = e.interval;
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))

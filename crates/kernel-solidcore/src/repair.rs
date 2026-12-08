@@ -28,10 +28,10 @@
 //! When none of that applies, SMLib's full check (the one operations run on their results)
 //! decides the answer: "nothing to repair" only when it passes, else the tests it fails.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::{Body, SurfaceKind};
 use crate::{Continuity, KernelError, Result};
@@ -219,12 +219,14 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // defects within `opts.gap`, keeping the result only when SMLib takes it and its check strictly
     // improves with zero regressed test classes.
     let mut gap_refused = Vec::new();
+    let mut gap_unchanged = false;
     let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
         let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
         match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
             Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report)) => Some((*repaired, gap_report)),
             Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { refused }) => {
                 gap_refused = refused;
+                gap_unchanged = true;
                 None
             }
             Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
@@ -349,8 +351,19 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             return Err(match (crate::validation::failing_check(&current)?, report.heal_failed.take()) {
                 (None, _) => RepairRefusal::NothingToRepair.into(),
                 (Some(_), Some(e)) => KernelError::Internal(format!("the tolerance heal failed: {e}")),
-                (Some(check), None) if !gap_refused.is_empty() => RepairRefusal::GapRepairRefused { check, refused: gap_refused }.into(),
-                (Some(check), None) => RepairRefusal::CheckFails(check).into(),
+                (Some(check), None) => {
+                    if gap_unchanged
+                        && gap_refused.is_empty()
+                        && let Some(summary) = crate::tolerance_heal::gap_or_trim_failure_summary(&check)
+                    {
+                        gap_refused.push(summary);
+                    }
+                    if !gap_refused.is_empty() {
+                        RepairRefusal::GapRepairRefused { check, refused: gap_refused }.into()
+                    } else {
+                        RepairRefusal::CheckFails(check).into()
+                    }
+                }
             });
         }
         if opts.patch_holes {
@@ -574,7 +587,7 @@ struct Pair {
 /// An edge's points, evenly in its parameter (ends included).
 fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
     let Some(edge) = r.edges.get(e as usize) else { return Vec::new() };
-    let Ok(c) = CurveEval::new(edge.parameters()) else { return Vec::new() };
+    let Ok(c) = ExactCurve::read(edge.parameters()) else { return Vec::new() };
     let [t0, t1] = edge.interval;
     (0..=n).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / n as f64)).collect()
 }
@@ -583,7 +596,7 @@ fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
 /// point on `b`), `None` where `b` cannot be evaluated.
 fn reach(r: &Brep, a: &[Vec3], b: u32) -> Option<f64> {
     let edge = r.edges.get(b as usize)?;
-    let c = CurveEval::new(edge.parameters()).ok()?;
+    let c = ExactCurve::read(edge.parameters()).ok()?;
     let ends = [c.point(edge.interval[0])?, c.point(edge.interval[1])?];
     a.iter()
         .map(|p| {
@@ -1861,8 +1874,10 @@ mod tests {
     fn repair_populates_refused_for_unrepairable_endpoint_and_trim_gap() {
         let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let mut record = good.record().clone();
-        if let solidcore_record::brep::Curve::Line { start, .. } = &mut record.edges[0].curve {
-            start[0] += 0.35;
+        if let solidcore_record::brep::Curve::Line { start, end } = &mut record.edges[0].curve {
+            for (s, e) in start.iter_mut().zip(end.iter()) {
+                *s += 0.035 * (*e - *s);
+            }
         } else {
             panic!("expected box line edge");
         }
@@ -1871,7 +1886,10 @@ mod tests {
         match err {
             KernelError::Repair(RepairRefusal::GapRepairRefused { check, refused }) => {
                 assert!(check.failures > 0);
-                assert!(!refused.is_empty(), "expected non-empty refused reasons");
+                assert!(
+                    refused.iter().any(|r| r.starts_with("edge left:") && r.contains("exceeds repair limit")),
+                    "expected edge endpoint-limit refusal: {refused:?}"
+                );
             }
             other => panic!("expected GapRepairRefused, got {other:?}"),
         }

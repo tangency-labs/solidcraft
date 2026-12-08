@@ -3853,9 +3853,9 @@ fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
             vertex: 1.0e-5,
         },
     );
-    // Pull an edge endpoint 0.35 mm off its vertex (exceeds max_gap = 0.1 mm).
+    // Pull an edge endpoint 0.35 mm off its vertex along the edge direction (stays on incident faces, exceeds max_gap = 0.1 mm).
     if let Curve::Line { start, .. } = &mut rec.edges[0].curve {
-        start[0] += 0.35;
+        start[1] += 0.35;
     } else {
         panic!("expected line edge");
     }
@@ -3863,8 +3863,10 @@ fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
     let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.1).unwrap();
     assert!(res.is_none() && !rep.kept, "{rep:?}");
     assert!(
-        !rep.refused.is_empty(),
-        "expected non-empty refused reasons for unrepairable #61/#0 gap: {rep:?}"
+        rep.refused
+            .iter()
+            .any(|r| r.starts_with("edge left:") && r.contains("exceeds repair limit")),
+        "expected edge endpoint-limit refusal for unrepairable #61 gap: {rep:?}"
     );
 }
 
