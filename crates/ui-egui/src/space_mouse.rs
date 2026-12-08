@@ -2585,20 +2585,20 @@ mod tests {
             ("roll", [0.0; 2], [0.0; 2], 0.0, 100.0, rolled),
         ];
         for (what, orbit, pan, zoom, roll, expected) in cases {
-            let mut app = app();
+            let mut app = self::app();
             assert!(drag(&mut app, &ctx, orbit, pan, zoom, roll), "{what} moved the view");
             assert!(same_view(app.cam, expected, 0.01), "{what}: {:?}, wanted {expected:?}", app.cam);
             assert_eq!(app.space_mouse.device.as_deref(), Some("bridge MAKMOUSE"), "{what}: read as the app's 3D mouse");
         }
         // Positive roll turns the model clockwise: a point on the right moves down.
-        let mut app = app();
+        let mut app = self::app();
         drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 0.0, 100.0);
         let (right, _, back) = before.basis();
         let (_, up, new_back) = app.cam.basis();
         assert!(new_back.dot(back) > 0.999_999, "the line of sight stays");
         assert!((right * 10.0).dot(up) < -1.0, "clockwise");
         // Zooming in and back out returns where it was.
-        let mut app = app();
+        let mut app = self::app();
         drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 3.0, 0.0);
         assert!(app.cam.distance < before.distance, "positive steps zoom in");
         drag(&mut app, &ctx, [0.0; 2], [0.0; 2], -3.0, 0.0);
@@ -2622,7 +2622,7 @@ mod tests {
             ("orbit x", [12.0, 0.0], [0.0; 2], 0.0, 0.0, 5),
         ];
         let moved = |setup: &dyn Fn(&mut SolveApp), orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64| {
-            let mut app = app();
+            let mut app = self::app();
             setup(&mut app);
             drag(&mut app, &ctx, orbit, pan, zoom, roll);
             app.cam
@@ -2666,7 +2666,7 @@ mod tests {
     #[test]
     fn a_device_app_asks_for_standard_views_as_a_3d_mouse_key_does() {
         let ctx = window(true);
-        let mut app = app();
+        let mut app = self::app();
         app.preferences.look_at_anim = false;
         assert!(device_app_views(&mut app, &ctx, &["top".to_string()]));
         let mut key = self::app();
@@ -2688,7 +2688,7 @@ mod tests {
     #[test]
     fn a_flood_of_device_app_motion_stays_within_range() {
         let ctx = window(true);
-        let mut app = app();
+        let mut app = self::app();
         let hostile = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, 1e12];
         for value in hostile {
             let travel = drag_travel([value, -value], [value, value], value, value, value);
