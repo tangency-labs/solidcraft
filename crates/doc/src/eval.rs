@@ -6340,14 +6340,23 @@ fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody
         // the series whose major diameter is nearest it (the thread service's rule), so a modelled
         // one grows by at most the named thread's depth, or by half the step to the next size: under
         // a tenth of the shaft's diameter, which the body's box is at least as long as.
+        // One that fits its face (`fit_face`) sets it to the thread's size however far off it is:
+        // a shaft grows by at most the thread's major radius (a taper thread's, its pipe's), so
+        // the box grows by that.
         let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
-        let depth = match &f.kind {
-            FeatureKind::Thread { designation: Some(d), .. } => {
-                crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
-            }
+        let fits_face = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, fit_face: true, .. });
+        let (depth, major) = match &f.kind {
+            FeatureKind::Thread { designation: Some(d), .. } => crate::read_thread(d).ok().map_or((0.0, 0.0), |t| {
+                let depth = t.span(false).ok().map_or(0.0, |(root, major)| (major - root).max(0.0));
+                (depth, (t.major_diameter / 2.0).max(0.0))
+            }),
+            _ => (0.0, 0.0),
+        };
+        let grown = match (resized, fits_face) {
+            (true, true) => (0.1 * bb.diagonal().max(0.0)).max(depth).max(major),
+            (true, false) => (0.1 * bb.diagonal().max(0.0)).max(depth),
             _ => 0.0,
         };
-        let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
         let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
         return Some(bb.inflated(tol));
     }

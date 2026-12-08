@@ -2354,6 +2354,10 @@ fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
     thread_bool(d, "continuous_flanks")
 }
 
+fn fit_face<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "fit_face")
+}
+
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
 fn thread_starts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     match Value::deserialize(d)? {
@@ -2545,6 +2549,14 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// True, on a modelled thread with a designation: the face is set to the thread's size however
+    /// far off it is (a shaft's to its major diameter, a hole's to its minor, a taper thread's shaft
+    /// to its pipe and its hole to its tap drill, either way), instead of being refused as a face
+    /// its series gives another size. False refuses such a face, as designs saved before this
+    /// option do. A cosmetic thread ignores it. Default: true.
+    #[serde(default, deserialize_with = "fit_face", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub fit_face: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.
@@ -2575,6 +2587,10 @@ pub struct ThreadFeatureResult {
     /// Left out with `face`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<super::inspect::ModelThread>>,
+    /// With `fit_face`: the first face's diameter before and after the modelled thread set it to
+    /// the thread's size. Left out when the face was already at that size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resized: Option<ThreadResized>,
     /// A warning from the evaluation, such as a groove that could not be run down to a shoulder.
     /// Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2582,6 +2598,13 @@ pub struct ThreadFeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A face a modelled thread set to its size (`fit_face`): its diameter before and after, in mm.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ThreadResized {
+    pub from_mm: f64,
+    pub to_mm: f64,
 }
 
 /// What `solid.mirror` returns.

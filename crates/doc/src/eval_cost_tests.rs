@@ -3511,6 +3511,7 @@ fn marking(p: Vec3) -> FeatureKind {
         continuous_flanks: false,
         old_auto_size: false,
         face_as_drawn: false,
+        fit_face: false,
         series_from_designation: false,
         additional_faces: Vec::new(),
         target_bodies: Vec::new(),

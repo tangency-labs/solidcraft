@@ -23,8 +23,9 @@ pub struct ThreadInfo {
     /// is `M8-5g6g`), and with none given the service's spelling of the size that fits.
     pub designation: String,
     pub major_diameter: f64,
-    /// Radius of the actual cylindrical face when the cosmetic thread is evaluated (0 in a
-    /// state saved without it: the cosmetic display then leaves the thread out).
+    /// Radius of the threaded face: a cosmetic thread's face as it is, a modelled thread's as the
+    /// thread set it to its size (0 in a state saved without it: the cosmetic display then leaves
+    /// the thread out).
     #[serde(default)]
     pub radius: f64,
     pub pitch: f64,
@@ -169,6 +170,11 @@ pub(super) struct ThreadAsk<'a> {
     /// ([`ThreadOn::narrow`]), a tapped hole is cut from its drill, and a face too far off the
     /// thread is refused naming the size to make it ([`thread_grooves`]).
     pub face_as_drawn: bool,
+    /// A modelled thread with a designation sets its face to the thread's size however far off it
+    /// the face is (its feature's `fit_face`), instead of refusing a face its series gives another
+    /// size: a taper thread's shaft to its pipe and its hole to its tap drill, either way, where the
+    /// face is one the thread would otherwise refuse.
+    pub fit_face: bool,
 }
 
 /// How one end of a thread's length meets its face.
@@ -455,8 +461,13 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         None => thread.span(cyl.internal).map_err(DocError::Invalid)?,
     };
     // Whether the face takes the thread, by the thread service's rule ([`ScrewThread::fits`]): the
-    // size of its series that fits the face, the thread itself among them, is one of its size.
-    if !thread.fits(cyl.internal, dia).map_err(DocError::Invalid)? {
+    // size of its series that fits the face, the thread itself among them, is one of its size. A
+    // modelled thread with a designation that fits its face ([`ThreadAsk::fit_face`]) takes any
+    // other face too (`forced`): it is set to the thread's size below.
+    let fit = ask.fit_face && ask.modeled && !ask.face_as_drawn && !ask.tapped && ask.designation.is_some();
+    let fits = thread.fits(cyl.internal, dia).map_err(DocError::Invalid)?;
+    let forced = fit && !fits;
+    if !fits && !forced {
         let other = forms::fit(thread.series, dia, cyl.internal, forms::FitRule::Nominal).map(|t| t.designation).filter(|a| *a != thread.designation);
         // A hole's acceptance runs from the thread's minor diameter less a pitch to its major plus
         // a pitch, so the near refusal is a shaft more than a pitch thinner than the thread's
@@ -473,7 +484,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             format!("this {shown} mm shaft is too thin for a modelled {m} thread: {cut}; make the shaft {} mm for {m}{alt}", show_mm(major))
         } else {
             let takes = other.map(|a| format!("; this {place} takes {a}")).unwrap_or_default();
-            format!("an {text} thread does not fit a {dia:.2} mm {place}{takes}")
+            format!("{} {text} thread does not fit a {dia:.2} mm {place}{takes}", article(&text))
         };
         return Err(DocError::Invalid(why));
     }
@@ -491,14 +502,16 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // Rc 1/2: 17.806 mm): a wider hole the thread is not drilled for (the Thread command's on a
     // hole) is set to that drill, as a tapped hole is drilled, and a narrower one stays as it is; a
     // tapped hole keeps the drill it was made with. One kept as drawn keeps its face as it was made
-    // ([`ThreadOn::narrow`]).
+    // ([`ThreadOn::narrow`]). A face taken only because the thread fits it (`forced`) is set
+    // either way: a pipe far thicker than the thread's to it (its crest cone would cut a step
+    // into it), a hole far narrower out to the drill.
     let size = if !ask.modeled || ask.face_as_drawn {
         None
     } else if taper && cyl.internal {
         let drill = if ask.tapped { None } else { thread.tap_drill().ok() };
-        drill.filter(|d| cyl.radius > d / 2.0).map(|d| FaceSize { at: p, radius: d / 2.0, drill: true })
+        drill.filter(|d| forced || cyl.radius > d / 2.0).map(|d| FaceSize { at: p, radius: d / 2.0, drill: true })
     } else if taper {
-        (cyl.radius < major / 2.0).then_some(FaceSize { at: p, radius: major / 2.0, drill: false })
+        (forced || cyl.radius < major / 2.0).then_some(FaceSize { at: p, radius: major / 2.0, drill: false })
     } else {
         let d = thread.modelled_crest_diameter(cyl.internal, class.as_deref()).map_err(DocError::Invalid)?;
         Some(FaceSize { at: p, radius: d / 2.0, drill: false })
@@ -664,7 +677,8 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         body: mb.name.clone(),
         designation: kept,
         major_diameter: major,
-        radius: cyl.radius,
+        // The face as the thread leaves it: a modelled thread's set to the thread's size.
+        radius: sized,
         pitch,
         internal: cyl.internal,
         axis_point: cyl.axis_point,
@@ -1125,6 +1139,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         steep_flank,
         old_auto_size,
         face_as_drawn,
+        fit_face,
         series_from_designation,
         additional_faces,
         target_bodies: _,
@@ -1176,6 +1191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         tapped: false,
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
+        fit_face: *fit_face,
     };
     if ease_out.is_some() && !*modeled {
         return Err(DocError::Invalid("a runout is cut only on a modelled thread".into()));
@@ -1484,14 +1500,68 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
             "a modelled thread sets its face to the thread's size first, and this {from} mm {place} can't be set to {to} mm, {of}: {why}; make the {place} {to} mm where it is made, or make the thread cosmetic"
         ))
     };
-    let unmoved = |e: kernel::KernelError| refused(format!("the kernel could not move its face there ({e})"));
+    // A face that grows out into the material's way says what is in the way: a shaft past a
+    // narrower shoulder at one of its ends, a hole through a wall thinner than its growth.
+    let in_the_way = |e: String| {
+        if cyl.internal && size.radius > cyl.radius {
+            return DocError::Invalid(format!(
+                "can't widen this {from} mm hole to {to} mm, {of}: the kernel could not move its wall there ({e}); where the wall around it is thinner than the {} mm it grows by, the hole would break through it; make the hole {to} mm where it is made, or thread it a size that fits it",
+                show_mm(size.radius - cyl.radius)
+            ));
+        }
+        match narrower_shoulder(&input.body, t, cyl, size) {
+            Some(end) => DocError::Invalid(format!(
+                "can't grow this {from} mm shaft to {to} mm, {of}: the shoulder at its end at ({}, {}, {}) is narrower than {to} mm; make that shoulder at least {to} mm across, or thread this shaft a size that fits it",
+                show_mm(end.x),
+                show_mm(end.y),
+                show_mm(end.z)
+            )),
+            None => refused(e),
+        }
+    };
     #[cfg(test)]
     super::cost_tests::count(|c| c.thread_face_moves += 1);
-    let moved = kernel::offset_faces(&input.body, &[size.at], distance).map_err(unmoved)?;
+    let moved =
+        kernel::offset_faces(&input.body, &[size.at], distance).map_err(|e| in_the_way(format!("the kernel could not move its face there ({e})")))?;
     if let Err(found) = moved_to_size(&moved, t, cyl, size)? {
-        return Err(refused(format!("the face the kernel moved is not the {place}'s round face (where it was picked the body has {found})")));
+        return Err(in_the_way(format!("the face the kernel moved is not the {place}'s round face (where it was picked the body has {found})")));
     }
     Ok((Traced::step(moved, &[&input]), size.radius))
+}
+
+/// Where a shaft that [`sized_face`] grows to `size` meets a shoulder narrower than that at one of
+/// its ends (a collar, a boss it stands on): the end's point on the axis. Material just past the
+/// end between the face and the size, and none at the size, is such a shoulder; one at least as
+/// wide is not in the way. Only asked once the face move has failed.
+fn narrower_shoulder(body: &Body, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: FaceSize) -> Option<Vec3> {
+    let e = (t.pitch * 1e-3).max(1e-4);
+    if cyl.internal || size.radius - cyl.radius <= 4.0 * e {
+        return None;
+    }
+    [(cyl.start, -1.0), (cyl.end, 1.0)].into_iter().find_map(|(at, out)| {
+        let past = if out < 0.0 { (at - t.pitch, at - e) } else { (at + e, at + t.pitch) };
+        let shoulder = kernel::material_in_ring(body, cyl, cyl.radius + e, size.radius - e, past).ok()?;
+        let wider = kernel::material_in_ring(body, cyl, size.radius - e, size.radius + e, past).ok()?;
+        (shoulder && !wider).then(|| cyl.axis_point + cyl.axis * at)
+    })
+}
+
+/// The article a thread's designation takes, read out: "an M8", "an R 1/2", "an 8-32 UNC", but "a
+/// 1/2-14 NPT", "a G 1/2", "a Tr20x4", "a #10-32 UNF", "a Custom 10x1.5x60". A symbol is read letter
+/// by letter, a longer word by its first vowel, a number as said.
+fn article(text: &str) -> &'static str {
+    let text = text.trim_start();
+    let lead = |keep: fn(&char) -> bool| text.chars().take_while(keep).count();
+    let an = match text.chars().next() {
+        Some('8') => true,
+        Some('1') => lead(char::is_ascii_digit) == 2 && (text.starts_with("11") || text.starts_with("18")),
+        Some(c) if c.is_ascii_alphabetic() => {
+            let c = c.to_ascii_uppercase();
+            if lead(char::is_ascii_alphabetic) > 3 { "AEIOU".contains(c) } else { "AEFHILMNORSX".contains(c) }
+        }
+        _ => false,
+    };
+    if an { "an" } else { "a" }
 }
 
 /// How far [`sized_face`] moves the face along its outward normal, out of the material: away from
@@ -1928,6 +1998,7 @@ mod tests {
             tapped: false,
             old_auto_size: false,
             face_as_drawn: false,
+            fit_face: false,
         }
     }
 

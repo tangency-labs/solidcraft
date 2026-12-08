@@ -332,6 +332,7 @@ fn combine_schema_and_the_key_check_agree() {
             "extent",
             "face",
             "faces",
+            "fit_face",
             "form",
             "from",
             "hand",
@@ -2201,6 +2202,7 @@ fn thread_replies_match_its_output_schema() {
         json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "tip": "start", "chamfer_angle": "30 deg", "chamfer_depth": 0.5, "ease_out": "standard", "from": [3, 0, 10]}),
         json!({"face": [3, 0, 5], "designation": "M6", "up_to": {"origin": [0, 0, 6], "normal": [0, 0, 1]}, "from": [3, 0, 0]}),
         json!({"face": [3, 0, 5], "designation": "M6", "extent": "up_to", "up_to": [3, 0, 7], "from": [3, 0, 0]}),
+        json!({"face": [3, 0, 5], "designation": "M8", "modeled": true, "fit_face": true, "from": [3, 0, 10]}),
     ];
     for p in calls {
         let mut s = shafts();

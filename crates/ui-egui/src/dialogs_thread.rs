@@ -1599,6 +1599,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,
+        fit_face,
         // Dropped by the edit too, which saves the series the Series row shows.
         series_from_designation,
         additional_faces,
@@ -1609,6 +1610,10 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         return;
     };
     d.extra.insert("continuous_flanks".into(), json!(continuous_flanks));
+    if !*fit_face && *modeled {
+        // An older design's thread keeps refusing a face off its size when it is edited.
+        d.extra.insert("fit_face".into(), json!(false));
+    }
     if *modeled {
         d.extra.insert("modeled".into(), json!(true));
     }
@@ -2100,7 +2105,8 @@ mod contribution_tests {
         let before = app.session.doc.to_json();
         for designation in ["G 1/4", "Rp 1/4"] {
             for modeled in [false, true] {
-                assert!(app.run("solid.thread", json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled})).is_err());
+                let ask = json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled,"fit_face":false});
+                assert!(app.run("solid.thread", ask).is_err());
                 assert_eq!(app.session.doc.to_json(), before);
             }
         }
