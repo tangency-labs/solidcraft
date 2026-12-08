@@ -259,7 +259,7 @@ impl ModelBody {
     /// remembers what each plane gave, so every unchanged copy of it is cut once per plane. The
     /// section has no key of its own, so no other body shares its geometry.
     pub fn section(&self, plane: &Plane) -> Result<Option<ModelBody>> {
-        self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
+        self.cached_section(plane, None, || Ok(kernel::half_space_part(&self.body, plane, true)?))
     }
 
     /// How far a step of a cutting line may be closed on this body ([`Self::section_line`]): the
