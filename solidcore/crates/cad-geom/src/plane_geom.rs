@@ -1,6 +1,6 @@
 use cad_values::{Plane, Vec2, Vec3};
 
-use crate::Vec3Geom;
+use crate::vec_geom::Vec3Geom;
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
@@ -28,7 +28,7 @@ pub trait PlaneGeom {
 
 impl PlaneGeom for Plane {
     fn new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
-        cad_geom::sketch::plane_new(origin, x, y)
+        crate::sketch::plane_new(origin, x, y)
     }
     fn from_normal(origin: Vec3, n: impl Into<Vec3>) -> Option<Plane> {
         let n = n.into().normalized()?;
@@ -41,13 +41,13 @@ impl PlaneGeom for Plane {
         if about_y { Plane { x: -self.x, ..*self } } else { Plane { y: -self.y, ..*self } }
     }
     fn normal(&self) -> Vec3 {
-        cad_geom::sketch::plane_normal(self)
+        crate::sketch::plane_normal(self)
     }
     fn to_world(&self, p: Vec2) -> Vec3 {
-        cad_geom::sketch::plane_to_world(self, p)
+        crate::sketch::plane_to_world(self, p)
     }
     fn dir_to_world(&self, d: Vec2) -> Vec3 {
-        cad_geom::sketch::plane_dir_to_world(self, d)
+        crate::sketch::plane_dir_to_world(self, d)
     }
     fn to_local(&self, p: Vec3) -> Vec2 {
         let d = p - self.origin;

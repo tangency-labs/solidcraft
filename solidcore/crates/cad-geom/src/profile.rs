@@ -4,11 +4,13 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use cad_geom::sketch::{bezier_controls as bez, casteljau};
+use crate::sketch::{bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
 use crate::prelude::*;
-use crate::{Aabb2, Ring};
+use crate::det;
+use crate::ring::Ring;
+use crate::Aabb2;
 
 /// Highest derivative order [`Seg2Geom::derivatives`] hands out, and therefore the highest
 /// continuity order a blend curve can be built for (4 = G4).
@@ -35,7 +37,7 @@ impl ArcMap {
     pub fn rigid(f: impl Fn(Vec2) -> Vec2) -> ArcMap {
         let o = f(Vec2::ZERO);
         let (ax, ay) = (f(Vec2::new(1.0, 0.0)) - o, f(Vec2::new(0.0, 1.0)) - o);
-        ArcMap::turn(ax.y.atan2(ax.x), ax.cross(ay) < 0.0)
+        ArcMap::turn(det::atan2(ax.y, ax.x), ax.cross(ay) < 0.0)
     }
 }
 
@@ -58,7 +60,7 @@ impl Similarity2 {
         if !(scale.is_finite() && scale > 0.0 && angle.is_finite() && shift.is_finite()) {
             return None;
         }
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = det::sin_cos(angle);
         Some(Similarity2 { scale, angle, shift, cos: cos * scale, sin: sin * scale })
     }
 
@@ -454,7 +456,7 @@ impl Seg2Geom for Seg2 {
                 let mut v = Vec2::from_angle(start + sweep * t).perp();
                 let mut d = Vec::with_capacity(MAX_DERIVATIVE_ORDER);
                 for j in 1..=MAX_DERIVATIVE_ORDER {
-                    d.push(v * (radius * sweep.powi(j as i32)));
+                    d.push(v * (radius * det::powi(sweep, j as i32)));
                     v = v.perp();
                 }
                 d
@@ -504,25 +506,25 @@ impl Seg2Geom for Seg2 {
         d.iter().all(|q| q.is_finite()).then_some(d)
     }
     fn start(&self) -> Vec2 {
-        cad_geom::sketch::seg_start(self)
+        crate::sketch::seg_start(self)
     }
     fn end(&self) -> Vec2 {
-        cad_geom::sketch::seg_end(self)
+        crate::sketch::seg_end(self)
     }
     fn point_at(&self, t: f64) -> Vec2 {
-        cad_geom::sketch::seg_point_at(self, t)
+        crate::sketch::seg_point_at(self, t)
     }
     fn mid(&self) -> Vec2 {
         self.point_at(0.5)
     }
     fn start_tangent(&self) -> Vec2 {
-        cad_geom::sketch::seg_start_tangent(self)
+        crate::sketch::seg_start_tangent(self)
     }
     fn end_tangent(&self) -> Vec2 {
-        cad_geom::sketch::seg_end_tangent(self)
+        crate::sketch::seg_end_tangent(self)
     }
     fn reversed(&self) -> Seg2 {
-        cad_geom::sketch::seg_reversed(self)
+        crate::sketch::seg_reversed(self)
     }
     fn map_controls(&self, f: impl Fn(Vec2) -> Vec2) -> Seg2 {
         match *self {
@@ -707,16 +709,16 @@ impl Seg2Geom for Seg2 {
             Seg2::Arc { radius, sweep, .. } => {
                 let (a, b) = (self.start(), self.end());
                 // Chord term plus the circular segment between chord and arc.
-                0.5 * a.cross(b) + 0.5 * radius * radius * (sweep - sweep.sin())
+                0.5 * a.cross(b) + 0.5 * radius * radius * (sweep - det::sin(sweep))
             }
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => integrate(self, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t))),
         }
     }
     fn chords(&self, tol: f64) -> f64 {
-        cad_geom::sketch::seg_chords(self, tol)
+        crate::sketch::seg_chords(self, tol)
     }
     fn polyline(&self, tol: f64) -> Vec<Vec2> {
-        cad_geom::sketch::seg_polyline(self, tol)
+        crate::sketch::seg_polyline(self, tol)
     }
 }
 
@@ -762,7 +764,7 @@ impl Loop2Geom for Loop2 {
         if self.is_ccw() { self.clone() } else { self.reversed() }
     }
     fn joints(&self) -> impl Iterator<Item = (&Seg2, &Seg2)> + Clone {
-        cad_geom::ring::around(&self.segs)
+        crate::ring::around(&self.segs)
     }
     fn polyline(&self, tol: f64) -> Ring<Vec2> {
         self.segs
@@ -994,9 +996,9 @@ mod tests {
         near(boxed(arc(0.0, -TAU)), [5.0, 15.0, 15.0, 25.0]);
         near(
             boxed(arc(TAU + 0.1, 0.2)),
-            [10.0 + 5.0 * 0.3f64.cos(), 20.0 + 5.0 * 0.1f64.sin(), 10.0 + 5.0 * 0.1f64.cos(), 20.0 + 5.0 * 0.3f64.sin()],
+            [10.0 + 5.0 * det::cos(0.3), 20.0 + 5.0 * det::sin(0.1), 10.0 + 5.0 * det::cos(0.1), 20.0 + 5.0 * det::sin(0.3)],
         );
-        near(boxed(arc(3.0, 1.0)), [5.0, 20.0 + 5.0 * 4.0f64.sin(), 10.0 + 5.0 * 4.0f64.cos(), 20.0 + 5.0 * 3.0f64.sin()]);
+        near(boxed(arc(3.0, 1.0)), [5.0, 20.0 + 5.0 * det::sin(4.0), 10.0 + 5.0 * det::cos(4.0), 20.0 + 5.0 * det::sin(3.0)]);
         near(boxed(Seg2::Cubic { p0: v(0.0, 0.0), p1: v(0.0, 10.0), p2: v(10.0, 10.0), p3: v(10.0, 0.0) }), [0.0, 0.0, 10.0, 7.5]);
     }
 
@@ -1209,7 +1211,7 @@ mod tests {
                 Seg2::Cubic { p0, p1: at(10.0), p2: at(10.0), p3 },
                 Seg2::Cubic { p0, p1: at(200.0), p2: at(200.0), p3 },
                 Seg2::Cubic { p0, p1: at(30.0), p2: at(30.0), p3: p0 },
-                Seg2::Conic { a: p0, apex: at(50.0), b: p3, w: 10f64.powf(at(2.0).x) },
+                Seg2::Conic { a: p0, apex: at(50.0), b: p3, w: det::powf(10.0, at(2.0).x) },
                 Seg2::Bezier { n: 9, p: control },
                 Seg2::Arc { center, radius, start: at(20.0).x, sweep: at(TAU).x },
                 Seg2::Arc { center, radius, start: at(20.0).x, sweep: TAU.copysign(at(1.0).x) },
