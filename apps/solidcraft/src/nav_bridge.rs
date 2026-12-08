@@ -303,7 +303,7 @@ impl Claim {
 
 pub struct NavBridge {
     shared: Arc<Mutex<Shared>>,
-    /// When the last frame handed the app's 3D mouse on, for the time its motion stands for.
+    /// When the last frame ran, for the time the app's 3D mouse motion stands for.
     last_frame: Option<Instant>,
 }
 
@@ -362,15 +362,15 @@ impl NavBridge {
         if !motion.is_still() || !views.is_empty() {
             bridge_frame(app, ctx, motion, &views);
         }
+        // `navigate_frame` takes a long gap as a short frame, so the first frame of motion moves too.
         let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
+        self.last_frame = Some(now);
         match cap {
             Some((device, (shares, at, arrived))) => {
-                self.last_frame = Some(now);
                 let fresh = at.is_some_and(|at| now.saturating_duration_since(at) < MOTION_HOLD);
                 cap_shares_frame(app, ctx, device, if fresh { shares } else { [0.0; 6] }, arrived, seconds);
             }
             None => {
-                self.last_frame = None;
                 // The app went (or stopped being read): a 3D mouse reader names its own device each
                 // frame, and without one there is none.
                 if app.space_mouse.device.as_deref().is_some_and(|device| device.starts_with(solidcraft_ui_egui::space_mouse::BRIDGE_DEVICE_PREFIX)) {

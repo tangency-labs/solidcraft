@@ -2563,7 +2563,8 @@ mod tests {
         for share in [0.0, 0.25, -0.5, 1.0, -1.0, 0.003] {
             let read = DriverMapping::default().apply(share_axes([share; 6]));
             for value in read.translation.into_iter().chain(read.rotation) {
-                assert!((value - share).abs() <= 1.0 / 660.0, "{share} read as {value}");
+                // Rounded to a whole raw unit: within half of one of the 330 past the dead zone.
+                assert!((value - share).abs() <= 0.5 / 330.0 + 1e-12, "{share} read as {value}");
             }
         }
         assert_eq!(cap_units(1.0), FULL_SCALE);
