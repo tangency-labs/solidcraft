@@ -816,7 +816,7 @@ fn feature_row(
     if r.eye && is_sketch {
         crate::browser::set_sketch_visible(app, id, !visible);
     } else if r.eye && is_construction {
-        let _ = app.run("browser.visibility", json!({ "items": [&label], "visible": !visible }));
+        let _ = app.run("browser.visibility", json!({ "items": [id], "visible": !visible }));
     } else if r.eye {
         let mut p = json!({"visible": !visible, "features": [id]});
         if !path.is_empty() {

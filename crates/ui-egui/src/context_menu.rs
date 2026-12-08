@@ -3110,6 +3110,11 @@ pub fn toggle_visibility(app: &mut SolveApp) {
             _ => None,
         })
         .collect();
+    // A construction item goes by its feature id: its name may also be a body's (#28152).
+    let origin_item = |name: &String| match app.session.doc.features.iter().find(|f| f.kind.is_construction() && f.name == *name) {
+        Some(f) => json!(f.id),
+        None => json!(name),
+    };
     let canvases = app.tree.picked_canvases.clone();
     let joints = app.tree.picked_joints.clone();
     let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
@@ -3121,7 +3126,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     // One command for the picked bodies, construction items and sketches: the same step the
     // menus run, so hiding from the viewport (V) is undone like any other hide (#2219).
     let mut items: Vec<Value> = bodies.iter().map(|b| json!(b)).collect();
-    items.extend(origin.iter().map(|o| json!(o)));
+    items.extend(origin.iter().map(origin_item));
     items.extend(sketches.iter().map(|s| json!(s)));
     if !items.is_empty() {
         let _ = app.run("browser.visibility", json!({ "items": items, "visible": !hide }));
