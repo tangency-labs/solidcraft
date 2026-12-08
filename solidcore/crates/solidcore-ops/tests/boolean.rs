@@ -95,6 +95,36 @@ fn a_list_unions_level_by_level() {
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
 }
 
+/// #26689: the join of 40 patterned thread coils. Its first 12 bodies meet at the last level
+/// of `union_all` as these two bodies (96 and 36 faces), whose coils cross. `boolean` unites
+/// them; `union_all` refused them with "the end vertex given has no shell in the region given".
+/// Both must build the same body.
+#[test]
+fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
+    all_fixes();
+    let read = |gz: &[u8]| {
+        let mut smb = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut smb)
+            .unwrap();
+        Body::from_smb(smb, false).unwrap()
+    };
+    let pair = || {
+        [
+            read(include_bytes!("data/issue_26689_coils_a.smb.gz")),
+            read(include_bytes!("data/issue_26689_coils_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let by_boolean = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let by_list = union_all(pair().into()).unwrap_or_else(|e| panic!("union_all: {e:?}"));
+    assert_eq!(by_list.solid_count().unwrap(), 1);
+    let report = by_list.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(by_list.counts().unwrap(), by_boolean.counts().unwrap());
+    assert!(near(volume(&by_list), volume(&by_boolean)));
+}
+
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
 /// that far beside the torus's axis, so the cut runs 1e-5 beside two of its meridians, the
 /// seams of its faces, at a tolerance of 2e-5. The cleanup of the cut's curves proved the run
