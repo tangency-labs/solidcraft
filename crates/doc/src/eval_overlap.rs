@@ -196,6 +196,14 @@ impl Checks {
         }
     }
 
+    /// The threads the check of a feature's bodies starting now may run them on, side by side
+    /// ([`super::run_kept`]): the slots of [`Checks::most`] no check still running holds, and at
+    /// least one.
+    pub fn spare(&self) -> usize {
+        let busy = self.running.iter().filter(|r| !r.done.is_finished()).count();
+        self.most.saturating_sub(busy).max(1)
+    }
+
     /// The checks run beside the evaluation ([`Checks::detach`] detaches them), not in line.
     pub fn detaches(&self) -> bool {
         self.on
@@ -588,7 +596,7 @@ mod tests {
         assert_eq!(work.reused_checks, 1);
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].0, "Other");
-        assert!(super::super::run_kept(detached, Vec::new()).is_ok(), "the other result still runs its full check");
+        assert!(super::super::run_kept(detached, Vec::new(), 1).is_ok(), "the other result still runs its full check");
     }
 
     /// Keeping a body's name cannot validate a later output that has another shape record.
@@ -605,7 +613,7 @@ mod tests {
         let work = cost_tests::counted(|| detached = checks().detach(&ModelState::default(), &after));
         assert_eq!(work.detached_checks, 1);
         assert_eq!(work.reused_checks, 0);
-        assert!(super::super::run_kept(detached.unwrap(), Vec::new()).is_ok());
+        assert!(super::super::run_kept(detached.unwrap(), Vec::new(), 1).is_ok());
     }
 
     /// A check that ends after the evaluation went on, with `r`.
@@ -840,5 +848,133 @@ mod tests {
     fn overlap_checks_are_capped_to_pool_size() {
         let c = Checks::new(kernel::Validation::EachFeature);
         assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
+    }
+
+    /// The checks of a feature's bodies run side by side (`run_kept` with spare threads,
+    /// #28622) end as the loop in order did: the same verdict, the same first failing body, the
+    /// same message.
+    mod kept_side_by_side {
+        use super::*;
+        use crate::eval::{KEPT_CHAIN, kept_refused, run_kept};
+        use cad_values::Vec3;
+        use kernel::Body;
+
+        /// `run_kept` before #28622: the checks in order, the first that fails is the error.
+        fn in_order(checks: Vec<(String, kernel::KeptCheck)>, inputs: &[(String, Body, bool)]) -> kernel::Result<()> {
+            for (name, check) in checks {
+                check.run().map_err(|e| kept_refused(&name, &e, inputs))?;
+            }
+            Ok(())
+        }
+
+        fn good(i: usize) -> Body {
+            kernel::box_solid(Vec3::new(3.0 * i as f64, 0.0, 0.0), Vec3::new(1.0 + 0.1 * i as f64, 1.0, 1.0)).unwrap()
+        }
+
+        /// A block SMLib's check refuses.
+        fn bad() -> Body {
+            kernel::step_import(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body
+        }
+
+        fn named(bodies: &[(&str, &Body)]) -> Vec<(String, Body)> {
+            bodies.iter().map(|(name, body)| (name.to_string(), Body::clone(body))).collect()
+        }
+
+        fn detached(bodies: &[(String, Body)]) -> Vec<(String, kernel::KeptCheck)> {
+            bodies.iter().map(|(name, body)| (name.clone(), kernel::detach_kept(body))).collect()
+        }
+
+        /// Both ways on the same bodies, with `threads` side by side.
+        fn both(bodies: &[(String, Body)], inputs: &[(String, Body, bool)], threads: usize) -> (kernel::Result<()>, kernel::Result<()>) {
+            (in_order(detached(bodies), inputs), run_kept(detached(bodies), inputs.to_vec(), threads))
+        }
+
+        #[test]
+        fn side_by_side_ends_as_in_order_on_random_bodies() {
+            let bad = bad();
+            let mut seed: u64 = 0x2862_2862;
+            let mut next = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) % n) as usize
+            };
+            let mut refused = 0;
+            for case in 0..24 {
+                let n = next(10);
+                let bodies: Vec<(String, Body)> =
+                    (0..n).map(|i| (format!("Body{}", next(4)), if next(4) == 0 { bad.clone() } else { good(i) })).collect();
+                // Inputs naming some of the bodies, some used up, some failing the check.
+                let inputs: Vec<(String, Body, bool)> =
+                    (0..next(4)).map(|i| (format!("Body{}", next(5)), if next(3) == 0 { bad.clone() } else { good(i) }, next(2) == 0)).collect();
+                let threads = [1, 2, 3, 4, 8][next(5)];
+                let (want, got) = both(&bodies, &inputs, threads);
+                refused += usize::from(want.is_err());
+                assert_eq!(got, want, "case {case}: {n} bodies on {threads} threads");
+            }
+            assert!(refused > 0 && refused < 24, "some random cases refuse a body, not all: {refused}");
+        }
+
+        #[test]
+        fn side_by_side_ends_as_in_order_at_the_edges() {
+            let bad = bad();
+            let (a, b, c) = (good(0), good(1), good(2));
+            let cases = [
+                Vec::new(),
+                named(&[("A", &a)]),
+                named(&[("Bad", &bad)]),
+                named(&[("A", &a), ("B", &b), ("C", &c)]),
+                named(&[("Bad", &bad), ("A", &a), ("B", &b)]),
+                named(&[("A", &a), ("B", &b), ("Bad", &bad)]),
+                named(&[("Bad1", &bad), ("Bad2", &bad), ("Bad3", &bad)]),
+                named(&[("A", &a), ("Bad1", &bad), ("B", &b), ("Bad2", &bad)]),
+                // The same body twice, under one name and under two.
+                named(&[("A", &a), ("A", &a), ("Bad", &bad), ("Bad", &bad)]),
+                named(&[("Same", &bad), ("Same", &bad)]),
+            ];
+            let inputs = [("Bad".to_string(), bad.clone(), false), ("B".to_string(), b.clone(), true)];
+            for (k, bodies) in cases.iter().enumerate() {
+                for threads in [0, 1, 2, 3, 100] {
+                    let (want, got) = both(bodies, &inputs, threads);
+                    assert_eq!(got, want, "case {k} on {threads} threads");
+                }
+            }
+            let (want, _) = both(&cases[7], &inputs, 4);
+            let first = want.unwrap_err().to_string();
+            assert!(first.contains("body `Bad1`") && !first.contains("Bad2"), "the first failing body is named: {first}");
+        }
+
+        /// The count behind the gain: the checks one thread runs one after another.
+        #[test]
+        fn side_by_side_shares_the_checks_between_threads() {
+            let bodies: Vec<(String, Body)> = (0..16).map(|i| (format!("Body{i}"), good(i))).collect();
+            assert!(run_kept(detached(&bodies), Vec::new(), 1).is_ok());
+            let alone = KEPT_CHAIN.with(std::cell::Cell::get);
+            assert!(run_kept(detached(&bodies), Vec::new(), 4).is_ok());
+            let side_by_side = KEPT_CHAIN.with(std::cell::Cell::get);
+            println!("checks of 16 bodies on one thread: {alone} in order, at most {side_by_side} on 4 threads");
+            assert_eq!(alone, 16);
+            assert!((1..16).contains(&side_by_side), "{side_by_side}");
+        }
+
+        /// The threads a check may take are the slots of the batch's most no running check holds.
+        #[test]
+        fn spare_threads_are_the_slots_no_running_check_holds() {
+            let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+            let mut c = checks();
+            assert_eq!(c.spare(), 4);
+            let mut release = Vec::new();
+            for k in 0..5 {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                release.push(tx);
+                let held = move || -> kernel::Result<()> {
+                    let _ = rx.recv();
+                    Ok(())
+                };
+                assert!(c.start(k, 100 + k as u64, k as u64, saved(), failure(), held).is_ok());
+                assert_eq!(c.spare(), 3usize.saturating_sub(k).max(1), "{} running", k + 1);
+            }
+            drop(release);
+            assert!(c.settle(true, &cache, &kept).is_none());
+            assert_eq!(c.spare(), 4);
+        }
     }
 }
