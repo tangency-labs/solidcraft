@@ -504,7 +504,7 @@ fn project_dialog_takes_a_construction_point() {
     h.app.run("sketch.create", json!({"plane": "YZ"})).unwrap();
     h.app.start("sketch.project");
     h.frames(4);
-    let point = Sel::ConstructionPoint { name: "Point1".into() };
+    let point = Sel::ConstructionPoint { name: "Point1".into(), feature: None };
     {
         let d = h.app.dialog.as_mut().expect("Project opens its dialog");
         assert_ne!(d.inputs[0].accept & crate::selection::CONSTRUCTION_POINTS, 0, "the Geometry field takes construction points");

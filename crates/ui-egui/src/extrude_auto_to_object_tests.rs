@@ -147,14 +147,14 @@ fn dialog_body(h: &Harness) -> String {
 #[test]
 fn parallel_construction_plane_is_a_target_and_a_crossing_one_is_not() {
     let mut h = scene();
-    assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0) }));
+    assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0), feature: None }));
     assert!(to_object(dialog(&h)).is_none());
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
     let d = dialog(&h);
     assert!(matches!(to_object(d), Some(Sel::Vertex { body, .. }) if body.is_empty()));
     assert_eq!(distance(d), "25 mm");
     // The profile plane itself is nowhere to go: the target stays.
-    assert!(!click(&mut h, |_| Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0) }));
+    assert!(!click(&mut h, |_| Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0), feature: None }));
     assert!(matches!(to_object(dialog(&h)), Some(Sel::Vertex { point, .. }) if (point.z - 25.0).abs() < 1e-9));
 }
 
@@ -182,7 +182,7 @@ fn thin_extrude_keeps_its_picks() {
 fn target_below_keeps_its_side_and_exact_length() {
     let mut h = scene();
     // As the browser picks a plane: no place on it.
-    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO, feature: None }));
     let d = dialog(&h);
     assert!(matches!(to_object(d), Some(Sel::Vertex { point, .. }) if (point.z + 12.345678).abs() < 1e-9));
     assert_eq!(distance(d), "12.345678 mm");
@@ -199,7 +199,7 @@ fn with_the_preference_off_a_face_off_the_profile_plane_joins_the_profiles() {
     assert_eq!(distance(d), "10 mm");
     // A parallel construction plane is not taken as a target either.
     let mut h = scene_with(false);
-    assert!(!click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    assert!(!click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
     assert!(to_object(dialog(&h)).is_none());
 }
 
@@ -211,7 +211,7 @@ fn returning_to_object_restores_its_pick_and_face_extension_without_affecting_di
         h.step(&json!({"click": {"handle": format!("dialog:Extent Type:{value}")}})).unwrap();
     };
     extent(&mut h, "To Object");
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
     h.app.dialog.as_mut().unwrap().extra.insert("extend_to_face".into(), json!(true));
     extent(&mut h, "Distance");
     let distance = &apply_commands(&h.app, dialog(&h)).unwrap()[0].1;
@@ -229,10 +229,10 @@ fn manual_to_object_accepts_a_parallel_plane_with_automatic_switching_off() {
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     assert_eq!(dialog(&h).active_input().unwrap().label, "To Object");
-    assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0) }));
-    assert!(!click(&mut h, |_| Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0) }));
+    assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0), feature: None }));
+    assert!(!click(&mut h, |_| Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0), feature: None }));
     assert!(to_object(dialog(&h)).is_none());
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
     let commands = apply_commands(&h.app, dialog(&h)).unwrap();
     assert_eq!(commands[0].1["to"], json!([0.0, 0.0, 25.0]));
     assert!((solidcraft_engine::extrude_reach(&h.app.session, &commands[0].1).unwrap() - 25.0).abs() < 1e-9);
@@ -245,7 +245,7 @@ fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     assert_eq!(dialog(&h).active_input().unwrap().label, "To Object");
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
     let commands = apply_commands(&h.app, dialog(&h)).unwrap();
     assert_eq!(commands[0].1["to"], json!([0.0, 0.0, 25.0]));
     assert!((solidcraft_engine::extrude_reach(&h.app.session, &commands[0].1).unwrap() - 25.0).abs() < 1e-9);
@@ -269,7 +269,7 @@ fn thin_extrude_picked_by_curves_takes_a_parallel_plane_as_its_to_object() {
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     assert_eq!(dialog(&h).active_input().unwrap().label, "To Object");
-    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO, feature: None }));
     assert!(matches!(dialog(&h).inputs[0].items.as_slice(), [Sel::SketchCurve { .. }, _, _, _]), "the curves stay the picks");
     let commands = apply_commands(&h.app, dialog(&h)).unwrap();
     assert_eq!(commands[0].1["thin"], json!(true));
@@ -336,12 +336,12 @@ fn manual_from_object_accepts_parallel_and_coplanar_planes() {
         h.step(&json!({"click": {"handle": "dialog:Start"}})).unwrap();
         h.step(&json!({"click": {"handle": "dialog:Start:From Object"}})).unwrap();
         assert_eq!(dialog(&h).active_input().unwrap().label, "From Object");
-        assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0) }));
+        assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::new(0.0, 5.0, 5.0), feature: None }));
         assert!(dialog(&h).active_input().unwrap().items.is_empty());
 
         for (name, z) in [("Lid", 25.0), ("XY", 0.0), ("Under", -12.345678)] {
             // Browser plane picks carry no point; use the plane's exact world origin.
-            assert!(click(&mut h, |_| Hit::Plane { name: name.into(), point: Vec3::ZERO }), "{name}, automatic={automatic}");
+            assert!(click(&mut h, |_| Hit::Plane { name: name.into(), point: Vec3::ZERO, feature: None }), "{name}, automatic={automatic}");
             let d = dialog(&h);
             assert_eq!(d.active_input().unwrap().label, "From Object");
             assert!(to_object(d).is_none(), "a start pick must not change the end extent");
@@ -353,7 +353,7 @@ fn manual_from_object_accepts_parallel_and_coplanar_planes() {
         }
 
         // Refusing a crossing plane must preserve the previous valid start.
-        assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::ZERO }));
+        assert!(!click(&mut h, |_| Hit::Plane { name: "YZ".into(), point: Vec3::ZERO, feature: None }));
         let commands = apply_commands(&h.app, dialog(&h)).unwrap();
         assert_eq!(commands[0].1["from"], json!([0.0, 0.0, -12.345678]));
 
@@ -370,11 +370,11 @@ fn manual_from_object_accepts_parallel_and_coplanar_planes() {
 #[test]
 fn manual_from_object_keeps_the_selected_end_plane() {
     let mut h = scene();
-    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::ZERO }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::ZERO, feature: None }));
     h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Start"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Start:From Object"}})).unwrap();
-    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO }));
+    assert!(click(&mut h, |_| Hit::Plane { name: "Under".into(), point: Vec3::ZERO, feature: None }));
     let commands = apply_commands(&h.app, dialog(&h)).unwrap();
     assert_eq!(commands[0].1["from"], json!([0.0, 0.0, -12.345678]));
     assert_eq!(commands[0].1["to"], json!([0.0, 0.0, 25.0]));

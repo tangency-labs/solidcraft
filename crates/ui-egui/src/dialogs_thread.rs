@@ -1552,7 +1552,7 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
 /// The picked Up To place: a plane's name, or a point on a face.
 fn up_to(inputs: &[SelInput]) -> Option<Value> {
     match inputs.iter().find(|i| i.label == UP_TO)?.items.first()? {
-        Sel::Plane { name } => Some(json!(name)),
+        Sel::Plane { name, feature } => Some(json!(Sel::pick_key(name, *feature))),
         _ => object_point(inputs, UP_TO),
     }
 }

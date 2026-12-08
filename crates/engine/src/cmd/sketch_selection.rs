@@ -239,7 +239,7 @@ fn params_with_axes(
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
                     // An origin axis along the sketch's own x or y: the symmetry line (#24334).
-                    Sel::Axis { name } => axis_of(name).map(|axis| json!(axis)),
+                    Sel::Axis { name, .. } => axis_of(name).map(|axis| json!(axis)),
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -323,7 +323,7 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
         // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
         // other constraints' own rules take no axis from a selection yet.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
 }
@@ -516,7 +516,7 @@ fn coincident_operands_in(selection: &[Sel], active: Option<u64>) -> Option<Valu
         Sel::SketchPoint { id } => Some(json!(id)),
         Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
         // An origin axis, either operand: the command projects it into the sketch.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
         s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
     };
     let (a, b) = (operand(a)?, operand(b)?);

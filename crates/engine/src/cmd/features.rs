@@ -2431,7 +2431,9 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
         Some(a @ ("x" | "y")) => Ok(AxisRef::SketchAxis { axis: a.into() }),
-        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => Ok(AxisRef::Construction { name: name.into() }),
+        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => {
+            Ok(AxisRef::Construction { name: construction_axis(s, name).map_or(name, |f| f.name.as_str()).into() })
+        }
         // A component origin axis: saved as its datum, so the revolve follows the placement.
         Some(name) if !is_sketch_line(s, sketch, name) => {
             match crate::origins::datum(name).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
@@ -2453,7 +2455,12 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
 
 /// Whether `name` is a construction axis feature of the design.
 fn is_construction_axis(s: &Session, name: &str) -> bool {
-    s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+    construction_axis(s, name).is_some()
+}
+
+/// The construction axis `key` finds: a name (any letter case) or an id written as text.
+fn construction_axis<'a>(s: &'a Session, key: &str) -> Option<&'a solidcraft_doc::Feature> {
+    s.doc.find_feature(key).filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
@@ -4281,12 +4288,14 @@ fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Opt
         "Z" => return Ok((Vec3::ZERO, Vec3::Z, None, None)),
         _ => {}
     }
-    if is_construction_axis(s, a) {
+    // Found by its id, and kept by its own name: an id or another letter case finds the axis
+    // here, and the rebuild reads its exact name (#28984).
+    if let Some(axis) = construction_axis(s, a) {
         let (_, _, origin, dir) = crate::view::construction_axes(s)
             .into_iter()
-            .find(|(_, name, _, _)| name == a)
+            .find(|(id, ..)| *id == axis.id)
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
-        return Ok((origin, dir, None, Some(a.into())));
+        return Ok((origin, dir, None, Some(axis.name.as_str().into())));
     }
     if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;

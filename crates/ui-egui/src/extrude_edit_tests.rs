@@ -2438,7 +2438,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
         let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
         if command == "solid.mirror" {
             d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
-            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
         h.frames(2);

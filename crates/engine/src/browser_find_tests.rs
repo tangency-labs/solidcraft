@@ -371,9 +371,9 @@ fn construction_axes_and_points_are_found_and_select_as_their_rows() {
     assert_eq!(
         items,
         [
-            ("Shelf", Some(Sel::Plane { name: "Shelf".into() })),
-            ("Spine", Some(Sel::Axis { name: "Spine".into() })),
-            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into() })),
+            ("Shelf", Some(Sel::Plane { name: "Shelf".into(), feature: None })),
+            ("Spine", Some(Sel::Axis { name: "Spine".into(), feature: None })),
+            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into(), feature: None })),
         ]
     );
     assert_eq!(names(&s, "peg", &[]), [(Kind::Construction, "Peg".to_string(), vec![])]);
