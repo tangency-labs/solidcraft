@@ -258,8 +258,9 @@ impl Session {
             item(StatusId::Isolate, "browser.isolate", StatusSetting::Isolate { hidden }, false)
         });
         // Ended by inspect.control_net {clear: true}.
-        let control_net = (!self.control_nets.is_empty())
-            .then(|| item(StatusId::ControlNet, "inspect.control_net", StatusSetting::ControlNet { face_count: self.control_nets.len() }, false));
+        let face_count = self.control_net_face_count();
+        let control_net =
+            (face_count > 0).then(|| item(StatusId::ControlNet, "inspect.control_net", StatusSetting::ControlNet { face_count }, false));
         // Public effect fields can also be populated by embedders without command chronology.
         // Include those effects after recorded slots, without inventing or storing timestamps.
         let mut items = Vec::new();

@@ -31,13 +31,16 @@ fn refuse(s: &mut Session, params: &Value, expected: &str) -> Result<(), Box<dyn
     Ok(())
 }
 fn box_at(scene: &mut Session, label: &str, y: f64, depth: f64) -> Result<(), Box<dyn Error>> {
-    scene.execute("solid.box", &json!({
-        "length":depth, "width":45, "height":18, "corner":[y, 0, 0],
-        "body_name":label, "operation":"new"
-    }))?;
+    scene.execute(
+        "solid.box",
+        &json!({
+            "length":depth, "width":45, "height":18, "corner":[y, 0, 0],
+            "body_name":label, "operation":"new"
+        }),
+    )?;
     Ok(())
 }
-fn bind(label: &str, index: usize, extinction: [f64;3]) -> Value {
+fn bind(label: &str, index: usize, extinction: [f64; 3]) -> Value {
     json!({"body_index":index, "body_name":label, "boundary":"closed_box",
            "ior":1.0, "absorption_per_mm":extinction, "thickness_mm":0})
 }
@@ -72,10 +75,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (index, (label, y, depth, extinction)) in specs.into_iter().enumerate() {
         box_at(&mut s, label, y, depth)?;
         bindings.push(bind(label, index, extinction));
-        if index == 0 { capture(&mut s, &params(bindings.clone()), &out, "one")?; }
-        if index == 1 { capture(&mut s, &params(bindings.clone()), &out, "two")?; }
+        if index == 0 {
+            capture(&mut s, &params(bindings.clone()), &out, "one")?;
+        }
+        if index == 1 {
+            capture(&mut s, &params(bindings.clone()), &out, "two")?;
+        }
     }
-    let clear = specs.into_iter().enumerate().map(|(index, (label, ..))| bind(label, index, [0.0;3])).collect();
+    let clear = specs.into_iter().enumerate().map(|(index, (label, ..))| bind(label, index, [0.0; 3])).collect();
     capture(&mut s, &params(clear), &out, "four-clear")?;
     capture(&mut s, &params(bindings.clone()), &out, "four")?;
     let mut light = params(bindings.clone());
@@ -87,7 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     mismatched["samples"] = json!(11);
     refuse(&mut s, &mismatched, "sample count divisible by three")?;
     box_at(&mut s, "Fifth slab", 101.0, 2.0)?;
-    bindings.push(bind("Fifth slab", 4, [0.01;3]));
+    bindings.push(bind("Fifth slab", 4, [0.01; 3]));
     refuse(&mut s, &params(bindings), "at most four")?;
 
     let mut s = scene()?;
@@ -101,24 +108,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut s = scene()?;
     box_at(&mut s, "First touching", 0.0, 32.0)?;
     box_at(&mut s, "Second touching", 32.0, 20.0)?;
-    refuse(&mut s, &params(vec![bind("First touching", 0, [0.01;3]), bind("Second touching", 1, [0.01;3])]),
-        "touching or overlapping body bounds")?;
+    refuse(
+        &mut s,
+        &params(vec![bind("First touching", 0, [0.01; 3]), bind("Second touching", 1, [0.01; 3])]),
+        "touching or overlapping body bounds",
+    )?;
 
     // Separate authored display scene with two IORs, one polished, one frosted.
     let mut s = scene()?;
     for (name, x) in [("Sapphire glass", -27.0), ("Gold glass", 27.0)] {
-        s.execute("solid.box", &json!({"length":18,"width":44,"height":31,"corner":[-9,x-22.0,0],
-            "body_name":name,"operation":"new"}))?;
+        s.execute(
+            "solid.box",
+            &json!({"length":18,"width":44,"height":31,"corner":[-9,x-22.0,0],
+            "body_name":name,"operation":"new"}),
+        )?;
     }
-    s.execute("solid.box", &json!({"length":170,"width":140,"height":2,"corner":[-85,-69,-3],
-        "body_name":"Slate stage","operation":"new"}))?;
+    s.execute(
+        "solid.box",
+        &json!({"length":170,"width":140,"height":2,"corner":[-85,-69,-3],
+        "body_name":"Slate stage","operation":"new"}),
+    )?;
     s.execute("appearance.assign", &json!({"bodies":["Slate stage"],"color":"#3f5276","opacity":1.0}))?;
-    let mut a = bind("Sapphire glass", 0, [0.038,0.008,0.001]);
+    let mut a = bind("Sapphire glass", 0, [0.038, 0.008, 0.001]);
     a["ior"] = json!(1.53);
-    let mut b = bind("Gold glass", 1, [0.001,0.014,0.046]);
+    let mut b = bind("Gold glass", 1, [0.001, 0.014, 0.046]);
     b["ior"] = json!(1.46);
     b["model"] = json!({"roughness":0.22});
-    let mut beauty = params(vec![a,b]);
+    let mut beauty = params(vec![a, b]);
     beauty["samples"] = json!(48);
     beauty["settings"] = json!({"width":256,"height":176,"camera":{
         "target":[0,0,13],"yaw":1.12,"pitch":0.37,"distance":150,"fov":0.56}});

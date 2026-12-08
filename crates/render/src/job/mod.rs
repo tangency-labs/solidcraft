@@ -35,9 +35,9 @@ mod light_union_tests;
 mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
+pub mod looks;
 #[doc(hidden)]
 pub mod master_derivative;
-pub mod looks;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
 pub mod photographic;
@@ -1503,7 +1503,7 @@ impl RaytraceOptions {
         }
         if let Some(lights) = &self.area_lights {
             for light in lights {
-                use solidcraft_kernel_api::record::Vec3;
+                use cad_values::Vec3;
                 let vec = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
                 let c = vec(light.center_mm);
                 let u = vec(light.edge_u_mm);
