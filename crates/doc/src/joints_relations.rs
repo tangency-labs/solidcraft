@@ -80,8 +80,8 @@ pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     #![allow(clippy::unwrap_used)]
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::joints::{JointKind, JointOrigin, Snap};
     use cad_values::Vec3;

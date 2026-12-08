@@ -510,8 +510,8 @@ pub fn step(v: &mut Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     #![allow(clippy::unwrap_used)]
+    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
 
     /// A sketch feature of straight lines, each `(id, start, end, construction)`, between points
