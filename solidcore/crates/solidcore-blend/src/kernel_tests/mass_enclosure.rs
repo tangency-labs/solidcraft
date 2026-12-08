@@ -159,8 +159,8 @@ fn rational_rounded_box_volume_and_area_enclosures() {
 /// round's net has its middle control point moved `MOVE` along z, past the net's certified
 /// bound but inside the face, so its trims, its edges and its definition stay as they were.
 /// Both bodies bound the same volume, so each enclosure, asked `WIDTH` wide, holds it and
-/// the two meet. Read on the nets they are apart by the moved net's swept volume (about
-/// 1.3e-3 for a move of 1e-3, far past `WIDTH` at 1e-2).
+/// the two meet. Read on the nets they are apart by the volume the moved net sweeps, far
+/// more than `WIDTH`.
 #[test]
 fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() {
     use crate::blend::fillet_section::definition_box::definition_enclosable;

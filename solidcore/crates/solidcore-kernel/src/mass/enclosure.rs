@@ -37,7 +37,10 @@
 //! The faces, strips and caps are a closed surface, and its flux is the volume it bounds,
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
-//! certified face holds within its bound of the definition (that bound is not added here).
+//! certified face holds within its bound of the definition (that bound is not added here),
+//! except a round of one radius between NURBS faces ([`definition_enclosable`]), which is
+//! integrated on its definition, read by the rows of its arc ([`rows_partials`]), so its
+//! enclosure holds the defined body whatever its net.
 //! The enclosure refines the cell of widest enclosure, one bisection at a time,
 //! until it is as narrow as asked ([`enclose_volume`]) or decides the sign
 //! ([`volume_sign`]), or until [`CELL_BUDGET`] refinement cells are spent or no cell is left to cut
@@ -83,8 +86,10 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_within_span_centred, partials_hull, NurbsCurve,
 };
+use crate::blend::fillet_section::definition_box::rows::{leader_cuts, rows_partials, RowFace};
+use crate::blend::fillet_section::definition_box::{definition_enclosable, gn_def_face_of};
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::series::{v_hull, V3, VZ};
+use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
 use crate::blend::fillet_section::station::{
     as_b_spline, ders_basis_into, knot, sided_span, span, Nurbs, Partials, MAX_STACK_DEG,
 };
@@ -97,6 +102,7 @@ use crate::math::Point3;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
+use crate::topology::face::p2 as face2;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
 
@@ -178,6 +184,11 @@ fn default_refinement_budget(start: usize) -> usize {
 /// The most bisections from a starting cell to one of its cells: past it a cell is kept
 /// as it is (its parameters are then within a few roundings of each other).
 pub const MAX_DEPTH: u32 = 60;
+
+/// The highest remainder degree a cell on a face read by its definition is evaluated at
+/// ([`Work::order_cap`]): its box's partials are then of order `MAX_S`, the most the rows of
+/// the definition's arc hold over a leaf ([`rows_partials`]).
+const DEFINITION_ORDER: usize = MAX_S - 1;
 
 /// A cell's series are needed one order past `ORDER`: the integrand is built from `X_t` and
 /// `X_sigma`, each one order below `X`.
@@ -3244,7 +3255,9 @@ fn sqrt_series(f: &Bs, n: usize) -> Option<Bs> {
 
 /// A face's surface and the levels its trims are swept down to.
 pub struct FaceGeo {
-    /// The face's surface.
+    /// The face.
+    id: FaceId,
+    /// The face's surface (a definition's net).
     pub cn: Nurbs,
     /// Unique ascending u knots of `cn` (for binary-searched knot-line crossing cuts).
     lines_u: Vec<f64>,
@@ -3310,6 +3323,9 @@ struct Item {
     split_t: bool,
 }
 
+/// A face's loops as the integrator walks them: each edge use's edge, pcurve and direction.
+type Loops = Vec<Vec<(EdgeId, NurbsCurve, f64)>>;
+
 /// The enclosure under construction.
 pub struct Work<'a> {
     k: &'a Kernel,
@@ -3318,6 +3334,10 @@ pub struct Work<'a> {
     weight: Weight,
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
+    /// By face, the definition it is read by where its net stands for one the enclosure
+    /// encloses (a round of one radius between NURBS faces, [`definition_enclosable`]): the
+    /// cells, strips and gaps then take their partials from it, not from the net.
+    defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
     /// Owned pcurves and closing/run segments, indexed by [`Piece::curve`] and [`StripGeo::sides`].
     curves: Vec<NurbsCurve>,
     pieces: Vec<Piece>,
@@ -3620,11 +3640,11 @@ fn curve_series(d: &[V3<Ivl>], c: usize, n: usize) -> (Ivl, Bs) {
 
 impl<'a> Work<'a> {
     /// The enclosure of `b`'s volume (the moment of order zero).
-    pub fn new(k: &'a Kernel, b: &mut Brep) -> Result<Self> {
+    pub fn new(k: &'a Kernel, b: &'a mut Brep) -> Result<Self> {
         Self::with(k, b, Quantity::Moment { x: 0, y: 0, z: 0 })
     }
 
-    fn with(k: &'a Kernel, b: &mut Brep, quantity: Quantity) -> Result<Self> {
+    fn with(k: &'a Kernel, b: &'a mut Brep, quantity: Quantity) -> Result<Self> {
         Self::over(k, b, quantity, None)
     }
 
@@ -3632,7 +3652,7 @@ impl<'a> Work<'a> {
     /// the caller checks the quantity is an area).
     fn over(
         k: &'a Kernel,
-        b: &mut Brep,
+        b: &'a mut Brep,
         quantity: Quantity,
         only: Option<&[FaceId]>,
     ) -> Result<Self> {
@@ -3643,7 +3663,7 @@ impl<'a> Work<'a> {
     /// once its starting cells pass `cap`, and its refinement budget cut to the cells left.
     fn over_within(
         k: &'a Kernel,
-        b: &mut Brep,
+        b: &'a mut Brep,
         quantity: Quantity,
         only: Option<&[FaceId]>,
         cap: usize,
@@ -3680,6 +3700,7 @@ impl<'a> Work<'a> {
             z0,
             weight,
             faces: Vec::new(),
+            defs: Vec::new(),
             curves: Vec::new(),
             pieces: Vec::new(),
             strips: Vec::new(),
@@ -3701,9 +3722,26 @@ impl<'a> Work<'a> {
             Some(only) => only.to_vec(),
             None => crate::topology::brep::p1::faces(b, None)?,
         };
+        // every face's surface and loops first, while the body is borrowed to read its
+        // pcurves; then the definitions, which borrow its surfaces; then the cells
+        let mut loops = Vec::new();
         for f in faces {
             k.check_cancelled(OP)?;
-            w.add_face(k, b, f, &mut sides, &mut open_length, &mut zcap)?;
+            loops.push(w.gather_face(k, &mut *b, f)?);
+        }
+        let b: &'a Brep = b;
+        w.defs = w
+            .faces
+            .iter()
+            .map(|fg| match face2::surface(b, fg.id)? {
+                Some(s) if definition_enclosable(s) => Ok(Some(core::cell::RefCell::new(
+                    RowFace::new(gn_def_face_of(k, s)?),
+                ))),
+                _ => Ok(None),
+            })
+            .collect::<Result<_>>()?;
+        for (face, lps) in loops.into_iter().enumerate() {
+            w.add_loops(face, lps, &mut sides, &mut open_length, &mut zcap)?;
         }
         if w.weight.is_area() {
             // an area is the faces' alone: no strips or caps close a surface
@@ -3745,15 +3783,9 @@ impl<'a> Work<'a> {
         default_refinement_budget(self.counts.cells).min(self.cap.saturating_sub(self.counts.cells))
     }
 
-    fn add_face(
-        &mut self,
-        k: &Kernel,
-        b: &mut Brep,
-        f: FaceId,
-        sides: &mut BTreeMap<EdgeId, Vec<(usize, usize, bool)>>,
-        open_length: &mut Ivl,
-        zcap: &mut [f64; 3],
-    ) -> Result<()> {
+    /// Face `f`'s surface and levels (a [`FaceGeo`]), and its loops as the integrator walks
+    /// them, for [`Work::add_loops`].
+    fn gather_face(&mut self, k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Loops> {
         use crate::topology::edgeuse::p1 as eu1;
         // the caller's body: its links are public, and `enclose_volume` does not validate it
         let up = crate::topology::face::p2::upward_faceuse(b, f)?
@@ -3799,10 +3831,15 @@ impl<'a> Work<'a> {
                 })
             }
         };
+        let cuts = if definition_enclosable(surface) {
+            leader_cuts(&gn_def_face_of(k, surface)?)
+        } else {
+            (false, Vec::new())
+        };
         // the loops in the order and direction the integrator walks them
         // (`create_oriented_trim_boundary`): the upward use's loops, each edge use's
         // pcurve forward where it is `Same`, backward where `Opposite`
-        let mut loops: Vec<Vec<(EdgeId, NurbsCurve, f64)>> = Vec::new();
+        let mut loops: Loops = Vec::new();
         for lu in eu1::faceuse_loopuses(b, up, false, None)? {
             if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
                 continue;
@@ -3822,7 +3859,6 @@ impl<'a> Work<'a> {
             }
             loops.push(lp);
         }
-        let face = self.faces.len();
         // the levels: the base below every trim, then the v knots between
         let (mut vlo, mut vhi) = (f64::INFINITY, f64::NEG_INFINITY);
         for (_, c, _) in loops.iter().flatten() {
@@ -3843,19 +3879,47 @@ impl<'a> Work<'a> {
                 reason: "a face without trim loops",
             });
         }
+        // a round read by its definition is cut about its leader's knots as well, where it
+        // is not smooth ([`leader_cuts`])
+        let (cuts_v, cuts) = cuts;
         let mut levels = vec![vlo];
-        for &x in &cn.v {
+        let mut lines_v: Vec<f64> = cn.v.clone();
+        if cuts_v {
+            lines_v.extend(&cuts);
+            lines_v.sort_by(f64::total_cmp);
+        }
+        for &x in &lines_v {
             if x > vlo && x < vhi && levels.last().is_some_and(|&l| x > l) {
                 levels.push(x);
             }
         }
-        let lines_u = sorted_unique_knots(&cn.u);
+        let mut lines_u = sorted_unique_knots(&cn.u);
+        if !cuts_v && !cuts.is_empty() {
+            lines_u.extend(&cuts);
+            lines_u.sort_by(f64::total_cmp);
+            lines_u.dedup();
+        }
         self.faces.push(FaceGeo {
+            id: f,
             cn,
             lines_u,
             levels,
             sign,
         });
+        Ok(loops)
+    }
+
+    /// The cells of face `face`'s loops, their closing segments and rounding gaps, and their
+    /// edges' sides for the strips.
+    fn add_loops(
+        &mut self,
+        face: usize,
+        loops: Loops,
+        sides: &mut BTreeMap<EdgeId, Vec<(usize, usize, bool)>>,
+        open_length: &mut Ivl,
+        zcap: &mut [f64; 3],
+    ) -> Result<()> {
+        let sign = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?.sign;
         for lp in loops {
             // each curve's start and end point (as walked), enclosed
             let mut ends = Vec::new();
@@ -3886,7 +3950,7 @@ impl<'a> Work<'a> {
                     }
                     if a != z {
                         let seg = segment(a, z)?;
-                        let len = self.segment_length(face, &seg)?;
+                        let len = self.segment_length(face, &seg, a, z)?;
                         *open_length = *open_length + len;
                         closing_seg = Some(seg);
                     }
@@ -3944,9 +4008,38 @@ impl<'a> Work<'a> {
 
     /// A bound on the 3D length of a closing segment on face `face`: along a side of the net
     /// whose control points are nearly one point (a pole), from their spread
-    /// ([`side_length`]); else from the partials over its box.
-    fn segment_length(&self, face: usize, seg: &NurbsCurve) -> Result<Ivl> {
+    /// ([`side_length`]); else from the partials over its box. On a face read by its
+    /// definition the segment `a` to `z` is cut into parts, each from the partials over
+    /// its own box ([`Work::cut_sum`]).
+    fn segment_length(
+        &self,
+        face: usize,
+        seg: &NurbsCurve,
+        a: [f64; 2],
+        z: [f64; 2],
+    ) -> Result<Ivl> {
         let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
+        if self.definition(face).is_some() {
+            // one coordinate of the segment over `[l0, l1]` of its `[0, 1]`, from `a0` to `z0`
+            let over = |l0: f64, l1: f64, a0: f64, z0: f64| {
+                let at = |l: f64| Ivl::from(a0) + Ivl::from(l) * (Ivl::from(z0) - Ivl::from(a0));
+                let (p, q) = (at(l0), at(l1));
+                Ivl::new(p.lo.min(q.lo), p.hi.max(q.hi))
+            };
+            let ([au, av], [zu, zv]) = (a, z);
+            return self
+                .cut_sum(0.0, 1.0, true, |l0, l1| {
+                    let (u, v) = (over(l0, l1, au, zu), over(l0, l1, av, zv));
+                    Ok(self.partials_over_lk1(face, u, v)?.map(|[_, su, sv]| {
+                        Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(width(u))
+                            + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(width(v))
+                    }))
+                })?
+                .ok_or(SolidError::Unsupported {
+                    operation: OP,
+                    reason: "a definition not enclosed along a closing segment",
+                });
+        }
         let (u, v) = piece_hull(seg, seg.p);
         if let Some(len) = side_length(&fg.cn, u, v) {
             return Ok(len);
@@ -4322,7 +4415,10 @@ impl<'a> Work<'a> {
         let (face, cn) = self.strip_side(strip, side)?;
         let d = curve_derivs_over(cn, Ivl::from(t), 0, None)?;
         let p = d.first().copied().ok_or_else(|| defect(NO_DERIVATIVE))?;
-        let s = partials_at(&face.cn, p.x, p.y, 0)?.at(0, 0);
+        let s = match self.strip_face_definition(strip, side)? {
+            Some(f) => self.definition_lk1(f, p.x, p.y)?[0],
+            None => partials_at(&face.cn, p.x, p.y, 0)?.at(0, 0),
+        };
         Ok([s.x, s.y, s.z])
     }
 
@@ -4334,11 +4430,85 @@ impl<'a> Work<'a> {
             d.first().copied().ok_or_else(|| defect(NO_DERIVATIVE))?,
             d.get(1).copied().ok_or_else(|| defect(NO_DERIVATIVE))?,
         );
-        let s = partials_at(&face.cn, p.x, p.y, 1)?;
-        let (su, sv) = (s.at(1, 0), s.at(0, 1));
+        let (su, sv) = match self.strip_face_definition(strip, side)? {
+            Some(f) => {
+                let [_, su, sv] = self.definition_lk1(f, p.x, p.y)?;
+                (su, sv)
+            }
+            None => {
+                let s = partials_at(&face.cn, p.x, p.y, 1)?;
+                (s.at(1, 0), s.at(0, 1))
+            }
+        };
         let speed = Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(dp.x.mag())
             + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(dp.y.mag());
         Ok(speed * (Ivl::from(t1) - Ivl::from(t0)))
+    }
+
+    /// The face of a strip side, where it is read by its definition.
+    fn strip_face_definition(&self, strip: usize, side: usize) -> Result<Option<usize>> {
+        let &(face, _) = self
+            .strips
+            .get(strip)
+            .and_then(|s| s.sides.get(side))
+            .ok_or_else(|| defect(NO_ENTRY))?;
+        Ok(self.definition(face).map(|_| face))
+    }
+
+    /// `[S, S_u, S_v]` of face `face_idx`'s definition over `u x v`, hulled over the pieces
+    /// it meets ([`Work::partials_over_lk1`]): where a point's box must be proved.
+    fn definition_lk1(&self, face_idx: usize, u: Ivl, v: Ivl) -> Result<[V3<Ivl>; 3]> {
+        self.partials_over_lk1(face_idx, u, v)?
+            .ok_or(SolidError::Unsupported {
+                operation: OP,
+                reason: "a definition not enclosed over a point's box",
+            })
+    }
+
+    /// Face `face_idx`'s definition, where it is read by one ([`Work::defs`]).
+    fn definition(&self, face_idx: usize) -> Option<&core::cell::RefCell<RowFace<'a>>> {
+        self.defs.get(face_idx)?.as_ref()
+    }
+
+    /// The highest remainder degree a cell on face `face_idx` is evaluated at: [`ORDER`] on
+    /// a net, [`DEFINITION_ORDER`] on a definition.
+    fn order_cap(&self, face_idx: usize) -> usize {
+        if self.definition(face_idx).is_some() {
+            DEFINITION_ORDER
+        } else {
+            ORDER
+        }
+    }
+
+    /// Face `face_idx`'s definition's partials to order `lk` over the box `u x v` of its
+    /// net's piece `(ku, kv)` ([`rows_partials`]): where `smooth`, only where the definition
+    /// is smooth over the box (`None` across a leader's knot, or on a part whose rows are not
+    /// enclosed), else the hull over the box's parts. `None` too where the definition is not
+    /// enclosed over the box, as for a net whose weights are not proved positive over it.
+    ///
+    /// # Errors
+    ///
+    /// A defect of the definition's enclosure, or the kernel's cancel.
+    #[allow(clippy::too_many_arguments)]
+    fn definition_partials(
+        &self,
+        def: &core::cell::RefCell<RowFace<'a>>,
+        face_idx: usize,
+        (ku, kv): (usize, usize),
+        u: Ivl,
+        v: Ivl,
+        lk: usize,
+        smooth: bool,
+    ) -> Result<Option<Partials<Ivl>>> {
+        let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
+        let mut d = def
+            .try_borrow_mut()
+            .map_err(|_| defect("a definition read while it is read"))?;
+        match rows_partials(self.k, &mut d, &fg.cn, (ku, kv), u, v, lk, smooth) {
+            Ok(p) => Ok(p),
+            Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     fn strip_side(&self, strip: usize, side: usize) -> Result<(&FaceGeo, &NurbsCurve)> {
@@ -4361,8 +4531,38 @@ impl<'a> Work<'a> {
         u_box: Ivl,
         v_box: Ivl,
         mid: Option<(Ivl, Ivl)>,
+    ) -> Result<Option<([V3<Ivl>; 3], Option<V3<Ivl>>)>> {
+        if let Some(def) = self.definition(face_idx) {
+            let Some(pr) =
+                self.definition_partials(def, face_idx, (ku, kv), u_box, v_box, 1, false)?
+            else {
+                return Ok(None);
+            };
+            let mid_v = match mid {
+                Some((um, vm)) => {
+                    match self.definition_partials(def, face_idx, (ku, kv), um, vm, 0, false)? {
+                        Some(p) => Some(p.at(0, 0)),
+                        None => return Ok(None),
+                    }
+                }
+                None => None,
+            };
+            return Ok(Some(([pr.at(0, 0), pr.at(1, 0), pr.at(0, 1)], mid_v)));
+        }
+        let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
+        Ok(self.net_partials_lk1(fg, face_idx, (ku, kv), u_box, v_box, mid))
+    }
+
+    /// [`Work::piece_partials_lk1`] on a face's net.
+    fn net_partials_lk1(
+        &self,
+        fg: &FaceGeo,
+        face_idx: usize,
+        (ku, kv): (usize, usize),
+        u_box: Ivl,
+        v_box: Ivl,
+        mid: Option<(Ivl, Ivl)>,
     ) -> Option<([V3<Ivl>; 3], Option<V3<Ivl>>)> {
-        let fg = self.faces.get(face_idx)?;
         if USE_SPAN_CACHE {
             let key = (face_idx, ku, kv);
             let mut cache = self.span_cache.borrow_mut();
@@ -4438,7 +4638,8 @@ impl<'a> Work<'a> {
                     Ivl::new(a0, a1),
                     Ivl::new(b0, b1),
                     None,
-                ) else {
+                )?
+                else {
                     return Ok(None);
                 };
                 match &mut out {
@@ -4454,29 +4655,68 @@ impl<'a> Work<'a> {
         out.map(Some).ok_or_else(bad)
     }
 
+    /// A bound on `int |g(u, s)| ds` over `[s0, s1]` for every `u` in `u` from the partials
+    /// over the box: `None` where they are not enclosed over it.
+    fn g_part(&self, face_idx: usize, u: Ivl, s0: f64, s1: f64) -> Result<Option<Ivl>> {
+        Ok(self
+            .partials_over_lk1(face_idx, u, Ivl::new(s0, s1))?
+            .map(|[s, su, sv]| {
+                let g = self.weight.density_v3(s, su, sv);
+                Ivl::from(g.mag()) * (Ivl::from(s1) - Ivl::from(s0))
+            }))
+    }
+
     /// Cached bound on `int |g(u, s)| ds` from `a` to `b` for every `u` in `u`.
     fn g_integral_cached(&self, face_idx: usize, u: Ivl, a: f64, b: f64) -> Result<f64> {
         let (a, b) = (a.min(b), a.max(b));
+        let narrow = self.definition(face_idx).is_some();
+        self.cut_sum(a, b, narrow, |s0, s1| self.g_part(face_idx, u, s0, s1))?
+            .map(|sum| sum.hi)
+            .ok_or(SolidError::Unsupported {
+                operation: OP,
+                reason: "a surface whose weights are not proved positive along a trim",
+            })
+    }
+
+    /// The sum of `part` over `[a, b]` cut into parts: a part is cut where `part` is `None`
+    /// (not enclosed over it) and, where `narrow`, while its halves' sum is below three
+    /// quarters of its own (each cut's sum bounds the whole as well: a definition's
+    /// partials over a long box widen far past their values, its arc's weights over all of
+    /// its t); `None` where a part is not enclosed after 16 cuts.
+    fn cut_sum(
+        &self,
+        a: f64,
+        b: f64,
+        narrow: bool,
+        part: impl Fn(f64, f64) -> Result<Option<Ivl>>,
+    ) -> Result<Option<Ivl>> {
         let mut sum = Ivl::from(0.0);
         let mut stack = vec![(a, b, 0u32)];
         while let Some((s0, s1, depth)) = stack.pop() {
             self.k.check_cancelled(OP)?;
-            if let Some([s, su, sv]) = self.partials_over_lk1(face_idx, u, Ivl::new(s0, s1))? {
-                let g = self.weight.density_v3(s, su, sv);
-                sum = sum + Ivl::from(g.mag()) * (Ivl::from(s1) - Ivl::from(s0));
-                continue;
-            }
             let m = 0.5 * (s0 + s1);
-            if depth >= 16 || !(s0 < m && m < s1) {
-                return Err(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a surface whose weights are not proved positive along a trim",
-                });
+            let can_cut = depth < 16 && s0 < m && m < s1;
+            match part(s0, s1)? {
+                Some(whole) => {
+                    if narrow && can_cut {
+                        if let (Some(x), Some(y)) = (part(s0, m)?, part(m, s1)?) {
+                            if (x + y).hi < 0.75 * whole.hi {
+                                stack.push((m, s1, depth + 1));
+                                stack.push((s0, m, depth + 1));
+                                continue;
+                            }
+                        }
+                    }
+                    sum = sum + whole;
+                }
+                None if can_cut => {
+                    stack.push((m, s1, depth + 1));
+                    stack.push((s0, m, depth + 1));
+                }
+                None => return Ok(None),
             }
-            stack.push((m, s1, depth + 1));
-            stack.push((s0, m, depth + 1));
         }
-        Ok(sum.hi)
+        Ok(Some(sum))
     }
 
     /// Evaluates surface partials on face `face_idx`, span `(ku, kv)` over `(u_box, v_box)`
@@ -4491,8 +4731,40 @@ impl<'a> Work<'a> {
         v_box: Ivl,
         lk_box: usize,
         mid: Option<(Ivl, Ivl, usize)>,
+    ) -> Result<Option<(SmallPartials, Option<SmallPartials>)>> {
+        if let Some(def) = self.definition(face_idx) {
+            let Some(pr) =
+                self.definition_partials(def, face_idx, (ku, kv), u_box, v_box, lk_box, true)?
+            else {
+                return Ok(None);
+            };
+            let pm = match mid {
+                Some((um, vm, lk_m)) => {
+                    match self.definition_partials(def, face_idx, (ku, kv), um, vm, lk_m, true)? {
+                        Some(p) => Some(SmallPartials::from_partials(&p, lk_m)),
+                        None => return Ok(None),
+                    }
+                }
+                None => None,
+            };
+            return Ok(Some((SmallPartials::from_partials(&pr, lk_box), pm)));
+        }
+        let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
+        Ok(self.net_partials_pair(fg, face_idx, (ku, kv), u_box, v_box, lk_box, mid))
+    }
+
+    /// [`Work::piece_partials_pair`] on a face's net.
+    #[allow(clippy::too_many_arguments)]
+    fn net_partials_pair(
+        &self,
+        fg: &FaceGeo,
+        face_idx: usize,
+        (ku, kv): (usize, usize),
+        u_box: Ivl,
+        v_box: Ivl,
+        lk_box: usize,
+        mid: Option<(Ivl, Ivl, usize)>,
     ) -> Option<(SmallPartials, Option<SmallPartials>)> {
-        let fg = self.faces.get(face_idx)?;
         if USE_SPAN_CACHE && lk_box <= XORD {
             let key = (face_idx, ku, kv);
             let mut cache = self.span_cache.borrow_mut();
@@ -4577,7 +4849,8 @@ impl<'a> Work<'a> {
                     Ivl::new(b0, b1),
                     lk,
                     None,
-                ) else {
+                )?
+                else {
                     return Ok(None);
                 };
                 match &mut out {
@@ -4649,6 +4922,7 @@ impl<'a> Work<'a> {
             let p = self.pieces.get(piece).ok_or_else(|| defect(NO_ENTRY))?;
             (p.face, p.curve, p.span, p.dir, p.hull_u, p.hull_v)
         };
+        let ord = ord.min(self.order_cap(face_idx));
         let (fg_sign, a, next) = {
             let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
             let a = fg.levels.get(j).copied().ok_or_else(|| defect(NO_ENTRY))?;
@@ -4767,7 +5041,7 @@ impl<'a> Work<'a> {
                 taylor = piece_of(&fg.cn, u_c, v_c);
             }
             let pr_opt = if let Some(kk) = taylor {
-                self.piece_partials_lk1(face_idx, kk, u_c, v_c, None)
+                self.piece_partials_lk1(face_idx, kk, u_c, v_c, None)?
                     .map(|(p, _)| p)
             } else {
                 self.partials_over_lk1(face_idx, u_c, v_c)?
@@ -4872,8 +5146,17 @@ impl<'a> Work<'a> {
 
         // Shared surface partial evaluation for box (order `ord + 1`) and midpoint (order `ord`).
         let Some((pr, Some(pm))) =
-            self.piece_partials_pair(face_idx, (ku, kv), u_c, v_c, ord + 1, Some((u_m, v_m, ord)))
+            self.piece_partials_pair(face_idx, (ku, kv), u_c, v_c, ord + 1, Some((u_m, v_m, ord)))?
         else {
+            if self.definition(face_idx).is_some() {
+                // a definition not smooth or not proved over the cell's box (a leader's
+                // knot, a part whose rows are not enclosed): its range, which holds across
+                // them
+                self.counts.ranged += 1;
+                let pr_opt = self.partials_over_lk1(face_idx, u_c, v_c)?;
+                let (enc, split) = ranged_from_lk1(self, u_c, v_c, u_slope, b0_c, dv_10_c, pr_opt)?;
+                return Ok((enc, split, false));
+            }
             self.counts.taylor += 1;
             return Ok((Ivl::whole(), true, false));
         };
@@ -5149,6 +5432,9 @@ impl<'a> Work<'a> {
             .get(strip)
             .ok_or_else(|| defect(NO_ENTRY))?
             .sides;
+        let ord = sg_sides
+            .iter()
+            .fold(ord, |o, &(face, _)| o.min(self.order_cap(face)));
 
         let build_1d = |d: &[V3<Ivl>; XORD + 1], n: usize| -> ([Ivl; XORD + 1], [Ivl; XORD + 1]) {
             let mut du = [IZ; XORD + 1];
@@ -5196,7 +5482,7 @@ impl<'a> Work<'a> {
                 side_mid_uv[side] = (um, vm);
                 let want_mid = taylor.then_some((um, vm));
                 let eval = if let Some(k) = kk {
-                    self.piece_partials_lk1(face_idx, k, u, v, want_mid)
+                    self.piece_partials_lk1(face_idx, k, u, v, want_mid)?
                 } else {
                     both_on_piece = false;
                     taylor = false;
@@ -5238,20 +5524,21 @@ impl<'a> Work<'a> {
                 }
                 side_box_uv[side] = (u, v);
                 side_mid_uv[side] = (um, vm);
-                let pieces = if taylor {
-                    kk.and_then(|k| {
-                        let (po, pm_opt) = self.piece_partials_pair(
+                let pieces = match kk.filter(|_| taylor) {
+                    Some(k) => {
+                        match self.piece_partials_pair(
                             face_idx,
                             k,
                             u,
                             v,
                             ord,
                             Some((um, vm, ord - 1)),
-                        )?;
-                        Some((po, pm_opt?))
-                    })
-                } else {
-                    None
+                        )? {
+                            Some((po, Some(pm))) => Some((po, pm)),
+                            _ => None,
+                        }
+                    }
+                    None => None,
                 };
                 match pieces {
                     Some((po, pm)) => {

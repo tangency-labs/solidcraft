@@ -1,0 +1,715 @@
+//! A round's definition read by its rows, for the mass enclosure (not upstream, #13644).
+//!
+//! A round of one radius between NURBS faces ([`super::definition_enclosable`]) is, over its
+//! `(s, t)`, the rational quadratic arc `S = A / W` with `A = H0(s) B0(t) + H1(s) B1(t) +
+//! H2(s) B2(t)` and `W = B0(t) + w(s) B1(t) + B2(t)` in the quadratic Bernstein basis: the
+//! rows `H0 = rho1 - o`, `H1 = w (P1 - o)`, `H2 = rho2 - o` about a fixed point `o`, and
+//! `w = cos(theta / 2)` ([`arc_rows`]). The rows depend on s alone, so they are enclosed once
+//! per leaf (a part of s inside one piece of the net and one piece of the leader), and the
+//! partials over any box of the leaf follow from them in rounded interval arithmetic, with
+//! no further enclosure of the feet:
+//!
+//! - at the leaf's middle `s_m`, the rows' Taylor coefficients to order `MAX_S - 1`, from the
+//!   feet's series there;
+//! - over the leaf, the rows' coefficients to order `MAX_S`, from Taylor models of the feet's
+//!   series centred at `s_m` ([`centred_tm_n`]): their ranges hold each coefficient at every s
+//!   of the leaf;
+//! - over a box's s, each coefficient by Taylor's theorem about `s_m`, the top one's term
+//!   from its range over the leaf (the Lagrange remainder), met with that range;
+//! - over the box's t, the Taylor coefficients of the quotient `A / W` by the recursion of a
+//!   rational function's derivatives (Piegl and Tiller, A4.4), in interval arithmetic: they
+//!   hold the partials at every point of the box.
+//!
+//! Taylor's theorem takes the definition smooth over the leaf: where the feet's box crosses
+//! a face's knot line, they are enclosed on the faces' pieces the net's piece holds,
+//! continued (`on_the_held_pieces`'s reading, here at every line). A leaf not proved is
+//! halved, at most [`MAX_DEPTH`] times; a box's part on a leaf still open takes the direct
+//! enclosure ([`partials_on`]) where its range is asked for, and nothing where a Taylor form
+//! is.
+
+use core::array::from_fn;
+
+use super::super::certificate::{
+    arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, ArcRows,
+    Enclosure, SpanAt,
+};
+use super::super::form::binom;
+use super::super::interval::{cmax, cmin, Ivl};
+use super::super::series::{VSer, MAX_S, V3};
+use super::super::station::{knot, span, Nurbs, Partials};
+use super::super::tay::TayN;
+use super::super::taylor_model::Tm;
+use super::{
+    box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on, DefPiece,
+    GnDefFace, OP,
+};
+use crate::error::{Result, SolidError};
+use crate::kernel::Kernel;
+
+/// The rows' Taylor coefficients a leaf holds at its middle: orders `0..AT`.
+const AT: usize = MAX_S;
+
+/// The rows' coefficients a leaf holds over itself: orders `0..=AT`, so a box's partials to
+/// total order `MAX_S`.
+const OVER: usize = MAX_S + 1;
+
+/// The most halvings of a leaf whose rows are not enclosed (on the round of #13644 every
+/// leaf is proved after one).
+pub const MAX_DEPTH: u32 = 6;
+
+/// A leaf's rows' coefficients: by row (`H0`, `H1`, `H2`), by component (x, y, z, and the
+/// weight), by order in s (normalized: the `i`-th derivative over `i!`).
+type Rows<const N: usize> = [[[Ivl; N]; 4]; 3];
+
+/// The rows of a proved leaf.
+#[derive(Clone, Debug)]
+struct Proved {
+    /// The leaf's middle `s_m`.
+    mid: f64,
+    /// The point the rows are about.
+    o: [f64; 3],
+    /// The rows' coefficients at `s_m`.
+    at: Rows<AT>,
+    /// The rows' coefficients over the leaf.
+    over: Rows<OVER>,
+}
+
+/// A part of s inside one piece of the net and one of the leader.
+#[derive(Clone, Debug)]
+struct Leaf {
+    /// Its s.
+    s: Ivl,
+    /// The leader's piece it lies on.
+    leader: usize,
+    /// Its rows, `None` where they are not enclosed.
+    rows: Option<Proved>,
+}
+
+/// A round read by its rows: its definition and, by the net's piece along s, the leaves
+/// once built.
+#[derive(Clone, Debug)]
+pub struct RowFace<'a> {
+    /// The definition.
+    def: GnDefFace<'a>,
+    /// By the net's piece along s, its leaves in ascending s.
+    leaves: Vec<Option<Vec<Leaf>>>,
+}
+
+impl<'a> RowFace<'a> {
+    /// The round `def`, no leaf built yet.
+    #[must_use]
+    pub fn new(def: GnDefFace<'a>) -> Self {
+        Self {
+            def,
+            leaves: Vec::new(),
+        }
+    }
+
+    /// The leaves of the net's piece `kk` along s, built on the first read.
+    fn leaves_of(&mut self, k: &Kernel, net: &Nurbs, kk: usize) -> Result<&[Leaf]> {
+        if self.leaves.len() <= kk {
+            self.leaves.resize(kk + 1, None);
+        }
+        if self.leaves.get(kk).is_some_and(Option::is_none) {
+            let built = build_leaves(k, &mut self.def, net, kk)?;
+            if let Some(slot) = self.leaves.get_mut(kk) {
+                *slot = Some(built);
+            }
+        }
+        Ok(self
+            .leaves
+            .get(kk)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[]))
+    }
+}
+
+/// The round's partials over the box `u x v` of its `(u, v)` in the net's piece `(ku, kv)`,
+/// to total order `lk` (at most `MAX_S`), enclosed: `P[a][b]` holds `d^(a+b) S / du^a dv^b`
+/// at every point of the box, from the rows of the leaves the box meets, hulled. Where
+/// `smooth`, the definition smooth over the box as well (for a Taylor form): `None` where it
+/// crosses a leader's knot or meets a leaf not proved. Else the box's part on a leaf not
+/// proved takes the direct enclosure ([`partials_on`]), and a box the leaves do not cover
+/// the whole of it ([`definition_partials_naive`]).
+///
+/// # Errors
+///
+/// A box whose ends are not finite; those of the leaves' feet that are not a failure to
+/// prove (a defect, the kernel's cancel) and of the direct enclosure, as they come.
+#[allow(clippy::too_many_arguments)]
+pub fn rows_partials(
+    k: &Kernel,
+    f: &mut RowFace<'_>,
+    net: &Nurbs,
+    (ku, kv): (usize, usize),
+    u: Ivl,
+    v: Ivl,
+    lk: usize,
+    smooth: bool,
+) -> Result<Option<Partials<Ivl>>> {
+    if lk > MAX_S {
+        return Ok(None);
+    }
+    let kk = if f.def.swapped { kv } else { ku };
+    let (b, swapped) = (f.def.b, f.def.swapped);
+    let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
+    let point = s.lo == s.hi;
+    let mut out: Option<Partials<Ivl>> = None;
+    // the parts of s on a leaf not proved, with the leader's piece, enclosed directly below
+    let mut open = Vec::new();
+    let mut leader = None;
+    let mut covered = s.lo;
+    let mut whole = true;
+    for leaf in f.leaves_of(k, net, kk)? {
+        let (lo, hi) = (cmax(s.lo, leaf.s.lo), cmin(s.hi, leaf.s.hi));
+        if !(lo < hi || (point && lo == hi)) {
+            continue;
+        }
+        // a gap between the leaves, or (for a Taylor form) a leader's knot inside the box
+        if lo > covered || (smooth && leader.is_some_and(|l| l != leaf.leader)) {
+            whole = false;
+            break;
+        }
+        match leaf
+            .rows
+            .as_ref()
+            .and_then(|r| r.partials(Ivl::new(lo, hi), t, lk, b, swapped))
+        {
+            Some(p) => {
+                out = Some(match out {
+                    None => p,
+                    Some(h) => partials_hull(h, &p, lk),
+                });
+            }
+            None if smooth => return Ok(None),
+            None => open.push((Ivl::new(lo, hi), leaf.leader)),
+        }
+        covered = hi;
+        leader = Some(leaf.leader);
+        if point {
+            break;
+        }
+    }
+    if whole && covered >= s.hi {
+        for (part, leader) in open {
+            let (p, _) = partials_on(k, &mut f.def, net, kk, part, leader, t, lk, lk)?;
+            out = Some(match out {
+                None => p,
+                Some(h) => partials_hull(h, &p, lk),
+            });
+        }
+        return Ok(out);
+    }
+    if smooth {
+        return Ok(None);
+    }
+    definition_partials_naive(k, &mut f.def, net, ku, kv, u.lo, u.hi, v.lo, v.hi, lk).map(Some)
+}
+
+/// `a + b p` where it is a float exactly: the product's rounding error zero (by a fused
+/// multiply-add, exact where that error is a normal float) and the sum's (Knuth's two-sum).
+fn exact_image(a: f64, b: f64, p: f64) -> Option<f64> {
+    let prod = b * p;
+    let normal = prod == 0.0 || prod.abs() >= f64::MIN_POSITIVE / f64::EPSILON;
+    if !normal || b.mul_add(p, -prod) != 0.0 {
+        return None;
+    }
+    let sum = a + prod;
+    let back = sum - a;
+    let err = (a - (sum - back)) + (prod - back);
+    (err == 0.0 && sum.is_finite()).then_some(sum)
+}
+
+/// The box `[ua, ub] x [va, vb]`'s `(s, t)` as `box_st` takes it, its s exact where the map
+/// takes both ends to floats exactly (`box_st` rounds every end outward): there a box on a
+/// net's piece whose knots map to the leader's knots lies on the leader's pieces, not a few
+/// roundings past them.
+fn st_of(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl, Ivl)> {
+    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let (pa, pb) = if d.swapped { (va, vb) } else { (ua, ub) };
+    let at = |p: f64| exact_image(d.a[0], d.b[0], p);
+    Ok(match at(pa).zip(at(pb)) {
+        Some((x, y)) => (Ivl::new(cmin(x, y), cmax(x, y)), t),
+        None => (s, t),
+    })
+}
+
+/// The cuts a sweep of the round `d` takes at its leader's knots, and whether they are in
+/// its v (its s along v, `swapped`) or its u: about each knot inside the leader's domain,
+/// the parameter whose s ([`st_of`]'s) is the knot where the map is exact, else one just
+/// below and one just above, a few ulps off, whose s lies on one side of it. A box between
+/// two cuts then lies on one piece of the leader (where the definition is smooth), but one
+/// a few roundings wide about a knot the map does not take exactly.
+#[must_use]
+pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
+    // the most steps of an ulp or two from a knot's parameter to a cut (box_st rounds a few
+    // times)
+    const STEPS: usize = 64;
+    let l = &d.leader;
+    let inner = l.u.get(l.p + 1..l.n).unwrap_or(&[]);
+    let mut cuts = Vec::new();
+    let slope = d.b[0];
+    for (i, &knot) in inner.iter().enumerate() {
+        if i > 0 && inner.get(i - 1) == Some(&knot) {
+            continue;
+        }
+        let p = (knot - d.a[0]) / slope;
+        // a parameter whose s does not hold the knot inside
+        let one_side =
+            |x: f64| st_of(d, x, x, x, x).is_ok_and(|(s, _)| s.hi <= knot || s.lo >= knot);
+        let walk = |up: bool| {
+            let mut x = p;
+            for _ in 0..STEPS {
+                if x.is_finite() && one_side(x) {
+                    return Some(x);
+                }
+                // a step of one or two ulps
+                let step = x.abs().max(f64::MIN_POSITIVE) * f64::EPSILON;
+                x = if up { x + step } else { x - step };
+            }
+            None
+        };
+        if let (Some(lo), Some(hi)) = (walk(false), walk(true)) {
+            cuts.push(lo);
+            cuts.push(hi);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    (d.swapped, cuts)
+}
+
+impl Proved {
+    /// The partials over `s x t` (`s` inside the leaf) to total order `lk` in `(u, v)`
+    /// (`s = a + b[0] p`, `t = a + b[1] q`, `(u, v) = (q, p)` where `swapped`); `None` where
+    /// the weight is not proved positive over the box or an enclosure is not finite.
+    fn partials(
+        &self,
+        s: Ivl,
+        t: Ivl,
+        lk: usize,
+        b: [f64; 2],
+        swapped: bool,
+    ) -> Option<Partials<Ivl>> {
+        let local = self.over_s(s - Ivl::from(self.mid))?;
+        let st = quotient(&local, t, lk)?;
+        // to (u, v): d^i / dp^i = i! b^i times the normalized coefficient
+        let fact = |slope: f64| {
+            let mut m = [Ivl::from(1.0); OVER];
+            let mut x = Ivl::from(1.0);
+            for (i, slot) in m.iter_mut().enumerate().skip(1) {
+                x = x * Ivl::from(slope) * Ivl::from(i as f64);
+                *slot = x;
+            }
+            m
+        };
+        let (fs, ft) = (fact(b[0]), fact(b[1]));
+        let mut out = Partials::with_order(lk);
+        for (i, row) in st.iter().enumerate() {
+            for (j, c) in row.iter().enumerate().take((lk + 1).saturating_sub(i)) {
+                let scale = *fs.get(i)? * *ft.get(j)?;
+                let [x, y, z] = c.map(|x| x * scale);
+                let (a, bb) = if swapped { (j, i) } else { (i, j) };
+                out.set(a, bb, V3 { x, y, z });
+            }
+        }
+        let p = out.at(0, 0);
+        let [ox, oy, oz] = self.o.map(Ivl::from);
+        out.set(
+            0,
+            0,
+            V3 {
+                x: p.x + ox,
+                y: p.y + oy,
+                z: p.z + oz,
+            },
+        );
+        let finite = (0..=lk).all(|a| {
+            (0..=lk - a).all(|bb| {
+                let c = out.at(a, bb);
+                c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+            })
+        });
+        finite.then_some(out)
+    }
+
+    /// The rows' coefficients at every s of `s_m + ds`: each by Taylor's theorem about
+    /// `s_m`, the top term from the top coefficient's range over the leaf, met with its own
+    /// range over the leaf; the top one that range. `None` where the two do not meet (both
+    /// hold the coefficient, so one is not an enclosure).
+    fn over_s(&self, ds: Ivl) -> Option<Rows<OVER>> {
+        let mut local = self.over;
+        for (lj, aj) in local.iter_mut().zip(&self.at) {
+            for (lq, aq) in lj.iter_mut().zip(aj) {
+                let top = lq.last().copied()?;
+                for (a, x) in lq.iter_mut().enumerate().take(AT) {
+                    // sum over i of C(i, a) c_i ds^(i - a), the last from the top's range
+                    let mut h = top.mul_f64(binom(AT, a));
+                    for (i, c) in aq.iter().enumerate().skip(a).rev() {
+                        h = h * ds + c.mul_f64(binom(i, a));
+                    }
+                    *x = meet(h, *x)?;
+                }
+            }
+        }
+        Some(local)
+    }
+}
+
+/// The interval both `x` and `y` hold, `None` where they do not meet.
+fn meet(x: Ivl, y: Ivl) -> Option<Ivl> {
+    let z = Ivl::new(cmax(x.lo, y.lo), cmin(x.hi, y.hi));
+    z.is_finite().then_some(z)
+}
+
+/// The square of every number in `x`.
+fn square(x: Ivl) -> Ivl {
+    let m = Ivl::new(x.mig(), x.mag());
+    m * m
+}
+
+/// The normalized Taylor coefficients (`d^(i+j) / ds^i dt^j` over `i! j!`) of `A / W - o`
+/// over the s of `rows` and every t of `t`, to total order `lk`, about no point: `A`'s and
+/// `W`'s coefficients from the rows and the quadratic Bernstein basis's, then the quotient's
+/// by the recursion `W Q = A` (Piegl and Tiller, A4.4), with a point `c` near the box's
+/// value taken out and put back so the recursion works on small numbers. `None` where `W` is
+/// not proved positive over the box.
+fn quotient(rows: &Rows<OVER>, t: Ivl, lk: usize) -> Option<[[[Ivl; 3]; OVER]; OVER]> {
+    let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
+    // B1 = 2 t (1 - t) = 1/2 - 2 (t - 1/2)^2, with the square taken as one
+    let b1 = Ivl::from(0.5) - square(t - Ivl::from(0.5)).mul_f64(2.0);
+    let basis: [[Ivl; 3]; 3] = [
+        [square(one - t), b1, square(t)],
+        [
+            (one - t).mul_f64(-2.0),
+            (one - t.mul_f64(2.0)).mul_f64(2.0),
+            t.mul_f64(2.0),
+        ],
+        [one, Ivl::from(-2.0), one],
+    ];
+    let [h0, h1, h2] = rows;
+    let w = h1.get(3)?;
+    let w0 = *w.first()?;
+    // W = 1 + (w - 1) B1, and over t in [0, 1] (B1 in [0, 1/2]) between 1 and w
+    let mut denom = one + (w0 - one) * b1;
+    if t.lo >= 0.0 && t.hi <= 1.0 {
+        denom = meet(denom, Ivl::new(cmin(1.0, w0.lo), cmax(1.0, w0.hi)))?;
+    }
+    if !denom.is_positive() {
+        return None;
+    }
+    // A's coefficient of order (i, j) (zero past j = 2), and W's
+    let a_of = |i: usize, j: usize| -> Option<[Ivl; 3]> {
+        let Some(bj) = basis.get(j) else {
+            return Some([z; 3]);
+        };
+        let [c0, c1, c2] = *bj;
+        let mut v = [z; 3];
+        for (q, x) in v.iter_mut().enumerate() {
+            let g = |h: &[[Ivl; OVER]; 4]| h.get(q).and_then(|r| r.get(i)).copied();
+            *x = g(h0)? * c0 + g(h1)? * c1 + g(h2)? * c2;
+        }
+        Some(v)
+    };
+    let w_of = |i: usize, j: usize| -> Option<Ivl> {
+        let Some(bj) = basis.get(j) else {
+            return Some(z);
+        };
+        Some(match (i, j) {
+            (0, 0) => denom,
+            (0, _) => (w0 - one) * bj[1],
+            _ => *w.get(i)? * bj[1],
+        })
+    };
+    let a00 = a_of(0, 0)?;
+    let c = a00.map(|x| {
+        let c = x.mid() / denom.mid();
+        Ivl::from(if c.is_finite() { c } else { 0.0 })
+    });
+    let inv = one / denom;
+    let mut out = [[[z; 3]; OVER]; OVER];
+    for i in 0..=lk.min(AT) {
+        for j in 0..=(lk - i) {
+            let (aij, wij) = (a_of(i, j)?, w_of(i, j)?);
+            let mut v = aij;
+            for (x, cq) in v.iter_mut().zip(c) {
+                *x = *x - cq * wij;
+            }
+            for a in 0..=i {
+                for bb in 0..=j.min(2) {
+                    if a == 0 && bb == 0 {
+                        continue;
+                    }
+                    let wab = w_of(a, bb)?;
+                    let prev = *out.get(i - a)?.get(j - bb)?;
+                    for (x, y) in v.iter_mut().zip(prev) {
+                        *x = *x - y * wab;
+                    }
+                }
+            }
+            *out.get_mut(i)?.get_mut(j)? = v.map(|x| x * inv);
+        }
+    }
+    let first = out.first_mut()?.first_mut()?;
+    for (x, cq) in first.iter_mut().zip(c) {
+        *x = *x + cq;
+    }
+    Some(out)
+}
+
+/// The leaves of the net's piece `kk` along s: its s cut at the leader's knots, each part
+/// proved ([`prove`]) or halved, at most [`MAX_DEPTH`] times, in ascending s.
+fn build_leaves(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Result<Vec<Leaf>> {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return Ok(Vec::new());
+    };
+    // the piece's s as a box's (rounded the same way), so every box in it is in it
+    let (s, _) = st_of(d, k0, k1, k0, k1)?;
+    let piece = proving(def_piece_at(k, d, net, kk))?;
+    let mut out = Vec::new();
+    for (part, leader) in leader_parts(d, s)? {
+        let mut stack = vec![(part, 0)];
+        while let Some((s, depth)) = stack.pop() {
+            k.check_cancelled(OP)?;
+            let rows = match &piece {
+                Some(piece) => prove(k, d, net, kk, piece, s, leader)?,
+                None => None,
+            };
+            let m = s.mid();
+            if rows.is_none() && piece.is_some() && depth < MAX_DEPTH && s.lo < m && m < s.hi {
+                stack.push((Ivl::new(m, s.hi), depth + 1));
+                stack.push((Ivl::new(s.lo, m), depth + 1));
+                continue;
+            }
+            out.push(Leaf { s, leader, rows });
+        }
+    }
+    Ok(out)
+}
+
+/// `r`'s value, `None` where it failed to prove (a narrower box may); a defect and the
+/// kernel's cancel as they come.
+fn proving<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(x) => Ok(Some(x)),
+        Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The rows of the leaf `s` (on the leader's piece `leader`, in the net's piece `kk`, whose
+/// middle station `piece` seeds the feet): `None` where the feet are not proved over it or
+/// at its middle, the definition is not smooth over it, or the arc is not one.
+fn prove(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    s: Ivl,
+    leader: usize,
+) -> Result<Option<Proved>> {
+    let mid = s.mid();
+    let Some(at_mid) = feet(k, d, net, kk, piece, Ivl::from(mid), leader, AT - 1)? else {
+        return Ok(None);
+    };
+    let Some(over) = feet(k, d, net, kk, piece, s, leader, AT)? else {
+        return Ok(None);
+    };
+    let o: [f64; 3] = from_fn(|q| at_mid.v.a.get(q).map_or(f64::NAN, |x| x.at(0, 0).mid()));
+    let coeff =
+        |v: &VSer<Ivl>, q: usize, i: usize| v.a.get(q).map_or_else(Ivl::whole, |x| x.at(i, 0));
+    let [m0, m1, mc] = series(&at_mid);
+    let [w0, w1, wc] = series(&over);
+    let at = |v: &VSer<Ivl>| {
+        from_fn(|q| TayN::<Ivl, AT> {
+            c: from_fn(|i| coeff(v, q, i)),
+        })
+    };
+    let delta = (s - Ivl::from(mid)).mag();
+    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| {
+        from_fn(|q| {
+            let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i));
+            centred_tm_n::<OVER>(&c, coeff(vo, q, AT), AT, delta)
+        })
+    };
+    let (Some(at), Some(over)) = (
+        arc_rows(&at(m0), &at(m1), &at(mc), o),
+        arc_rows::<Tm, OVER>(&tm(m0, w0), &tm(m1, w1), &tm(mc, wc), o),
+    ) else {
+        return Ok(None);
+    };
+    let (at, over) = (pack(at, |x| x), pack(over, |x| x.range()));
+    let finite = o.iter().all(|x| x.is_finite())
+        && at.iter().flatten().flatten().all(|x| x.is_finite())
+        && over.iter().flatten().flatten().all(|x| x.is_finite());
+    Ok(finite.then_some(Proved { mid, o, at, over }))
+}
+
+/// An enclosure's rails' and the ball centre's series.
+fn series(e: &Enclosure) -> [&VSer<Ivl>; 3] {
+    let [f0, f1] = &e.f;
+    [f0, f1, &e.v]
+}
+
+/// A leaf's arc rows as their coefficients' ranges, by row, component and order.
+fn pack<S: Copy, const N: usize>((h, w): ArcRows<S, N>, range: impl Fn(S) -> Ivl) -> Rows<N> {
+    let mut out = [[[Ivl::whole(); N]; 4]; 3];
+    for ((row, hj), wj) in out.iter_mut().zip(&h).zip(&w) {
+        for (slot, src) in row.iter_mut().zip(hj.iter().chain(core::iter::once(wj))) {
+            for (x, c) in slot.iter_mut().zip(src.c) {
+                *x = range(c);
+            }
+        }
+    }
+    out
+}
+
+/// The feet's enclosure over `s` (on the leader's piece `leader`) to order `lk` in s, as
+/// the definition's partials take it ([`super::partials_on`]), seeded from the net's piece
+/// `kk`'s middle station; where it is not proved, or its feet's box crosses a face's knot
+/// line (the definition there only as smooth as the face, which Taylor's theorem does not
+/// take), on the faces' pieces that station holds, continued ([`held`]). `None` where
+/// neither is proved.
+#[allow(clippy::too_many_arguments)]
+fn feet(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    s: Ivl,
+    leader: usize,
+    lk: usize,
+) -> Result<Option<Enclosure>> {
+    // the feet at the ends of s, guessed from the piece's middle
+    let [x0, x1, x2] = piece.ax;
+    let mut at = SpanAt {
+        s,
+        xa: [0.0; 4],
+        xb: [0.0; 4],
+        ku: [0; 2],
+        kv: [0; 2],
+        leader: Some(leader),
+        piecewise: true,
+    };
+    let (da, db) = (s.lo - piece.s, s.hi - piece.s);
+    for (q, (xa, xb)) in at.xa.iter_mut().zip(at.xb.iter_mut()).enumerate() {
+        let c = |x: &[f64; 4]| x.get(q).copied().unwrap_or(f64::NAN);
+        let (c0, c1, c2) = (c(&x0), c(&x1), c(&x2));
+        *xa = c0 + da * (c1 + da * c2);
+        *xb = c0 + db * (c1 + db * c2);
+    }
+    let [n0, n1] = &d.sup_n;
+    let got = gn_enclose_over_using(
+        k,
+        [n0, n1],
+        &d.leader,
+        &at,
+        d.r,
+        d.side,
+        0,
+        lk,
+        None,
+        None,
+        d.ends,
+        lk,
+    );
+    if let Some(e) = proving(got)?.flatten() {
+        let crossed = d
+            .sup_n
+            .iter()
+            .zip(d.ends)
+            .enumerate()
+            .any(|(f, (n, ends))| {
+                let x = |i: usize| e.x.get(i).map_or_else(Ivl::whole, |x| x.at(0, 0));
+                crosses(&n.u, n.p, n.nu, x(2 * f), ends.u)
+                    || crosses(&n.v, n.q, n.nv, x(2 * f + 1), ends.v)
+            });
+        if !crossed {
+            return Ok(Some(e));
+        }
+    }
+    held(k, d, net, kk, piece, at, lk)
+}
+
+/// Whether `x` lies on more than one piece of `knots` ([`crosses_a_knot`]), its part past
+/// an end left out in a direction the support's kind `continues` (`EndContinuation`): there
+/// the end piece continued is the face, the same polynomial, and the feet were enclosed on
+/// it.
+fn crosses(knots: &[f64], p: usize, n: usize, x: Ivl, continues: bool) -> bool {
+    if x.lo.is_nan() || x.hi.is_nan() || x.lo > x.hi {
+        return true;
+    }
+    let (lo, hi) = if continues {
+        let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+        (cmin(cmax(x.lo, first), last), cmax(cmin(x.hi, last), first))
+    } else {
+        (x.lo, x.hi)
+    };
+    crosses_a_knot(knots, p, n, lo, hi)
+}
+
+/// The feet over `at` on the faces' pieces the net's piece `kk`'s middle station holds,
+/// continued: the definition as [`super::on_the_held_pieces`] reads it across a knot line
+/// (T-4812, there below `C^2` only; here every line, since Taylor's theorem to order
+/// `MAX_S` takes the definition smooth to that order). Between two of the net's knots the
+/// feet stay on those pieces (the station invariant), so they are roots of the continued
+/// system, whose root Krawczyk's operator proves unique in the box. `None` where it is not
+/// proved, the part's middle is outside the net's piece, or a foot's box misses its own
+/// piece (a root off the piece is not on the face).
+#[allow(clippy::too_many_arguments)]
+fn held(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    mut at: SpanAt,
+    lk: usize,
+) -> Result<Option<Enclosure>> {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return Ok(None);
+    };
+    let (e0, e1) = (d.a[0] + d.b[0] * k0, d.a[0] + d.b[0] * k1);
+    let m = at.s.mid();
+    if !(m >= cmin(e0, e1) && m <= cmax(e0, e1)) {
+        return Ok(None);
+    }
+    let [x0, _, _] = piece.ax;
+    let [u0, v0, u1, v1] = x0;
+    let [n0, n1] = &d.sup_n;
+    at.piecewise = false;
+    at.ku = [span(&n0.u, n0.p, n0.nu, u0), span(&n1.u, n1.p, n1.nu, u1)];
+    at.kv = [span(&n0.v, n0.q, n0.nv, v0), span(&n1.v, n1.q, n1.nv, v1)];
+    let got = gn_enclose_over_using(
+        k,
+        [n0, n1],
+        &d.leader,
+        &at,
+        d.r,
+        d.side,
+        0,
+        lk,
+        None,
+        None,
+        d.ends,
+        lk,
+    );
+    let Some(e) = proving(got)?.flatten() else {
+        return Ok(None);
+    };
+    let own = d.sup_n.iter().enumerate().all(|(f, n)| {
+        let x = |i: usize| e.x.get(i).map_or_else(Ivl::whole, |x| x.at(0, 0));
+        let (xu, xv) = (x(2 * f), x(2 * f + 1));
+        let ku = at.ku.get(f).copied().unwrap_or(0) as isize;
+        let kv = at.kv.get(f).copied().unwrap_or(0) as isize;
+        xu.lo <= knot(&n.u, ku + 1)
+            && xu.hi >= knot(&n.u, ku)
+            && xv.lo <= knot(&n.v, kv + 1)
+            && xv.hi >= knot(&n.v, kv)
+    });
+    Ok(own.then_some(e))
+}
