@@ -69,7 +69,6 @@ const RHINO: Writes = Writes {
     appearances: false,
     linear: false,
     planar_pcurves: false,
-    named_bodies: false,
     stated_pcurves: false,
     solid_names: true,
     admit: Some(rhino_admits),
@@ -78,9 +77,20 @@ const RHINO: Writes = Writes {
 /// The Rhino archive version written: Rhino 8's, cadmpeg's default.
 const RHINO_TARGET: &str = "8";
 
-/// Whether cadmpeg's Rhino writer writes `ir` (one body alone).
+/// Rhino writer losses that leave part of a body out: a face it cannot write is omitted, and
+/// the faces left are split into separate objects.
+const RHINO_PARTIAL: [&str; 2] = ["rhino/writer.record-omitted", "rhino/writer.body-split"];
+
+/// Whether cadmpeg's Rhino writer writes `ir` (one body alone) whole. Since cadmpeg 0.7 the
+/// writer plans a body whose faces it cannot all write (a cylinder's round face with no pcurves)
+/// and leaves those faces out; such a body is written as its mesh instead, as 0.6 refused it.
 fn rhino_admits(ir: &CadIr) -> Result<(), String> {
-    build_encoder(Codec::Rhino).plan(EncodeInput::new(ir, None), TargetRequest::Explicit(RHINO_TARGET)).map(|_| ()).map_err(|e| e.to_string())
+    let plan =
+        build_encoder(Codec::Rhino).plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit(RHINO_TARGET))).map_err(|e| e.to_string())?;
+    match plan.report().losses.iter().find(|l| RHINO_PARTIAL.contains(&l.code.to_string().as_str())) {
+        Some(l) => Err(l.message.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// STEP: the product structure, each body's exact shape (a mesh only for mesh bodies, as AP242
@@ -94,7 +104,6 @@ const STEP: Writes = Writes {
     appearances: true,
     linear: false,
     planar_pcurves: true,
-    named_bodies: false,
     stated_pcurves: false,
     solid_names: false,
     admit: None,
@@ -113,7 +122,6 @@ const IGES: Writes = Writes {
     appearances: false,
     linear: false,
     planar_pcurves: true,
-    named_bodies: false,
     stated_pcurves: true,
     solid_names: true,
     admit: None,
@@ -142,7 +150,7 @@ const VERTEX_PRECISION: &str = "usd/export.vertex-precision";
 /// (`solidcraft_geom::weld_distance`, of the mesh's diagonal).
 pub(crate) fn mesh_only_rounds(ir: &CadIr) -> bool {
     ir.model.tessellations.iter().any(|t| {
-        let exact = t.body.as_ref().is_some_and(|b| ir.model.bodies.iter().any(|x| x.id == *b && !x.regions.is_empty()));
+        let exact = t.of.body().is_some_and(|b| ir.geometry.stated_body_regions(b).next().is_some());
         if exact {
             return false;
         }
@@ -218,7 +226,7 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     })?;
     let label = writes.label;
     let plan = build_encoder(codec)
-        .plan(EncodeInput::new(&built.ir, None), TargetRequest::Explicit(target))
+        .plan(EncodeInput::new(&built.ir, None).with_target(TargetRequest::Explicit(target)))
         .map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
     let mut warnings = early;
     warnings.extend(built.warnings);

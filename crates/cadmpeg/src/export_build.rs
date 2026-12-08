@@ -5,13 +5,14 @@
 //! appearances or as each body's colour, and colours linear or as SolidCraft keeps them (sRGB).
 //!
 //! Product structure: each component is a product definition named after it, holding its bodies
-//! in its own frame, and each placement of it an occurrence named after the occurrence, placed in
-//! its parent's frame (millimetres). CADIR's occurrences are the placed instances, so a component
-//! inside a sub-assembly placed twice has an occurrence under each; the definition is still one,
-//! and a writer writes a definition placed more than once once. The design itself is the root
-//! definition, placed once at the root and named after the design. With bodies chosen, or a
-//! placement that is not a rigid one (a mirror, or a number that is not finite), the bodies are
-//! written where the design shows them, all in that root definition.
+//! in its own frame, and each placement of it an occurrence named after the placement, owned by
+//! its parent's definition and placed in its frame (millimetres). A component placed more than
+//! once is one definition, and so is a sub-assembly: its occurrences are its own, whichever
+//! placement of it they are under. A placement hidden in some placements of its parent and shown
+//! in others is hidden by an override on the outermost occurrence of each path that hides it. The
+//! design itself is the root definition, named after the design, which no occurrence places. With
+//! bodies chosen, or a placement that is not a rigid one (a mirror, or a number that is not
+//! finite), the bodies are written where the design shows them, all in that root definition.
 //!
 //! Each body: its exact B-rep (`write_body`, from the body's record), and the
 //! mesh the design is drawn with at the export's quality ([`crate::ExportBody::mesh`]) as a
@@ -20,8 +21,8 @@
 //! ([`crate::ExportOptions::meshes_only`]). A B-rep CADIR cannot hold yet is written as its mesh,
 //! with a warning naming the body.
 //!
-//! Looks: one appearance per distinct look, named after it, its colour linear (SolidCraft's are
-//! sRGB, CADIR's as USD's linear) with the look's opacity as alpha, and the PBR parameters
+//! Looks: one appearance per distinct look, named after it, its colour sRGB (as SolidCraft's and
+//! CADIR 11's are; cadmpeg's USD writer makes it linear) with the look's opacity as alpha, and the PBR parameters
 //! (`metallic`, `roughness`, `ior`, the names `UsdPreviewSurface` gives its inputs) when the look
 //! has them. A body's look is bound to the body; a face with a look of its own is bound to a
 //! triangle group of the tessellation (the triangles meshed from it). It is not bound to the
@@ -36,14 +37,10 @@
 //! hidden in some of those placements and shown in others is written shown, with a warning: the
 //! file gives a component's body one visibility.
 //!
-//! Body names, for OpenUSD ([`Writes::named_bodies`]): cadmpeg 0.6.12 names the prim of a
-//! component's only body after the placement when the component is placed once (the design's own
-//! included), so a body named otherwise lost its name. Such a body is put in a definition of its
-//! own, named after the component and placed once in the placement, with no offset and the
-//! body's name: the file then holds a prim named after the placement and one named after the
-//! body. A component placed more than once keeps cadmpeg's form, its only body's prim named after
-//! the component: moving the body out would make each placement a component of its own when the
-//! file is read back.
+//! Body names: a component's only body named other than its placement keeps its name, as
+//! cadmpeg's OpenUSD writer writes it as a prim of its own under the placement's (since 0.7; 0.6
+//! named the prim after the placement, and this builder moved such a body into a definition of
+//! its own).
 //!
 //! The design is untrusted: every placement is checked, the placements walked are capped as the
 //! design's own walk caps them, and the meshes' size is capped ([`MAX_BYTES`]).
@@ -52,12 +49,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use cadmpeg_core::text::NonBlankString;
 use cadmpeg_ir::appearance::{Appearance, AppearanceBinding, AppearanceTarget};
+use cadmpeg_ir::design::selection::{OccurrencePath, PathStep, StepRef};
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_ir::ids::{AppearanceId, BodyId, ProductDefinitionId};
+use cadmpeg_ir::ids::{AppearanceId, BodyId, OccurrenceId, ProductDefinitionId};
 use cadmpeg_ir::math::{Point3, Vector3};
-use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, ProductDefinitionKind, PrototypeReference};
+use cadmpeg_ir::products::{ExternalDocument, NestedOverride, Occurrence, ProductDefinition, ProductDefinitionKind, Storage};
 use cadmpeg_ir::scalar::{FiniteReal, PositiveLength};
-use cadmpeg_ir::tessellation::{Tessellation, TessellationMesh, TessellationTriangleGroup};
+use cadmpeg_ir::tessellation::{Meshed, Tessellation, TessellationId, TessellationMesh, TessellationTriangleGroup};
 use cadmpeg_ir::topology::{Body, BodyKind, Color};
 use cadmpeg_ir::transform::Transform;
 use solidcraft_doc::Mat;
@@ -96,9 +94,6 @@ pub(crate) struct Writes {
     /// Pcurves on planes kept; `false` leaves them out, for a writer that makes them from the
     /// edges itself and takes no other.
     pub planar_pcurves: bool,
-    /// A component's only body named other than the prim the writer names after its one
-    /// placement is put in a definition of its own, so its name reaches the file.
-    pub named_bodies: bool,
     /// Each pcurve states its own parameter range (its coedge's), and each use whether it is
     /// declared isoparametric (never, as that is only a hint), for a writer that must have both.
     pub stated_pcurves: bool,
@@ -110,17 +105,16 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    /// OpenUSD: the product structure, each body's exact shape and mesh, looks as materials with
-    /// linear colours.
+    /// OpenUSD: the product structure, each body's exact shape and mesh, looks as materials.
+    /// CADIR 11 holds colours as sRGB; cadmpeg's USD writer makes them linear.
     pub const USD: Writes = Writes {
         label: "OpenUSD",
         products: true,
         brep_meshes: true,
         bound_meshes: true,
         appearances: true,
-        linear: true,
+        linear: false,
         planar_pcurves: true,
-        named_bodies: true,
         stated_pcurves: false,
         solid_names: true,
         admit: None,
@@ -229,8 +223,8 @@ fn transform(m: &Mat) -> Option<Transform> {
 /// OpenUSD's are), else the sRGB values themselves.
 fn colour(rgb: [u8; 3], opacity: f64, linear: bool) -> Option<Color> {
     let channel = |v: u8| if linear { solidcraft_color::srgb::decode8(v) } else { f64::from(v) / 255.0 };
-    let [r, g, b] = rgb.map(|v| channel(v).clamp(0.0, 1.0) as f32);
-    let a = if opacity.is_finite() { opacity.clamp(0.0, 1.0) as f32 } else { 1.0 };
+    let [r, g, b] = rgb.map(|v| channel(v).clamp(0.0, 1.0));
+    let a = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
     Color::new(r, g, b, a)
 }
 
@@ -311,7 +305,7 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(mut self) -> Result<Built, String> {
-        if self.ir.model.bodies.is_empty() && self.ir.model.tessellations.is_empty() {
+        if self.ir.geometry.bodies.is_empty() && self.ir.model.tessellations.is_empty() {
             return Err("there is no geometry to write".into());
         }
         if let Some(t) = self.tolerance.and_then(PositiveLength::new) {
@@ -320,13 +314,10 @@ impl<'a> Builder<'a> {
         if !self.writes.planar_pcurves {
             without_planar_pcurves(&mut self.ir);
         }
-        if self.writes.named_bodies {
-            self.keep_body_names()?;
-        }
         if self.writes.stated_pcurves {
             with_stated_pcurves(&mut self.ir);
         }
-        if !self.writes.solid_names && self.ir.model.bodies.iter().any(|b| b.name.is_some()) {
+        if !self.writes.solid_names && self.ir.geometry.bodies.iter().any(|b| b.name.is_some()) {
             self.warnings.push(format!(
                 "the bodies' names are not written: cadmpeg's {} writer writes each solid without a name (the components keep theirs)",
                 self.writes.label
@@ -334,63 +325,6 @@ impl<'a> Builder<'a> {
         }
         self.ir.finalize();
         Ok(Built { ir: self.ir, warnings: self.warnings })
-    }
-
-    /// Each definition placed once, holding one body and placing nothing, whose body is named
-    /// other than the placement: the body moves to a definition of its own named as this one,
-    /// placed in that placement with no offset and named after the body.
-    fn keep_body_names(&mut self) -> Result<(), String> {
-        let model = &self.ir.model;
-        // Indexed once, so the pass stays linear in the definitions and placements.
-        let names: HashMap<&BodyId, &str> = model.bodies.iter().filter_map(|b| b.name.as_deref().map(|n| (&b.id, n))).collect();
-        let mut placing: HashMap<&ProductDefinitionId, Vec<(cadmpeg_ir::ids::OccurrenceId, Option<String>)>> = HashMap::new();
-        for o in &model.occurrences {
-            if let PrototypeReference::Local { definition } = &o.prototype {
-                placing.entry(definition).or_default().push((o.id.clone(), o.name.clone()));
-            }
-        }
-        let parents: std::collections::HashSet<&cadmpeg_ir::ids::OccurrenceId> = model
-            .occurrences
-            .iter()
-            .filter_map(|o| match &o.parent {
-                OccurrenceParent::Occurrence { occurrence } => Some(occurrence),
-                _ => None,
-            })
-            .collect();
-        let mut moves = Vec::new();
-        for (index, d) in model.product_definitions.iter().enumerate() {
-            let [body] = d.bodies.as_slice() else { continue };
-            let Some(&name) = names.get(body) else { continue };
-            let Some(placements) = placing.get(&d.id) else { continue };
-            let [(placement, placed_as)] = placements.as_slice() else { continue };
-            if !parents.contains(placement) && placed_as.as_deref() != Some(name) {
-                moves.push((index, name.to_string(), placements.clone()));
-            }
-        }
-        for (index, name, placements) in moves {
-            let key = self.ir.model.product_definitions.len();
-            let id: ProductDefinitionId = id("product", key)?;
-            let Some(outer) = self.ir.model.product_definitions.get_mut(index) else { continue };
-            let bodies = std::mem::take(&mut outer.bodies);
-            let source_name = outer.source_name.clone();
-            self.ir.model.product_definitions.push(ProductDefinition {
-                id: id.clone(),
-                kind: ProductDefinitionKind::Object,
-                source_name,
-                label: None,
-                description: None,
-                part_number: None,
-                bom_properties: BTreeMap::new(),
-                bodies,
-                sketches: Vec::new(),
-                native_ref: None,
-            });
-            for (parent, _) in placements {
-                let key = self.ir.model.occurrences.len();
-                self.occurrence(key, &id, OccurrenceParent::Occurrence { occurrence: parent }, 0, Transform::identity(), Some(name.clone()))?;
-            }
-        }
-        Ok(())
     }
 
     /// The mass of a body in its component's frame, independent of export mesh quality.
@@ -462,17 +396,17 @@ impl<'a> Builder<'a> {
         let lanes = TessellationMesh::from_list_lanes(positions, triangles, Some(normals)).map_err(|e| e.to_string())?;
         let mesh = Tessellation::new(tessellation.clone(), lanes, Vec::new())
             .map_err(|e| e.to_string())?
-            .with_body(Some(body.clone()))
+            .with_of(Meshed::Body { body: body.clone(), faces: Vec::new() })
             .with_texture_coordinates(vec![coordinates])
             .map_err(|e| e.to_string())?;
-        self.ir.model.bodies.push(Body {
+        self.ir.geometry.bodies.push(Body {
             id: body.clone(),
             kind: BodyKind::General,
-            regions: Vec::new(),
             transform: None,
             name: Some(shown.clone()),
             color: None,
             visible: None,
+            unstated: None,
         });
         self.ir.model.tessellations.push(mesh);
         let appearance: AppearanceId = id("decal-appearance", n)?;
@@ -489,7 +423,7 @@ impl<'a> Builder<'a> {
             properties: BTreeMap::new(),
             textures,
         });
-        self.bind(AppearanceTarget::Tessellation(tessellation.to_string()), appearance)?;
+        self.bind(AppearanceTarget::Tessellation(tessellation), appearance)?;
         Ok(Some(body))
     }
 
@@ -517,7 +451,7 @@ impl<'a> Builder<'a> {
     fn with_optics(&mut self, plain: Option<AppearanceId>, colour: Option<Color>, optics: &crate::OpticsPlan) -> Result<AppearanceId, String> {
         let properties = crate::export_textures::optics_properties(optics);
         // With no appearance of its own, the colour it falls back to tells two apart too.
-        let fallback = if plain.is_none() { colour.map(|c| [c.r(), c.g(), c.b(), c.a()].map(f32::to_bits)) } else { None };
+        let fallback = if plain.is_none() { colour.map(|c| [c.r(), c.g(), c.b(), c.a()].map(f64::to_bits)) } else { None };
         let key = (plain.clone(), format!("{:?}", (properties.as_slice(), fallback)));
         if let Some(id) = self.optical.get(&key) {
             return Ok(id.clone());
@@ -561,7 +495,7 @@ impl<'a> Builder<'a> {
         refs: &[cadmpeg_ir::appearance::TextureRef],
     ) -> Result<AppearanceId, String> {
         // With no appearance of its own, the colour it falls back to tells two apart too.
-        let fallback = if plain.is_none() { colour.map(|c| [c.r(), c.g(), c.b(), c.a()].map(f32::to_bits)) } else { None };
+        let fallback = if plain.is_none() { colour.map(|c| [c.r(), c.g(), c.b(), c.a()].map(f64::to_bits)) } else { None };
         let projection =
             format!("{:?}", (plan.origin, plan.u, plan.v, plan.flip_v, fallback, refs.iter().map(|r| (&r.slot, &r.asset_guid)).collect::<Vec<_>>()));
         let key = (plain.clone(), projection);
@@ -596,53 +530,45 @@ impl<'a> Builder<'a> {
 
     /// Body `id` written hidden.
     fn hide(&mut self, id: &BodyId) {
-        if let Some(body) = self.ir.model.bodies.iter_mut().find(|x| x.id == *id) {
+        if let Some(body) = self.ir.geometry.bodies.iter_mut().find(|x| x.id == *id) {
             body.visible = Some(false);
         }
     }
 
-    /// A product definition named `name` holding `bodies`, with its id.
-    fn definition(&mut self, key: usize, name: &str, bodies: Vec<BodyId>) -> Result<ProductDefinitionId, String> {
+    /// A product definition named `name` holding `bodies`, with its id: the root definition (the
+    /// design, which no occurrence places) when `key` is 0.
+    fn definition(&mut self, key: usize, name: Option<&str>, bodies: Vec<BodyId>) -> Result<ProductDefinitionId, String> {
         let id: ProductDefinitionId = id("product", key)?;
-        self.ir.model.product_definitions.push(ProductDefinition {
-            id: id.clone(),
-            kind: ProductDefinitionKind::Part,
-            source_name: Some(name.to_string()),
-            label: None,
-            description: None,
-            part_number: None,
-            bom_properties: BTreeMap::new(),
-            bodies,
-            sketches: Vec::new(),
-            native_ref: None,
-        });
+        let mut d = if key == 0 {
+            ProductDefinition::root(id.clone(), ExternalDocument::default())
+        } else {
+            ProductDefinition::new(id.clone(), Storage::Embedded)
+        };
+        d.kind = Some(ProductDefinitionKind::Part);
+        d.source_name = name.map(str::to_string);
+        d.bodies = bodies;
+        self.ir.model.product_definitions.push(d);
         Ok(id)
     }
 
-    /// Occurrence number `key` of `definition` in `parent`, placed there by `placement`.
+    /// Occurrence number `key` of `definition`, owned by `owner` (listed last in its
+    /// occurrences) and placed in it by `placement`.
     fn occurrence(
         &mut self,
         key: usize,
         definition: &ProductDefinitionId,
-        parent: OccurrenceParent,
-        ordinal: u32,
+        owner: &ProductDefinitionId,
         placement: Transform,
         name: Option<String>,
-    ) -> Result<cadmpeg_ir::ids::OccurrenceId, String> {
-        let id: cadmpeg_ir::ids::OccurrenceId = id("occurrence", key)?;
-        self.ir.model.occurrences.push(Occurrence {
-            id: id.clone(),
-            prototype: PrototypeReference::Local { definition: definition.clone() },
-            parent,
-            ordinal,
-            transform: placement,
-            linked_prototype: None,
-            scale: [FiniteReal::ONE; 3],
-            name,
-            visible: None,
-            link: None,
-            native_ref: None,
-        });
+    ) -> Result<OccurrenceId, String> {
+        let id: OccurrenceId = id("occurrence", key)?;
+        let mut o = Occurrence::new(id.clone(), definition.clone(), Some(placement));
+        o.name = name;
+        self.ir.model.occurrences.push(o);
+        let Some(owner) = self.ir.model.product_definitions.iter_mut().find(|d| d.id == *owner) else {
+            return Err(format!("{owner}: no such definition"));
+        };
+        owner.occurrences.push(id.clone());
         Ok(id)
     }
 
@@ -680,10 +606,10 @@ impl<'a> Builder<'a> {
                 ids.push(id);
             }
         }
-        if self.writes.products {
-            let definition = self.definition(0, root, ids)?;
-            self.occurrence(0, &definition, OccurrenceParent::Root {}, 0, Transform::identity(), Some(root.to_string()))?;
-        }
+        // The design: named, with its bodies, where the writer writes products; else the
+        // document itself, listing the bodies (CADIR 11 lists each body in a definition).
+        let name = self.writes.products.then_some(root);
+        self.definition(0, name, ids)?;
         Ok(())
     }
 
@@ -747,54 +673,92 @@ impl<'a> Builder<'a> {
         }
         let mut definitions = Vec::with_capacity(names.len());
         for (key, (name, bodies)) in names.iter().zip(owned).enumerate() {
-            definitions.push(self.definition(key, name, bodies)?);
+            definitions.push(self.definition(key, Some(name), bodies)?);
         }
         let Some(design) = definitions.first().cloned() else { return Err("the design has no root".into()) };
-        // The placed instances, walked from the root, as the design's own walk caps them. Each
-        // parent's children keep their ordinal among all its children; one whose component has
-        // no definition is left out here, once, not on every instance of its parent.
-        let mut children: HashMap<u64, Vec<(u32, &crate::ExportPlacement, ProductDefinitionId)>> = HashMap::new();
-        let mut counts: HashMap<u64, u32> = HashMap::new();
+        // The placements, walked from the root, as the design's own walk caps them. CADIR's
+        // occurrences are a definition's own: each placement of a component is one occurrence
+        // owned by its parent's definition, in the order of the parent's placements, however many
+        // times the parent is placed. One whose component has no definition is left out.
+        let mut children: HashMap<u64, Vec<(&crate::ExportPlacement, ProductDefinitionId)>> = HashMap::new();
         for o in &structure.placements {
-            let count = counts.entry(o.parent).or_default();
-            let ordinal = *count;
-            *count = count.saturating_add(1);
             if let Some(definition) = keys.get(&o.component).and_then(|k| definitions.get(*k)) {
-                children.entry(o.parent).or_default().push((ordinal, o, definition.clone()));
+                children.entry(o.parent).or_default().push((o, definition.clone()));
             }
         }
         // The placements written are exactly those the design's own walk reaches
         // (`Document::placements`, which the display and the world model take), capped where it
-        // caps them: a placement the design shows is written, and none it leaves out.
+        // caps them: a placement the design shows somewhere is written, and none it leaves out.
         let walked = &structure.walked;
         let mut cut = !structure.complete;
-        let first = self.occurrence(0, &design, OccurrenceParent::Root {}, 0, Transform::identity(), Some(root.to_string()))?;
-        let mut stack = vec![(0u64, first, Vec::new())];
-        let mut placed_ids: HashMap<Vec<u64>, cadmpeg_ir::ids::OccurrenceId> = HashMap::new();
-        let mut made = 1usize;
-        while let Some((component, parent, path)) = stack.pop() {
-            for (ordinal, o, definition) in children.get(&component).into_iter().flatten() {
+        // Each placement's occurrence, by the placement, and the paths it is reached on.
+        let mut made: HashMap<u64, OccurrenceId> = HashMap::new();
+        let mut reached: Vec<(Vec<u64>, Vec<OccurrenceId>)> = Vec::new();
+        let mut stack = vec![(0u64, Vec::new(), Vec::new())];
+        while let Some((component, path, occurrences)) = stack.pop() {
+            for (o, definition) in children.get(&component).into_iter().flatten() {
                 let mut placed: Vec<u64> = path.clone();
                 placed.push(o.id);
                 if !walked.contains(&placed) {
                     cut = true;
                     continue;
                 }
-                let Some(placement) = transform(&o.transform) else {
-                    return Err(format!("{}: its placement is not a finite number", o.name));
+                let id = match made.get(&o.id) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let Some(placement) = transform(&o.transform) else {
+                            return Err(format!("{}: its placement is not a finite number", o.name));
+                        };
+                        let owner = keys.get(&component).and_then(|k| definitions.get(*k)).unwrap_or(&design).clone();
+                        let id = self.occurrence(made.len(), definition, &owner, placement, clean(&o.name))?;
+                        made.insert(o.id, id.clone());
+                        id
+                    }
                 };
-                let parent = OccurrenceParent::Occurrence { occurrence: parent.clone() };
-                let id = self.occurrence(made, definition, parent, *ordinal, placement, clean(&o.name))?;
-                made += 1;
-                if structure.hidden_placements.contains(&placed)
-                    && let Some(occurrence) = self.ir.model.occurrences.last_mut()
-                {
-                    occurrence.visible = Some(false);
-                }
-                placed_ids.insert(placed.clone(), id.clone());
-                stack.push((o.component, id, placed));
+                let mut chain = occurrences.clone();
+                chain.push(id);
+                reached.push((placed.clone(), chain.clone()));
+                stack.push((o.component, placed, chain));
             }
         }
+        // A hidden placement: its occurrence hidden where every path to it is hidden, else
+        // hidden on those paths alone, by an override on the outermost occurrence of each.
+        let hidden = &structure.hidden_placements;
+        let mut by_last: HashMap<&OccurrenceId, (usize, usize)> = HashMap::new();
+        for (path, chain) in &reached {
+            if let Some(last) = chain.last() {
+                let e = by_last.entry(last).or_default();
+                e.0 += 1;
+                e.1 += usize::from(hidden.contains(path));
+            }
+        }
+        let mut overrides: Vec<(OccurrenceId, NestedOverride)> = Vec::new();
+        let mut hide: std::collections::HashSet<OccurrenceId> = std::collections::HashSet::new();
+        for (path, chain) in &reached {
+            let (Some(last), true) = (chain.last(), hidden.contains(path)) else { continue };
+            match by_last.get(last) {
+                Some((all, hidden)) if all == hidden => {
+                    hide.insert(last.clone());
+                }
+                _ => {
+                    let Some((outer, rest)) = chain.split_first() else { continue };
+                    let steps = rest.iter().map(|o| PathStep { occurrence: StepRef::Occurrence(o.clone()), configuration: None }).collect();
+                    overrides.push((
+                        outer.clone(),
+                        NestedOverride { path: OccurrencePath(steps), transform: None, suppressed: None, visible: Some(false), representation: None },
+                    ));
+                }
+            }
+        }
+        for o in self.ir.model.occurrences.iter_mut() {
+            if hide.contains(&o.id) {
+                o.visible = Some(false);
+            }
+            o.overrides.extend(overrides.iter().filter(|(outer, _)| *outer == o.id).map(|(_, nested)| nested.clone()));
+        }
+        // The physics names a placement by its path's last occurrence.
+        let placed_ids: HashMap<Vec<u64>, OccurrenceId> =
+            reached.into_iter().filter_map(|(path, chain)| Some((path, chain.last()?.clone()))).collect();
         if cut {
             self.warnings.push(format!(
                 "the assembly is too large or too deep: placements past {} levels or {} in all were left out",
@@ -807,9 +771,9 @@ impl<'a> Builder<'a> {
         {
             let components: HashMap<u64, ProductDefinitionId> =
                 keys.iter().filter_map(|(component, key)| definitions.get(*key).map(|d| (*component, d.clone()))).collect();
-            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &components, &self.masses)?;
-            self.warnings.extend(physics.warnings);
-            self.ir.model.assembly_joints.extend(physics.joints);
+            let mut physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &components, &self.masses)?;
+            self.warnings.extend(std::mem::take(&mut physics.warnings));
+            physics.state_joints(&mut self.ir)?;
             self.ir.model.mass_properties.extend(physics.masses);
             self.ir.model.rigid_bodies.extend(physics.rigid_bodies);
             self.ir.model.articulations.extend(physics.articulations);
@@ -855,12 +819,13 @@ impl<'a> Builder<'a> {
         self.bindings += 1;
         self.ir.model.appearance_bindings.push(AppearanceBinding {
             id,
-            target,
+            target: target.into(),
             appearance,
+            precedence: None,
             source_entity_id: None,
-            object_type: None,
             visible: None,
             channels: BTreeMap::new(),
+            native_ref: None,
         });
         Ok(())
     }
@@ -924,15 +889,15 @@ impl<'a> Builder<'a> {
             Some(id) => (Some(id), None),
             None if self.writes.bound_meshes => {
                 let id: BodyId = BodyId::try_from(format!("{prefix}:body#0")).map_err(|_| format!("{prefix}: not a CADIR identity"))?;
-                let index = self.ir.model.bodies.len();
-                self.ir.model.bodies.push(Body {
+                let index = self.ir.geometry.bodies.len();
+                self.ir.geometry.bodies.push(Body {
                     id: id.clone(),
                     kind: BodyKind::General,
-                    regions: Vec::new(),
                     transform: None,
                     name: Some(name.clone()),
                     color: None,
                     visible: None,
+                    unstated: None,
                 });
                 (Some(id), Some(index))
             }
@@ -959,9 +924,9 @@ impl<'a> Builder<'a> {
                         self.set_colour(id, b, pushed);
                         if let Some(o) = optics {
                             let colour = pushed
-                                .and_then(|i| self.ir.model.bodies.get(i))
+                                .and_then(|i| self.ir.geometry.bodies.get(i))
                                 .filter(|x| x.id == *id)
-                                .or_else(|| self.ir.model.bodies.iter().find(|x| x.id == *id))
+                                .or_else(|| self.ir.geometry.bodies.iter().find(|x| x.id == *id))
                                 .and_then(|x| x.color);
                             let a = self.with_optics(None, colour, o)?;
                             own = Some(a.clone());
@@ -992,10 +957,10 @@ impl<'a> Builder<'a> {
                 match &look {
                     Some(look) => {
                         let color = colour(look.color, look.opacity, linear);
-                        match pushed.and_then(|i| self.ir.model.bodies.get_mut(i)) {
+                        match pushed.and_then(|i| self.ir.geometry.bodies.get_mut(i)) {
                             Some(body) => body.color = color,
                             None => {
-                                if let Some(body) = self.ir.model.bodies.iter_mut().find(|x| x.id == *id) {
+                                if let Some(body) = self.ir.geometry.bodies.iter_mut().find(|x| x.id == *id) {
                                     body.color = color;
                                 }
                             }
@@ -1049,7 +1014,7 @@ impl<'a> Builder<'a> {
                         ));
                     }
                     if !refs.is_empty() {
-                        let colour = self.ir.model.bodies.iter().find(|x| x.id == *id).and_then(|x| x.color);
+                        let colour = self.ir.geometry.bodies.iter().find(|x| x.id == *id).and_then(|x| x.color);
                         let body_look = self.textured(own.clone(), colour, plan, &refs)?;
                         for a in face_looks.values_mut() {
                             *a = self.textured(Some(a.clone()), None, plan, &refs)?;
@@ -1072,15 +1037,17 @@ impl<'a> Builder<'a> {
         match written {
             Ok(()) => {
                 if let Some(a) = textured_look {
-                    self.bind(AppearanceTarget::Tessellation(format!("{prefix}:tessellation#0")), a)?;
+                    let tessellation =
+                        TessellationId::try_from(format!("{prefix}:tessellation#0")).map_err(|_| format!("{prefix}: not a CADIR identity"))?;
+                    self.bind(AppearanceTarget::Tessellation(tessellation), a)?;
                 }
             }
             Err(e) if has_brep => self.warnings.push(format!("{shown}: its mesh was not written ({e}), so the file's writer meshes it")),
             Err(e) => {
                 self.warnings.push(format!("{shown}: not written: {e}"));
                 if let Some(id) = &id {
-                    self.ir.model.bodies.retain(|x| x.id != *id);
-                    self.ir.model.appearance_bindings.retain(|x| x.target != AppearanceTarget::Body(id.clone()));
+                    self.ir.geometry.bodies.retain(|x| x.id != *id);
+                    self.ir.model.appearance_bindings.retain(|x| x.target.entity != AppearanceTarget::Body(id.clone()));
                 }
                 return Ok(None);
             }
@@ -1095,8 +1062,8 @@ impl<'a> Builder<'a> {
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             let color = colour(c.map(to8), b.opacity, self.writes.linear);
             let body = match pushed {
-                Some(i) => self.ir.model.bodies.get_mut(i).filter(|x| x.id == *id),
-                None => self.ir.model.bodies.iter_mut().find(|x| x.id == *id),
+                Some(i) => self.ir.geometry.bodies.get_mut(i).filter(|x| x.id == *id),
+                None => self.ir.geometry.bodies.iter_mut().find(|x| x.id == *id),
             };
             if let Some(body) = body {
                 body.color = color;
@@ -1111,7 +1078,7 @@ impl<'a> Builder<'a> {
         let tolerance = record.tolerance;
         if let Some(admit) = self.writes.admit {
             let mut alone = CadIr::empty();
-            write_body(&mut alone.model, record, prefix, Some(name))?;
+            write_body(&mut alone.geometry, record, prefix, Some(name))?;
             if let Some(t) = PositiveLength::new(tolerance) {
                 alone.tolerances.linear = t;
             }
@@ -1121,7 +1088,7 @@ impl<'a> Builder<'a> {
             alone.finalize();
             admit(&alone).map_err(|e| format!("cadmpeg's {} writer cannot write it yet ({e})", self.writes.label))?;
         }
-        let w = write_body(&mut self.ir.model, record, prefix, Some(name))?;
+        let w = write_body(&mut self.ir.geometry, record, prefix, Some(name))?;
         if tolerance.is_finite() && tolerance > 0.0 {
             self.tolerance = Some(self.tolerance.map_or(tolerance, |t| t.max(tolerance)));
         }
@@ -1191,7 +1158,12 @@ impl<'a> Builder<'a> {
             && mesh.normals.iter().all(|n| n.x.is_finite() && n.y.is_finite() && n.z.is_finite()))
         .then(|| mesh.normals.iter().map(|n| Vector3::new(n.x, n.y, n.z)).collect());
         let lanes = TessellationMesh::from_list_lanes(positions, triangles.clone(), normals).map_err(|e| e.to_string())?;
-        let mut t = Tessellation::new(id.clone(), lanes, Vec::new()).map_err(|e| e.to_string())?.with_body(body.cloned());
+        // A mesh of its own (no body) is a mesh body of the design, the root definition.
+        let of = match body {
+            Some(body) => Meshed::Body { body: body.clone(), faces: Vec::new() },
+            None => Meshed::definition(self::id("product", 0)?),
+        };
+        let mut t = Tessellation::new(id.clone(), lanes, Vec::new()).map_err(|e| e.to_string())?.with_of(of);
         if let Some(coordinates) = coordinates {
             t = t.with_texture_coordinates(vec![coordinates]).map_err(|e| e.to_string())?;
         }
@@ -1202,14 +1174,12 @@ impl<'a> Builder<'a> {
                 let group = face_looks.contains_key(f).then_some(*f);
                 groups.entry(group).or_default().push(i);
             }
-            let partition: Vec<TessellationTriangleGroup> = groups
-                .iter()
-                .map(|(f, triangles)| TessellationTriangleGroup { source_id: f.map(|f| format!("face{f}")), triangles: triangles.clone() })
-                .collect();
+            let partition: Vec<TessellationTriangleGroup> =
+                groups.iter().map(|(f, triangles)| TessellationTriangleGroup::new(f.map(|f| format!("face{f}")), triangles.clone())).collect();
             t = t.with_triangle_groups(partition).map_err(|e| e.to_string())?;
             for f in groups.keys().flatten() {
                 if let Some(a) = face_looks.get(f).cloned() {
-                    self.bind(AppearanceTarget::TriangleGroup { tessellation: id.to_string(), group: format!("face{f}") }, a)?;
+                    self.bind(AppearanceTarget::TriangleGroup { tessellation: id.clone(), group: format!("face{f}") }, a)?;
                 }
             }
         }
@@ -1226,20 +1196,20 @@ fn without_planar_pcurves(ir: &mut CadIr) {
     use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
     use std::collections::HashSet;
     let planes: HashSet<&str> = ir
-        .model
+        .geometry
         .surfaces
         .iter()
         .filter(|s| matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))))
         .map(|s| s.id.as_str())
         .collect();
-    let planar_faces: HashSet<&str> = ir.model.faces.iter().filter(|f| planes.contains(f.surface.as_str())).map(|f| f.id.as_str()).collect();
+    let planar_faces: HashSet<&str> = ir.geometry.faces.iter().filter(|f| planes.contains(f.surface.as_str())).map(|f| f.id.as_str()).collect();
     let planar_loops: HashSet<String> =
-        ir.model.loops.iter().filter(|l| planar_faces.contains(l.face.as_str())).map(|l| l.id.as_str().to_string()).collect();
+        ir.geometry.loops.iter().filter(|l| planar_faces.contains(l.face.as_str())).map(|l| l.id.as_str().to_string()).collect();
     let mut dropped: HashSet<String> = HashSet::new();
-    for c in ir.model.coedges.iter_mut().filter(|c| planar_loops.contains(c.owner_loop.as_str())) {
+    for c in ir.geometry.coedges.iter_mut().filter(|c| planar_loops.contains(c.owner_loop.as_str())) {
         dropped.extend(c.pcurves.drain(..).map(|u| u.pcurve.as_str().to_string()));
     }
-    ir.model.pcurves.retain(|p| !dropped.contains(p.id.as_str()));
+    ir.geometry.pcurves.retain(|p| !dropped.contains(p.id.as_str()));
 }
 
 /// Why a body's mesh was not made ([`Builder::mesh`]).
@@ -1290,7 +1260,7 @@ fn with_stated_pcurves(ir: &mut CadIr) {
     use cadmpeg_ir::geometry::pcurve::PcurveMetadata;
     use cadmpeg_ir::units::FiniteVector;
     let mut ranges: HashMap<String, Option<[f64; 2]>> = HashMap::new();
-    for u in ir.model.coedges.iter_mut().flat_map(|c| c.pcurves.iter_mut()) {
+    for u in ir.geometry.coedges.iter_mut().flat_map(|c| c.pcurves.iter_mut()) {
         if u.isoparametric.is_none() {
             u.isoparametric = Some(false);
         }
@@ -1301,7 +1271,7 @@ fn with_stated_pcurves(ir: &mut CadIr) {
         // A second use makes the pcurve's own range ambiguous.
         ranges.entry(u.pcurve.as_str().to_string()).and_modify(|r| *r = None).or_insert(range);
     }
-    for p in &mut ir.model.pcurves {
+    for p in &mut ir.geometry.pcurves {
         if p.metadata != PcurveMetadata::default() {
             continue;
         }

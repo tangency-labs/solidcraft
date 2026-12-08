@@ -528,22 +528,26 @@ const PATCH_PRIM: &str = "def NurbsPatch \"Sheet\"\n{\n    int uVertexCount = 2\
     double[] uKnots = [0, 0, 1, 1]\n    double[] vKnots = [0, 0, 1, 1]\n    double2 uRange = (0, 1)\n    double2 vRange = (0, 1)\n    \
     point3f[] points = [(0.2, 0, 0), (0.21, 0, 0), (0.2, 0.01, 0), (0.21, 0.01, 0)]\n}\n";
 
-/// cadmpeg 0.6.12 reads a `NurbsPatch` as a sheet whose one face has no boundary (its trim curves
-/// are not read), which the records cannot build yet: the patch is left out naming it and why,
-/// and the rest of the stage comes in. A stage of nothing else is refused, saying why.
+/// cadmpeg 0.7 reads a `NurbsPatch` as a sheet whose face is bounded by its parameter ranges
+/// (0.6.12 read the face with no boundary and the patch was left out): it comes in beside the
+/// box as a flat 10 × 10 mm sheet (single-precision points, in mm), and a stage of nothing else
+/// comes in as that sheet.
 #[test]
-fn exact_leaves_out_a_nurbs_patch_saying_why() {
+fn exact_reads_a_nurbs_patch_as_a_sheet() {
     let (doc, model) = one_box();
     let (bytes, _) = usd_of(&doc, &model, "box.usda");
     let text = format!("{}\n{PATCH_PRIM}", String::from_utf8(bytes).unwrap());
     let (sf, _) = exact(text.as_bytes(), "patched.usda");
     let got = exact_bodies(&sf);
-    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?} {:?}", sf.warnings);
     assert!(!got[0].0 && (got[0].1 - 6000.0).abs() < 1e-6, "{got:?}");
-    assert!(sf.warnings.iter().any(|w| w.contains("Sheet") && w.contains("no boundary")), "{:?}", sf.warnings);
+    assert!(!got[1].0 && got[1].1.abs() < 1e-9, "{got:?}");
+    assert_close(&got[1].2, [200.0, 0.0, 0.0, 210.0, 10.0, 0.0], 1e-4);
     let alone = format!("#usda 1.0\n(\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n{PATCH_PRIM}");
-    let e = crate::usd_import_feature(alone.as_bytes(), "sheet.usda", crate::StepNames::default()).err().unwrap().to_string();
-    assert!(e.contains("sheet.usda") && e.contains("no boundary"), "{e}");
+    let (sf, _) = exact(alone.as_bytes(), "sheet.usda");
+    let got = exact_bodies(&sf);
+    assert_eq!(got.len(), 1, "{got:?} {:?}", sf.warnings);
+    assert_close(&got[0].2, [200.0, 0.0, 0.0, 210.0, 10.0, 0.0], 1e-4);
 }
 
 /// A material's linear colour comes in as the sRGB colour it shows: SolidCraft's orange box

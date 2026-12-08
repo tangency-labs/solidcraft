@@ -24,6 +24,7 @@
 mod assembly;
 mod cadir;
 mod decode;
+mod design_history;
 mod export_build;
 mod export_physics;
 #[cfg(test)]
@@ -47,29 +48,327 @@ pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
 /// A row-major 4 × 4 placement matrix of a FreeCAD file's objects.
 type Mat4 = [[f64; 4]; 4];
 
-/// A FreeCAD file's design history in wire form: what `crates/io` rebuilds as SolidCraft features.
+/// A FreeCAD file's design history: what `crates/io` rebuilds as SolidCraft features.
 #[derive(Clone, Debug)]
 pub struct DesignHistory {
-    pub features: Vec<serde_json::Value>,
-    pub sketches: std::collections::HashMap<String, serde_json::Value>,
-    pub entities: Vec<serde_json::Value>,
-    pub constraints: Vec<serde_json::Value>,
-    pub parameters: std::collections::HashMap<String, serde_json::Value>,
+    /// The features in history order ([`design_history`]).
+    pub features: Vec<HistoryFeature>,
+    /// The sketches, by sketch id.
+    pub sketches: std::collections::HashMap<String, HistorySketch>,
     /// Each FreeCAD object's placement (by object name), a row-major 4 × 4 matrix. A body's
     /// features are placed in it; a feature's stored shape is placed by its own.
     pub placements: std::collections::HashMap<String, [[f64; 4]; 4]>,
     /// The origin axis (origin, direction) a LinearPattern's `Direction` or a PolarPattern's
-    /// `Axis` names, by pattern object name: cadmpeg (0.6.6 and still 0.6.7) takes such an axis's
-    /// direction from the third column of its placement, where a FreeCAD origin axis runs along
-    /// the first.
+    /// `Axis` names, by pattern object name, from the axis object's placement (an origin axis
+    /// runs along its placement's first column).
     pub pattern_axes: std::collections::HashMap<String, (solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3)>,
-    /// A point on each model edge a feature names (a string of the feature arena that is an edge
-    /// id), in model coordinates: its carrier at the middle of its range. An edge whose point
-    /// cannot be computed is absent.
-    pub edge_points: std::collections::HashMap<String, solidcraft_kernel::api::record::Vec3>,
-    /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
-    /// import, only sketches or other edges.
+    /// How many B-rep faces the file's current model holds. None: the file has no solid or
+    /// surface to import, only sketches or other edges.
     pub faces: usize,
+}
+
+// The history's own types (`design_history` reads them from cadmpeg's design layer).
+
+/// How a feature's material meets the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combine {
+    New,
+    Join,
+    Cut,
+    Intersect,
+}
+
+/// Where one side of an extrusion ends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryLimit {
+    /// A length from the sketch plane (mm).
+    Length(f64),
+    ThroughAll,
+    /// Anything else (to a face, up to the next or last face), named.
+    Other(&'static str),
+}
+
+/// How far an extrusion goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistorySpan {
+    OneSided(HistoryLimit),
+    /// `first` along the direction, `second` against it.
+    TwoSided {
+        first: HistoryLimit,
+        second: HistoryLimit,
+    },
+    /// A total length split evenly about the sketch plane, or through all both ways.
+    Symmetric(HistoryLimit),
+    Unknown,
+}
+
+/// A Pad or Pocket. The direction is the way the material goes (a Pocket's already turned).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryExtrude {
+    /// The profile's sketch id, when the profile is a whole sketch.
+    pub sketch: Option<String>,
+    /// Starts off the sketch plane.
+    pub off_plane: bool,
+    /// Makes a sheet or a thin wall, not a solid.
+    pub not_solid: bool,
+    /// Along the sketch normal (reversed or not) when `None`; else this direction.
+    pub along: Option<cad_values::Vec3>,
+    pub reversed: bool,
+    pub span: HistorySpan,
+    pub drafted: bool,
+    pub combine: Combine,
+}
+
+/// How far a revolution turns (radians), or `None` for a side that is not an angle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryTurn {
+    OneSided(Option<f64>),
+    Symmetric(Option<f64>),
+    TwoSided(Option<f64>, Option<f64>),
+    Unknown,
+}
+
+/// A Revolution or Groove.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryRevolve {
+    pub sketch: Option<String>,
+    /// (a point on it, its direction), in the body's frame.
+    pub axis: Option<(cad_values::Vec3, cad_values::Vec3)>,
+    pub turn: HistoryTurn,
+    pub combine: Combine,
+}
+
+/// A Part or PartDesign primitive, with its sizes (mm) and angles (radians).
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryShape {
+    Box { length: f64, width: f64, height: f64 },
+    Cylinder { radius: f64, height: f64, angle: Option<f64> },
+    Cone { radius1: f64, radius2: f64, height: f64, angle: Option<f64> },
+    Sphere { radius: f64, latitudes: [Option<f64>; 2], longitude: Option<f64> },
+    Torus { major: f64, minor: f64, latitudes: [Option<f64>; 2], longitude: Option<f64> },
+    Other(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPrimitive {
+    pub shape: HistoryShape,
+    pub combine: Combine,
+}
+
+/// One edge a fillet or chamfer rounds: FreeCAD's sub-element name in the shape of the feature
+/// it acts on, and a point on it when cadmpeg states which model edge it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEdge {
+    /// The feature whose shape holds the edge (its object name).
+    pub within: Option<String>,
+    /// FreeCAD's name for it ("Edge3").
+    pub name: Option<String>,
+    /// A point on the edge, in the coordinates of the shape it is in.
+    pub point: Option<cad_values::Vec3>,
+}
+
+/// One set of edges of a fillet or chamfer with its size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEdgeSet {
+    pub edges: Vec<HistoryEdge>,
+    /// The edges could not all be read (cadmpeg states them unread).
+    pub unread: bool,
+    /// Fillet: the constant radius (mm); chamfer: the distance (mm).
+    pub size: Option<f64>,
+    /// Chamfer: a second distance (mm).
+    pub size2: Option<f64>,
+    /// Chamfer: the angle (radians).
+    pub angle: Option<f64>,
+    pub flip: bool,
+    /// Not a constant radius fillet or a chamfer this reads.
+    pub other: Option<&'static str>,
+}
+
+/// How a pattern lays out its copies.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryLayout {
+    Mirror {
+        origin: cad_values::Vec3,
+        normal: cad_values::Vec3,
+    },
+    /// `spacing` between neighbours (mm).
+    Linear {
+        direction: Option<cad_values::Vec3>,
+        count: Option<u64>,
+        spacing: Option<f64>,
+    },
+    /// `angle` from the first copy to the last (radians), FreeCAD's Angle.
+    Circular {
+        axis: Option<(cad_values::Vec3, cad_values::Vec3)>,
+        count: Option<u64>,
+        angle: Option<f64>,
+    },
+    Other(&'static str),
+}
+
+/// A Mirrored, LinearPattern or PolarPattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPattern {
+    /// The ids of the features it copies; `None` when it copies something else.
+    pub seeds: Option<Vec<String>>,
+    pub layout: HistoryLayout,
+}
+
+/// What a FreeCAD feature does, as far as SolidCraft rebuilds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryOperation {
+    /// A sketch, by its sketch id.
+    Sketch(String),
+    /// A datum plane, line, point or frame: no solid.
+    Datum,
+    /// A shape stored with no history (a binder's copy, a Part feature's shape): no feature.
+    Stored,
+    Extrude(HistoryExtrude),
+    Revolve(HistoryRevolve),
+    Primitive(HistoryPrimitive),
+    Fillet(Vec<HistoryEdgeSet>),
+    Chamfer(Vec<HistoryEdgeSet>),
+    Pattern(HistoryPattern),
+    /// Anything else, named for the error that says it is not rebuilt.
+    Other(&'static str),
+}
+
+/// One FreeCAD feature, in history order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryFeature {
+    /// cadmpeg's feature id.
+    pub id: String,
+    /// The FreeCAD Label: what the user sees, and the name the rebuilt feature takes.
+    pub name: String,
+    /// FreeCAD's internal object name.
+    pub object: String,
+    /// The Label of the PartDesign Body the feature is in, if any.
+    pub body: Option<String>,
+    /// That Body's internal object name.
+    pub body_object: Option<String>,
+    pub suppressed: bool,
+    pub operation: HistoryOperation,
+}
+
+/// The parts of a sketch curve a point can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PointRole {
+    Start,
+    End,
+    Center,
+}
+
+/// One sketch entity's geometry, in the sketch's (u, v).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SketchGeometry {
+    /// A point; `of` is the curve and role it is a defining point of (a line's end, a centre).
+    Point {
+        at: cad_values::Vec2,
+        of: Option<(String, PointRole)>,
+    },
+    Line {
+        start: cad_values::Vec2,
+        end: cad_values::Vec2,
+    },
+    Circle {
+        center: cad_values::Vec2,
+        radius: f64,
+    },
+    /// Counterclockwise from `start` to `end` (radians).
+    Arc {
+        center: cad_values::Vec2,
+        radius: f64,
+        start: f64,
+        end: f64,
+    },
+    /// Geometry from outside the sketch (external) or the sketch's own axes: no profile.
+    Reference,
+    Other(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchItem {
+    pub id: String,
+    pub construction: bool,
+    pub geometry: SketchGeometry,
+}
+
+/// What a constraint names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SketchOperand {
+    Entity(String),
+    Origin,
+    HorizontalAxis,
+    VerticalAxis,
+    /// Model geometry or anything else.
+    Other,
+}
+
+/// A sketch constraint, as far as SolidCraft carries constraints over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SketchRule {
+    Coincident(SketchOperand, SketchOperand),
+    Horizontal(SketchOperand, Option<SketchOperand>),
+    Vertical(SketchOperand, Option<SketchOperand>),
+    Parallel(SketchOperand, SketchOperand),
+    Perpendicular(SketchOperand, SketchOperand),
+    Tangent(SketchOperand, SketchOperand),
+    Equal(Vec<SketchOperand>),
+    Collinear(SketchOperand, SketchOperand),
+    Concentric(SketchOperand, SketchOperand),
+    Midpoint {
+        point: String,
+        of: SketchOperand,
+    },
+    Symmetric {
+        a: SketchOperand,
+        b: SketchOperand,
+        about: SketchOperand,
+    },
+    Fixed(SketchOperand),
+    /// `along`: `None` aligned (true distance), `Some(true)` horizontal, `Some(false)` vertical.
+    Distance {
+        a: SketchOperand,
+        b: SketchOperand,
+        along: Option<bool>,
+        value: Option<f64>,
+    },
+    /// The angle between two lines (radians).
+    Angle {
+        a: SketchOperand,
+        b: SketchOperand,
+        value: Option<f64>,
+    },
+    Radius {
+        of: String,
+        value: Option<f64>,
+    },
+    Diameter {
+        of: String,
+        value: Option<f64>,
+    },
+    Length {
+        of: Vec<String>,
+        value: Option<f64>,
+    },
+    Other(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchConstraintItem {
+    pub rule: SketchRule,
+    /// A reference (driven) dimension, not a driving one.
+    pub driven: bool,
+}
+
+/// A planar sketch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistorySketch {
+    /// Its plane: (origin, u axis, normal) in its body's frame.
+    pub frame: Option<(cad_values::Vec3, cad_values::Vec3, cad_values::Vec3)>,
+    pub entities: Vec<SketchItem>,
+    /// The active constraints.
+    pub constraints: Vec<SketchConstraintItem>,
 }
 
 /// A component placement of a [`MeshScene`].
@@ -306,11 +605,10 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = decode::decode(name, &ext, bytes, &[format.codec()], options.max_bytes)?;
-    let (mut ir, report, _) = decoded.into_parts();
+    // CADIR 11 holds colours as sRGB, as SolidCraft does: cadmpeg's USD reader converts USD's
+    // linear ones.
+    let (ir, report, _) = decoded.into_parts();
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
-    if format == Format::Usd {
-        decode::colours_to_srgb(&mut ir);
-    }
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
     // shades it; IGES's and OpenUSD's colours are how the part looks. Where OpenUSD gives a
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.

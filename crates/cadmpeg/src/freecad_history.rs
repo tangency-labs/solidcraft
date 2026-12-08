@@ -8,70 +8,29 @@ use cadmpeg_core::decode::WorkBudget;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
-use serde_json::Value;
 
 use crate::{DesignHistory as Arenas, Mat4};
 
 /// The codecs a FreeCAD or Rhino file is read with (cadmpeg codec ids).
 const ACCEPTED: [&str; 2] = ["fcstd", "rhino"];
 
+/// Features read at most.
+const MAX_FEATURES: usize = 2000;
+
 /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
 const EDGE_WORK: usize = 1 << 22;
 
 /// The FreeCAD file `name`'s design history, decoded at full depth as a file of at most
-/// `max_bytes` is, with a point on each model edge its features name.
+/// `max_bytes` is.
 pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, String> {
-    let (ir, mut arenas) = read_design(name, bytes, max_bytes)?;
-    let index = std::cell::OnceCell::new();
-    let work = WorkBudget::new(EDGE_WORK);
-    let edges: std::collections::HashSet<&str> = ir.model.edges.iter().map(|e| e.id.as_str()).collect();
-    let mut ids = Vec::new();
-    for feature in &arenas.features {
-        strings(feature, &mut |id| {
-            if edges.contains(id) {
-                ids.push(id.to_string());
-            }
-        });
-    }
-    for id in ids {
-        if arenas.edge_points.contains_key(&id) {
-            continue;
-        }
-        if let Some(p) = edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, &id) {
-            arenas.edge_points.insert(id, p);
-        }
-    }
+    let (_, arenas) = read_design(name, bytes, max_bytes)?;
     Ok(arenas)
 }
 
-/// Every string in `value`, in document order.
-fn strings(value: &Value, found: &mut dyn FnMut(&str)) {
-    match value {
-        Value::String(s) => found(s),
-        Value::Array(a) => a.iter().for_each(|v| strings(v, found)),
-        Value::Object(o) => o.values().for_each(|v| strings(v, found)),
-        _ => {}
-    }
-}
-
-fn arenas_of(model: &cadmpeg_ir::document::Model) -> Result<Arenas, String> {
-    let wire = |e: serde_json::Error| format!("could not read the design history: {e}");
-    let list = |v: Value| match v {
-        Value::Array(a) => a,
-        _ => Vec::new(),
-    };
-    let by_id = |v: Vec<Value>| v.into_iter().filter_map(|x| Some((x.get("id")?.as_str()?.to_string(), x))).collect::<HashMap<_, _>>();
-    Ok(Arenas {
-        features: list(serde_json::to_value(&model.features).map_err(wire)?),
-        sketches: by_id(list(serde_json::to_value(&model.sketches).map_err(wire)?)),
-        entities: list(serde_json::to_value(&model.sketch_entities).map_err(wire)?),
-        constraints: list(serde_json::to_value(&model.sketch_constraints).map_err(wire)?),
-        parameters: by_id(list(serde_json::to_value(&model.parameters).map_err(wire)?)),
-        placements: HashMap::new(),
-        pattern_axes: HashMap::new(),
-        edge_points: HashMap::new(),
-        faces: model.faces.len(),
-    })
+/// A point on model edge `id` of `ir`'s current model: its carrier at the middle of its range.
+pub(crate) fn edge_point_of(ir: &CadIr, id: &str) -> Option<Vec3> {
+    let index = ModelIndex::build(ir);
+    edge_point(ir, &index, &WorkBudget::new(EDGE_WORK), id)
 }
 
 /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
@@ -82,7 +41,11 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
         return Err(format!("{format} files carry no feature history to rebuild"));
     }
     let (ir, _, _) = decoded.into_parts();
-    let mut arenas = arenas_of(&ir.model)?;
+    let (features, sketches) = crate::design_history::read(&ir);
+    if features.len() > MAX_FEATURES {
+        return Err(format!("{} features (at most {MAX_FEATURES} are read)", features.len()));
+    }
+    let mut arenas = Arenas { features, sketches, placements: HashMap::new(), pattern_axes: HashMap::new(), faces: ir.geometry.faces.len() };
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
     for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
         let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
@@ -122,7 +85,7 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
 
 /// A point on model edge `id`: its carrier at the middle of its range.
 fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -> Option<Vec3> {
-    let edge = ir.model.edges.iter().find(|e| e.id.as_str() == id)?;
+    let edge = ir.geometry.edges.iter().find(|e| e.id.as_str() == id)?;
     let curve = edge.carrier.curve()?;
     let [a, b] = edge.param_range()?.get();
     let t = 0.5 * (a + b);

@@ -83,19 +83,19 @@ impl Assets {
 /// A texture reading the `COORDINATES` set as they are: no offset, scale or turn, repeating.
 fn mapping() -> TextureMap2d {
     TextureMap2d {
-        map_channel: 0,
-        uvw_source: 0,
-        u_offset: FiniteReal::ZERO,
-        v_offset: FiniteReal::ZERO,
-        u_scale: FiniteReal::ONE,
-        v_scale: FiniteReal::ONE,
-        rotation: Angle::ZERO,
-        repeat_u: true,
-        repeat_v: true,
-        real_world_offset_x: Length::ZERO,
-        real_world_offset_y: Length::ZERO,
-        real_world_scale_x: Length::ZERO,
-        real_world_scale_y: Length::ZERO,
+        map_channel: Some(0),
+        uvw_source: Some(0),
+        u_offset: Some(FiniteReal::ZERO),
+        v_offset: Some(FiniteReal::ZERO),
+        u_scale: Some(FiniteReal::ONE),
+        v_scale: Some(FiniteReal::ONE),
+        rotation: Some(Angle::ZERO),
+        repeat_u: Some(true),
+        repeat_v: Some(true),
+        real_world_offset_x: Some(Length::ZERO),
+        real_world_offset_y: Some(Length::ZERO),
+        real_world_scale_x: Some(Length::ZERO),
+        real_world_scale_y: Some(Length::ZERO),
         coordinates: NonBlankString::new(COORDINATES),
     }
 }
@@ -129,7 +129,7 @@ pub(crate) fn references(
             continue;
         };
         out.push(TextureRef {
-            asset_guid: asset.to_string(),
+            asset_guid: cadmpeg_ir::appearance::TextureAssetId::Asset(asset.clone()),
             slot: slot.to_string(),
             schema: "UsdPreviewSurface".into(),
             paths: Vec::new(),
@@ -169,7 +169,7 @@ pub(crate) fn decal_quad(corners: [[f64; 3]; 4]) -> Option<(Vec<[f64; 3]>, Vec<[
 pub(crate) fn decal_references(image: &crate::SurfaceMap, registry: &mut Assets, assets: &mut Vec<Asset>) -> Option<Vec<TextureRef>> {
     let asset = registry.asset(assets, image)?;
     let reference = |slot: &str| TextureRef {
-        asset_guid: asset.to_string(),
+        asset_guid: cadmpeg_ir::appearance::TextureAssetId::Asset(asset.clone()),
         slot: slot.to_string(),
         schema: "UsdPreviewSurface".into(),
         paths: Vec::new(),

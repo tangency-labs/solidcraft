@@ -1,5 +1,7 @@
 //! OpenUSD read as meshes: each mesh a mesh body, the prim tree a component plan and the
-//! materials the bodies' looks, from cadmpeg's decoded model. The file is untrusted: cadmpeg's
+//! materials the bodies' looks, from cadmpeg's decoded model. cadmpeg states a mesh prim as a
+//! mesh of the definition its prim is (`Meshed::Definition`), and a `BrepArray`'s fallback mesh
+//! as the mesh of its body (`Meshed::Body`): both are a definition's meshes here. The file is untrusted: cadmpeg's
 //! service caps bound the decode, and the vertices, triangles, placements, nesting and
 //! components read here are capped.
 
@@ -9,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use cad_values::Vec3;
 use cadmpeg_ir::appearance::AppearanceTarget;
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, PrototypeReference};
-use cadmpeg_ir::tessellation::Tessellation;
+use cadmpeg_ir::products::{Occurrence, ProductDefinition, Storage};
+use cadmpeg_ir::tessellation::{Meshed, Tessellation};
 use cadmpeg_ir::topology::Color;
 use solidcraft_doc::MeshData;
 use solidcraft_doc::appearance::Look;
@@ -73,9 +75,10 @@ type M4 = [[f64; 4]; 4];
 
 const IDENTITY: M4 = solidcraft_doc::IDENTITY;
 
-/// Occurrence `o`'s whole placement in its parent (scale included), column-major, when finite.
+/// Occurrence `o`'s whole placement in its parent (scale included: CADIR's transform is the
+/// prim's whole affine one), column-major, when finite.
 fn placement(o: &Occurrence) -> Option<M4> {
-    let t = o.effective_transform().ok()?;
+    let Some(t) = o.transform else { return Some(IDENTITY) };
     let r = t.rows();
     let mut m = IDENTITY;
     for (c, col) in m.iter_mut().enumerate() {
@@ -83,8 +86,6 @@ fn placement(o: &Occurrence) -> Option<M4> {
             *v = r.get(row).and_then(|x| x.get(c)).copied().unwrap_or(0.0);
         }
     }
-    let s = o.scale.map(|v| v.get());
-    let m = solidcraft_doc::mat_mul(&m, &[[s[0], 0.0, 0.0, 0.0], [0.0, s[1], 0.0, 0.0], [0.0, 0.0, s[2], 0.0], [0.0, 0.0, 0.0, 1.0]]);
     m.iter().flatten().all(|v| v.is_finite()).then_some(m)
 }
 
@@ -110,18 +111,23 @@ fn hash_mat(m: &M4, h: &mut impl Hasher) {
     }
 }
 
-/// sRGB bytes of a linear USD colour.
+/// sRGB bytes of a colour (CADIR 11 holds sRGB; cadmpeg's USD reader converts USD's linear).
 fn srgb(c: Color) -> [u8; 3] {
-    [c.r(), c.g(), c.b()].map(|v| solidcraft_color::srgb::encode8(f64::from(v)))
+    [c.r(), c.g(), c.b()].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 struct Reader<'a> {
     ir: &'a CadIr,
     definitions: HashMap<&'a str, &'a ProductDefinition>,
+    /// Each definition's occurrences, in its order: the children of a prim of it.
     children: HashMap<&'a str, Vec<&'a Occurrence>>,
     roots: Vec<&'a Occurrence>,
+    /// The meshes of each body, by CADIR body id.
     tessellations: HashMap<&'a str, Vec<&'a Tessellation>>,
-    /// The look of each body (by CADIR body id), from its material or its display colour.
+    /// The meshes of each definition that are its own (a mesh prim's), by definition id.
+    definition_meshes: HashMap<&'a str, Vec<&'a Tessellation>>,
+    /// The look of each body (by CADIR body id) and each definition's mesh (by tessellation
+    /// id), from its material or its display colour.
     looks: HashMap<&'a str, Look>,
     meshes: Vec<MeshData>,
     body_looks: Vec<Option<Look>>,
@@ -141,29 +147,34 @@ struct Reader<'a> {
     hidden: usize,
     stem: String,
     warnings: Vec<String>,
-    /// The bodies reached through some occurrence.
+    /// The definitions reached through some occurrence.
     reached: HashSet<&'a str>,
 }
 
 impl<'a> Reader<'a> {
     fn new(ir: &'a CadIr, stem: String) -> Self {
+        // A definition lists the occurrences it owns, in their order: the root definition's are
+        // the prim tree's roots. An occurrence no definition lists is a root too, after those.
+        let by_id: HashMap<&str, &Occurrence> = ir.model.occurrences.iter().map(|o| (o.id.as_str(), o)).collect();
         let mut children: HashMap<&str, Vec<&Occurrence>> = HashMap::new();
+        let mut listed: HashSet<&str> = HashSet::new();
         let mut roots = Vec::new();
-        for o in &ir.model.occurrences {
-            match &o.parent {
-                OccurrenceParent::Root {} => roots.push(o),
-                OccurrenceParent::Occurrence { occurrence } => children.entry(occurrence.as_str()).or_default().push(o),
+        for d in &ir.model.product_definitions {
+            let owned: Vec<&Occurrence> = d.occurrences.iter().filter_map(|o| by_id.get(o.as_str()).copied()).collect();
+            listed.extend(owned.iter().map(|o| o.id.as_str()));
+            if d.is_root() {
+                roots.extend(owned.iter().copied());
             }
+            children.insert(d.id.as_str(), owned);
         }
-        let order = |a: &&Occurrence, b: &&Occurrence| a.ordinal.cmp(&b.ordinal).then_with(|| a.id.as_str().cmp(b.id.as_str()));
-        roots.sort_by(order);
-        for list in children.values_mut() {
-            list.sort_by(order);
-        }
+        roots.extend(ir.model.occurrences.iter().filter(|o| !listed.contains(o.id.as_str())));
         let mut tessellations: HashMap<&str, Vec<&Tessellation>> = HashMap::new();
+        let mut definition_meshes: HashMap<&str, Vec<&Tessellation>> = HashMap::new();
         for t in &ir.model.tessellations {
-            if let Some(b) = &t.body {
-                tessellations.entry(b.as_str()).or_default().push(t);
+            match &t.of {
+                Meshed::Body { body, .. } => tessellations.entry(body.as_str()).or_default().push(t),
+                Meshed::Definition { definition, .. } => definition_meshes.entry(definition.as_str()).or_default().push(t),
+                _ => {}
             }
         }
         let mut r = Reader {
@@ -172,6 +183,7 @@ impl<'a> Reader<'a> {
             children,
             roots,
             tessellations,
+            definition_meshes,
             looks: HashMap::new(),
             meshes: Vec::new(),
             body_looks: Vec::new(),
@@ -194,26 +206,33 @@ impl<'a> Reader<'a> {
         r
     }
 
-    /// Each body's look: the material bound to the body or to its mesh, else its display colour.
+    /// Each body's look: the material bound to the body or to its mesh, else its display colour;
+    /// and each definition's mesh's: the material bound to it, else its display colour.
     fn read_looks(&mut self) {
         let ir = self.ir;
         let appearances: HashMap<&str, &cadmpeg_ir::appearance::Appearance> = ir.model.appearances.iter().map(|a| (a.id.as_str(), a)).collect();
-        let body_of_tessellation: HashMap<&str, &str> =
-            ir.model.tessellations.iter().filter_map(|t| Some((t.id.as_str(), t.body.as_ref()?.as_str()))).collect();
-        for b in &ir.model.bodies {
+        // A body's mesh's look is the body's; a definition's mesh's is the mesh's own.
+        let owner_of_tessellation: HashMap<&str, &str> =
+            ir.model.tessellations.iter().map(|t| (t.id.as_str(), t.of.body().map_or(t.id.as_str(), |b| b.as_str()))).collect();
+        for b in &ir.geometry.bodies {
             if let Some(c) = b.color {
-                self.looks.insert(b.id.as_str(), Look::imported(srgb(c), f64::from(c.a()), None));
+                self.looks.insert(b.id.as_str(), Look::imported(srgb(c), c.a(), None));
+            }
+        }
+        for t in &ir.model.tessellations {
+            if let Meshed::Definition { color: Some(c), .. } = &t.of {
+                self.looks.insert(t.id.as_str(), Look::imported(srgb(*c), c.a(), None));
             }
         }
         for binding in &ir.model.appearance_bindings {
-            let body = match &binding.target {
+            let owner = match &binding.target.entity {
                 AppearanceTarget::Body(b) => Some(b.as_str()),
-                AppearanceTarget::Tessellation(t) => body_of_tessellation.get(t.as_str()).copied(),
+                AppearanceTarget::Tessellation(t) => owner_of_tessellation.get(t.as_str()).copied(),
                 _ => None,
             };
-            let (Some(body), Some(a)) = (body, appearances.get(binding.appearance.as_str())) else { continue };
+            let (Some(owner), Some(a)) = (owner, appearances.get(binding.appearance.as_str())) else { continue };
             let Some(c) = a.base_color else { continue };
-            let opacity = f64::from(c.a());
+            let opacity = c.a();
             let mut look = Look::imported(srgb(c), opacity, a.name.as_deref().map(clean_name).filter(|n| !n.is_empty()).as_deref());
             let scalar = |k: &str| a.properties.iter().find(|(key, _)| key.as_str() == k).map(|(_, v)| v.get().clamp(0.0, 1.0));
             if opacity >= 1.0
@@ -222,7 +241,7 @@ impl<'a> Reader<'a> {
             {
                 look.pbr = solidcraft_doc::pbr_appearance::PbrParameters::new(metallic, roughness, 1.5).ok();
             }
-            self.looks.insert(body, look);
+            self.looks.insert(owner, look);
         }
     }
 
@@ -231,13 +250,12 @@ impl<'a> Reader<'a> {
         for o in roots {
             self.walk(o, None, None, 0);
         }
-        // Bodies no prim placement reaches stay where the file defines them.
+        // Definitions no prim placement reaches (the root's own meshes among them) stay where the
+        // file defines them.
         let ir = self.ir;
         for d in &ir.model.product_definitions {
-            for b in &d.bodies {
-                if !self.reached.contains(b.as_str()) {
-                    self.body_meshes(b.as_str(), &product_name(d).unwrap_or_else(|| self.stem.clone()), None, &IDENTITY);
-                }
+            if !self.reached.contains(d.id.as_str()) {
+                self.definition_meshes(d, &product_name(d).unwrap_or_else(|| self.stem.clone()), None, &IDENTITY);
             }
         }
         if self.cut_off {
@@ -264,10 +282,7 @@ impl<'a> Reader<'a> {
     }
 
     fn definition(&self, o: &Occurrence) -> Option<&'a ProductDefinition> {
-        match &o.prototype {
-            PrototypeReference::Local { definition } => self.definitions.get(definition.as_str()).copied(),
-            _ => None,
-        }
+        self.definitions.get(o.prototype.as_str()).copied().filter(|d| !matches!(d.storage, Storage::External(_)))
     }
 
     /// The name of occurrence `o`: its own, else its part's.
@@ -289,7 +304,7 @@ impl<'a> Reader<'a> {
         }
         let label = self.name(o);
         if let Some(d) = self.definition(o) {
-            self.reached.extend(d.bodies.iter().map(|b| b.as_str()));
+            self.reached.insert(d.id.as_str());
         }
         if o.visible == Some(false) {
             self.hidden += 1;
@@ -299,19 +314,17 @@ impl<'a> Reader<'a> {
             self.warnings.push(format!("{label}: not imported: its placement is not finite"));
             return;
         };
-        if matches!(o.prototype, PrototypeReference::External { .. }) {
+        if self.definitions.get(o.prototype.as_str()).is_some_and(|d| matches!(d.storage, Storage::External(_))) {
             self.warnings.push(format!("{label}: not imported: it is a reference to another file"));
             return;
         }
         let definition = self.definition(o);
-        let kids = self.children.get(o.id.as_str()).cloned().unwrap_or_default();
+        let kids = self.children.get(o.prototype.as_str()).cloned().unwrap_or_default();
         let component = bake.is_none() && is_rigid(&local) && depth < MAX_COMPONENT_DEPTH && self.slots.len() < MAX_COMPONENTS;
         if !component {
             let frame = solidcraft_doc::mat_mul(bake.unwrap_or(&IDENTITY), &local);
             if let Some(d) = definition {
-                for b in &d.bodies {
-                    self.body_meshes(b.as_str(), &label, parent, &frame);
-                }
+                self.definition_meshes(d, &label, parent, &frame);
             }
             for c in kids {
                 self.walk(c, parent, Some(&frame), depth + 1);
@@ -333,9 +346,7 @@ impl<'a> Reader<'a> {
         self.plan_places.push((slot, parent, local));
         self.keys.insert(key, slot);
         if let Some(d) = definition {
-            for b in &d.bodies {
-                self.body_meshes(b.as_str(), &label, Some(slot), &IDENTITY);
-            }
+            self.definition_meshes(d, &label, Some(slot), &IDENTITY);
         }
         self.open.push(slot);
         for c in kids {
@@ -348,12 +359,9 @@ impl<'a> Reader<'a> {
     /// same way below it.
     fn key(&self, o: &Occurrence, depth: usize) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        match &o.prototype {
-            PrototypeReference::Local { definition } => definition.as_str().hash(&mut h),
-            _ => o.id.as_str().hash(&mut h),
-        }
+        o.prototype.as_str().hash(&mut h);
         if depth < 8 {
-            for c in self.children.get(o.id.as_str()).into_iter().flatten() {
+            for c in self.children.get(o.prototype.as_str()).into_iter().flatten() {
                 if let Some(m) = placement(c) {
                     hash_mat(&m, &mut h);
                 }
@@ -367,21 +375,42 @@ impl<'a> Reader<'a> {
         h.finish()
     }
 
-    /// The meshes of CADIR body `body` as mesh bodies in component `slot`, placed there by `bake`.
-    fn body_meshes(&mut self, body: &str, owner: &str, slot: Option<usize>, bake: &M4) {
+    /// The meshes of definition `d` (its bodies' and its own) as mesh bodies in component
+    /// `slot`, placed there by `bake`, named after their body or mesh, else `owner`.
+    fn definition_meshes(&mut self, d: &'a ProductDefinition, owner: &str, slot: Option<usize>, bake: &M4) {
         let ir = self.ir;
-        let Some(b) = ir.model.bodies.iter().find(|b| b.id.as_str() == body) else { return };
-        if b.visible == Some(false) {
-            self.hidden += 1;
-            return;
-        }
-        let tessellations = self.tessellations.get(body).cloned().unwrap_or_default();
-        if tessellations.is_empty() {
-            if !b.regions.is_empty() {
-                self.no_mesh += 1;
+        for body in &d.bodies {
+            let Some(b) = ir.geometry.bodies.iter().find(|b| b.id == *body) else { continue };
+            if b.visible == Some(false) {
+                self.hidden += 1;
+                continue;
             }
-            return;
+            let tessellations = self.tessellations.get(body.as_str()).cloned().unwrap_or_default();
+            if tessellations.is_empty() {
+                if ir.geometry.stated_body_regions(body).next().is_some() {
+                    self.no_mesh += 1;
+                }
+                continue;
+            }
+            let base = b.name.as_deref().map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| owner.to_string());
+            let look = self.looks.get(body.as_str()).cloned();
+            self.meshes_of(&tessellations, &base, look.as_ref(), owner, slot, bake);
         }
+        for t in self.definition_meshes.get(d.id.as_str()).cloned().unwrap_or_default() {
+            let Meshed::Definition { name, visible, .. } = &t.of else { continue };
+            if *visible == Some(false) {
+                self.hidden += 1;
+                continue;
+            }
+            let base = name.as_ref().map(|n| clean_name(n.as_str())).filter(|n| !n.is_empty()).unwrap_or_else(|| owner.to_string());
+            let look = self.looks.get(t.id.as_str()).cloned();
+            self.meshes_of(&[t], &base, look.as_ref(), owner, slot, bake);
+        }
+    }
+
+    /// `tessellations` (one body's, or one mesh of a definition) as mesh bodies named `base` (with
+    /// a number each when there are several) in component `slot`, placed there by `bake`.
+    fn meshes_of(&mut self, tessellations: &[&'a Tessellation], base: &str, look: Option<&Look>, owner: &str, slot: Option<usize>, bake: &M4) {
         if det3(bake).abs() < 1e-18 {
             self.warnings.push(format!("{owner}: not imported: its placement scales it to nothing"));
             return;
@@ -389,9 +418,8 @@ impl<'a> Reader<'a> {
         let flip = det3(bake) < 0.0;
         // Normals follow a rigid placement; a scaled one is shaded flat.
         let turn_normals = is_rigid(bake) || *bake == IDENTITY;
-        let base = b.name.as_deref().map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| owner.to_string());
         let several = tessellations.len() > 1;
-        for (k, t) in tessellations.into_iter().enumerate() {
+        for (k, t) in tessellations.iter().enumerate() {
             let vertices = t.vertices();
             let triangles = t.triangles();
             if self.vertices + vertices.len() > MAX_VERTICES || self.triangles + triangles.len() > MAX_TRIANGLES {
@@ -400,7 +428,7 @@ impl<'a> Reader<'a> {
             }
             self.vertices += vertices.len();
             self.triangles += triangles.len();
-            let name = if several { format!("{base} ({})", k + 1) } else { base.clone() };
+            let name = if several { format!("{base} ({})", k + 1) } else { base.to_string() };
             let positions: Vec<Vec3> = vertices
                 .iter()
                 .map(|p| {
@@ -441,7 +469,7 @@ impl<'a> Reader<'a> {
                 fan_diagonals: Default::default(),
                 color: None,
             });
-            self.body_looks.push(self.looks.get(body).cloned());
+            self.body_looks.push(look.cloned());
             self.plan_bodies.push(slot);
         }
     }
