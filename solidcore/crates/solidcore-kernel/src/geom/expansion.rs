@@ -52,6 +52,27 @@ pub(crate) fn product_pair(a: f64, b: f64) -> Option<(f64, f64)> {
     in_range.then(|| (a.mul_add(b, -p), p))
 }
 
+/// Error-free floating product as `(rounded, error)`, or `None` outside
+/// the normal-input, underflow-safe range of the shared product transform.
+#[must_use]
+pub fn two_product(a: f64, b: f64) -> Option<(f64, f64)> {
+    product_pair(a, b).map(|(error, rounded)| (rounded, error))
+}
+
+/// Compensated dot product of pairs of entries, following Ogita, Rump and
+/// Oishi (2005), §4.3. This is an estimate, not a certified sign predicate.
+#[must_use]
+pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
+    let (mut p, mut s) = (0.0_f64, 0.0_f64);
+    for (&a, &b) in x.iter().zip(y) {
+        let h = a * b;
+        let (q, e) = two_sum(p, h);
+        p = q;
+        s += e + a.mul_add(b, -h);
+    }
+    p + s
+}
+
 /// Adds scalar `b` into expansion `acc` in place (Shewchuk's Grow-Expansion with zero
 /// elimination): exact sum preserved, non-overlapping components, zero intermediate heap
 /// allocations.
