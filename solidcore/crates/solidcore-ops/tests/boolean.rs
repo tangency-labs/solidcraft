@@ -9576,6 +9576,71 @@ fn cylinder_cut_end_face_tangent_to_cavity_cylinder() {
         v_short > v_tangent && v_tangent > v_deep,
         "volumes must decrease monotonically across tangency: 28.99={v_short}, 29.0={v_tangent}, 29.01={v_deep}"
     );
+
+    // Sweep the graze depth across the contact tolerance band (at least 4e-6, 5e-6 and 6e-6 plus
+    // both sides): every depth must either produce a body that passes `CheckLevel::All` with
+    // monotonic volume or refuse cleanly, never return an invalid body.
+    let ymin = -9.999244314007482e-5 - 7.999902733372651;
+    let try_cut_at = |height: f64| {
+        let cyl_plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 21.0, 25.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let cyl_region = Region2 {
+            outer: Loop2 {
+                segs: vec![Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: 9.0,
+                    start: 0.6131,
+                    sweep: 2.0 * PI,
+                }],
+            },
+            holes: vec![],
+        };
+        let cyl = extrude_planar_regions(&cyl_plane, &[cyl_region], 0.0, height).unwrap();
+        boolean(make_target(), cyl, BooleanOp::Subtract)
+    };
+    let mut prev_vol: Option<(f64, f64)> = None;
+    for (d, must_succeed) in [
+        (1e-6, true),
+        (2.7258e-6, true),
+        (4e-6, true),
+        (5e-6, true),
+        (6e-6, false),
+        (8e-6, true),
+        (2e-5, true),
+    ] {
+        let height = 21.0 - (ymin + d);
+        match try_cut_at(height) {
+            Ok(Some(out)) => {
+                let check = out.check(CheckLevel::All).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "d={d:e} (height {height}): {}",
+                    check.text
+                );
+                assert_eq!(out.solid_count().unwrap(), 1, "d={d:e}");
+                let vol = volume(&out);
+                if let Some((prev_d, prev_v)) = prev_vol {
+                    // Increasing `d` shortens `height = 21.0 - (ymin + d)`, so less material is
+                    // removed and the remaining volume increases monotonically.
+                    assert!(
+                        vol > prev_v,
+                        "volume did not increase from d={prev_d:e} ({prev_v}) to d={d:e} ({vol})"
+                    );
+                }
+                prev_vol = Some((d, vol));
+            }
+            Ok(None) => panic!("d={d:e}: unexpected empty cut"),
+            Err(e) => {
+                assert!(
+                    !must_succeed,
+                    "d={d:e} (height {height}): expected valid cut, got {e:?}"
+                );
+            }
+        }
+    }
 }
 
 /// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9

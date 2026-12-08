@@ -2698,6 +2698,9 @@ pub struct ProtoTopologyManager<O> {
     ti: O,
     /// `m_dTol`.
     tol: f64,
+    /// Not upstream: tighter of the two operand B-reps' tolerances, for bounding the
+    /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
+    min_brep_tol: f64,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2961,6 +2964,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             brep2,
             ti,
             tol,
+            min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -4489,6 +4493,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream: the unconditional `Test #82` vertex tolerance limit on a result of
+    /// these two operand B-reps (`LARGE_SMALL_SIZE_RATIO * min(tol1, tol2)`).
+    #[must_use]
+    pub(crate) fn wide_vertex_limit(&self) -> f64 {
+        crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.min_brep_tol
     }
 
     /// Not upstream: whether `pv` has any self-loop proto edge (`start == end == pv`),

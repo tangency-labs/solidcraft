@@ -1112,6 +1112,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 continue;
             }
             let factor = self.vertex_combine_factor(brep, vd, other)?;
+            let pair_tol = factor * (v.tolerance(k) + o.tolerance(k));
+            if dist > pair_tol
+                && crate::geom::tol::vertex_tol_covering_gap(dist, o.position())
+                    >= self.wide_vertex_limit()
+            {
+                continue;
+            }
             if self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0 {
                 continue;
             }
@@ -1891,10 +1898,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     jj += 1;
                     continue;
                 };
+                let mut recentered_old: Option<(f64, Vec<Point3>)> = None;
                 let combined = self
                     .vertex_combine_factor(brep, vd1, vd2)
                     .and_then(|factor| {
-                        self.can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)
+                        let which = self
+                            .can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)?;
+                        if which == 0 {
+                            return Ok(0);
+                        }
+                        let (p1, t1) = {
+                            let d1 = self.vd_ref(vd1)?;
+                            (d1.position(), d1.tolerance(k))
+                        };
+                        let (p2, t2) = {
+                            let d2 = self.vd_ref(vd2)?;
+                            (d2.position(), d2.tolerance(k))
+                        };
+                        let dist = p1.distance(p2);
+                        if dist > factor * (t1 + t2) {
+                            let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
+                            let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
+                            let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
+                            if !self.recenter_same_contact_definition(k, brep, keep, drop, dist)? {
+                                return Ok(0);
+                            }
+                            recentered_old = Some((old_tol, old_pts));
+                        }
+                        Ok(which)
                     })
                     // Not upstream (WR-306): the definition that stays takes over the hull
                     // of a self-loop the deleted one absorbed, and covers it
@@ -1930,6 +1961,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         return Err(e);
                     }
                 };
+                if let Some((old_tol, old_pts)) = recentered_old {
+                    absorbed_defs.push((old_tol, absorbed.len()..absorbed.len() + old_pts.len()));
+                    absorbed.extend(old_pts);
+                }
                 if delete_which == 1 {
                     let (points, bounded) = self.absorbed_points_of(k, brep, vd1);
                     let tol = self.vd_ref(vd1).map_or(f64::NAN, |d| d.tolerance(k));
@@ -2271,6 +2306,114 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             None => v.cover_absorbed(),
         }
         self.set_grown_proto_vertex(k, pv, v)
+    }
+
+    /// Not upstream (#27975): when two grazing-crossing definitions on the same `(Face, Edge)`
+    /// or `(Face, Face)` topology are combined across a distance past `factor * (t1 + t2)`,
+    /// re-projects the surviving definition `keep` onto the midpoint between `keep` and `drop`
+    /// and verifies that every attached proto-edge curve end at `pv` either already lies within
+    /// half of `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * min_brep_tol`) or can be
+    /// extended/trimmed onto the centered point by `imprint_ends`. Returning `false` leaves the
+    /// two definitions uncombined so a refusal never turns into an invalid body.
+    fn recenter_same_contact_definition(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        keep: VertexDefId,
+        drop: VertexDefId,
+        dist: f64,
+    ) -> Result<bool> {
+        let limit = self.wide_vertex_limit();
+        let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
+        let (keep_pos, keep_tol, keep_pv, mut pc1, mut pc2) = {
+            let d = self.vd_ref(keep)?;
+            (
+                d.position(),
+                d.tolerance(k),
+                d.proto_vertex(),
+                *d.brep_point_classif(1),
+                *d.brep_point_classif(2),
+            )
+        };
+        let Some(pv) = keep_pv else {
+            return Ok(false);
+        };
+        let drop_pos = self.vd_ref(drop)?.position();
+        let mid = keep_pos + (drop_pos - keep_pos) * 0.5;
+        let project = |pc: &mut PointClassification<O>| -> Result<bool> {
+            match pc.compute_point_parameters(k, brep, mid) {
+                Ok(()) => Ok(pc.are_parameters_set()),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        };
+        let projected_pv_pos = |candidate: Point3| -> Option<Point3> {
+            let p = self.proto_vertex(pv)?;
+            if p.absorbed_unbounded() {
+                return Some(p.position());
+            }
+            let mut sum = Point3::new(0.0, 0.0, 0.0);
+            let mut count = 0usize;
+            for &vd in p.vertex_definitions() {
+                if vd == drop {
+                    continue;
+                }
+                let pt = if vd == keep {
+                    candidate
+                } else if let Some(d) = self.vertex_def(vd) {
+                    d.position()
+                } else {
+                    continue;
+                };
+                sum += pt;
+                count += 1;
+            }
+            if count == 0 {
+                return Some(p.position());
+            }
+            let avg = sum / count as f64;
+            finite_point(avg).then_some(avg)
+        };
+        if project(&mut pc1)? && project(&mut pc2)? {
+            let found = match find_position_from_pcs(k, brep, &mut pc1, &mut pc2) {
+                Ok(f) => Some(f),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            if let Some(found) = found {
+                let reach = found
+                    .position
+                    .distance(keep_pos)
+                    .max(found.position.distance(drop_pos));
+                let pv_after = projected_pv_pos(found.position).unwrap_or(found.position);
+                let ok_pos = finite_point(found.position)
+                    && reach.is_finite()
+                    && crate::geom::tol::vertex_tol_covering_gap(reach, found.position) < ceiling
+                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?;
+                if ok_pos
+                    && !self.growth_reaches_another(
+                        k,
+                        keep_pos,
+                        keep_tol,
+                        found.position,
+                        reach.max(keep_tol),
+                        keep_pv,
+                        &[keep, drop],
+                    )?
+                {
+                    let d = self.vd_mut(keep)?;
+                    *d.brep_point_classif_mut(1) = pc1;
+                    *d.brep_point_classif_mut(2) = pc2;
+                    d.set_position(k, found.position)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let pv_after = projected_pv_pos(keep_pos).unwrap_or(keep_pos);
+        Ok(
+            crate::geom::tol::vertex_tol_covering_gap(dist, keep_pos) < ceiling
+                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?,
+        )
     }
 
     /// Not upstream (WR-306): the hull points the definition `from`, about to be combined
