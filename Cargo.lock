@@ -6876,6 +6876,7 @@ dependencies = [
 name = "solidcraft-kernel-solidcore"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "log",
  "occt-capi",
  "proptest",

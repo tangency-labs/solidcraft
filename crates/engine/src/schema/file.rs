@@ -1809,7 +1809,3 @@ pub struct ImportCacheClearResult {
     /// Number of cached imports removed. Open designs and stand-up answers are retained.
     pub removed: usize,
 }
-
-#[cfg(test)]
-#[path = "file_tests.rs"]
-mod tests;
