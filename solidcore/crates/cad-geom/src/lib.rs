@@ -27,7 +27,17 @@ pub mod run;
 pub mod sketch;
 pub mod surf;
 pub mod values;
+pub mod vec_geom;
 pub mod vector;
+
+#[cfg(test)]
+mod unit_vec3_tests;
+
+/// The vector maths traits ([`vec_geom`]), for a glob import.
+pub mod prelude {
+    pub use crate::vec_geom::Vec2Geom as _;
+    pub use crate::vec_geom::Vec3Geom as _;
+}
 
 pub use values::{Aabb3, UnitVec3};
 
