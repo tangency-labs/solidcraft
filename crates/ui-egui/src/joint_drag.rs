@@ -597,11 +597,17 @@ mod tests {
 
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
     /// panel (the Bill of Materials), and the release there points the arm at the pointer (#25872).
+    /// In Assemble mode the snap options take the top of the right bar and the Bill of Materials
+    /// floats beside them, over the arm's far end, so the arm is grabbed on its centreline 35 mm
+    /// from the hinge, still on the canvas.
     #[test]
     fn a_jointed_part_keeps_turning_with_the_pointer_over_a_floating_panel() {
-        let (mut h, end, a, _) = hinged_arm();
+        let (mut h, end, ..) = hinged_arm();
         h.call("ui.start", json!({"command": "assembly.bom"}));
         h.frames(3);
+        assert!(h.app.session.assembling(), "opening the Bill of Materials keeps Assemble mode");
+        let a = screen(&mut h, Vec3::new(35.0, 0.0, 10.0));
+        assert!(!crate::shell::covered(&h.app, a), "the drag starts on the canvas");
         let hinge = screen(&mut h, Vec3::new(0.0, 0.0, 10.0));
         let panel = crate::shell::covered_rects(&h.app)
             .into_iter()
