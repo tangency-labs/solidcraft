@@ -3176,8 +3176,6 @@ pub fn is_member_line(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !c.construction && !c.centerline && c.link.is_none() && matches!(c.kind, CurveKind::Line { .. }))
 }
 
-/// Whether wire `wi` of `sk` is a 3D line a frame member is laid on unless lines are picked: a
-/// straight one drawn in it (not projected or otherwise linked), as [`member_lines`] takes them.
 /// Whether the curve or 3D wire `id` of `sk` is straight stock as a member's path reads it: a sketch line, or a wire
 /// [`wire_line`] lays as a line (two fit points, or a retained exact line). Only straight members take a turn of their
 /// own, as Rotate Member turns only straight stock.
@@ -3188,6 +3186,8 @@ pub fn is_straight_curve(sk: &Sketch, id: &str) -> bool {
     }
 }
 
+/// Whether wire `wi` of `sk` is a 3D line a frame member is laid on unless lines are picked: a
+/// straight one drawn in it (not projected or otherwise linked), as [`member_lines`] takes them.
 pub fn is_member_wire(sk: &Sketch, wi: usize) -> bool {
     sk.wires.get(wi).is_some_and(|w| w.link.is_none() && wire_line(w).is_ok_and(|line| line.is_some()))
 }
