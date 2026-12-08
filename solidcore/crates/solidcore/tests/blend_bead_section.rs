@@ -32,7 +32,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::FitMeasure;
+use solidcore::error::{Bound, FitMeasure};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -1059,6 +1059,8 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    // a smaller sagitta builds, and so does the fit itself (the retry below)
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true), "{err}");
     let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     // the fit is the float below the planar bead's closed-form bound: never past the closed
     // form, and within rounding of it
@@ -6679,6 +6681,25 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
         "the flanges are no corner"
     );
     assert!(smb(&k, &b) == before, "the sheet changed");
+}
+
+/// A read of the edge's uses that fails is `inside_corners`' error, not "no corner here": a corner
+/// whose face has lost its surface gives back the read's own error ("a face with no surface"),
+/// where a pair refused as invalid input would have left an empty list.
+#[test]
+fn a_failed_read_of_an_edge_use_is_the_inside_corners_error() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let e = pick(&k, &b, at);
+    let corners = inside_corners(&k, &b, e).unwrap();
+    let [face, _] = corners[0];
+    b.face_mut(face).unwrap().surface = None;
+    let err = inside_corners(&k, &b, e).expect_err("a face with no surface read as no corner");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(
+        err.to_string().contains("a face with no surface"),
+        "not the read's error: {err}"
+    );
 }
 
 mod among {

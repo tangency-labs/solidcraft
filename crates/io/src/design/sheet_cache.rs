@@ -214,7 +214,7 @@ pub fn sheet_views(filed: &FiledSheet) -> Vec<SheetView> {
     let Ok(entry) = serde_json::from_slice::<Stored>(&filed.entry) else {
         return Vec::new();
     };
-    let trusted = native_cache::source_trusted(env!("SOLIDCRAFT_SOURCE_COMMIT"), cfg!(any(test, feature = "trust-unknown-source")));
+    let trusted = native_cache::source_trusted(crate::source_commit(), cfg!(any(test, feature = "trust-unknown-source")));
     if entry.format != FORMAT || entry.build != native_cache::build() || !trusted {
         return Vec::new();
     }

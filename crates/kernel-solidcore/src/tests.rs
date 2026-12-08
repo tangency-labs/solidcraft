@@ -3035,8 +3035,9 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
     }
 }
 
-/// The cache-budget estimate counts faces and edge uses on the record: 2048 bytes a face and
-/// 512 + 96 an edge use.
+/// The cache-budget estimate counts faces and edge uses on the record, 2048 bytes a face and
+/// 512 + 96 an edge use, and adds what the record holds on the heap and the record itself
+/// (#19629).
 #[test]
 fn retained_bytes_matches_the_iterator_counts() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
@@ -3046,8 +3047,25 @@ fn retained_bytes_matches_the_iterator_counts() {
         let r = body.record();
         let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
         let walked = r.faces.len() * 2048 + uses * (512 + 96);
-        assert_eq!(body.retained_bytes(), walked);
+        assert_eq!(body.retained_bytes(), walked + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
     }
+}
+
+/// A body with a spline wall is charged its spline (#19629): the loft over the arch has a
+/// B-spline wall, and its charge is the topology's plus exactly what its record holds.
+#[test]
+fn retained_bytes_charges_a_spline_wall_by_its_record() {
+    let secs = [(Plane::XY, arch_section(1.0, &[])), (Plane::XY.offset(30.0), arch_section(0.6, &[]))];
+    let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+    let loft = crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale).unwrap();
+    let r = loft.record();
+    assert!(r.faces.iter().any(|f| matches!(
+        f.nurbs.as_ref().unwrap_or(&f.surface),
+        solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+    )));
+    let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
+    let topology = r.faces.len() * 2048 + uses * (512 + 96);
+    assert_eq!(loft.retained_bytes(), topology + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
@@ -4666,7 +4684,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         SpaceBezier::new(&ctrl).unwrap()
     };
     let flat = span(0.0);
-    let n = PathSeg::plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
     assert!(n.cross(Vec3::Z).len() < 1e-9, "{n:?}");
     let peak = (0..=4000).map(|i| flat.point(i as f64 / 4000.0).unwrap().z.abs()).fold(0.0, f64::max);
     assert!(peak == 0.0);
@@ -4679,7 +4697,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let d = bowed.derivative(k as f64 / 8.0).unwrap();
         assert!(d.z.abs() <= 1e-9 * d.len(), "level at {k}/8: {d:?}");
     }
-    assert_eq!(PathSeg::plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
     let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
@@ -4694,9 +4712,9 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let b = tilted(lift);
         vec![PathSeg::Bezier(b), PathSeg::Line { a: b.end(), b: at(30.0, 10.0, 0.0) }]
     };
-    let n = PathSeg::plane_normal(&path(0.0), 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
-    assert_eq!(PathSeg::plane_normal(&path(1e-3), 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
 /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
