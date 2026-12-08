@@ -2881,6 +2881,35 @@ impl Body {
         record_outline(&self.record)
     }
 
+    /// Two boxes, one of which holds every point [`Body::edges`] and [`Body::edge_polylines`]
+    /// give, up to the rounding of evaluating them, read from the record's curves without
+    /// sampling them or moving the record (#28212; `record_edge_bounds` says why a record's box
+    /// holds them). The same box twice, but for a body placed lazily and not moved yet: its edges
+    /// are then its part's moved by the placement (a circle's frame made orthonormal again, which
+    /// the part's box allows for), in the part's box moved by it, or the part's own, in the
+    /// part's box, should the move fail; the record is not moved for either. `None` where no box
+    /// is proved: a mesh body, a body another kernel holds, and the curves `record_edge_bounds`
+    /// refuses. A body with no edge has empty boxes.
+    pub fn edge_point_bounds(&self) -> Option<[Aabb3; 2]> {
+        if self.mesh.is_some() {
+            return None;
+        }
+        match &self.record {
+            RecordCell::Held(_) => None,
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
+                let part = record_edge_bounds(lazy.source())?;
+                if part.is_empty() {
+                    return Some([part, part]);
+                }
+                let (lo, hi) =
+                    solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
+                        .ok()?;
+                Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
+            }
+            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+        }
+    }
+
     /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
     /// ([`solidcraft_kernel_api::HeldBody::bounds`]), kept. `None` when no other kernel holds it
     /// or its kernel gives no box. Its kernel is asked with the cell unlocked: a kernel may keep
@@ -4800,6 +4829,74 @@ impl Body {
         if let Some(m) = &self.mesh {
             return if m.closed { Vec::new() } else { vec!["the mesh is not closed".into()] };
         }
+        let mut out = self.closure_faults();
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// [`Body::validity`], its volume's sign told by which way the shell faces where that can be
+    /// told without integrating the volume (half a second and more for a G2-cornered fillet,
+    /// which needs only the sign).
+    ///
+    /// The same verdict: a body whose shells close, all in one face shell whose every edge its
+    /// faces use once each way round as they face out ([`Body::shell_faces_out_consistently`]),
+    /// bounds the volume its faces enclose, which counts positive exactly when they face out of
+    /// it; that one ray from outside the body's box meeting a face (not an edge or a vertex,
+    /// not grazing it) meets it against the way it faces tells ([`Body::faces_out_by_ray`]). Any
+    /// other answer, or a fault already found, is [`Body::validity`]'s volume, integrated.
+    pub(crate) fn validity_facing_out(&self) -> Vec<String> {
+        if let Some(own) = self.own() {
+            return own.validity_facing_out();
+        }
+        if self.mesh.is_some() || self.held_body().is_some() {
+            return self.validity();
+        }
+        let mut out = self.closure_faults();
+        if out.is_empty() && self.shell_faces_out_consistently() && self.faces_out_by_ray() {
+            return out;
+        }
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// Whether the record has one face shell and each of its edges is used by its faces exactly
+    /// twice, once each way round as the faces face in the shell (a loop runs about its face's
+    /// natural normal, so a face used against its natural normal runs its loops the other way).
+    /// A closed shell oriented so faces out everywhere or nowhere.
+    fn shell_faces_out_consistently(&self) -> bool {
+        let rec = &self.record;
+        let shells: Vec<&Vec<brep::OrientedFace>> =
+            rec.shells.iter().filter_map(|s| if let Shell::Faces { faces, .. } = s { Some(faces) } else { None }).collect();
+        let [faces] = shells.as_slice() else { return false };
+        let mut ways = vec![[0u32; 2]; rec.edges.len()];
+        for of in faces.iter() {
+            let Some(face) = rec.faces.get(of.face as usize) else { return false };
+            for l in &face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for oe in edges {
+                    let Some(w) = ways.get_mut(oe.edge as usize) else { return false };
+                    if let Some(slot) = w.get_mut(usize::from(oe.forward == of.forward)) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        ways.iter().all(|w| *w == [1, 1] || *w == [0, 0]) && ways.contains(&[1, 1])
+    }
+
+    /// Whether the faces of a closed, consistently oriented shell
+    /// ([`Body::shell_faces_out_consistently`]) face out of what they enclose, told by a ray
+    /// from outside the body's loose box ([`solidcore_ops::Body::faces_out_by_ray`]): the
+    /// exact box would first build the body's SMLib form, most of this check's time. `false`
+    /// where no ray tells, or the kernel refuses.
+    fn faces_out_by_ray(&self) -> bool {
+        let Some(form) = self.ops_body() else { return false };
+        let (ops, order) = &*form;
+        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+    }
+
+    /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
+    fn closure_faults(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (i, shell) in self.record.shells.iter().enumerate() {
             if let Shell::Faces { .. } = shell
@@ -4812,12 +4909,16 @@ impl Body {
         if missing > 0 {
             out.push(format!("{missing} face(s) don't mesh"));
         }
-        match self.validated_volume() {
-            Ok(volume) if volume.is_finite() && volume > 0.0 => {}
-            Ok(volume) => out.push(format!("volume {volume}")),
-            Err(e) => out.push(format!("no measure: {e}")),
-        }
         out
+    }
+
+    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured.
+    fn volume_fault(&self) -> Option<String> {
+        match self.validated_volume() {
+            Ok(volume) if volume.is_finite() && volume > 0.0 => None,
+            Ok(volume) => Some(format!("volume {volume}")),
+            Err(e) => Some(format!("no measure: {e}")),
+        }
     }
 
     /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
@@ -5272,6 +5373,94 @@ fn record_outline(record: &Brep) -> Aabb3 {
         curve_hull(e.parameters(), e.interval, &mut b);
     }
     b
+}
+
+/// The box of every point [`edge_points`] samples a record's edges at ([`Body::edge_point_bounds`]):
+/// each edge's curve (`parameters()`, as it samples it) at parameters within its interval,
+/// evaluated by `CurveEval::point`. `None` when an edge's curve gives no such box, or a number in
+/// it is not finite.
+///
+/// Why it holds them, in exact arithmetic (the rounding of the evaluation is the caller's margin):
+/// - a line, `start + (end - start) t`: each coordinate runs between its values at the
+///   interval's ends;
+/// - a circle or an ellipse, `origin + r0 cos t x + r1 sin t y`: coordinate `i` is within
+///   `|x_i| |r0| + |y_i| |r1|` of the origin's, and within `max(|r0|, |r1|)` once its axes are
+///   orthonormal (a rigid move makes them so: [`crate::placement::moved`]); the box takes the
+///   larger of the two;
+/// - a polyline: on a segment between two of its points, or its first or last point;
+/// - a spline: with the interval within its domain `[knots[p], knots[n]]` (degree `p` at least
+///   1, `n` points, knots finite and not decreasing) the basis functions there are at least zero
+///   and sum to one, and with every weight above zero each point is a convex combination of the
+///   control points (their homogeneous coordinates divided by their weights). An interval past
+///   the domain (where it continues as its end span's polynomial) or a weight that is not above
+///   zero gives no box;
+/// - an intersection curve is solved off its leader, by any amount: no box.
+fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
+    let mut b = Aabb3::EMPTY;
+    for e in &record.edges {
+        edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
+    }
+    Some(b)
+}
+
+/// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
+fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
+    if !(t0.is_finite() && t1.is_finite()) {
+        return None;
+    }
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    match c {
+        Curve::Line { start, end } => {
+            let (s, d) = (v3(*start), v3(*end) - v3(*start));
+            hold_point(b, s + d * lo)?;
+            hold_point(b, s + d * hi)
+        }
+        Curve::Circle { frame, radius } => hold_conic(b, frame, [*radius, *radius]),
+        Curve::Ellipse { frame, radii } => hold_conic(b, frame, *radii),
+        Curve::Polyline { points } => points.iter().try_for_each(|p| hold_point(b, v3(*p))),
+        Curve::Spline { knots, points } => {
+            within_knots(knots, points.len(), lo, hi)?;
+            points.iter().try_for_each(|p| hold_point(b, v3(*p)))
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            within_knots(knots, homogeneous.len(), lo, hi)?;
+            homogeneous.iter().try_for_each(|h| {
+                let w = h[3];
+                if !(w > 0.0) {
+                    return None;
+                }
+                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
+            })
+        }
+        Curve::SurfaceIntersection { .. } => None,
+    }
+}
+
+/// Grows `b` by `p`; `None` for a point that is not finite.
+fn hold_point(b: &mut Aabb3, p: Vec3) -> Option<()> {
+    if !p.is_finite() {
+        return None;
+    }
+    b.add(p);
+    Some(())
+}
+
+/// Grows `b` by the box of a conic on `frame` with radii `r0` and `r1` ([`record_edge_bounds`]).
+fn hold_conic(b: &mut Aabb3, frame: &brep::Frame, [r0, r1]: [f64; 2]) -> Option<()> {
+    let ([x0, x1, x2], [y0, y1, y2]) = (frame.x_axis, frame.y_axis);
+    let round = r0.abs().max(r1.abs());
+    let half = |x: f64, y: f64| (x.abs() * r0.abs() + y.abs() * r1.abs()).max(round);
+    let reach = Vec3::new(half(x0, y0), half(x1, y1), half(x2, y2));
+    hold_point(b, v3(frame.origin) - reach)?;
+    hold_point(b, v3(frame.origin) + reach)
+}
+
+/// `Some` when `[lo, hi]` lies within the domain `[knots[p], knots[n]]` of a spline with `n`
+/// points, its degree `p` at least 1 and its knots finite and not decreasing.
+fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
+    let p = knots.len().checked_sub(n + 1).filter(|&p| p >= 1)?;
+    let rising = knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
+    (rising && *knots.get(p)? <= lo && hi <= *knots.get(n)?).then_some(())
 }
 
 /// solidcore-ops' error of a query: an argument it refuses is the caller's input, anything else
