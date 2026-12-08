@@ -99,6 +99,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod carry_on;
 mod exact_round;
+mod rim_cone;
 mod room;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
@@ -2650,7 +2651,11 @@ const NO_COMMENT: &str = "<no comment>";
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
 /// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
 /// (rounds of one radius either side of a notch in one edge, on one surface), where built
-/// together they fail.
+/// together they fail. An equal chamfer of one rim of a bore or a boss that a modelled
+/// thread's groove crosses, which the kernel refuses, is the cut by the chamfer's cone
+/// ([`solidcore::blend::rim_cone`]): it takes the whole rim, whichever of its edges are
+/// picked, and its distance runs from the crest's circle (the bore or the shaft as the thread
+/// left it) along the flat face and down the crest's wall.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -3013,7 +3018,14 @@ fn blend_impl_in(
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
+    // an index repeated is refused here, before any early construction (the threaded rim's
+    // cone, the turns) that does not go through `each_once`
+    let repeated = edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
+        || repeated
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
@@ -3047,6 +3059,20 @@ fn blend_impl_in(
         };
         if let Some(made) = turned_over_in_turns(body, asked, options)? {
             return Ok(made);
+        }
+        // (not upstream, #12993) an equal chamfer of a bore's rim (or a boss's) that a modelled
+        // thread's groove crosses, an event of the geometry ([`rim_cone::chamfer_by_cone`]: the
+        // kernel's plan). The executives refuse every such rim, where the flat face narrows to
+        // a point beside the groove, so there the chamfer is the cut by its cone and nothing
+        // else is tried; on any other edge the plan does not apply and the blend goes on as
+        // before
+        if let Some(made) = rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)?
+        {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
         }
     }
     // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
