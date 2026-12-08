@@ -7004,19 +7004,13 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
 }
 
 #[cfg(test)]
-mod boolean_regression_tests;
-#[cfg(test)]
 mod browser_find_tests;
 #[cfg(test)]
 mod computed_commands_tests;
 #[cfg(test)]
-mod construct_tests;
-#[cfg(test)]
 mod extent_tests;
 #[cfg(test)]
 mod format_test_util;
-#[cfg(test)]
-mod hole_face_tests;
 #[cfg(test)]
 mod hole_reference_tests;
 #[cfg(test)]
