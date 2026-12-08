@@ -7,11 +7,12 @@
 //! change; the picked point is the fallback.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::Curve;
-use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::datum::DatumRefusal;
 use solidcraft_kernel::{self as kernel, FaceSurface};
 
@@ -70,6 +71,9 @@ pub enum GeoRef {
     SketchPoint { sketch: u64, point: String },
     /// A sketch curve (by sketch feature id and curve id).
     SketchCurve { sketch: u64, curve: String },
+    /// The plane a sketch lies on (by sketch feature id), found again on each evaluation, so what
+    /// is square to it follows the sketch onto another plane (#17274).
+    SketchPlane { sketch: u64 },
     /// A snap point of an edge, face or sketch curve (#11228): its centre, its middle or a flat
     /// face's centre, found again on `of` as it is now. Where `of` has more than one (a
     /// cylinder's two end centres), `end` says which along the axis (0 the low end, 1 the
@@ -123,8 +127,14 @@ pub enum PointDef {
     Center { of: GeoRef },
     /// Where an edge (line) crosses a plane.
     EdgeAndPlane { edge: GeoRef, plane: GeoRef },
-    /// At a fraction `t` (0…1) of the way along an edge or sketch curve.
-    AlongPath { path: GeoRef, t: crate::Expr },
+    /// At a fraction `t` (0…1) of the way along an edge or sketch curve. With `chain`, an edge
+    /// brings the edges that continue it tangentially and `t` runs along all of them (#26900).
+    AlongPath {
+        path: GeoRef,
+        t: crate::Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chain: bool,
+    },
     /// At the average (the centroid) of two or more points (vertices, sketch points or points),
     /// whatever their order.
     Average { points: Vec<GeoRef> },
@@ -325,6 +335,7 @@ pub(crate) enum Asked {
     ThreePoints,
     Tangent,
     Perpendicular,
+    LieAlong,
 }
 
 /// What `asked` says for `r`, where it has its own words; `None` reads as ops says it.
@@ -357,6 +368,12 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         }
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
+        (Asked::LieAlong, DatumRefusal::NoDirection) => {
+            "a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges"
+        }
+        (Asked::LieAlong, DatumRefusal::LineSquareToPlane) => {
+            "the path runs square to its own plane here, so no plane lies along it here: pick another position, or Across"
+        }
         (Asked::Perpendicular, DatumRefusal::LineSquareToPlane) => {
             "the line is square to the plane: every plane through it is perpendicular; pick a line in or along the plane"
         }
@@ -476,6 +493,13 @@ fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<
         Some((d, b, i, pts)) if pts.len() >= 2 && d <= 1e-3 + 1e-2 * pts.iter().fold(0.0, |m: f64, p| m.max(p.len())).max(1.0) => Ok((b, i, pts)),
         _ => Err(bad(format!("no edge at {at}"))),
     }
+}
+
+/// The body and edge index a saved edge reference (`at`, `name`) finds, the way the feature
+/// itself finds it; `None` when it finds none. A dialog editing the feature shows this edge
+/// picked, so it lights up again (#26900).
+pub fn saved_edge(st: &ModelState, at: Vec3, name: &Option<String>) -> Option<(String, usize)> {
+    edge_pick(st, at, name).ok().map(|(b, i, _)| (b.name.clone(), i))
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
@@ -615,8 +639,8 @@ pub(crate) fn shared_ends<E: AsRef<[Vec3]>>(ends: &[E]) -> Vec<Vec3> {
 
 /// The record curves of a sketch curve, each with its interval, in drawing order: the curve
 /// itself, not its points.
-fn sketch_curves(ctx: &Ctx, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64; 2])>> {
-    let ss = ctx.st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64; 2])>> {
+    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
         // Evaluation has already mapped wires into this component's frame. Their coordinates
         // are independent of the sketch plane; applying it again would move the path twice.
@@ -658,6 +682,17 @@ fn sketch_curves(ctx: &Ctx, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64
         .collect()
 }
 
+/// A sketch curve that is a straight line, as it is drawn now: (a point on it, unit direction).
+fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, Vec3)> {
+    match sketch_curves(st, sketch, curve)?.as_slice() {
+        [(Curve::Line { start, end }, _)] => kernel::datum::line_through_points((*start).into(), (*end).into()).map_err(|e| match e {
+            kernel::KernelError::Datum(DatumRefusal::CoincidentPoints) => bad(format!("sketch curve `{curve}` has no length")),
+            other => DocError::from(other),
+        }),
+        _ => Err(bad(format!("sketch curve `{curve}` is not a line"))),
+    }
+}
+
 /// A reference as a point.
 pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
@@ -670,8 +705,8 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(edges) = b.body.edge_polylines(tol) else { continue };
-                for v in edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten() {
+                let Ok(ends) = b.body.edge_ends(tol) else { continue };
+                for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
@@ -754,13 +789,13 @@ fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
     let tol = 1e-6 * (1.0 + b.body.size());
     let mut middles = Vec::new();
     for e in kernel::face_edge_indices(&b.body, fi) {
-        let edge = b.body.record().edges.get(e);
-        if edge.is_some_and(|ed| ed.vertices[0] == ed.vertices[1]) {
+        if b.body.topology().edge_vertices(e).is_some_and(|[start, end]| start == end) {
             continue;
         }
+        let edge = b.body.edge_exact(e);
         let mid = kernel::edge_path(&b.body, e).ok().and_then(|segs| kernel::along_path(&segs, 0.5).ok().map(|(p, _)| p)).or_else(|| {
             let ed = edge?;
-            let c = solidcraft_geom::brep::eval::CurveEval::new(ed.parameters()).ok()?;
+            let c = solidcraft_kernel::record_eval().curve(ed.parameters()).ok()?;
             let [t0, t1] = ed.interval;
             c.point((t0 + t1) * 0.5)
         });
@@ -820,7 +855,7 @@ fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<
 fn snap_point_ctx(ctx: &Ctx, of: &GeoRef, kind: SnapAt, at: Vec3) -> Result<Vec3> {
     let found: Vec<Vec3> = match (kind, of) {
         (SnapAt::Middle, GeoRef::Edge { .. } | GeoRef::SketchCurve { .. }) => {
-            vec![along(ctx, of, 0.5)?.0]
+            vec![along(ctx, of, 0.5, false)?.0]
         }
         (SnapAt::Middle, GeoRef::Face { .. }) => face_edge_middles(ctx.st, of).ok_or_else(|| bad("the face has no edges"))?,
         (SnapAt::Centre, GeoRef::Face { .. }) => {
@@ -925,11 +960,12 @@ pub fn flat_face_at_edge(st: &ModelState, g: &GeoRef) -> Result<Option<(String, 
     let mid = (points[0] + points[1]) * 0.5;
     let tol = (b.body.size() * 1e-3).max(1e-3);
     let Ok(lines) = b.body.edge_polylines(tol) else { return Ok(None) };
-    let record = b.body.record();
-    let Some(e) = record.edges.get(edge) else { return Ok(None) };
-    let mut faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+    let topology = b.body.topology();
+    if topology.edge_uses(edge).is_none() {
+        return Ok(None);
+    }
+    let mut faces = topology.edge_faces(edge);
     faces.sort_unstable();
-    faces.dedup();
     for face in faces {
         if !matches!(kernel::face_surface(&b.body, face), Some(FaceSurface::Plane { .. })) {
             continue;
@@ -1074,8 +1110,21 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
         }
         // A construction axis by name: where it is on each evaluation, so what turns about it follows it.
         GeoRef::Axis { name } => crate::eval::construction_axis_in(doc, st, name, component),
+        // A sketch line as it is drawn now, oriented as a model edge is (#17274).
+        GeoRef::SketchCurve { sketch, curve } => sketch_line(st, *sketch, curve).map(|(o, d)| (o, canonical_dir(d))),
         _ => model_axis(st, g),
     }
+}
+
+/// What a plane through the sketch line `line` alone is square to at 0 degrees (#17274): the plane
+/// its sketch lies on, found again on each evaluation. A 3D sketch line has no such plane.
+pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
+    let GeoRef::SketchCurve { sketch, curve } = line else { return Err(bad("pick a sketch line")) };
+    let ss = st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    if ss.sketch.wires.iter().any(|w| w.id == *curve) {
+        return Err(bad("a 3D sketch line has no sketch plane: pick a line of a 2D sketch"));
+    }
+    Ok(GeoRef::SketchPlane { sketch: *sketch })
 }
 
 /// `d` or `-d`, whichever has its largest component (the first of equal ones) positive: how
@@ -1108,13 +1157,7 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             _ => Err(bad("the datum is not an axis (pick the X, Y or Z of a component)")),
         },
         GeoRef::Edge { .. } | GeoRef::Face { .. } => model_line(ctx.st, g),
-        GeoRef::SketchCurve { sketch, curve } => match sketch_curves(ctx, *sketch, curve)?.as_slice() {
-            [(Curve::Line { start, end }, _)] => kernel::datum::line_through_points((*start).into(), (*end).into()).map_err(|e| match e {
-                kernel::KernelError::Datum(DatumRefusal::CoincidentPoints) => bad(format!("sketch curve `{curve}` has no length")),
-                other => DocError::from(other),
-            }),
-            _ => Err(bad(format!("sketch curve `{curve}` is not a line"))),
-        },
+        GeoRef::SketchCurve { sketch, curve } => sketch_line(ctx.st, *sketch, curve),
         GeoRef::World { axis } => {
             let d = match axis.to_ascii_uppercase().as_str() {
                 "X" => Vec3::X,
@@ -1159,6 +1202,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
             ConstructGeom::Plane(p) => Ok(p),
             _ => Err(bad("the datum is not a plane (pick the XY, XZ or YZ of a component)")),
         },
+        GeoRef::SketchPlane { sketch } => ctx.st.sketch(*sketch).map(|ss| ss.plane).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}"))),
         _ => Err(bad("pick a plane or planar face")),
     }
 }
@@ -1213,15 +1257,16 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             kernel::datum::edge_circle(&b.body, i).map(|(c, _, _)| c).map_err(|e| worded(Asked::CentreEdge, e))
         }
         GeoRef::SketchCurve { sketch, curve } => {
-            let circles =
-                sketch_curves(ctx, *sketch, curve)?.iter().map(|(c, _)| kernel::datum::curve_circle(c)).collect::<kernel::Result<Vec<_>>>().map_err(
-                    |e| match e {
-                        kernel::KernelError::Datum(r) => {
-                            bad(format!("sketch curve `{curve}` {}", words(Asked::CentreSketch, &r).unwrap_or_else(|| r.to_string())))
-                        }
-                        other => DocError::from(other),
-                    },
-                )?;
+            let circles = sketch_curves(ctx.st, *sketch, curve)?
+                .iter()
+                .map(|(c, _)| kernel::datum::curve_circle(c))
+                .collect::<kernel::Result<Vec<_>>>()
+                .map_err(|e| match e {
+                    kernel::KernelError::Datum(r) => {
+                        bad(format!("sketch curve `{curve}` {}", words(Asked::CentreSketch, &r).unwrap_or_else(|| r.to_string())))
+                    }
+                    other => DocError::from(other),
+                })?;
             // The pieces of one sketch curve lie on one circle: the first piece's centre.
             circles.first().map(|(c, _, _)| *c).ok_or_else(|| bad(format!("sketch curve `{curve}` has no length")))
         }
@@ -1239,31 +1284,224 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
 /// The point a fraction `t` (0…1) of the way along a picked edge or sketch curve by arc length,
 /// and the unit direction of travel there, exact on the curve itself. A picked edge runs from the
 /// end its drawn polyline starts at.
-fn along(ctx: &Ctx, g: &GeoRef, t: f64) -> Result<(Vec3, Vec3)> {
-    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
+fn along(ctx: &Ctx, g: &GeoRef, t: f64, chain: bool) -> Result<(Vec3, Vec3)> {
+    path_at(&resolve_path(ctx, g, chain)?, t)
+}
+
+/// The points at `positions` (each 0…1) of the way along `path` (an edge, with `chain` its
+/// tangent chain, or a sketch curve) in the model `st`, each with its position: the path
+/// picked and walked once, as the saved plane or point reads it. For a caller that shows a
+/// path, such as Plane Along Path's handle. A position the path refuses is left out.
+pub fn along_path_points(doc: &Document, st: &ModelState, path: &GeoRef, chain: bool, positions: &[f64]) -> Result<Vec<(f64, Vec3)>> {
+    let vals = BTreeMap::new();
+    let ctx = Ctx { doc, vals: &vals, st, depth: 0, component: 0 };
+    let run = resolve_path(&ctx, path, chain)?;
+    Ok(positions.iter().filter_map(|&t| path_at(&run, t).ok().map(|(p, _)| (t, p))).collect())
+}
+
+/// A path resolved once (its edge picked, its chain walked), to be read at any position.
+enum PathRun<'a> {
+    /// A picked edge, or with Tangent chain its whole chain: the body's edges in walking order.
+    Edges { b: &'a ModelBody, pieces: Vec<ChainEdge> },
+    /// Record curves read by length from the first's start: an intersection edge's drawn
+    /// points, or sketch curves.
+    Curves(Vec<(Curve, [f64; 2])>),
+}
+
+/// One edge of a path as it is walked: its index, whether it runs against its own direction,
+/// and its exact length (only read when the path has more than one edge).
+struct ChainEdge {
+    edge: usize,
+    reversed: bool,
+    length: f64,
+}
+
+/// Resolve `g` as a path: pick its edge once and, with `chain`, walk the edge's tangent chain
+/// once ([`path_at`] reads it at a position).
+fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a>> {
     match g {
         GeoRef::Edge { at, name } => {
             let (b, i, pts) = edge_pick(ctx.st, *at, name)?;
-            let procedural = b.body.record().edges.get(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. }));
-            if procedural {
+            if b.body.edge_exact(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
                 // An intersection edge has no exact curve: it runs along its drawn points.
-                let last = (pts.len() - 1) as f64;
+                let last = pts.len().saturating_sub(1) as f64;
                 let points = pts.iter().map(|p| (*p).into()).collect();
-                return kernel::datum::point_along_curves(&[(Curve::Polyline { points }, [0.0, last])], t).map_err(refused);
+                return Ok(PathRun::Curves(vec![(Curve::Polyline { points }, [0.0, last])]));
             }
             let [first, ..] = pts.as_slice() else { return Err(bad("pick an edge or sketch curve as the path")) };
-            // The drawn edge sets which way t runs.
+            // The drawn edge sets which way the path runs.
+            let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.0 }, e);
             let start = kernel::datum::point_along_edge(&b.body, i, 0.0).map_err(refused)?.0;
             let end = kernel::datum::point_along_edge(&b.body, i, 1.0).map_err(refused)?.0;
-            if end.dist(*first) < start.dist(*first) {
-                let (p, tangent) = kernel::datum::point_along_edge(&b.body, i, 1.0 - t).map_err(refused)?;
-                Ok((p, tangent * -1.0))
-            } else {
-                kernel::datum::point_along_edge(&b.body, i, t).map_err(refused)
+            let flip = end.dist(*first) < start.dist(*first);
+            let found = if chain { chain_order(b, i)? } else { None };
+            let (mut order, closed) = found.unwrap_or_else(|| (vec![(i, false)], false));
+            if flip {
+                order = order.into_iter().rev().map(|(e, r)| (e, !r)).collect();
+                // A closed chain still starts on the picked edge, at the end it is drawn from.
+                if closed && let Some(k) = order.iter().position(|&(e, _)| e == i) {
+                    order.rotate_left(k);
+                }
             }
+            let pieces = if order.len() == 1 {
+                order.into_iter().map(|(edge, reversed)| ChainEdge { edge, reversed, length: 0.0 }).collect()
+            } else {
+                let mut pieces = Vec::with_capacity(order.len());
+                for (edge, reversed) in order {
+                    let e = b.body.edge_exact(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
+                    let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
+                        .ok()
+                        .filter(|l| l.is_finite() && *l >= 0.0)
+                        .ok_or_else(|| bad("an edge of the chain has no length"))?;
+                    pieces.push(ChainEdge { edge, reversed, length });
+                }
+                pieces
+            };
+            Ok(PathRun::Edges { b, pieces })
         }
-        GeoRef::SketchCurve { sketch, curve } => kernel::datum::point_along_curves(&sketch_curves(ctx, *sketch, curve)?, t).map_err(refused),
+        GeoRef::SketchCurve { sketch, curve } => Ok(PathRun::Curves(sketch_curves(ctx.st, *sketch, curve)?)),
         _ => Err(bad("pick an edge or sketch curve as the path")),
+    }
+}
+
+/// The edges of edge `i`'s tangent chain ([`kernel::tangent_chain_edges`], the walk Fillet's
+/// Tangent chain takes) in walking order, each with whether it runs against its own direction:
+/// from the far end of the chain behind `i`, through `i` the way it runs, to the far end ahead.
+/// A closed chain (`true` with it) starts where `i` starts. `None` when the chain is `i` alone
+/// or holds an intersection edge, which has no exact curve to measure. A chain that branches at
+/// a vertex has no one way round and is refused.
+fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bool)>> {
+    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.5 }, e);
+    let mid = kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(refused)?.0;
+    let members = kernel::tangent_chain_edges(&b.body, &[mid])?;
+    let topology = b.body.topology();
+    if members.len() < 2
+        || !members.contains(&i)
+        || members.iter().any(|&e| b.body.edge_exact(e).is_none_or(|x| matches!(x.parameters(), Curve::SurfaceIntersection { .. })))
+    {
+        return Ok(None);
+    }
+    let ends = |e: usize| topology.edge_vertices(e);
+    let mut at_vertex: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for &e in &members {
+        // Each end counts, so an edge closed on itself meets its vertex twice.
+        if let Some([a, z]) = ends(e) {
+            at_vertex.entry(a).or_default().push(e);
+            at_vertex.entry(z).or_default().push(e);
+        }
+    }
+    let mut taken = vec![false; topology.edge_count()];
+    let mut take = |e: usize| taken.get_mut(e).is_some_and(|t| !std::mem::replace(t, true));
+    take(i);
+    let Some([start, end]) = ends(i) else { return Ok(None) };
+    // Walk on from a vertex through the members not yet taken, each edge entered at the vertex
+    // it shares with the one before. Each step takes an edge, so a walk ends within the chain.
+    let mut walk = |from: u32| -> (Vec<(usize, bool)>, u32) {
+        let mut out = Vec::new();
+        let mut at = from;
+        while let Some(e) = at_vertex.get(&at).and_then(|es| es.iter().copied().find(|&e| take(e))) {
+            let Some([a, z]) = ends(e) else { break };
+            let reversed = a != at;
+            out.push((e, reversed));
+            at = if reversed { a } else { z };
+        }
+        (out, at)
+    };
+    let (ahead, reached) = walk(end);
+    let (behind, _) = walk(start);
+    let closed = behind.is_empty() && reached == start;
+    let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(e, r)| (e, !r)).collect();
+    order.push((i, false));
+    order.extend(ahead);
+    // A vertex met by more than two member ends is a branch: the walks may still reach every
+    // member (a loop hanging off it), but which way they turn there would be a guess. A branch
+    // they miss leaves members out.
+    if order.len() != members.len() || at_vertex.values().any(|es| es.len() > 2) {
+        return Err(bad(
+            "the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch",
+        ));
+    }
+    Ok(Some((order, closed)))
+}
+
+/// The edges of `b` that a Plane or Point Along Path with Tangent chain on runs along from its
+/// edge `edge`: the whole smooth chain through it, as the saved plane or point walks it, or
+/// `edge` alone where the path is that one edge (a lone edge, a chain through an intersection
+/// edge) or the chain cannot be walked (it branches, or the kernel cannot walk it), which the
+/// plane refuses. The dialog lights these up as the path (#26900).
+pub fn along_path_chain(b: &ModelBody, edge: usize) -> Vec<usize> {
+    match chain_order(b, edge) {
+        Ok(Some((order, _))) => order.into_iter().map(|(e, _)| e).collect(),
+        _ => vec![edge],
+    }
+}
+
+/// The point and unit tangent a fraction `t` (0…1) of the way along `path`: by exact arc length
+/// over its edges, each read on its own curve ([`kernel::datum::point_along_edge`]).
+fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
+    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
+    let (b, pieces) = match path {
+        PathRun::Curves(curves) => return kernel::datum::point_along_curves(curves, t).map_err(refused),
+        PathRun::Edges { b, pieces } => (b, pieces),
+    };
+    let read = |piece: &ChainEdge, local: f64| -> Result<(Vec3, Vec3)> {
+        let (p, tangent) = kernel::datum::point_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
+        Ok((p, if piece.reversed { tangent * -1.0 } else { tangent }))
+    };
+    let (piece, local) = piece_at(pieces, t)?;
+    read(piece, local)
+}
+
+/// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
+/// it is (0 to 1). One piece, or a `t` outside 0 to 1, is the first piece at `t` itself, which
+/// the edge refuses in the usual words.
+fn piece_at(pieces: &[ChainEdge], t: f64) -> Result<(&ChainEdge, f64)> {
+    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(bad("pick an edge or sketch curve as the path")) };
+    if pieces.len() == 1 || !(0.0..=1.0).contains(&t) {
+        return Ok((first, t));
+    }
+    let total: f64 = pieces.iter().map(|p| p.length).sum();
+    if !(total.is_finite() && total > 0.0) {
+        return Err(bad("the chain has no length"));
+    }
+    let mut left = t * total;
+    for piece in pieces {
+        if left <= piece.length {
+            return Ok((piece, if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 }));
+        }
+        left -= piece.length;
+    }
+    Ok((last, 1.0))
+}
+
+/// The plane that lies along the path `run` at `p`, `t` of the way along it, where it runs
+/// along `tangent` (#26900): it holds the tangent and stands square to the plane the path turns
+/// in, facing out of the path's turn ([`kernel::datum::plane_along_path`]). On a body's edge, a
+/// face beside the edge within 60° of the plane's normal (the wall, on an upright rim) decides
+/// the side instead: the plane faces out of the material as that face does, on a hole's rim too.
+fn lying_along(run: &PathRun, t: f64, p: Vec3, tangent: Vec3) -> Result<Plane> {
+    let walls: Vec<Vec3> = match run {
+        PathRun::Edges { b, pieces } => piece_at(pieces, t)
+            .map(|(piece, _)| {
+                b.body.topology().edge_faces(piece.edge).into_iter().filter_map(|f| b.body.face_normal_at(f, p).ok().flatten()).collect()
+            })
+            .unwrap_or_default(),
+        PathRun::Curves(_) => Vec::new(),
+    };
+    // A position the path refuses has no direction to read and is left out; any other failure
+    // (a cancel, the kernel's own error) is the plane's.
+    let mut failed = None;
+    let plane = kernel::datum::plane_along_path(p, tangent, &walls, |s| match path_at(run, s) {
+        Ok((_, d)) => Some(d),
+        Err(DocError::Invalid(_)) => None,
+        Err(e) => {
+            failed.get_or_insert(e);
+            None
+        }
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => plane.map_err(|e| worded(Asked::LieAlong, e)),
     }
 }
 
@@ -1287,6 +1525,50 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
         }
         _ => Err(bad("pick a face")),
     }
+}
+
+/// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
+/// that no name or point finds any more is the one face its stem names now
+/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so.
+fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
+    let GeoRef::Face { at, name: Some(n) } = g else { return touched(ctx, g) };
+    match touched(ctx, g) {
+        Err(DocError::Reselect { .. }) => {
+            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
+        }
+        other => other,
+    }
+}
+
+/// What a tangent plane says when its face was found as the one face its stem names now
+/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. A
+/// tangent under an offset, a flip or an angle is read from that base. `None` for any other
+/// plane, or a face its name or point still finds.
+pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<String> {
+    whole_again_note_in(st, plane, 0)
+}
+
+fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Option<String> {
+    let face = match plane {
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } if depth < 64 => {
+            return whole_again_note_in(st, base, depth + 1);
+        }
+        PlaneRef::Tangent { face, .. } => face,
+        _ => return None,
+    };
+    let GeoRef::Face { at, name } = &**face else { return None };
+    let n = name.as_deref()?;
+    if face_of(st, *at, name).is_ok() {
+        return None;
+    }
+    crate::name_lookup::whole_again_surface_face(st, n, *at).map(|_| {
+        format!(
+            "face `{}` was found by geometry: its pieces are one face again and the saved point no longer lies on it; the plane touches that face, check it",
+            crate::name_lookup::quoted(n)
+        )
+    })
 }
 
 fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<FaceSurface> {
@@ -1388,9 +1670,9 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
                 pieces => curve_plane(&pieces, &plane(ctx, p)?),
             },
         },
-        PointDef::AlongPath { path, t } => {
+        PointDef::AlongPath { path, t, chain } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            along(ctx, path, t).map(|(p, _)| p)
+            along(ctx, path, t, *chain).map(|(p, _)| p)
         }
         PointDef::Average { points } => {
             if points.len() < 2 {
@@ -1418,8 +1700,8 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
         }
         GeoRef::Edge { at, name } => {
             let (b, i, _) = edge_pick(ctx.st, *at, name)?;
-            let edge = b.body.record().edges.get(i);
-            edge.map(|e| solidcraft_sketch::WireCurve { curve: e.parameters().clone(), interval: e.interval }).into_iter().collect()
+            let edge = b.body.edge_exact(i);
+            edge.map(|e| solidcraft_sketch::WireCurve { interval: e.interval, curve: e.form.unwrap_or(e.curve) }).into_iter().collect()
         }
         _ => Vec::new(),
     })
@@ -1468,20 +1750,15 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
             // Parallel planes parallel to a world plane give a midplane in that world plane's frame: its origin on the world axis
             // and not at the point the planes were picked, and its axes the world's. A sketch on it then keeps its world place (#18260).
-            let na = pa.normal();
-            let frame = if na.z.abs() > 1.0 - 1e-6 {
-                Some(Plane::XY)
-            } else if na.x.abs() > 1.0 - 1e-6 {
-                Some(Plane::YZ)
-            } else if na.y.abs() > 1.0 - 1e-6 {
-                Some(Plane::XZ)
-            } else {
-                None
-            };
-            Ok(match frame {
-                Some(frame) => frame.offset(m.origin.dot(frame.normal())),
-                None => m,
-            })
+            // Use the kernel's own parallelism check (`planes_meet`, linear in sin(angle)) rather than a cosine threshold,
+            // which snapped planes tilted by up to ~0.0014 rad (~0.08 deg) onto a world axis (#27437).
+            let frame = [Plane::XY, Plane::YZ, Plane::XZ]
+                .into_iter()
+                .find(|world| matches!(kernel::datum::planes_meet(&m, world), Err(kernel::KernelError::Datum(DatumRefusal::ParallelPlanes))));
+            match frame {
+                Some(frame) => Ok(kernel::datum::plane_through_point(&frame, m.origin)?),
+                None => Ok(m),
+            }
         }
         PlaneRef::TwoEdges { a, b } => kernel::datum::plane_through_lines(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::PlaneTwoEdges, e)),
         PlaneRef::AxisPoint { axis, point: at } => {
@@ -1506,7 +1783,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             kernel::datum::plane_through_points(pa, pb, pc).map_err(|e| worded(Asked::ThreePoints, e))
         }
         PlaneRef::Tangent { face, at, reference, angle } => {
-            let s = match touched(ctx, face)? {
+            let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
                 Touched::Face(b, fi) => {
@@ -1541,10 +1818,14 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
-        PlaneRef::AlongPath { path, t } => {
+        PlaneRef::AlongPath { path, t, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            let (p, tan) = along(ctx, path, t)?;
-            Plane::from_normal(p, tan).ok_or_else(degenerate)
+            let run = resolve_path(ctx, path, *chain)?;
+            let (p, tangent) = path_at(&run, t)?;
+            if *lie_along {
+                return lying_along(&run, t, p, tangent);
+            }
+            Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
@@ -1605,16 +1886,16 @@ impl GeoRef {
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
-                    let rec = b.body.record();
-                    let ends_here = |e: &solidcore_record::brep::Edge| {
-                        [e.vertices[0], e.vertices[1]]
-                            .into_iter()
-                            .filter_map(|v| rec.vertices.get(v as usize).map(|pt| Vec3::new(pt.point[0], pt.point[1], pt.point[2])))
-                            .any(|q| q.dist(*at) <= tol)
+                    let topology = b.body.topology();
+                    let ends_here = |e: usize| {
+                        topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(*at) <= tol)
                     };
                     let edge_names = crate::naming::edge_name_index(b);
-                    let mut meet: Vec<String> =
-                        rec.edges.iter().zip(&edge_names.names).filter(|(e, n)| !n.is_empty() && ends_here(e)).map(|(_, n)| n.clone()).collect();
+                    let mut meet: Vec<String> = (0..topology.edge_count())
+                        .zip(&edge_names.names)
+                        .filter(|(e, n)| !n.is_empty() && ends_here(*e))
+                        .map(|(_, n)| n.clone())
+                        .collect();
                     if meet.is_empty() {
                         continue;
                     }
@@ -1685,6 +1966,32 @@ impl PointDef {
 }
 
 impl PlaneRef {
+    /// Plane at Angle from one sketch line (#17274): the plane through `line`, turned by `angle`
+    /// from the plane through it square to `reference` (the line's sketch).
+    /// `axis_origin` and `axis_dir` are the line where it was picked. [`PlaneRef::one_line`] reads
+    /// this shape back, so the command that builds it and the window that edits it agree.
+    pub fn from_one_line(reference: GeoRef, line: GeoRef, axis_origin: crate::PointExpr, axis_dir: Vec3, angle: crate::Expr) -> PlaneRef {
+        let line = Box::new(line);
+        let base = PlaneRef::Perpendicular { plane: Box::new(reference), line: line.clone() };
+        PlaneRef::AtAngle {
+            base: Box::new(base),
+            axis_origin,
+            axis_dir,
+            angle,
+            line: Some(line),
+            direction_only: false,
+            pivot: None,
+            through_axis: false,
+        }
+    }
+
+    /// The line a [`PlaneRef::from_one_line`] plane goes through; `None` for any other plane, such as
+    /// one turned from a picked plane about a line.
+    pub fn one_line(&self) -> Option<&GeoRef> {
+        let PlaneRef::AtAngle { base, line: Some(line), direction_only: false, .. } = self else { return None };
+        matches!(base.as_ref(), PlaneRef::Perpendicular { line: through, .. } if through == line).then_some(line.as_ref())
+    }
+
     /// The references of a plane built from model geometry.
     pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
         match self {

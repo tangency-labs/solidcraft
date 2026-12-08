@@ -1,0 +1,75 @@
+{
+  "radeon": {
+    "legacy_default_kept": true,
+    "max_depth": 3,
+    "native_image_and_exr_match_retained_frame": true,
+    "no_fallback": true,
+    "refusals": 6,
+    "samples": 24,
+    "saved_coats": 1,
+    "saved_textures": 3,
+    "seed": 121,
+    "settings_preserved": true
+  },
+  "software": {
+    "legacy_default_kept": true,
+    "max_depth": 3,
+    "native_image_and_exr_match_retained_frame": true,
+    "no_fallback": true,
+    "refusals": 6,
+    "samples": 24,
+    "saved_coats": 1,
+    "saved_textures": 3,
+    "seed": 121,
+    "settings_preserved": true
+  },
+  "checkpoint": {
+    "github_base": "7310a2077f870c43b5e141aa082829f5a16ac1a8",
+    "adapter_code": "14bd4301afc19ad36cbb3143a2713a3b1b583e608dcc9c298789df2909577f83",
+    "source_restored": true
+  },
+  "native_wood": {
+    "radeon": {
+      "document_unchanged": true,
+      "native_wood_board_extent_mm": [
+        1100.0,
+        700.0,
+        18.0
+      ],
+      "samples": 64,
+      "saved_embedded_maps": {
+        "bodies": 1,
+        "encoded_bytes": 640313,
+        "filtering": false,
+        "gpu_pixel_bytes": 14744832,
+        "linear_pixel_bytes": 11059200,
+        "mip_pixel_bytes": 14744832
+      }
+    },
+    "software": {
+      "document_unchanged": true,
+      "native_wood_board_extent_mm": [
+        1100.0,
+        700.0,
+        18.0
+      ],
+      "samples": 64,
+      "saved_embedded_maps": {
+        "bodies": 1,
+        "encoded_bytes": 640313,
+        "filtering": false,
+        "gpu_pixel_bytes": 14744832,
+        "linear_pixel_bytes": 11059200,
+        "mip_pixel_bytes": 14744832
+      }
+    }
+  },
+  "wood_texture_policy": {
+    "original_fixture_map_size_px": 512,
+    "refused_standard_atlas_bytes": 16779904,
+    "standard_limit_bytes": 16777216,
+    "accepted_map_size_px": 480,
+    "preserves_physical_repeat_mm": 1800,
+    "three_maps": true
+  }
+}

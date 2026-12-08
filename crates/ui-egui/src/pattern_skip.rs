@@ -196,19 +196,20 @@ pub(crate) fn busy(app: &SolveApp) -> bool {
             .is_some_and(|key| app.viewport.pattern_skip_cache.as_ref().is_none_or(|cache| cache.key != key))
 }
 
-pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, ui: &mut egui::Ui) {
+pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
+    use crate::tool_form::{Content, Field};
     if let Some(cache) = cache_for_dialog(app, dialog) {
         if let Some(error) = &cache.error {
             let message = solidcraft_ui_text::format("ui.pattern_skip_failed", &[("error", error)]);
-            crate::ui_kit::text(ui, &message, crate::ui_kit::Text::Error("pattern_markers"));
+            host.show([Field::content("pattern_markers", Content::Error(&message))]);
         } else if cache.unavailable_members > 0 {
-            crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_unavailable"), crate::ui_kit::Text::Hint("pattern_markers"));
+            host.show([Field::hint("pattern_markers", tr!(app, "ui.pattern_skip_unavailable"))]);
             if cache.groups.iter().any(|group| dialog.pattern_skipped().0.binary_search(&group.address).is_ok()) {
-                crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_restore_whole_note"), crate::ui_kit::Text::Hint("pattern_group_restore"));
+                host.show([Field::hint("pattern_group_restore", tr!(app, "ui.pattern_skip_restore_whole_note"))]);
             }
         }
     } else if key_for_dialog(app, dialog).is_some() {
-        crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_computing"), crate::ui_kit::Text::Hint("pattern_markers"));
+        host.show([Field::hint("pattern_markers", tr!(app, "ui.pattern_skip_computing"))]);
     }
 }
 
@@ -462,6 +463,62 @@ mod tests {
         let (send, result) = std::sync::mpsc::channel();
         app.viewport.pattern_marker_jobs.running = Some(Running { key, result });
         send
+    }
+
+    #[test]
+    fn empty_taps_wait_for_current_pattern_markers() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for source in [Source::Pen, Source::Touch] {
+            let mut h = pattern_dialog().unwrap();
+            h.app.preferences.pencil_mode = source == Source::Touch;
+            h.app.set_origin_shown(false);
+            h.call("ui.view", json!({"view":"top"}));
+            h.call("ui.camera", json!({"target":[36,5,0],"distance":150}));
+            h.frames_after_preview(4);
+            h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+            h.settle();
+            assert!(active(&h.app));
+            let key = key_for_dialog(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let ready = compute(key.clone(), h.app.session.scratch());
+            h.app.viewport.pattern_skip_cache = None;
+            let send = hold_job(&mut h.app, key);
+            let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+            let tap = |h: &mut crate::scenario::Harness, id| {
+                for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                    let pressed = phase == Phase::Down;
+                    let mut event = PointerEvent::new(source, id, phase, pos, time);
+                    event.buttons = u16::from(pressed);
+                    event.button = Some(0);
+                    let mut events = vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    ];
+                    if source == Source::Touch {
+                        events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1),
+                            id: egui::TouchId(id as u64),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos,
+                            force: None,
+                        });
+                        if !pressed {
+                            events.push(egui::Event::PointerGone);
+                        }
+                    }
+                    h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+                }
+            };
+            assert!(busy(&h.app));
+            tap(&mut h, 1);
+            assert!(h.app.dialog.is_some(), "an empty tap waits while the current pattern markers are unavailable: {source:?}");
+            assert!(send.send(ready).is_ok());
+            h.settle();
+            assert!(!busy(&h.app));
+            tap(&mut h, 2);
+            h.frames_after_preview(4);
+            assert!(h.app.dialog.is_none(), "an empty tap can finish after the current marker result arrives: {source:?}");
+        }
     }
 
     #[test]

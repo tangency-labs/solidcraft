@@ -56,7 +56,8 @@ const OP: &str = "surface::from_parameters::from_parameters";
 ///   box scaled by the axes' lengths. The kernel's plane cannot hold a skew
 ///   parametrisation: axes off square by no more than its placement keeps (10⁻¹²) are read
 ///   with the v axis made square to the u axis, the normal and point set kept; axes further
-///   off are refused.
+///   off (a sheared part's) are the plane's bilinear spline over the box, at the record's own
+///   parameters.
 /// - **Cylinder:** about the frame's z through the origin moved by `v0` along it, over the
 ///   angles in degrees and the height `v1 - v0`.
 /// - **Cone:** from its apex (where the radius is 0, `-radius_at_origin / tan` along z),
@@ -68,8 +69,8 @@ const OP: &str = "surface::from_parameters::from_parameters";
 ///
 /// # Errors
 ///
-/// `InvalidInput` for numbers not finite, axes of no length or not square (a plane's: further
-/// off square than a placement keeps; within that they are read square), a box not increasing,
+/// `InvalidInput` for numbers not finite, axes of no length or not square (a frame's; a plane's
+/// may be skew, read as above, but not parallel), a box not increasing,
 /// a cone of half angle not in `(0, pi/2)` or with its box past the apex, or a result whose
 /// NURBS form is not proved on the record's surface; `Unsupported` for a ball patch (its label
 /// has no parameters: its face's NURBS form is the surface) and a placed revolution; those of the kind's constructor and of [`lies_on`].
@@ -104,6 +105,38 @@ pub fn from_parameters(
     // the record's parameters to the kernel's STEP ones, by kind
     let step_of: Box<dyn Fn([f64; 2]) -> [f64; 2]>;
     let p3 = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
+    // a plane parametrised skew (a sheared part's): the kernel's plane holds no skew
+    // parametrisation, so the face is its bilinear spline over the box, the same points at the
+    // same parameters (SMLib's import reads such a face so too)
+    if let Some((o, du, dv)) = skew_plane(record) {
+        if !(finite(&[u[0], u[1], v[0], v[1]]) && u[0] < u[1] && v[0] < v[1]) {
+            return Err(bad("the box is not finite and increasing"));
+        }
+        let at = |s: f64, t: f64| {
+            let p = o + du * s + dv * t;
+            [p.x, p.y, p.z, 1.0]
+        };
+        // the net spans the box grown by an eighth of its width on each side: a face's pcurves
+        // may run a hair past its box (by its edges' tolerance), and a reader clamps a point
+        // past the net to its edge, off the plane continued; the plane is exact anywhere, so
+        // the larger net is the same surface, and the face's domain stays the box
+        let grown = |r: [f64; 2]| {
+            let pad = 0.125 * (r[1] - r[0]);
+            [r[0] - pad, r[1] + pad]
+        };
+        let (nu, nv) = (grown(u), grown(v));
+        let rows = vec![
+            vec![at(nu[0], nv[0]), at(nu[0], nv[1])],
+            vec![at(nu[1], nv[0]), at(nu[1], nv[1])],
+        ];
+        let s = spline(
+            &[nu[0], nu[0], nu[1], nu[1]],
+            &[nv[0], nv[0], nv[1], nv[1]],
+            &rows,
+            false,
+        )?;
+        return Ok((s, given(u, v)));
+    }
     let (surface, implicit) = match record {
         Record::Plane {
             origin,
@@ -435,6 +468,34 @@ pub(crate) fn plane_axes_square(du: Vec3, dv: Vec3) -> bool {
     du.dot(dv).abs() <= gamma(3) * du.length() * dv.length()
 }
 
+/// A plane record whose axes are neither square nor a hair off it ([`square_record_plane`]
+/// squares those): its origin and its two axes, each of some length and not parallel. `None`
+/// for any other record, and for axes of no length or parallel (refused as a plane is).
+fn skew_plane(record: &Record) -> Option<(Point3, Vec3, Vec3)> {
+    let v3 = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let p3 = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
+    let (o, du, dv) = match record {
+        Record::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => (p3(*origin), v3(*u_axis), v3(*v_axis)),
+        Record::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let o = p3(*origin);
+            (o, p3(*u_point) - o, p3(*v_point) - o)
+        }
+        _ => return None,
+    };
+    let (a, b) = (du.length(), dv.length());
+    let finite = a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0;
+    let crossing = du.cross(dv).length() > gamma(3) * a * b;
+    (finite && crossing && !plane_axes_near_square(du, dv)).then_some((o, du, dv))
+}
+
 /// Whether a record plane's axes are off square by no more than the kernel's placement keeps
 /// (`SetCanonical` keeps unit axes with `|x·y| ≤ EFF_ZERO`), to the rounding of their dot
 /// product: the axes [`square_record_plane`] squares.
@@ -699,7 +760,41 @@ mod tests {
             u_axis: a(Vec3::X),
             v_axis: a(Vec3::new(1.0, 1.0, 0.0)),
         };
-        assert!(make(&skew, [0.0, 1.0], [0.0, 1.0]).is_err());
+        skew_reads_as_its_bilinear_spline(&skew, Point3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0));
+    }
+
+    /// A plane parametrised skew is the spline through its box's corners, the point at (u, v)
+    /// being `origin + u du + v dv` exactly as the record states it, at the record's own
+    /// parameters (the face's pcurves stay as written).
+    fn skew_reads_as_its_bilinear_spline(p: &Record, o: Point3, du: Vec3, dv: Vec3) {
+        let (u, v) = ([-0.5, 2.0], [0.25, 1.5]);
+        let (s, d) = from_parameters(&k(), p, [u, v]).unwrap();
+        assert_eq!(
+            (d.min().x, d.max().x, d.min().y, d.max().y),
+            (u[0], u[1], v[0], v[1])
+        );
+        assert!(!matches!(
+            s.kind_with_nurb(&k()).unwrap(),
+            crate::surface::surface::SurfaceKind::Plane(_)
+        ));
+        for (a, b) in [
+            (u[0], v[0]),
+            (u[1], v[0]),
+            (u[1], v[1]),
+            (u[0], v[1]),
+            (0.3, 0.9),
+            (1.7, 0.4),
+            // a pcurve a hair past the box (#27880): the net covers it, the point on the plane
+            (u[0] - 1e-6, v[0] - 1e-6),
+            (u[1] + 1e-6, v[1] + 1e-6),
+        ] {
+            let got = s.evaluate_point(&k(), Point2::new(a, b)).unwrap();
+            let want = o + du * a + dv * b;
+            assert!(
+                (got - want).length() < 1e-9,
+                "({a}, {b}): {got:?} vs {want:?}"
+            );
+        }
     }
 
     /// A plane saved before its writer squared its axes (solidcore#3377, #21752) is off square
@@ -743,10 +838,13 @@ mod tests {
                 "{skew} at {o:?}: {d:?}"
             );
         }
+        // further off, the plane's bilinear spline
         for skew in [2.0 * EFF_ZERO, -1e-9, 1e-6] {
-            assert!(
-                make(&skewed(far, skew, 1.0), [0.0, 1.0], [0.0, 1.0]).is_err(),
-                "{skew}"
+            skew_reads_as_its_bilinear_spline(
+                &skewed(far, skew, 1.0),
+                far,
+                Vec3::X,
+                Vec3::new(skew, 1.0, 0.0),
             );
         }
     }

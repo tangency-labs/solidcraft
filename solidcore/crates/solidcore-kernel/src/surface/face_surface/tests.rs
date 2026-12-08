@@ -888,3 +888,281 @@ fn a_wound_forms_pieces_are_the_form_over_their_spans() {
     };
     assert!(turn_pieces(&flat, [0.0, 1.0]).is_none());
 }
+
+#[test]
+fn recognise_revolved_classifies_analytics_and_barrel() {
+    let k = k();
+    let s2 = core::f64::consts::FRAC_1_SQRT_2;
+    let half_surface = |profile: [([f64; 2], f64); 3]| -> Record {
+        let dir_xy = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, s2),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, s2),
+            (-1.0, 0.0, 1.0),
+        ];
+        let homogeneous = dir_xy
+            .iter()
+            .map(|&(ux, uy, wu)| {
+                profile
+                    .iter()
+                    .map(|&([r, z], wv)| {
+                        let w = wu * wv;
+                        [ux * r * w, uy * r * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect();
+        Record::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous,
+        }
+    };
+    let domain = [[0.0, 1.0], [0.0, 1.0]];
+    let cyl = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(cyl, Some((Record::Cylinder { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{cyl:?}"
+    );
+
+    let cone = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([15.0, 15.0], 1.0), ([10.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(matches!(cone, Some((Record::Cone { .. }, _))), "{cone:?}");
+
+    let sphere = recognise_revolved(
+        &k,
+        &half_surface([
+            ([20.0 * s2, 20.0 - 20.0 * s2], 1.0),
+            ([20.0 * core::f64::consts::SQRT_2, 20.0], s2),
+            ([20.0 * s2, 20.0 + 20.0 * s2], 1.0),
+        ]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(sphere, Some((Record::Sphere { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{sphere:?}"
+    );
+
+    let torus = recognise_revolved(
+        &k,
+        &half_surface([
+            ([20.0 + 10.0 * s2, 10.0 - 10.0 * s2], 1.0),
+            ([20.0 + 10.0 * core::f64::consts::SQRT_2, 10.0], s2),
+            ([20.0 + 10.0 * s2, 10.0 + 10.0 * s2], 1.0),
+        ]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(torus, Some((Record::Torus { major_radius, minor_radius, .. }, _)) if (major_radius - 20.0).abs() < 1e-6 && (minor_radius - 10.0).abs() < 1e-6),
+        "{torus:?}"
+    );
+
+    let barrel = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(barrel, Some((Record::PlacedRevolution { .. }, _))),
+        "{barrel:?}"
+    );
+
+    // An axially folded half-cylinder (z controls [0, 4, 1]) must NOT be promoted to an analytic
+    // cylinder, whereas a monotone [0, 0.5, 1] half-cylinder promotes cleanly.
+    let folded = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 4.0], 1.0), ([20.0, 1.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        !matches!(folded, Some((Record::Cylinder { .. }, _))),
+        "folded cylinder must not promote: {folded:?}"
+    );
+    let monotone = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 0.5], 1.0), ([20.0, 1.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(monotone, Some((Record::Cylinder { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{monotone:?}"
+    );
+}
+
+#[test]
+fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_exact() {
+    use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
+
+    let k = k();
+    let expand_knots = |knots: &[f64], mults: &[usize]| -> Vec<f64> {
+        let mut out = Vec::new();
+        for (&knot, &mult) in knots.iter().zip(mults) {
+            out.extend(core::iter::repeat_n(knot, mult));
+        }
+        out
+    };
+    let make_cylinder = |quarters: usize,
+                         origin: [f64; 3],
+                         heights: &[f64],
+                         lin_knots: &[f64],
+                         lin_mults: &[usize],
+                         top_offset: [f64; 3],
+                         u_circ: bool|
+     -> (Record, [[f64; 2]; 2]) {
+        let r = 4.0;
+        let circ_pt = |i: usize, h: f64, off: [f64; 3]| {
+            let angle = i as f64 * FRAC_PI_4;
+            let rad = if i.is_multiple_of(2) { r } else { r * SQRT_2 };
+            let w = if i.is_multiple_of(2) {
+                1.0
+            } else {
+                FRAC_1_SQRT_2
+            };
+            let px = origin[0] + rad * det::cos(angle) + off[0];
+            let py = origin[1] + rad * det::sin(angle) + off[1];
+            let pz = origin[2] + h + off[2];
+            [px * w, py * w, pz * w, w]
+        };
+        let n_circ = 2 * quarters + 1;
+        let circ_mults: Vec<usize> = (0..=quarters)
+            .map(|i| if i == 0 || i == quarters { 3 } else { 2 })
+            .collect();
+        let circ_knots: Vec<f64> = (0..=quarters).map(|i| i as f64).collect();
+        let circ_expanded = expand_knots(&circ_knots, &circ_mults);
+        let lin_expanded = expand_knots(lin_knots, lin_mults);
+        let (u_knots, v_knots, homogeneous) = if u_circ {
+            let rows = (0..n_circ)
+                .map(|i| {
+                    heights
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &h)| {
+                            let off = if j + 1 == heights.len() {
+                                top_offset
+                            } else {
+                                [0.0; 3]
+                            };
+                            circ_pt(i, h, off)
+                        })
+                        .collect()
+                })
+                .collect();
+            (circ_expanded, lin_expanded, rows)
+        } else {
+            let rows = heights
+                .iter()
+                .enumerate()
+                .map(|(j, &h)| {
+                    let off = if j + 1 == heights.len() {
+                        top_offset
+                    } else {
+                        [0.0; 3]
+                    };
+                    (0..n_circ).map(|i| circ_pt(i, h, off)).collect()
+                })
+                .collect();
+            (lin_expanded, circ_expanded, rows)
+        };
+        let domain = [
+            [*u_knots.first().unwrap(), *u_knots.last().unwrap()],
+            [*v_knots.first().unwrap(), *v_knots.last().unwrap()],
+        ];
+        (
+            Record::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            },
+            domain,
+        )
+    };
+
+    for (u_circ, heights, expected_flip) in [
+        (true, &[0.0, 5.0][..], false),
+        (true, &[5.0, 0.0][..], true),
+        (false, &[0.0, 5.0][..], true),
+        (false, &[5.0, 0.0][..], false),
+    ] {
+        let (rec, dom) = make_cylinder(
+            10,
+            [0.0; 3],
+            heights,
+            &[0.0, 1.0],
+            &[2, 2],
+            [0.0; 3],
+            u_circ,
+        );
+        let got = recognise_revolved(&k, &rec, dom).unwrap();
+        assert!(
+            matches!(got, Some((Record::Cylinder { radius, .. }, flip)) if (radius - 4.0).abs() < 1e-6 && flip == expected_flip),
+            "u_circ={u_circ} heights={heights:?}: {got:?}"
+        );
+    }
+
+    // Continuous multi-span extrusion (`k == 1` interior) promotes cleanly.
+    let (cont, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 2.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 1, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &cont, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+
+    // Discontinuous linear knots (`k == 2` interior in degree 1) encode bands and stay NURBS.
+    let (disc, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 10.0, 11.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(recognise_revolved(&k, &disc, dom).unwrap().is_none());
+
+    // Far from the origin (`|p0| = 1e6`), exact cylinder promotes while a `1e-4` drift rejects.
+    let (far_exact, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &far_exact, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+    let (far_drifted, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [1.0e-4, 0.0, 0.0],
+        true,
+    );
+    assert!(recognise_revolved(&k, &far_drifted, dom).unwrap().is_none());
+}

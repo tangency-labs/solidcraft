@@ -1,5 +1,5 @@
 //! The swept volume of a solid under a rigid motion: everything the solid passes through as it
-//! slides along a straight line or turns about a fixed axis (the kernel's
+//! slides along a straight line, turns about a fixed axis or is screwed along one (the kernel's
 //! `solidcore::sweep::swept_volume`, which holds the geometry and its derivation).
 //!
 //! The workflow, as kernel calls:
@@ -22,7 +22,6 @@ use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
 };
 
-use crate::affine;
 use crate::body::Body;
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
@@ -49,8 +48,8 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// certifies it embedded, otherwise the body united with each front face's prism.
 ///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a motion that moves nothing or turns a whole
-///   revolution, a face whose characteristic has no exact form yet (a B-spline face, a torus
+/// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a turn of a whole
+///   revolution, a screw past the kernel's bounds, a face whose characteristic has no exact form yet (a B-spline face, a torus
 ///   slid aslant, a surface of revolution turned about a skew axis), a vertex on a turn's axis,
 ///   a face whose prism the motion may carry across itself;
 /// - [`Error::Record`] for geometry the record refuses;
@@ -76,7 +75,8 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         }
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
         let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
-        if !kernel::prism_embeds(&surface, &motion) {
+        let edges = face_curves(&sorted.record, face)?;
+        if !kernel::prism_embeds(&surface, &motion, &edges) {
             return Err(Error::Unsupported(
                 "swept volume: a face this motion may carry across itself is not swept yet",
             ));
@@ -98,6 +98,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
     }
     match motion {
         Motion::Slide { .. } => Ok(true),
+        Motion::Screw { .. } => Ok(false),
         Motion::Turn { .. } => {
             let surfaces = s
                 .record
@@ -240,12 +241,14 @@ fn cut_at_characteristics(body: &Body, motion: &Motion) -> Result<Body> {
     ))
 }
 
-/// The matrix of `motion`'s end.
-fn end_matrix(motion: &Motion) -> Result<affine::Matrix> {
-    match *motion {
-        Motion::Slide { by } => affine::translation(by),
-        Motion::Turn { point, axis, angle } => affine::rotation(point, axis, angle),
-    }
+/// The curves of `face`'s edges, each in its own parameter (its NURBS form when it has one).
+fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geometry::Curve>> {
+    face_edges(face)
+        .map(|oe| {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+        })
+        .collect()
 }
 
 /// A straight pcurve from `a` to `b` over `[t0, t1]`.
@@ -276,7 +279,7 @@ struct Sorted {
 fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
     let (record, order) = cut.to_record()?;
     let moved_body = cut.copy()?;
-    moved_body.transform(&end_matrix(motion)?)?;
+    moved_body.transform(&motion.end_matrix())?;
     let (moved, _) = moved_body.to_record()?;
     if moved.faces.len() != record.faces.len()
         || moved.edges.len() != record.edges.len()
@@ -512,7 +515,8 @@ fn assemble(
         .enumerate()
     {
         if on {
-            let path = kernel::path(motion, vertex.point, record.tolerance).map_err(refused)?;
+            let path = kernel::path(motion, vertex.point, record.tolerance, record.tolerance)
+                .map_err(refused)?;
             let curve = solidcore_convert::record_curve(path).map_err(invalid)?;
             *slot = Some(index(out.edges.len())?);
             out.edges.push(Edge {
@@ -575,7 +579,7 @@ fn assemble(
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
-        let wall = kernel::wall(motion, &along, t).map_err(refused)?;
+        let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
         let (surface, domain) = match kernel::flat_wall(&wall, [t, unit]) {
             Some((plane, domain)) => {
@@ -692,4 +696,76 @@ fn face_sides(record: &Record) -> BTreeMap<usize, (usize, bool)> {
         }
     }
     out
+}
+
+/// One piece of a tool path ([`swept_volume_along`]): the body slides without turning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathPiece {
+    /// A straight slide by `by`.
+    Line {
+        /// The move.
+        by: [f64; 3],
+    },
+    /// A slide round an arc: the body's own line (it is a solid of revolution about a line along
+    /// `axis`) carried by `angle` radians right-handed about the line through `center` along
+    /// `axis`, the body never turning.
+    Arc {
+        /// A point on the arc's axis.
+        center: [f64; 3],
+        /// The arc's axis.
+        axis: [f64; 3],
+        /// The angle, radians, in `(0, 2π)`.
+        angle: f64,
+    },
+}
+
+/// The swept volume of `body` along a tool path of straight slides and arcs, end to end, the body
+/// never turning: each piece's swept volume ([`swept_volume`]) from where the last one ended,
+/// united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
+/// solid of revolution about a line along the arc's axis ([`kernel::slides_round_as_turned`]);
+/// an arc of any other body is refused by name. `body` is unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for no piece; [`Error::Unsupported`] for an arc of a body that is not such
+/// a solid of revolution; those of [`swept_volume`] and [`crate::boolean::union_all`].
+pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
+    if path.is_empty() {
+        return Err(Error::Argument);
+    }
+    let at = body.copy()?;
+    let mut pieces = Vec::new();
+    for piece in path {
+        // where the body's reference point goes: for an arc, its own line's point, so the body is
+        // moved (never turned) to where the turn leaves it, its faces as they were
+        let mut reference = [0.0; 3];
+        let motion = match *piece {
+            PathPiece::Line { by } => Motion::Slide { by },
+            PathPiece::Arc {
+                center,
+                axis,
+                angle,
+            } => {
+                let (record, _) = at.to_record()?;
+                let surfaces = record
+                    .faces
+                    .iter()
+                    .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                    .collect::<Result<Vec<_>>>()?;
+                reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
+                    Error::Unsupported(
+                        "swept volume: a body slid round an arc that is not a solid of revolution about a line along the arc's axis is not swept yet",
+                    ),
+                )?;
+                Motion::Turn {
+                    point: center,
+                    axis,
+                    angle,
+                }
+            }
+        };
+        let checked = motion.checked().map_err(refused)?;
+        pieces.push(swept_volume(&at, &checked)?);
+        at.transform(&crate::affine::translation(checked.shift(reference))?)?;
+    }
+    crate::boolean::union_all(pieces)
 }

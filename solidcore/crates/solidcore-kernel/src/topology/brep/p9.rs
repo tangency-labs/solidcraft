@@ -2558,18 +2558,28 @@ fn redistribute_inner_loops(
     let missing_original = lu::is_missing_seam_at_vertices(k, b, original_outer)?;
     let missing_new = lu::is_missing_seam_at_vertices(k, b, new_outer)?;
     let classify_to_original = !missing_original;
-    let mut loops = fp2::loops(b, face, false, None)?;
+    let loops = fp2::loops(b, face, false, None)?;
 
     // Not upstream (WR-527, #1526/#1527): on a plane, or on a cone or cylinder whose outer
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
     // is not in the new face and stays: only when every edge has a box.
     let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
+    // Not upstream (#12063): the same holds for the face that keeps the original record.
+    // Each inner loop lies in one of the two faces (the cut runs between the loops, not
+    // through them), so a loop sampled outside the box of this face's outer loop is in
+    // the new face and moves without being classified. Where the cut takes a small piece
+    // off a face holding many loops, the new face is often the large rest: its box holds
+    // every loop, and every loop moves, each classified, at every cut.
+    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
 
-    let mut i = 1;
-    while let Some(&loop_) = loops.get(i) {
+    // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
+    // moves is decided from its own sample point against the two faces' outer loops (both
+    // classifications are `outer_only`, the boxes are those of the outer loops), which a
+    // move of an inner loop does not change: one pass over the loops the face had makes
+    // the same moves in the same order, without classifying the loops that stay again.
+    for &loop_ in loops.iter().skip(1) {
         if loop_ == new_loop || loop_ == start_loop {
-            i += 1;
             continue;
         }
         let edges = lu::loop_edges(b, loop_)?;
@@ -2586,80 +2596,67 @@ fn redistribute_inner_loops(
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below
         if new_outer_box.is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0)) {
-            i += 1;
             continue;
         }
-        // (the SolidCraft fork's work count)
-        k.work_counters.add_loop_classified();
-        let target = if classify_to_original { face } else { new_face };
-        let other = if classify_to_original { new_face } else { face };
-        let mut pc = PointClassification::<EntityRef>::new(tolerance);
-        let need_move = if missing_new && missing_original {
-            // Both statuses and the drop's success flag are ignored natively; the
-            // statuses are passed on here (WR-658).
-            computed_uv_domain(k, b, face)?;
-            let new_domain = computed_uv_domain(k, b, new_face)?;
-            let surface = required(b.face(face)?.surface.as_ref(), "split face without surface")?;
-            let uv = surface
-                .drop_point::<crate::topology::ObjectHandle>(
-                    k,
-                    point,
-                    &surface.natural_uv_domain_with_nurb(k)?,
-                    &crate::surface::surface::p5::DropPointOptions::default(),
-                )?
-                .result_uv;
-            new_domain.contains_point(uv, 0.0)
+        // (#12063) a move - the test point is outside the kept face's outer loop box, even
+        // at the retry tolerance below
+        let need_move = if kept_outer_box
+            .is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0))
+        {
+            true
         } else {
-            classify_with_retries(
-                k,
-                b,
-                FacePointInput {
-                    face: target,
-                    point,
-                    tolerance,
-                    intersect_boundaries: false,
-                    guess: None,
-                    outer_only: true,
-                },
-                classify_to_original,
-                &mut pc,
-            )?;
-            if classify_to_original && pc.point_class() == PointClassType::Unknown {
-                true
-            } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
-                let target_edges = face_outer_edges(b, target)?;
-                let other_edges = face_outer_edges(b, other)?;
-                let no_nesting = target_edges.is_empty()
-                    || other_edges.is_empty()
-                    || target_edges.iter().any(|e| other_edges.contains(e));
-                if no_nesting {
-                    false
-                } else {
-                    classify_with_retries(
+            // (the SolidCraft fork's work count)
+            k.work_counters.add_loop_classified();
+            let target = if classify_to_original { face } else { new_face };
+            let other = if classify_to_original { new_face } else { face };
+            let mut pc = PointClassification::<EntityRef>::new(tolerance);
+            if missing_new && missing_original {
+                // Both statuses and the drop's success flag are ignored natively; the
+                // statuses are passed on here (WR-658).
+                computed_uv_domain(k, b, face)?;
+                let new_domain = computed_uv_domain(k, b, new_face)?;
+                let surface =
+                    required(b.face(face)?.surface.as_ref(), "split face without surface")?;
+                let uv = surface
+                    .drop_point::<crate::topology::ObjectHandle>(
                         k,
-                        b,
-                        FacePointInput {
-                            face: other,
-                            point,
-                            tolerance,
-                            intersect_boundaries: false,
-                            guess: None,
-                            outer_only: true,
-                        },
-                        classify_to_original,
-                        &mut pc,
-                    )?;
-                    if pc.point_class() == PointClassType::Unknown {
+                        point,
+                        &surface.natural_uv_domain_with_nurb(k)?,
+                        &crate::surface::surface::p5::DropPointOptions::default(),
+                    )?
+                    .result_uv;
+                new_domain.contains_point(uv, 0.0)
+            } else {
+                classify_with_retries(
+                    k,
+                    b,
+                    FacePointInput {
+                        face: target,
+                        point,
+                        tolerance,
+                        intersect_boundaries: false,
+                        guess: None,
+                        outer_only: true,
+                    },
+                    classify_to_original,
+                    &mut pc,
+                )?;
+                if classify_to_original && pc.point_class() == PointClassType::Unknown {
+                    true
+                } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
+                    let target_edges = face_outer_edges(b, target)?;
+                    let other_edges = face_outer_edges(b, other)?;
+                    let no_nesting = target_edges.is_empty()
+                        || other_edges.is_empty()
+                        || target_edges.iter().any(|e| other_edges.contains(e));
+                    if no_nesting {
                         false
                     } else {
-                        let edge =
-                            *required(other_edges.first(), "nested other face without edge")?;
-                        (point, tolerance) = edge_sample(k, b, edge)?;
                         classify_with_retries(
                             k,
                             b,
                             FacePointInput {
-                                face: target,
+                                face: other,
                                 point,
                                 tolerance,
                                 intersect_boundaries: false,
@@ -2669,13 +2666,34 @@ fn redistribute_inner_loops(
                             classify_to_original,
                             &mut pc,
                         )?;
-                        pc.point_class() != PointClassType::Unknown
+                        if pc.point_class() == PointClassType::Unknown {
+                            false
+                        } else {
+                            let edge =
+                                *required(other_edges.first(), "nested other face without edge")?;
+                            (point, tolerance) = edge_sample(k, b, edge)?;
+                            classify_with_retries(
+                                k,
+                                b,
+                                FacePointInput {
+                                    face: target,
+                                    point,
+                                    tolerance,
+                                    intersect_boundaries: false,
+                                    guess: None,
+                                    outer_only: true,
+                                },
+                                classify_to_original,
+                                &mut pc,
+                            )?;
+                            pc.point_class() != PointClassType::Unknown
+                        }
                     }
+                } else {
+                    // With a missing seam, an inside-new-face classification moves
+                    // the loop; UNKNOWN keeps it (the rest of that branch is debug).
+                    pc.point_class() != PointClassType::Unknown
                 }
-            } else {
-                // With a missing seam, an inside-new-face classification moves
-                // the loop; UNKNOWN keeps it (the rest of that branch is debug).
-                pc.point_class() != PointClassType::Unknown
             }
         };
         if need_move {
@@ -2683,18 +2701,6 @@ fn redistribute_inner_loops(
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
             fp1::remove_loop(b, face, loop_)?;
             fp1::insert_loop(b, new_face, loop_)?;
-            let refreshed = fp2::loops(b, face, false, None)?;
-            if refreshed.len() >= loops.len() {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "inner-loop transfer made no progress",
-                ));
-            }
-            loops = refreshed;
-            // C++ resets its for-loop index to zero, then increments it.
-            i = 1;
-        } else {
-            i += 1;
         }
     }
     Ok(())
@@ -2879,7 +2885,7 @@ fn cone_outer_loop_lifts_to_disk_or_err(
             .edgeuse(eu)?
             .drop_curve_fail
             .as_deref()
-            .is_some_and(|f| f.fail_status != crate::error::SM_SUCCESS);
+            .is_some_and(|f| f.outcome != crate::surface::surface::p2::DropOutcome::Dropped);
         let Some(edge) = eu1::edge(b, eu)? else {
             return Ok(false);
         };
