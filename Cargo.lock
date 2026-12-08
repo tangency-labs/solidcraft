@@ -6581,7 +6581,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-forms"
-version = "0.58.0"
+version = "0.58.1"
 dependencies = [
  "cad-values",
  "serde",
