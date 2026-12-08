@@ -446,6 +446,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-blend",
+ "solidcore-faceted",
  "solidcore-kernel",
  "solidcore-offset",
  "solidcore-sweep",
@@ -481,6 +482,13 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-faceted"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]

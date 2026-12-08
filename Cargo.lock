@@ -6136,6 +6136,7 @@ name = "solidcore"
 version = "1.0.1"
 dependencies = [
  "solidcore-blend",
+ "solidcore-faceted",
  "solidcore-kernel",
  "solidcore-offset",
  "solidcore-sweep",
@@ -6166,6 +6167,13 @@ version = "0.1.0"
 dependencies = [
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-faceted"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
