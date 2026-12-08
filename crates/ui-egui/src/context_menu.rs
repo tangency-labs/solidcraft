@@ -1422,13 +1422,15 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
     } else {
         // Empty space, or a plane: both lead with Create Sketch (#3032). On a plane it sketches
-        // there, with Look At beside it; on empty space it is the toolbar's, which asks for the
-        // plane or face. A plane resized by hand offers its size back.
+        // there, with Look At and Section View (as on a face, #28448) beside it; on empty space
+        // it is the toolbar's, which asks for the plane or face. A plane resized by hand offers
+        // its size back.
         let sketch = cmd(app, "sketch.create", "Create Sketch");
         match &app.menu.plane {
             Some(plane) => {
                 v.push(sketch.with(json!({ "plane": plane })));
                 v.push(act("ui.lookAt", "Look At", "lookat").with(json!({ "plane": plane })));
+                v.push(section_view_item(plane));
             }
             None => v.push(sketch),
         }
@@ -1440,7 +1442,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A construction plane or axis under the pointer, or one picked, or a construction point
         // picked, has a row in its component's Construction folder (#15355).
         let picked = match sel {
-            [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+            [Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }] => Some(name.as_str()),
             _ => None,
         };
         if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked).and_then(|name| construction_feature(app, name)) {
@@ -1761,6 +1763,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let mut items = Vec::new();
     if matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) {
         items.push(cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": f.name })));
+        items.push(section_view_item(&f.name));
         items.push(Item::sep());
     }
     items.push(act("ui.editFeature", "Edit Feature", crate::timeline::icon_of(&f.kind)).with(json!({ "feature": id })));
@@ -1783,11 +1786,18 @@ fn reset_plane_size(app: &SolveApp, id: u64, name: &str) -> Item {
     cmd(app, "view.plane_size", "Reset Size").with(json!({ "plane": name, "extent": null })).on(app.session.doc.plane_extents.contains_key(&id))
 }
 
-/// An origin plane's row in the browser: sketch on it, show or hide.
+/// Section View on an origin or construction plane, named as the document names it: the
+/// Section Analysis dialog on that plane, as on a planar face (#28448).
+fn section_view_item(plane: &str) -> Item {
+    act("ui.sectionView", "Section View", "section").with(json!({ "plane": plane }))
+}
+
+/// An origin plane's row in the browser: sketch on it, section on it, show or hide.
 fn origin_plane_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let visible = !app.session.visibility.hidden_origin.iter().any(|h| h == name);
     vec![
         cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": name })),
+        section_view_item(name),
         Item::sep(),
         act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })),
     ]
@@ -2413,6 +2423,11 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if curves.is_empty() && points.is_empty() {
         if dims.len() == 1 {
             v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));
+            // A driven dimension without a name gets one here, so another sketch can use what it
+            // measures (#28554).
+            if crate::dim_view::unnamed_driven(app, &dims[0]) {
+                v.push(act("ui.nameDimension", tr!("ui.name_dimension"), "rename").with(json!({ "constraint": dims[0] })));
+            }
             // A circle's or an arc's radius or diameter switches to the other one (#7499).
             let round = |c: usize| matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
             // So does a distance from a construction line, centreline or axis (#20660).
@@ -2424,7 +2439,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -3094,7 +3111,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         .selection
         .iter()
         .filter_map(|s| match s {
-            Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => Some(name.clone()),
+            Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => Some(name.clone()),
             Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
             Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
             _ => None,
@@ -3168,10 +3185,12 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
             Ok(p) => RenameWhat::Component(p.component),
             Err(_) => return false,
         },
-        ([Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }], [], []) => match app.session.doc.find_feature(name) {
-            Some(f) => RenameWhat::Feature(f.id),
-            None => return false,
-        },
+        ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
+            match app.session.doc.find_feature(&Sel::pick_key(name, *feature)) {
+                Some(f) => RenameWhat::Feature(f.id),
+                None => return false,
+            }
+        }
         ([], [c], []) => RenameWhat::Component(*c),
         ([], [], [c]) => RenameWhat::Canvas(*c),
         _ => return false,
@@ -3368,11 +3387,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
-        Sel::Plane { name } => Some(name.clone()),
+        Sel::Plane { name, .. } => Some(name.clone()),
         _ => None,
     });
     app.menu.axis = match &under {
-        Some(Sel::Axis { name }) => Some(name.clone()),
+        Some(Sel::Axis { name, .. }) => Some(name.clone()),
         _ => None,
     };
     app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));

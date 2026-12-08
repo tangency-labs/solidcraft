@@ -615,7 +615,7 @@ fn a_construction_axis_projects_and_stays_linked() {
     run(&mut s, "timeline.rename", json!({"feature": "Axis1", "name": "Hinge axis"}));
     let state = s.model.state();
     let link = &state.sketch(sketch).unwrap().sketch.links[0];
-    assert_eq!(link.source, solidcraft_sketch::LinkSource::Axis { name: "Hinge axis".into() });
+    assert_eq!(link.source, solidcraft_sketch::LinkSource::ConstructionAxis { feature: s.doc.find_feature("Hinge axis").unwrap().id });
     assert!(!link.lost, "renamed, the axis is still found");
     // Moved after the sketch, the axis can't be found from it: the link is lost, saying why, at
     // once and when the design is opened again (#9544). Moved back, it is found again.
@@ -666,7 +666,7 @@ fn a_construction_point_projects_and_stays_linked() {
     for session in [&s, &opened] {
         let state = session.model.state();
         let link = &state.sketch(sketch).unwrap().sketch.links[0];
-        assert_eq!(link.source, solidcraft_sketch::LinkSource::ConstructionPoint { name: "Pivot".into() });
+        assert_eq!(link.source, solidcraft_sketch::LinkSource::ConstructionPoint { feature: session.doc.find_feature("Pivot").unwrap().id });
         assert!(!link.lost, "renamed, the point is still found");
     }
     // A name that is no construction point is refused, by its name.
@@ -5431,6 +5431,56 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
 }
 
+/// A body turned a whole turn from one spline span is one free-form face, closed around its
+/// axis by its seam alone. Seen in a sketch on the plane of its profile, its outline is the
+/// profile and its mirror image: the body projects them as two splines meeting at its poles, not
+/// as lines fitted to its mesh, and its face projects the same two, where it projected nothing
+/// ("projects to nothing on this sketch plane", #27331).
+#[test]
+fn a_revolved_spline_projects_its_outline_as_two_splines() {
+    use solidcraft_sketch::CurveKind;
+    // The profile, a Bézier through (0, 0), (20, 15), (40, 15), (60, 0): x = 60 t, r = 45 t (1 - t).
+    let radius = |x: f64| 45. * (x / 60.) * (1. - x / 60.);
+    for refs in [json!([{"body": "Lemon"}]), json!([{"face": [30, 0, 11], "body": "Lemon"}])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [20, 15], [40, 15], [60, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "P", "axis": "x", "angle": "360 deg", "body_name": "Lemon"}));
+        let id = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": refs}));
+        run(&mut s, "sketch.finish", json!({}));
+        let st = s.model.state();
+        let sketch = &st.sketch(id).unwrap().sketch;
+        assert_eq!(sketch.curves.len(), 2, "{refs}: {:?}", sketch.curves);
+        for (i, c) in sketch.curves.iter().enumerate() {
+            assert!(matches!(c.kind, CurveKind::Spline { .. }), "{refs}: {:?}", c.kind);
+            let (a, b) = c.kind.ends().unwrap();
+            let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
+            let mut ends = [a.x, b.x];
+            ends.sort_by(f64::total_cmp);
+            assert!(ends[0].abs() < 1e-6 && (ends[1] - 60.).abs() < 1e-6 && a.y.abs() < 1e-6 && b.y.abs() < 1e-6, "{refs}: {a:?} {b:?}");
+            for p in sketch.polyline(i) {
+                assert!((p.y.abs() - radius(p.x)).abs() < 1e-9, "{refs}: {p:?}");
+            }
+            // The profile itself, turned onto the outline: its own four control points, not a
+            // spline fitted through samples of it.
+            let CurveKind::Spline { pts, control, .. } = &c.kind else { panic!("not a spline") };
+            assert!(*control, "{refs}: {:?}", c.kind);
+            let mut got: Vec<cad_values::Vec2> = pts.iter().map(|k| sketch.points[*k].pos).collect();
+            if got[0].x > got[got.len() - 1].x {
+                got.reverse();
+            }
+            let want = [(0., 0.), (20., 15.), (40., 15.), (60., 0.)];
+            assert_eq!(got.len(), want.len(), "{refs}: {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.x - w.0).abs() < 1e-9 && (g.y.abs() - w.1).abs() < 1e-9, "{refs}: {got:?}");
+            }
+        }
+    }
+}
+
 /// #27440: an Include 3D link made while its source was off the sketch plane stays a 3D wire
 /// with its id when a joint later carries that source onto the plane. The kind of an included
 /// point used to be read again from where the source is now, so at exactly that pose the wire was
@@ -5735,6 +5785,85 @@ fn intersection_curve_pieces_keep_no_joint_they_run_through_smoothly() {
         }
     }
     assert!(pieces > 0, "the intersection curve has spline pieces");
+}
+
+/// A fit point spline through n points reaches the kernel as n - 1 Bézier pieces, and a revolve
+/// turns each into a face of its own. The body's outline is the profile turned onto it, one exact
+/// piece per face; projected, those pieces are one spline per side again, with the n + 2 control
+/// points of the natural spline through the points, not 3 per span (3n - 2).
+#[test]
+fn a_revolved_fit_spline_projects_its_outline_as_one_lean_spline_per_side() {
+    use solidcraft_sketch::CurveKind;
+    let fit = [[0., 0.], [10., 6.], [25., 9.], [40., 8.], [52., 4.], [60., 0.]];
+    let mut s = Session::default();
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": fit}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "P", "axis": "x", "angle": "360 deg", "body_name": "Pod"}));
+    let id = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Pod"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let profile = st.sketch(src).unwrap().sketch.polyline(0);
+    let sketch = &st.sketch(id).unwrap().sketch;
+    let splines: Vec<_> = sketch.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Spline { .. })).collect();
+    assert_eq!(splines.len(), 2, "{:?}", sketch.curves);
+    for (i, c) in splines {
+        let CurveKind::Spline { pts, control, .. } = &c.kind else { panic!("not a spline") };
+        assert!(*control, "{:?}", c.kind);
+        assert_eq!(pts.len(), fit.len() + 2, "{:?}", c.kind);
+        let (a, b) = c.kind.ends().unwrap();
+        let mut ends = [sketch.points[a].pos.x, sketch.points[b].pos.x];
+        ends.sort_by(f64::total_cmp);
+        assert!(ends[0].abs() < 1e-6 && (ends[1] - 60.).abs() < 1e-6, "{ends:?}");
+        // On the profile (its polyline, so within that polyline's chords) or its mirror image.
+        for p in sketch.polyline(i) {
+            let (qx, qy) = (p.x, p.y.abs());
+            let to_segment = |a: cad_values::Vec2, b: cad_values::Vec2| {
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 > 0. { (((qx - a.x) * dx + (qy - a.y) * dy) / l2).clamp(0., 1.) } else { 0. };
+                (a.x + t * dx - qx).hypot(a.y + t * dy - qy)
+            };
+            let gap = profile.windows(2).map(|w| to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+            assert!(gap < 1e-2, "{p:?} is {gap} mm off the profile");
+        }
+    }
+}
+
+/// A projected spline is fixed to its source, so its control points (off the curve) are neither
+/// shown nor picked, as other CAD platforms show a projected spline: the curve and its ends.
+#[test]
+fn a_projected_spline_shows_its_ends_but_not_its_control_points() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0., 0.], [10., 6.], [25., 9.], [40., 8.], [52., 4.], [60., 0.]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "P", "axis": "x", "angle": "360 deg", "body_name": "Pod"}));
+    let id = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Pod"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sketch = &st.sketch(id).unwrap().sketch;
+    let mut splines = 0;
+    for c in &sketch.curves {
+        let solidcraft_sketch::CurveKind::Spline { pts, control: true, .. } = &c.kind else { continue };
+        splines += 1;
+        let (a, b) = c.kind.ends().unwrap();
+        for &i in pts {
+            assert_eq!(crate::view::sketch_point_visible(sketch, i), i == a || i == b, "point {i} of {:?}", c.kind);
+        }
+    }
+    assert_eq!(splines, 2, "{:?}", sketch.curves);
+    // A drawn control point spline keeps its points.
+    let own = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Own"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sketch = &st.sketch(own).unwrap().sketch;
+    assert!((0..sketch.points.len()).all(|i| crate::view::sketch_point_visible(sketch, i)));
 }
 
 /// A fit spline projected onto a sphere comes from the kernel as rational pieces in Bézier form

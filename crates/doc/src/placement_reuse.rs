@@ -865,11 +865,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
-                && members.iter().all(|m| doc.find_feature_in(m.feature.as_ref(), f.component).is_some_and(|mf| mf.component == f.component))
+                && members.iter().all(|m| doc.feature(m.feature.0).is_some_and(|mf| mf.component == f.component))
                 && !to.is_empty()
                 && to.iter().all(|target| match target {
                     crate::frame::TrimTarget::Member { member, side: _ } => {
-                        doc.find_feature_in(member.feature.as_ref(), f.component).is_some_and(|mf| mf.component == f.component)
+                        doc.feature(member.feature.0).is_some_and(|mf| mf.component == f.component)
                     }
                     crate::frame::TrimTarget::Plane { plane } => local_plane(plane, 0),
                     // A point, line or face may be any model or sketch object: never reused.
@@ -1085,6 +1085,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics do not feed feature evaluation.
         welds: _,
         bend_notes: _,
+        // The names of deleted features only label error messages.
+        deleted_feature_names: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format

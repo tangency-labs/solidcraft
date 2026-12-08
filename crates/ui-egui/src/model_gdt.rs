@@ -594,7 +594,7 @@ fn plane_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[
 /// chosen, for the component; nothing for a plane the component has, which OK makes active.
 fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let source = match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => json!({"plane": name}),
+        Some(Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
         Some(Sel::Face { point, .. }) => json!({"face": [point.x, point.y, point.z]}),
         Some(_) => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         None => match on(app, k, inputs).map(|(on, _)| on) {
@@ -827,7 +827,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
 /// construction plane's, else the one chosen. A picked face shows itself picked.
 fn shown_plane(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Plane> {
     match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => crate::dialogs::plane_by_name(&app.session, name),
+        Some(Sel::Plane { name, feature }) => crate::dialogs::plane_of_pick(&app.session, name, *feature),
         Some(_) => None,
         None => on(app, k, inputs).map(|(_, plane)| plane),
     }

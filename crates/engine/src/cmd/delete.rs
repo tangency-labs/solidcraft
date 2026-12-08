@@ -350,17 +350,18 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 features.push(*id);
             }
-            Sel::Plane { name } => match s.doc.find_feature(name) {
+            // The picked feature by its id when the pick carries one: another can share its name (#28984).
+            Sel::Plane { name, feature } => match s.doc.find_feature(&Sel::pick_key(name, *feature)) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => features.push(f.id),
                 _ => skip("the origin planes can't be deleted".into()),
             },
-            Sel::Axis { name } => match s.doc.find_feature(name) {
+            Sel::Axis { name, feature } => match s.doc.find_feature(&Sel::pick_key(name, *feature)) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => features.push(f.id),
                 _ => skip("the origin axes can't be deleted".into()),
             },
             Sel::SketchMidpoint { .. } => skip("a midpoint belongs to its sketch edge".into()),
             Sel::PlacedSketchPoint { .. } => skip("a point on another copy of a part is deleted in its sketch".into()),
-            Sel::ConstructionPoint { name } => match s.doc.find_feature(name) {
+            Sel::ConstructionPoint { name, feature } => match s.doc.find_feature(&Sel::pick_key(name, *feature)) {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => features.push(f.id),
                 _ => skip(format!("no construction point named \"{name}\"")),
             },
@@ -989,6 +990,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };
@@ -1084,6 +1086,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };

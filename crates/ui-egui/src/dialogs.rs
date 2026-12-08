@@ -2413,6 +2413,71 @@ impl Dialog {
         self.skipped_pattern_members = members;
     }
 
+    /// A non-sketch, non-construction feature clicked in History or Browser Features while a
+    /// pattern or Mirror is picking its objects (`active == 0`) switches Object Type to Features
+    /// so the pick is taken rather than silently ignored (#28549).
+    pub(crate) fn switch_pattern_to_features(&mut self, s: &Session, id: u64) -> bool {
+        if self.active != 0
+            || !is_pattern(&self.kind)
+            || !self.inputs.first().is_some_and(|i| i.accept == BODIES || i.accept == selection::OCCURRENCES)
+            || !s.doc.feature(id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction())
+        {
+            return false;
+        }
+        self.set_pattern_object_type(s, 1);
+        true
+    }
+
+    /// Switch a pattern or Mirror dialog's Object Type (`0` Bodies, `1` Features, `2` Components),
+    /// preserving each type's existing picks in `other_objects`.
+    fn set_pattern_object_type(&mut self, s: &Session, ty: usize) {
+        let Some(inp) = self.inputs.first_mut() else { return };
+        let cur = match inp.accept {
+            selection::FEATURES => 1,
+            selection::OCCURRENCES => 2,
+            _ => 0,
+        };
+        if ty == cur {
+            return;
+        }
+        let from_bodies = cur == 0;
+        inp.accept = match ty {
+            1 => selection::FEATURES,
+            2 => selection::OCCURRENCES,
+            _ => BODIES,
+        };
+        inp.label = objects_label(inp.accept);
+        // The pre-selection moved into this input when the dialog opened, so switching back
+        // restores what that type held instead of losing it; each type keeps its own. Bodies
+        // changed since Components was left become the placements they are in; Bodies left as
+        // they came back (or giving no placement) give the Components kept back; and Components
+        // with none kept take the placements of the Bodies kept.
+        let saved = self.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
+        let items = std::mem::take(&mut inp.items);
+        let next = if ty == 2 {
+            let unchanged = from_bodies && items == self.other_objects[0];
+            if !saved.is_empty() && (!from_bodies || unchanged) {
+                saved
+            } else {
+                let placed = crate::pattern_components::as_placements(s, if from_bodies { &items } else { &self.other_objects[0] });
+                if placed.is_empty() { saved } else { placed }
+            }
+        } else {
+            saved
+        };
+        if let Some(slot) = self.other_objects.get_mut(cur) {
+            *slot = items;
+        }
+        // Bodies keeps a copy of what it came back with, so that leaving it unchanged for
+        // Components can tell (the slot is written again when Bodies is left).
+        if ty == 0 {
+            self.other_objects[0].clone_from(&next);
+        }
+        inp.items = next;
+        self.active = 0;
+        self.error = None;
+    }
+
     /// The chat's picker takes a step or a body clicked in the History or the Browser into the
     /// list that takes it, whichever list is active (#11318): make that list the active one.
     /// Other dialogs keep their active input.
@@ -2612,10 +2677,10 @@ impl Dialog {
             return Some(target);
         }
         // A plane while the profiles are still empty: a new sketch on it.
-        if let Hit::Plane { name, .. } = h
+        if let Hit::Plane { name, feature, .. } = h
             && crate::command_sketch::plane_starts_sketch(self)
         {
-            return Some(Sel::Plane { name: name.clone() });
+            return Some(Sel::Plane { name: name.clone(), feature: *feature });
         }
         let inp = self.active_input()?;
         if self.takes_components() {
@@ -4215,7 +4280,7 @@ thread_local! {
 /// A plane input as a command parameter: an origin/construction plane name or a face plane.
 fn plane_value(s: &Session, sel: Option<&Sel>) -> Option<Value> {
     match sel? {
-        Sel::Plane { name } => Some(json!(name)),
+        Sel::Plane { name, feature } => Some(json!(Sel::pick_key(name, *feature))),
         Sel::Face { body, index, point } => {
             let (_, n) = planar_face(s, body, *index)?;
             Some(json!({"origin": pt(*point), "normal": pt(n)}))
@@ -4503,8 +4568,9 @@ fn is_pattern(k: &Kind) -> bool {
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     // Components creates placements directly, while Edit Feature must redefine a timeline feature.
-    let components = !matches!(d.kind, Kind::Mirror) && d.editing.is_none();
-    let Some(inp) = d.inputs.first_mut() else { return };
+    let components = d.editing.is_none();
+    let mirror = matches!(d.kind, Kind::Mirror);
+    let Some(inp) = d.inputs.first() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
         selection::OCCURRENCES => 2,
@@ -4518,48 +4584,14 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         [crate::tool_form::Field::choice("pat_obj", "Object Type", &mut ty, choices).with_help(tr!("ui.pattern_object_type_tip"))],
     );
     if ty != cur {
-        let from_bodies = cur == 0;
-        inp.accept = match ty {
-            1 => selection::FEATURES,
-            2 => selection::OCCURRENCES,
-            _ => BODIES,
-        };
-        inp.label = objects_label(inp.accept);
-        // The pre-selection moved into this input when the dialog opened, so switching back
-        // restores what that type held instead of losing it; each type keeps its own. Bodies
-        // changed since Components was left become the placements they are in; Bodies left as
-        // they came back (or giving no placement) give the Components kept back; and Components
-        // with none kept take the placements of the Bodies kept.
-        let saved = d.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
-        let items = std::mem::take(&mut inp.items);
-        let next = if ty == 2 {
-            let unchanged = from_bodies && items == d.other_objects[0];
-            if !saved.is_empty() && (!from_bodies || unchanged) {
-                saved
-            } else {
-                let placed = crate::pattern_components::as_placements(s, if from_bodies { &items } else { &d.other_objects[0] });
-                if placed.is_empty() { saved } else { placed }
-            }
-        } else {
-            saved
-        };
-        if let Some(slot) = d.other_objects.get_mut(cur) {
-            *slot = items;
-        }
-        // Bodies keeps a copy of what it came back with, so that leaving it unchanged for
-        // Components can tell (the slot is written again when Bodies is left).
-        if ty == 0 {
-            d.other_objects[0].clone_from(&next);
-        }
-        inp.items = next;
-        d.active = 0;
-        d.error = None;
+        d.set_pattern_object_type(s, ty);
     }
-    if components && ty == 0 {
+    if components && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements that are not a component's first one are placed once, with no timeline feature.
     if components
+        && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
@@ -4835,7 +4867,7 @@ pub(crate) fn component_origin_label(s: &Session, names: crate::prefs::OriginPla
 /// its axis in an axis input, a circle's centre in a point input. An origin plane goes by
 /// the name the preferences give it.
 pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames, d: &Dialog, inp: &SelInput, item: &Sel) -> String {
-    if let Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } = item
+    if let Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } = item
         && let Some(label) = component_origin_label(s, names, name)
     {
         return label;
@@ -4868,8 +4900,8 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Profile { sketch, index } => {
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
-        Sel::Plane { name } => names.label(name).to_string(),
-        Sel::Axis { name } | Sel::ConstructionPoint { name } | Sel::Body { name } => name.clone(),
+        Sel::Plane { name, .. } => names.label(name).to_string(),
+        Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
@@ -4930,7 +4962,12 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
-            | "construct.point.along_path",
+            | "construct.point.along_path"
+            | "construct.axis.through_cylinder"
+            | "construct.axis.normal_to_face"
+            | "construct.axis.two_planes"
+            | "construct.axis.two_points"
+            | "construct.axis.edge",
         keys,
         ..
     } = &d.kind
@@ -5920,6 +5957,9 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
     // The kernel tried smaller radii down to its least and none built: no radius is the cause, so
     // a smaller one, or Largest radius, is no advice (the full refusal stays under Copy details).
     let none_fits = too_large && (error.contains("no smaller radius builds either") || error.contains("sizes tried builds"));
+    // The kernel says no size builds at all (a convex and a concave round meeting at a vertex,
+    // #10876; a face narrowing to a point): another radius is no advice either (#28674).
+    let any_size = error.contains("at any size") || error.contains("of any size fits");
     let fit_mm = solidcraft_engine::kernel::named_blend_fit(error).and_then(solidcraft_engine::kernel::BlendFit::length_mm);
     let corner = error.contains("setback") || error.contains("G2 corner") || error.contains("corner patch");
     let kernel = error.contains("SMLib")
@@ -5927,7 +5967,7 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         || error.contains("not supported yet")
         || error.contains("kernel internal error")
         || error.contains("the rounds would leave openings");
-    if none_fits {
+    if none_fits || (any_size && kernel) {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
@@ -6045,16 +6085,26 @@ fn fill_planes(s: &Session, tools: &[Sel]) -> Vec<(String, cad_values::Plane)> {
     tools
         .iter()
         .filter_map(|t| match t {
-            Sel::Plane { name } => plane_by_name(s, name).map(|pl| (name.clone(), pl)),
+            Sel::Plane { name, feature } => plane_of_pick(s, name, *feature).map(|pl| (name.clone(), pl)),
             _ => None,
         })
         .take(16)
         .collect()
 }
 
-/// The names of the planes among the Boundary Fill tools.
+/// The planes among the Boundary Fill tools, as the command takes them: a construction plane by
+/// its feature id when it was picked (#28984), else by name.
 pub(crate) fn fill_plane_names(tools: &[Sel]) -> Vec<String> {
-    tools.iter().filter_map(|t| if let Sel::Plane { name } = t { Some(name.clone()) } else { None }).collect()
+    tools.iter().filter_map(|t| if let Sel::Plane { name, feature } = t { Some(Sel::pick_key(name, *feature)) } else { None }).collect()
+}
+
+/// The plane a plane pick stands for, as it lies: the picked construction plane by its feature id
+/// when the pick carries one (another feature can share its name, #28984), else by name.
+pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<cad_values::Plane> {
+    match feature {
+        Some(id) => solidcraft_engine::view::construction_planes(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, pl)| pl),
+        None => plane_by_name(s, name),
+    }
 }
 
 /// Which tools hold a point (the low bits) and which side of each plane it is on (from bit 16).
@@ -8007,14 +8057,14 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
     let mut params = match sel {
-        Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
+        Sel::Plane { name, feature } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))) }),
         Sel::Face { .. } => json!({
             "plane": crate::sketch_attachment_ui::face_plane(app, sel).ok_or("Selected face placement no longer exists")?,
             "activate_part": app.preferences.sketch_face_activates_part,
         }),
         _ => return Err("Select an origin plane, construction plane or planar body face".into()),
     };
-    if let Sel::Plane { name } = sel
+    if let Sel::Plane { name, .. } = sel
         && let Some(flip) = flip_toward_viewer(app, name)
     {
         params["flip"] = json!(flip);
@@ -8604,7 +8654,13 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane
             let v = |k: &str| p.get(k).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| Vec3::new(x, y, z));
             on(v("origin").unwrap_or(Vec3::ZERO), v("normal").ok_or("select a plane first")?)
         }
-        Some(Sel::Plane { name }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => {
+        // The construction plane picked, by its feature id: another can share its name (#28984).
+        Some(Sel::Plane { feature: Some(id), .. }) => solidcraft_engine::view::construction_planes(s)
+            .into_iter()
+            .find(|(f, ..)| f == id)
+            .map(|(_, _, pl)| pl)
+            .ok_or_else(|| "unknown plane".into()),
+        Some(Sel::Plane { name, .. }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => {
             solidcraft_kernel::api::Plane::named(name).ok_or_else(|| "unknown plane".into())
         }
         Some(Sel::Face { body, index, point }) => {
@@ -8614,7 +8670,7 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane
         // A construction plane keeps the reach it always had here: a feature answers to its own
         // name before the world planes do (an older design can hold a plane named `Top`), then a
         // datum key, then the origin aliases (#7313 review).
-        Some(Sel::Plane { name }) => solidcraft_engine::view::construction_planes(s)
+        Some(Sel::Plane { name, .. }) => solidcraft_engine::view::construction_planes(s)
             .into_iter()
             .find(|(_, n, _)| n == name)
             .map(|(_, _, pl)| pl)
@@ -9164,7 +9220,7 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
             Some((sketch, point)) => json!({"sketch": sketch.parse::<u64>().ok()?, "point": point}),
             None => json!({"sketch": s.active_sketch?, "point": id}),
         },
-        Sel::ConstructionPoint { name } => json!({"construct_point": name}),
+        Sel::ConstructionPoint { name, feature } => json!({"construct_point": Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -9583,14 +9639,23 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     let target = d.editing.and_then(|(id, _)| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
                     match sels(d, 1).first() {
                         Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
-                        Some(Sel::Plane { name }) => Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(name))),
+                        Some(Sel::Plane { name, feature }) => {
+                            Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))))
+                        }
                         sel => plane_value(s, sel),
                     }
                     .ok_or("the mirror plane must be a plane or a planar face")?
                 }
             };
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), false, &mut p);
+            if d.pattern_uses_components() {
+                // Each picked placement is mirrored itself, whichever of its component it is.
+                let ids: Vec<String> =
+                    sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
+                p["components"] = json!(ids);
+            } else {
+                pattern_objects(s, sels(d, 0), false, &mut p);
+            }
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -9753,7 +9818,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 None => {
                     need(0, "a plane")?;
                     match sels(d, 0).first() {
-                        Some(Sel::Plane { name }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(name)),
+                        Some(Sel::Plane { name, feature }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))),
                         pick => plane_arg(app, pick)?,
                     }
                 }
@@ -9844,7 +9909,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     p.insert((*key).to_string(), Value::Array(refs));
                     continue;
                 }
-                let sel = sels(d, i).first().ok_or_else(|| format!("pick the {}", input.to_lowercase()))?;
+                // A saved reference that no chip can show is still the input's value
+                // (`stored_input_reference_key`): it is kept until a new pick replaces it.
+                let Some(sel) = sels(d, i).first() else {
+                    let Some(saved) = d.extra.get(*key) else { return Err(format!("pick the {}", input.to_lowercase())) };
+                    p.insert((*key).to_string(), saved.clone());
+                    continue;
+                };
                 p.insert(
                     (*key).to_string(),
                     match d.extra.get(*key) {
@@ -9914,6 +9985,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 // The edge itself, so the command finds the face along it and the plane follows
                 // the edge (`axis_param` gives a straight edge as a fixed line).
                 Some(Sel::Edge { point, .. }) if edge_only => json!({"edge": pt(*point)}),
+                // A sketch line by reference, so the plane follows the line when its sketch
+                // changes (#28545): as a fixed line it stayed where the line had been. A sketch
+                // circle or arc has no line; its axis goes on as before.
+                Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
                 Some(x) => axis_param(app, x)?,
                 None => d.extra.get("axis").cloned().ok_or("pick an axis")?,
             };
@@ -9957,7 +10032,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             need(1, "the target")?;
             let mut p = with_single_body(json!({"faces": face_points(0)}), sels(d, 0));
             match sels(d, 1).first() {
-                Some(Sel::Plane { name }) => p["target"] = json!(name),
+                Some(Sel::Plane { name, feature }) => p["target"] = json!(Sel::pick_key(name, *feature)),
                 Some(Sel::Face { point, .. }) => p["target_face"] = pt(*point),
                 _ => return Err("pick a plane or planar face".into()),
             }
@@ -10020,7 +10095,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     }
                     (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
                     // A plane stays a plane, so the bodies follow it when it moves.
-                    (Some(Sel::Plane { name }), _) => p[format!("{key}_plane")] = json!(name),
+                    (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
                     _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),
                 }
             }
@@ -10082,7 +10157,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             // A plane, a planar face's plane, or any other face (its surface extended).
             let p = match sels(d, 1).first() {
-                Some(Sel::Plane { name }) => json!({"body": body, "plane": name}),
+                Some(Sel::Plane { name, feature }) => json!({"body": body, "plane": Sel::pick_key(name, *feature)}),
                 // A face tool with the picked faces or the whole surface body, as they are (#9305).
                 Some(Sel::Face { body: b, point, .. }) if matches!(*sheet, 1 | 2) => {
                     let mode = SPLIT_SHEET_PARAMS.get(*sheet).copied().unwrap_or("extended");
@@ -10271,7 +10346,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let (cut, turned) = section_cut(s, d)?;
             // An origin plane goes by name while it is not turned: the reply then gives its axis.
             let plane = match sels(d, 0).first() {
-                Some(Sel::Plane { name }) if !turned && matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
+                Some(Sel::Plane { name, .. }) if !turned && matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
                 _ => json!({"origin": pt(cut.origin), "normal": pt(cut.normal())}),
             };
             // Save keeps it as a saved section of the design: the one opened, else the next
@@ -10768,6 +10843,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if k == crate::dialogs_new_component::NAME {
                 continue;
             }
+            // Join goes with bodies, the copy's kind and whether it follows with components.
+            if matches!(d.kind, Kind::Mirror)
+                && (if d.pattern_uses_components() { k == "combine" || k == "name" || k == "feature_edit_name" } else { k == "as" || k == "follow" })
+            {
+                continue;
+            }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
                 continue;
@@ -11022,7 +11103,11 @@ fn sketch_holds_curve(st: &solidcraft_engine::doc::ModelState, sketch: u64, id: 
 /// sketch line).
 pub fn axis_of(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
     match sel {
-        Sel::Axis { name } => match name.as_str() {
+        // The construction axis picked, by its feature id: another can share its name (#28984).
+        Sel::Axis { feature: Some(id), .. } => {
+            solidcraft_engine::view::construction_axes(&app.session).into_iter().find(|(f, ..)| f == id).map(|(_, _, o, d)| (o, d))
+        }
+        Sel::Axis { name, .. } => match name.as_str() {
             "X" => Some((Vec3::ZERO, Vec3::X)),
             "Y" => Some((Vec3::ZERO, Vec3::Y)),
             "Z" => Some((Vec3::ZERO, Vec3::Z)),
@@ -11236,7 +11321,7 @@ pub(crate) fn sketch_curve_axis(app: &SolveApp, sel: &Sel, profile_sketch: Optio
 /// repeated curve ids in different sketches cannot select a different axis on evaluation.
 fn selected_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -> Result<Value, String> {
     match sel {
-        Sel::Axis { name } => Ok(json!(name)),
+        Sel::Axis { name, feature } => Ok(json!(Sel::pick_key(name, *feature))),
         Sel::SketchCurve { .. } => sketch_curve_axis(app, sel, profile_sketch),
         _ => axis_param(app, sel),
     }
@@ -11245,7 +11330,7 @@ fn selected_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -
 /// A picked world axis is a persistent reference. A typed X, Y or Z is a direction at the base.
 fn coil_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -> Result<Value, String> {
     match sel {
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Ok(json!({"type":"world","axis":name})),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Ok(json!({"type":"world","axis":name})),
         Sel::Edge { body, index, point } => {
             let s = &app.session;
             let state = s.model.state();
@@ -11317,8 +11402,8 @@ fn same_axis((o1, d1): (Vec3, Vec3), (o2, d2): (Vec3, Vec3)) -> bool {
 /// circular edge or round face by reference, anything else (a sketch line, a straight edge) as
 /// its line.
 pub(crate) fn axis_param(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
-    if let Sel::Axis { name } = sel {
-        return Ok(json!(name));
+    if let Sel::Axis { name, feature } = sel {
+        return Ok(json!(Sel::pick_key(name, *feature)));
     }
     if let Some(r) = round_axis_ref(app, sel) {
         return Ok(r);
@@ -11382,6 +11467,23 @@ impl Refill {
 impl Drop for Refill {
     fn drop(&mut self) {
         REFILL.with(|r| r.set(false));
+    }
+}
+
+/// While a lookup that already holds world coordinates asks the helpers below: they read a
+/// refill's points as saved and place them (`stored_on`), so a point that is in the world
+/// already must not be placed again. The refill comes back when this is dropped.
+struct WorldRefill(bool);
+
+impl WorldRefill {
+    fn start() -> WorldRefill {
+        WorldRefill(REFILL.with(|r| r.replace(false)))
+    }
+}
+
+impl Drop for WorldRefill {
+    fn drop(&mut self) {
+        REFILL.with(|r| r.set(self.0));
     }
 }
 
@@ -11653,9 +11755,9 @@ pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> 
             Some((item, snap)) => snap_ref(app, item, snap)?,
             None => json!({"vertex": pt(*point)}),
         },
-        Sel::Plane { name } => json!({"plane": name}),
-        Sel::Axis { name } => json!({"axis": name}),
-        Sel::ConstructionPoint { name } => json!({"construct_point": name}),
+        Sel::Plane { name, feature } => json!({"plane": Sel::pick_key(name, *feature)}),
+        Sel::Axis { name, feature } => json!({"axis": Sel::pick_key(name, *feature)}),
+        Sel::ConstructionPoint { name, feature } => json!({"construct_point": Sel::pick_key(name, *feature)}),
         // Picked across sketches as "<sketch id>:<point id>".
         Sel::SketchPoint { id } => match id.split_once(':').and_then(|(sk, p)| Some((sk.parse::<u64>().ok()?, p))) {
             Some((sketch, point)) => json!({"sketch": sketch, "point": point}),
@@ -11763,7 +11865,7 @@ fn angle_plane_from_line(app: &SolveApp, d: &Dialog, direction_only: bool) -> Re
 /// A picked plane or planar face as `construct.plane.*` takes it.
 fn plane_arg(app: &SolveApp, sel: Option<&Sel>) -> Result<Value, String> {
     match sel {
-        Some(Sel::Plane { name }) => Ok(json!(name)),
+        Some(Sel::Plane { name, feature }) => Ok(json!(Sel::pick_key(name, *feature))),
         Some(face @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, face).ok_or("the picked face is no longer in the model".into()),
         _ => Err("pick an origin or construction plane, or a planar face".into()),
     }
@@ -11790,6 +11892,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
 /// reference).
 pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(sel) = d.inputs.get(1).and_then(|i| i.items.first()) {
+        // A sketch line goes to the command as a reference (#28545), and the command turns about
+        // it in the direction the model gives every followed axis: the handle turns the same way.
+        if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
+            return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
+        }
         return axis_of(app, sel);
     }
     let stored = d.extra.get("axis")?;
@@ -11801,13 +11908,13 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     }
     // A name, or a saved reference the dialog keeps until a new pick replaces it.
     let sel = match stored {
-        Value::String(name) => Some(Sel::Axis { name: name.clone() }),
+        Value::String(name) => Some(Sel::Axis { name: name.clone(), feature: None }),
         other => {
             use solidcraft_engine::doc::construct::GeoRef;
             let reference = serde_json::from_value::<GeoRef>(other.clone()).ok()?;
             match &reference {
-                GeoRef::Axis { name } => Some(Sel::Axis { name: name.to_string() }),
-                GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone() }),
+                GeoRef::Axis { feature } => construction_pick(&app.session, feature.0),
+                GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone(), feature: None }),
                 _ => model_axis_sel(&app.session, &reference),
             }
         }
@@ -11826,11 +11933,17 @@ fn point_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Opti
         GeoRef::SketchPoint { sketch, point } => Some(Sel::SketchPoint { id: format!("{sketch}:{point}") }),
         // Shown where it was picked; the dialog keeps the saved reference (`extra.through`).
         GeoRef::Snap { at, .. } => Some(Sel::Vertex { body: String::new(), point: *at }),
-        GeoRef::ConstructPoint { name } => Some(Sel::ConstructionPoint { name: name.to_string() }),
+        GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0),
         GeoRef::Origin => Some(Sel::Vertex { body: String::new(), point: Vec3::ZERO }),
         GeoRef::Point { p } => Some(Sel::Vertex { body: String::new(), point: *p }),
         _ => None,
     }
+}
+
+/// A saved construction reference back into a dialog pick: the feature by its id, under the name
+/// it has now (#28953). Nothing for a feature that is gone.
+fn construction_pick(s: &Session, feature: u64) -> Option<Sel> {
+    s.doc.feature(feature).map(solidcraft_engine::browser_find::construction_sel)
 }
 
 /// A feature's axis on an edge or round face of the model back into a dialog pick: the edge or
@@ -11848,12 +11961,12 @@ pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct:
 /// Refill the same axis selection for Revolve and Coil when editing a feature.
 pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: Option<u64>) -> Option<Sel> {
     match axis {
-        AxisRef::World { axis } => Some(Sel::Axis { name: axis.to_ascii_uppercase() }),
-        AxisRef::SketchAxis { axis } => Some(Sel::Axis { name: axis.to_ascii_lowercase() }),
+        AxisRef::World { axis } => Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }),
+        AxisRef::SketchAxis { axis } => Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }),
         AxisRef::SketchLine { curve, sketch } => Some(crate::selection::curve_pick(curve, sketch.or(profile_sketch)?, s.active_sketch)),
-        AxisRef::Model { geo: solidcraft_engine::doc::construct::GeoRef::Datum { datum } } => Some(Sel::Axis { name: datum.key() }),
+        AxisRef::Model { geo: solidcraft_engine::doc::construct::GeoRef::Datum { datum } } => Some(Sel::Axis { name: datum.key(), feature: None }),
         AxisRef::Model { geo } => model_axis_sel(s, geo),
-        AxisRef::Construction { name } => Some(Sel::Axis { name: name.to_string() }),
+        AxisRef::Construction { feature } => construction_pick(s, feature.0),
         AxisRef::Line { .. } => None,
     }
 }
@@ -11863,9 +11976,8 @@ pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: O
 fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     use solidcraft_engine::doc::construct::GeoRef;
     Some(match reference {
-        GeoRef::World { axis } => Sel::Axis { name: axis.clone() },
-        GeoRef::Axis { name } => Sel::Axis { name: name.to_string() },
-        GeoRef::ConstructPoint { name } => Sel::ConstructionPoint { name: name.to_string() },
+        GeoRef::World { axis } => Sel::Axis { name: axis.clone(), feature: None },
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0)?,
         GeoRef::SketchPoint { sketch, point } => Sel::SketchPoint { id: format!("{sketch}:{point}") },
         GeoRef::SketchCurve { sketch, curve } => Sel::SketchCurve { id: curve.clone(), sketch: Some(*sketch) },
         GeoRef::Vertex { at, .. } => Sel::Vertex { body: String::new(), point: *at },
@@ -11895,8 +12007,8 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
 
 pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     match pl {
-        PlaneRef::Origin { name } => Some(Sel::Plane { name: name.clone() }),
-        PlaneRef::Construction { feature, .. } => s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone() }),
+        PlaneRef::Origin { name } => Some(Sel::Plane { name: name.clone(), feature: None }),
+        PlaneRef::Construction { feature, .. } => s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) }),
         PlaneRef::Custom { plane } => face_sel(s, plane.origin),
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),
@@ -11936,11 +12048,11 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
                 "RIGHT" => "YZ",
                 _ => name,
             };
-            Some(Sel::Plane { name: if path.is_empty() { name.clone() } else { solidcraft_engine::origins::key(&path, item) } })
+            Some(Sel::Plane { name: if path.is_empty() { name.clone() } else { solidcraft_engine::origins::key(&path, item) }, feature: None })
         }
         PlaneRef::Datum { datum } => {
             d.extra.insert(extra_key.into(), json!(datum.key()));
-            Some(Sel::Plane { name: datum.key() })
+            Some(Sel::Plane { name: datum.key(), feature: None })
         }
         _ => plane_sel(s, base),
     };
@@ -12849,7 +12961,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let mut items: Vec<Sel> = tools.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
             // A component's origin plane is kept by its datum key, as Offset Plane refills it.
             items.extend(planes.iter().filter_map(|pl| match pl {
-                PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key() }),
+                PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key(), feature: None }),
                 other => plane_sel(s, other),
             }));
             let tool_names = solidcraft_engine::doc::plain(tools);
@@ -13013,7 +13125,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         match world_axis(dir.0) {
                             Some(name) => {
                                 if let Some(inp) = d.inputs.get_mut(i + 1) {
-                                    inp.items = vec![Sel::Axis { name }];
+                                    inp.items = vec![Sel::Axis { name, feature: None }];
                                 }
                             }
                             None => {
@@ -13047,8 +13159,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
                     let pick = match (axis_ref, axis_feature) {
                         (Some(g), _) => model_axis_sel(s, g),
-                        (None, Some(name)) => Some(Sel::Axis { name: name.to_string() }),
-                        (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name }),
+                        (None, Some(feature)) => construction_pick(s, feature.0),
+                        (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
                     };
                     match (pick, axis_ref) {
                         (Some(pick), _) => {
@@ -13307,6 +13419,41 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
+        // Every axis is made of picks: its own form comes back with each one shown, and the exact
+        // saved references are kept until a new pick replaces them (#28024).
+        FeatureKind::ConstructionAxis { .. } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionAxis { def } = &world else { return None };
+            let (command, refs) = solidcraft_engine::cmd::picked_axis_refs(def);
+            let mut d = start(command)?;
+            // An edit starts from the saved axis, including when the new dialog uses preselection.
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            let keys = match &d.kind {
+                Kind::Construct { keys, .. } => keys.clone(),
+                _ => return None,
+            };
+            for (key, reference) in refs {
+                // The exact saved reference is the input's value until a new pick replaces it,
+                // shown or not: a reference no chip can stand for (a component origin, a plane
+                // with no face under it) still completes an unchanged edit.
+                let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
+                let Ok(saved) = serde_json::to_value(reference) else { continue };
+                // The reference here is in the world already, so the lookups must not place it
+                // again (`stored_on` reads a refill's points as saved).
+                let pick = {
+                    let _world = WorldRefill::start();
+                    saved_pick(s, reference)
+                };
+                if let Some(pick) = pick {
+                    input.items = vec![pick];
+                }
+                d.extra.insert(key.into(), saved);
+            }
+            d
+        }
         FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
@@ -13344,7 +13491,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     Some(crate::selection::curve_pick(curve, *sketch, s.active_sketch))
                 }
                 Some(g) => model_axis_sel(s, g),
-                None => world_axis(*axis_dir).filter(|_| at_zero).map(|name| Sel::Axis { name }),
+                None => world_axis(*axis_dir).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
             };
             match (pick, line) {
                 (Some(pick), _) => {
@@ -14228,8 +14375,8 @@ mod refused_ok_tests {
     fn selected_plane_axis_and_angle_build_a_preview() {
         let app = SolveApp::new(Session::default(), Default::default());
         let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
-        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into() }];
-        dialog.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+        dialog.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
         if let Kind::AnglePlane { angle, .. } = &mut dialog.kind {
             *angle = "30 deg".into();
         }
@@ -14322,8 +14469,44 @@ mod refused_ok_tests {
         assert!(params.get("base").is_none(), "{params}");
         let mut session = app.session.scratch();
         session.execute(id, params).expect("the command makes the plane from the edge");
-        dialog.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+        dialog.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
         assert_eq!(preview_commands(&app, &dialog).err().as_deref(), Some("select a plane first"));
+    }
+
+    /// #28545: with a plane picked too, a sketch line as the axis goes to the command by
+    /// reference, not as the fixed line it lies on now, so the plane follows the sketch. Edit
+    /// Feature shows the line again.
+    #[test]
+    fn a_plane_and_a_sketch_line_build_a_plane_that_keeps_the_line() {
+        let mut session = Session::default();
+        let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        session.execute("sketch.line", &json!({"points":[[0,10],[30,10]],"ids":["hinge"]})).unwrap();
+        session.execute("sketch.line", &json!({"points":[[30,20],[0,20]],"ids":["back"]})).unwrap();
+        session.execute("sketch.finish", &json!({})).unwrap();
+        let mut app = SolveApp::new(session, Default::default());
+        let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+        dialog.inputs[0].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+        let commands = preview_commands(&app, &dialog).expect("a plane and a sketch line form a command");
+        let (id, params) = commands.first().unwrap();
+        assert_eq!(params["axis"], json!({"sketch": sketch, "curve": "hinge"}), "the line by reference: {params}");
+        assert_eq!(params["base"], json!("XZ"), "{params}");
+        app.session.execute(id, params).expect("the command makes the plane");
+        let made = app.session.doc.features.last().unwrap();
+        let FeatureKind::ConstructionPlane { plane: solidcraft_engine::doc::PlaneRef::AtAngle { line, .. } } = &made.kind else {
+            panic!("{:?}", made.kind)
+        };
+        assert!(
+            matches!(line.as_deref(), Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { curve, .. }) if curve == "hinge"),
+            "the feature keeps the line: {line:?}"
+        );
+        let edit = for_feature(&app, made.id, None).expect("the plane edits");
+        assert!(matches!(&edit.inputs[1].items[..], [Sel::SketchCurve { id, .. }] if id == "hinge"), "{:?}", edit.inputs[1].items);
+        // A line drawn right to left: the handle turns about the direction the model gives the
+        // followed line (+X), not the way the line was drawn, so it turns as the plane does.
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "back".into(), sketch: Some(sketch) }];
+        let (_, dir) = angle_axis(&app, &dialog).expect("the line is an axis");
+        assert!(dir.x > 0.99, "{dir:?}");
     }
 
     /// A box, and a hole dialog with a position picked on its top.
@@ -15584,7 +15767,7 @@ mod construct_ask_tests {
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
         assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane"]);
-        d.inputs[1].items = vec![Sel::Plane { name: "XZ".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         if let Kind::TangentPlane { angle } = &mut d.kind {
             *angle = "30 deg".into();
         }
@@ -15598,7 +15781,7 @@ mod construct_ask_tests {
         assert!(pl.normal().cross(n).len() < 1e-6 && (pl.origin - n * 10.0).dot(n).abs() < 1e-6, "{pl:?}");
         let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
         assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
-        assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into() }]);
+        assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
     }
 }
@@ -15691,7 +15874,7 @@ mod section_plane_tests {
         assert!(h.app.session.model.rename_feature(&h.app.session.doc, id), "the model follows the rename");
         h.step(&json!({"start":"inspect.section"})).unwrap();
         h.frames(2);
-        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: "Top".into() });
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: "Top".into(), feature: None });
         let d = h.app.dialog.as_ref().expect("the section dialog opens");
         let commands = dialog_commands(&h.app, d).unwrap();
         let (cmd, p) = commands.first().unwrap();
@@ -15713,13 +15896,15 @@ mod section_plane_tests {
         h.app.run("browser.visibility", json!({"tree_folders":[origins::folder(&[occurrence])],"visible":true})).unwrap();
         h.step(&json!({"start":"inspect.section"})).unwrap();
         h.frames(2);
-        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: origins::key(&[occurrence], "XY") });
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0]
+            .items
+            .push(Sel::Plane { name: origins::key(&[occurrence], "XY"), feature: None });
         let d = h.app.dialog.as_ref().expect("the section dialog opens");
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"]["origin"], json!([0.0, 0.0, 5.0]), "the datum follows its placement: {p}");
         h.app.dialog.as_mut().expect("the section dialog stays open").inputs[0].items.clear();
-        h.app.dialog.as_mut().expect("the section dialog stays open").inputs[0].items.push(Sel::Plane { name: "XY".into() });
+        h.app.dialog.as_mut().expect("the section dialog stays open").inputs[0].items.push(Sel::Plane { name: "XY".into(), feature: None });
         let d = h.app.dialog.as_ref().expect("the section dialog stays open");
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();

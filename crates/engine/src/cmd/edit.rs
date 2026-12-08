@@ -787,28 +787,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name == old {
         return reply(cmd, TimelineRenameResult { feature: id, name: name.to_string(), param_warnings: Vec::new() });
     }
-    // The references that follow are those that find this feature by the old name: a reference
-    // looks in its own feature's component first, then in the whole design (#11258). A reference
-    // that finds another component's feature of the old name keeps reading that feature.
-    let finds_this = |reader: &Feature| {
-        let named = |f: &&Feature| f.name == old;
-        let found = s.doc.features.iter().filter(named).find(|f| f.component == reader.component);
-        found.or_else(|| s.doc.features.iter().find(named)).is_some_and(|f| f.id == id)
-    };
-    let readers: std::collections::BTreeSet<u64> = s.doc.features.iter().filter(|f| finds_this(f)).map(|f| f.id).collect();
     let names = BTreeMap::from([(old.clone(), name.to_string())]);
     let sketches = BTreeMap::new();
     let doc = s.doc_mut();
     if let Some(f) = doc.feature_mut(id) {
         f.name = name.to_string();
     }
-    for f in doc.features.iter_mut().filter(|f| readers.contains(&f.id)) {
+    for f in doc.features.iter_mut() {
         f.kind.remap_refs(&sketches, &names);
     }
-    doc.rename_feature_keys(&old, name, &readers);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
-        if let Sel::Plane { name: n } = sel
+        if let Sel::Plane { name: n, .. } = sel
             && *n == old
         {
             *n = name.to_string();

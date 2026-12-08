@@ -480,17 +480,17 @@ fn hash_feature_sel(sel: &solidcraft_engine::Sel, h: &mut impl Hasher) -> bool {
             id.hash(h);
             true
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             2u8.hash(h);
             name.hash(h);
             true
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             3u8.hash(h);
             name.hash(h);
             true
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             4u8.hash(h);
             name.hash(h);
             true

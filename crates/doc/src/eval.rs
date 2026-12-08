@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -723,13 +723,44 @@ impl ModelBody {
         self.plan_mesh_at(crate::display_quality::current())
     }
 
-    /// The display plan's mesh at a given display quality.
+    /// The display plan's mesh at a given display quality. At the level that plans at the
+    /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
+    /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
         self.plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
-                None => self.display_plan_at(q).and_then(|plan| self.body.mesh_of(&plan).ok()).map(Arc::new),
+                None => {
+                    // Planned first, as before: no plan is still no mesh, and the plan's cell is
+                    // filled as it was.
+                    let plan = self.display_plan_at(q)?;
+                    // The reference mesh is `self.body.mesh(t)` at `t` = (display_tol,
+                    // DISPLAY_ANGLE) ([`placed_mesh::reference_mesh`]), and for a body solidcore
+                    // plans itself (not a mesh body, not one another kernel holds, not a placed
+                    // copy showing its original's mesh moved) `Body::mesh(t)` is
+                    // `mesh_of(mesh_plan_shared(t))`, made here, kept by the body's memo or
+                    // found in the kernel's recent meshes, to the bit. The plan here is
+                    // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
+                    // both tolerances have the same bits (Normal, for a finite size), both
+                    // meshes are the same function of the same inputs. An empty reference (the
+                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // taken when made: making it here would plan the body a second time.
+                    let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
+                    let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
+                    if let Some(reference) = self.mesh.get()
+                        && reference.triangle_count() != 0
+                        && !self.body.is_mesh()
+                        && self.body.held_body().is_none()
+                        && self.body.display_share().is_none()
+                        && reference_tolerance.key() == plan_tolerance.key()
+                    {
+                        return Some(reference.clone());
+                    }
+                    #[cfg(test)]
+                    cost_tests::count_plan_mesh();
+                    self.body.mesh_of(&plan).ok().map(Arc::new)
+                }
             })
             .clone()
     }
@@ -911,11 +942,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -926,32 +953,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
@@ -3115,6 +3132,18 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
     /// Whether this result's state was omitted from a thinned model cache and has not been
     /// reconstructed by [`Model::evaluate`] yet.
     pub fn is_unkept(&self) -> bool {
@@ -4911,8 +4940,8 @@ impl PlacementReads {
         }
     }
 
-    fn link(&mut self, doc: &Document, comp: u64, st: Option<&ModelState>, source: &solidcraft_sketch::LinkSource) {
-        self.link_with_pins(doc, comp, st, source, &std::collections::BTreeSet::new());
+    fn link(&mut self, doc: &Document, st: Option<&ModelState>, source: &solidcraft_sketch::LinkSource) {
+        self.link_with_pins(doc, st, source, &std::collections::BTreeSet::new());
     }
 
     /// [`PlacementReads::link`], omitting source sketches whose relative placement to the author
@@ -4920,7 +4949,6 @@ impl PlacementReads {
     fn link_with_pins(
         &mut self,
         doc: &Document,
-        comp: u64,
         st: Option<&ModelState>,
         source: &solidcraft_sketch::LinkSource,
         pinned_sketches: &std::collections::BTreeSet<u64>,
@@ -4950,31 +4978,31 @@ impl PlacementReads {
                 self.body(doc, st, body);
             }
             L::Intersection { a, b } => {
-                self.link_with_pins(doc, comp, st, a, pinned_sketches);
-                self.link_with_pins(doc, comp, st, b, pinned_sketches);
+                self.link_with_pins(doc, st, a, pinned_sketches);
+                self.link_with_pins(doc, st, b, pinned_sketches);
             }
             L::FaceOffset { body, from, .. } => {
                 self.body(doc, st, body);
-                self.link_with_pins(doc, comp, st, from, pinned_sketches);
+                self.link_with_pins(doc, st, from, pinned_sketches);
             }
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
             // that component is placed (#12075).
-            L::Plane { name } if Plane::named(name).is_none() => match doc.find_feature_in(name, comp) {
+            L::Plane { name } if Plane::named(name).is_none() => match doc.find_feature(name) {
                 Some(plane) => {
                     self.components.insert(plane.component);
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { name } => match doc.find_feature_in(name, comp) {
-                Some(point) => {
-                    self.components.insert(point.component);
+            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => match doc.feature(*feature) {
+                Some(construct) => {
+                    self.components.insert(construct.component);
                 }
                 None => self.all = true,
             },
             L::Plane { name } => {
                 if Plane::named(name).is_none() {
-                    match doc.find_feature_in(name, comp) {
+                    match doc.find_feature(name) {
                         Some(plane) => {
                             self.components.insert(plane.component);
                         }
@@ -4987,7 +5015,7 @@ impl PlacementReads {
                     if let Some(datum) = crate::construct::DatumRef::parse_key(name) {
                         self.paths.push(datum.path);
                     } else {
-                        match doc.find_feature_in(name, comp) {
+                        match doc.find_feature(name) {
                             Some(axis) => {
                                 self.components.insert(axis.component);
                             }
@@ -5013,7 +5041,7 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature_in(name.as_ref(), comp) {
+            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -5519,7 +5547,14 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::ConstructionPoint { .. } => None,
         // In the sketch's own frame (construction axes it names are in its key), or text. A view
         // edge is refused in a model sketch, whatever the model holds.
-        L::Origin | L::Axis { .. } | L::SketchAxis { .. } | L::Plane { .. } | L::Text { .. } | L::ViewEdge { .. } => Some(()),
+        L::Origin
+        | L::Axis { .. }
+        | L::ConstructionAxis { .. }
+        | L::SketchAxis { .. }
+        | L::Plane { .. }
+        | L::ConstructionPlane { .. }
+        | L::Text { .. }
+        | L::ViewEdge { .. } => Some(()),
     }
 }
 
@@ -5695,8 +5730,8 @@ impl Feature {
                     read.sketches.push(*axis_sk);
                     Some(())
                 }
-                crate::AxisRef::Construction { name } => {
-                    if !doc.find_feature_in(name.as_ref(), self.component).is_some_and(|x| x.component == self.component) {
+                crate::AxisRef::Construction { feature } => {
+                    if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
                         return None;
                     }
                     Some(())
@@ -7003,8 +7038,8 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
 fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoRef, out: &mut std::collections::BTreeSet<u64>) {
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
-        crate::construct::GeoRef::Axis { name } | crate::construct::GeoRef::ConstructPoint { name } => {
-            if let Some(owner) = doc.find_feature_in(name.as_ref(), comp).map(|f| f.component)
+        crate::construct::GeoRef::Axis { feature } | crate::construct::GeoRef::ConstructPoint { feature } => {
+            if let Some(owner) = doc.feature(feature.0).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -7260,10 +7295,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // The Coil reads the axis in its own frame, using the same owner as axis evaluation.
         let owner = match axis {
             AxisRef::World { .. } => Some(0),
-            AxisRef::Construction { name } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { name } } => st
-                .and_then(|st| {
-                    crate::construct::named_construct(Some(doc), st, name, f.component, |g| matches!(g, crate::construct::ConstructGeom::Axis { .. }))
-                })
+            AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
+                .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
                 .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
@@ -7295,8 +7328,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     reads.sketch(doc, *sketch);
                 }
             }
-            AxisRef::Construction { name } => {
-                if let Some(owner) = doc.find_feature_in(name.as_ref(), f.component).map(|feature| feature.component)
+            AxisRef::Construction { feature } => {
+                if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -7593,8 +7626,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                                 reads.components.insert(src.component);
                             }
                         }
-                        AxisRef::Construction { name } => {
-                            if let Some(owner) = doc.find_feature_in(name.as_ref(), src.component).map(|feature| feature.component)
+                        AxisRef::Construction { feature } => {
+                            if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -7732,18 +7765,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                         }
                     }
                     has_captured_anchor = true;
-                    reads.link_with_pins(doc, f.component, st, &link.source, &pinned);
+                    reads.link_with_pins(doc, st, &link.source, &pinned);
                     continue;
                 }
                 match &link.placement {
                     // Read at that placement, not at its component's first one.
                     Some(p) => reads.placed.push((p.author.clone(), p.source.clone())),
-                    None => reads.link(doc, f.component, st, &link.source),
+                    None => reads.link(doc, st, &link.source),
                 }
             }
             // The face's placement can move independently of the sketch's component.
             for plane in sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()) {
-                reads.link(doc, f.component, st, &plane.source);
+                reads.link(doc, st, &plane.source);
             }
         }
         // Each end is read as a sketch on a face is: in the frame it was capped in, its member
@@ -9906,6 +9939,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
@@ -14958,7 +14996,7 @@ pub(crate) fn revolve_axis(
     ss: &SolvedSketch,
     axis: &AxisRef,
     st: &ModelState,
-    construct: &dyn Fn(&str) -> Result<(Vec3, Vec3)>,
+    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
     sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
 ) -> Result<(Vec2, Vec2)> {
     match axis {
@@ -14999,8 +15037,8 @@ pub(crate) fn revolve_axis(
             let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
             line_in_sketch_plane(ss, o, d)
         }
-        AxisRef::Construction { name } => {
-            let (o, d) = construct(name)?;
+        AxisRef::Construction { feature } => {
+            let (o, d) = construct(*feature)?;
             line_in_sketch_plane(ss, o, d)
         }
     }
@@ -15043,11 +15081,13 @@ fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(V
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
 /// of the face it is attached to (#12075). The point is kept in its own component's frame.
-pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<Vec3> {
-    let c = crate::construct::named_construct(Some(doc), st, name, author, |g| matches!(g, crate::construct::ConstructGeom::Point(_)))
-        .ok_or_else(|| DocError::Unknown(format!("construction point `{name}` (it must come earlier in the timeline)")))?;
+pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, author: u64, frame: &Mat) -> Result<Vec3> {
+    let c =
+        st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+            DocError::Unknown(format!("construction point `{}` (it must come earlier in the timeline)", doc.feature_label(feature.0)))
+        })?;
     let crate::construct::ConstructGeom::Point(p) = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction point")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction point", c.name)));
     };
     if doc.occurrences.is_empty() {
         return Ok(*p);
@@ -15064,24 +15104,41 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str,
     Ok(crate::apply_point(&relative, *p))
 }
 
-/// A construction axis `name` of the timeline so far, as evaluated, in the frame of component
-/// `comp`: a point on it and its direction. Without a document (`doc` None) it is taken in its
-/// own component's frame.
-pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, name: &str, comp: u64) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(doc, st, name, comp, None)
+/// The construction axis `feature` of the timeline so far, as evaluated, in the frame of
+/// component `comp`: a point on it and its direction. Without a document (`doc` None) it is
+/// taken in its own component's frame.
+pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(doc, st, feature, comp, None)
 }
 
 /// [`construction_axis_in`] in an explicit `frame` placing `author` in the world (for a sketch on
 /// a face or occurrence, #9324/#12075).
-pub(crate) fn construction_axis_in_frame(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(Some(doc), st, name, author, Some(frame))
+pub(crate) fn construction_axis_in_frame(
+    doc: &Document,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: &Mat,
+) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(Some(doc), st, feature, author, Some(frame))
 }
 
-fn construction_axis_in_with(doc: Option<&Document>, st: &ModelState, name: &str, author: u64, frame: Option<&Mat>) -> Result<(Vec3, Vec3)> {
-    let c = crate::construct::named_construct(doc, st, name, author, |g| matches!(g, crate::construct::ConstructGeom::Axis { .. }))
-        .ok_or_else(|| DocError::Unknown(format!("construction axis `{name}` (it must come earlier in the timeline)")))?;
+fn construction_axis_in_with(
+    doc: Option<&Document>,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: Option<&Mat>,
+) -> Result<(Vec3, Vec3)> {
+    // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
+    let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
+    let c = st
+        .construct
+        .iter()
+        .find(|c| c.feature == feature.0)
+        .ok_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
     let Some(doc) = doc else { return Ok((*origin, *dir)) };
     let owner = doc.feature(c.feature).map_or(0, |f| f.component);
@@ -18952,20 +19009,16 @@ fn feature_tools_with_constructor(
             // edge, a cylinder, a flat end face's round outline), as the model is now.
             let mut picked_diameter = None;
             let (base, direction) = match axis_ref {
-                Some(AxisRef::Construction { name }) => {
-                    let found = crate::construct::named_construct(Some(doc), st, name, f.component, |g| {
-                        matches!(g, crate::construct::ConstructGeom::Axis { .. })
-                    });
+                Some(AxisRef::Construction { feature }) => {
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
-                        (doc.feature(found?.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
+                        let axis = st.construct.iter().find(|axis| axis.feature == feature.0)?;
+                        (doc.feature(axis.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
                     });
                     if let Some(frame) = recorded {
                         // The axis belongs to the transferred profile: read both through the
                         // same recorded boundary, not the profile's current component placement.
-                        let Some(crate::construct::ConstructGeom::Axis { origin, dir: direction }) = found.map(|c| c.geom.clone()) else {
-                            return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
-                        };
+                        let (origin, direction) = construction_axis_in(None, st, *feature, f.component)?;
                         // line_in_frame maps into its argument's local frame. Its argument must
                         // therefore be the inverse of the owner-to-feature transfer frame.
                         let inverse = solidcraft_kernel::affine::inverse(&frame)
@@ -18975,7 +19028,7 @@ fn feature_tools_with_constructor(
                         (origin.into(), direction.into())
                     } else {
                         // An independent axis still follows its live component placement.
-                        construction_axis_in(Some(doc), st, name, f.component)?
+                        construction_axis_in(Some(doc), st, *feature, f.component)?
                     }
                 }
                 Some(AxisRef::Model { geo }) => match geo {
@@ -20457,7 +20510,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -22214,7 +22267,7 @@ fn source_pattern_transforms(
             // else through its origin, whose expressions follow the parameters (#10852).
             let (origin, axis) = match (axis_ref, axis_feature) {
                 (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
-                (None, Some(name)) => construction_axis_in(Some(doc), st, name, component)?,
+                (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
                 (None, None) => {
                     let [x, y, z] = origin;
                     let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
@@ -27622,10 +27675,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }
@@ -29889,7 +29945,14 @@ fn link_reads_own_frames(link: &solidcraft_sketch::Link) -> bool {
     use solidcraft_sketch::LinkSource;
     link.frozen
         || (link.placement.is_some() && link.sketch_placements.is_empty())
-        || matches!(link.source, LinkSource::Text { .. } | LinkSource::SketchAxis { .. } | LinkSource::Origin | LinkSource::Axis { .. })
+        || matches!(
+            link.source,
+            LinkSource::Text { .. }
+                | LinkSource::SketchAxis { .. }
+                | LinkSource::Origin
+                | LinkSource::Axis { .. }
+                | LinkSource::ConstructionAxis { .. }
+        )
 }
 
 /// Whether `plane` is given by the origin planes and numbers alone.

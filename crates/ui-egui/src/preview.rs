@@ -1349,15 +1349,19 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
-/// Whether a pattern places components again: its copies are placements, which only the placed
-/// world shows (#22942).
+/// Whether a pattern or a mirror places components again: its copies are placements, which only
+/// the placed world shows (#22942, #8400).
 fn places_components(command: &str, params: &Value) -> bool {
     let (command, params) = match command {
         "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
         _ => (command, params),
     };
-    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
-        && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
+        && ["components", "occurrences"].iter().any(|key| match params.get(*key) {
+            Some(Value::Array(list)) => !list.is_empty(),
+            Some(Value::String(name)) => !name.is_empty(),
+            _ => false,
+        })
 }
 
 /// Evaluate the commands on the scratch session and build the preview scene.
@@ -3442,7 +3446,7 @@ mod tests {
         let pick = |h: &mut Harness, plane: &str| {
             let d = h.app.dialog.as_mut().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
         };
         // The operation once the preview of the current picks is in and has set it.
         let operation = |h: &mut Harness| {
@@ -3486,7 +3490,7 @@ mod tests {
         let ok_now = |h: &mut Harness, plane: &str| {
             let mut d = h.app.dialog.take().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
             decide_mirror_operation(&mut h.app, &mut d);
             h.app.dialog = Some(d);
         };
@@ -3496,7 +3500,7 @@ mod tests {
         assert_eq!(combine(&h), Some(false), "apart: New Body");
         // About the face again, New Body picked by hand before any preview: OK keeps it.
         let mut d = h.app.dialog.take().unwrap();
-        d.inputs[1].items = vec![Sel::Plane { name: "Face".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
         d.extra.insert("combine".into(), json!(false));
         mirror_operation_picked(&mut h.app, &d);
         decide_mirror_operation(&mut h.app, &mut d);

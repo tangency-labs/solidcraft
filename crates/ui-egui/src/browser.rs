@@ -1363,16 +1363,16 @@ fn sel_of_key(k: &str) -> Option<Sel> {
     if let Some(name) = k.strip_prefix("origin:") {
         return match name {
             "O" => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string() }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string(), feature: None }),
             _ => None,
         };
     }
     if let Some((_, item)) = solidcraft_engine::origins::item(k) {
         return match item {
-            "O" => Some(Sel::ConstructionPoint { name: k.to_string() }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string() }),
+            "O" => Some(Sel::ConstructionPoint { name: k.to_string(), feature: None }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string(), feature: None }),
             _ => None,
         };
     }
@@ -1643,9 +1643,9 @@ impl Lit {
                         None => continue,
                     }
                 }
-                Sel::Plane { name } => Thing::Plane(name.clone()),
-                Sel::Axis { name } => Thing::Axis(name.clone()),
-                Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+                Sel::Plane { name, .. } => Thing::Plane(name.clone()),
+                Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+                Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
                 Sel::Occurrence { path } if !path.is_empty() => {
                     if follows {
                         paths.push(path.clone());
@@ -1667,8 +1667,8 @@ impl Lit {
                 | Hit::Profile { sketch, .. },
             ) => Some(Thing::Sketch(*sketch)),
             Some(Hit::Plane { name, .. }) => Some(Thing::Plane(name.clone())),
-            Some(Hit::Axis { name }) => Some(Thing::Axis(name.clone())),
-            Some(Hit::ConstructionPoint { name }) => Some(Thing::Point(name.clone())),
+            Some(Hit::Axis { name, .. }) => Some(Thing::Axis(name.clone())),
+            Some(Hit::ConstructionPoint { name, .. }) => Some(Thing::Point(name.clone())),
             Some(Hit::PointCloudPoint { .. }) => None,
             Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. }) => None,
             None => {
@@ -2904,9 +2904,9 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         let label = app.preferences.origin_plane_names.label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
-            "plane" => Some(Sel::Plane { name: name.clone() }),
-            "axis" => Some(Sel::Axis { name: name.clone() }),
-            _ if component => Some(Sel::ConstructionPoint { name: name.clone() }),
+            "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),
+            "axis" => Some(Sel::Axis { name: name.clone(), feature: None }),
+            _ if component => Some(Sel::ConstructionPoint { name: name.clone(), feature: None }),
             _ => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
         };
         let (selected, mark) = lit_row(lit(&thing));
@@ -3609,16 +3609,16 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         app.dialog = Some(d);
         return;
     }
-    if let Sel::Axis { name } = &x
+    if let Sel::Axis { name, .. } = &x
         && app.dialog.is_none()
         && crate::tools::pick_axis_from_browser(app, name)
     {
         return;
     }
     let hit = match &x {
-        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO },
-        Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },
-        Sel::ConstructionPoint { name } => crate::viewport::Hit::ConstructionPoint { name: name.clone() },
+        Sel::Plane { name, feature } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO, feature: *feature },
+        Sel::Axis { name, feature } => crate::viewport::Hit::Axis { name: name.clone(), feature: *feature },
+        Sel::ConstructionPoint { name, feature } => crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature },
         Sel::Vertex { body, point } if body.is_empty() => crate::viewport::Hit::Vertex { body: String::new(), point: *point },
         _ => return,
     };
@@ -3730,8 +3730,8 @@ impl Entry {
     fn plane(app: &SolveApp, f: &solidcraft_engine::doc::Feature) -> Self {
         let sel = solidcraft_engine::browser_find::construction_sel(f);
         let thing = match &sel {
-            Sel::Axis { name } => Thing::Axis(name.clone()),
-            Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+            Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+            Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
             _ => Thing::Plane(f.name.clone()),
         };
         Self {
@@ -3760,7 +3760,9 @@ impl Entry {
             Some(Sel::Feature { id }) => sketch_visible(app, *id),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
-            Some(Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }) => !app.session.visibility.hidden_origin.contains(name),
+            Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
+                !app.session.visibility.hidden_origin.contains(name)
+            }
             _ => self.visible,
         }
     }
