@@ -109,12 +109,20 @@ impl DocSlot {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
 
-    fn is_idle_for_background_release(&self) -> bool {
+    pub(crate) fn is_idle_for_background_release(&self) -> bool {
         self.session.active_sketch.is_none()
             && self.pending_feature_edit.is_none()
             && !self.work.is_working()
             && self.jobs.is_idle()
             && !self.agent_chat.has_active_turn()
+    }
+
+    /// Release cached kernel forms held by this background slot when it has no active sketch,
+    /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
+    pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
+        if !busy_elsewhere && self.is_idle_for_background_release() {
+            self.session.release_background_forms();
+        }
     }
 }
 
@@ -527,6 +535,10 @@ impl Documents {
         self.slots.iter().filter_map(Option::as_ref).map(|slot| &slot.session)
     }
 
+    fn is_other_slot_busy_on_tab(&self, tab: u64) -> bool {
+        self.slots.iter().enumerate().any(|(idx, slot)| idx != self.active && slot.as_ref().is_some_and(|s| s.agent_chat.is_busy_on_tab(tab)))
+    }
+
     /// The shown tab's number: a file operation for its design waits for it to be shown again.
     pub(crate) fn active_tab(&mut self) -> u64 {
         if self.active_tab == 0 {
@@ -872,9 +884,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let mut out = swap_in(app, incoming, false);
-    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
-        out.session.release_background_forms();
-    }
+    let busy_elsewhere = is_tab_busy_elsewhere(app, out.tab, out.session.uid);
+    out.release_background_forms_if_idle(busy_elsewhere);
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
@@ -3312,6 +3323,51 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
+/// Whether `tab` (with design `uid`) is still targeted by an active Assistant turn outside its
+/// own slot or by an off-thread sketch refresh.
+fn is_tab_busy_elsewhere(app: &SolveApp, tab: u64, uid: u64) -> bool {
+    app.agent_chat.is_busy_on_tab(tab) || app.docs.is_other_slot_busy_on_tab(tab) || app.sketch_refreshes.contains_key(&uid)
+}
+
+fn release_slot_if_idle(app: &mut SolveApp, idx: usize) {
+    if idx == app.docs.active {
+        return;
+    }
+    let Some((tab, uid)) = app.docs.slots.get(idx).and_then(|s| s.as_ref()).map(|s| (s.tab, s.session.uid)) else {
+        return;
+    };
+    let busy_elsewhere = is_tab_busy_elsewhere(app, tab, uid);
+    if let Some(slot) = app.docs.slots.get_mut(idx).and_then(Option::as_mut) {
+        slot.release_background_forms_if_idle(busy_elsewhere);
+    }
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] on background tab `tab` when it
+/// becomes idle after an Assistant turn or background job finishes.
+pub(crate) fn release_background_forms_for_tab(app: &mut SolveApp, tab: u64) {
+    if tab == 0 {
+        return;
+    }
+    let Some(idx) = app
+        .docs
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(idx, slot)| (idx != app.docs.active && slot.as_ref().is_some_and(|s| s.tab == tab)).then_some(idx))
+    else {
+        return;
+    };
+    release_slot_if_idle(app, idx);
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] across every parked background
+/// tab that is now idle.
+pub(crate) fn release_idle_background_forms(app: &mut SolveApp) {
+    for idx in 0..app.docs.slots.len() {
+        release_slot_if_idle(app, idx);
+    }
+}
+
 /// Hidden conversations must also stop when AI is disabled or the application quits.
 pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
@@ -3320,6 +3376,9 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
         slot.jobs.chat_jobs.cancel_all();
+    }
+    if !wait {
+        release_idle_background_forms(app);
     }
 }
 
@@ -3347,10 +3406,15 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
         chat.disconnect_endpoint(&mut app.session, id);
     }
+    let mut disconnected = false;
     for slot in app.docs.background_mut() {
         if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
             slot.jobs.chat_jobs.cancel_all();
+            disconnected = true;
         }
+    }
+    if disconnected {
+        release_idle_background_forms(app);
     }
 }
 
@@ -9287,5 +9351,64 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
         request_quit(&mut a);
         assert!(a.docs.quitting.is_none());
+    }
+
+    #[test]
+    fn background_forms_wait_until_turn_or_sketch_becomes_idle_and_never_release_active_tab() {
+        let mut a = app();
+        a.home.open = false;
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(a.session.model.state().bodies.iter().all(|b| b.body.holds_kernel_form()));
+
+        // Active tab forms are never released prematurely when retrying idle background tabs.
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(!a.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form());
+        a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form());
+        release_idle_background_forms(&mut a);
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+
+        // Leaving tab 1 while a sketch is active does not release its forms; once the sketch
+        // exits and the tab is idle, the retry helper releases them.
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(a.session.active_sketch.is_some());
+        switch(&mut a, 0);
+        a.run("solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [20, 0, 0]})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active sketch keeps forms on switch");
+        release_idle_background_forms(&mut a);
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "retry must not release while sketch is open");
+        a.docs.slot_mut(1).unwrap().session.execute("sketch.cancel", &json!({})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.active_sketch.is_none());
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(1).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "retry releases forms once background sketch closes"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 0 keeps its forms");
+
+        // Leaving tab 0 while a shared-session Assistant turn is busy on it keeps its forms
+        // until the turn ends.
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        switch(&mut a, 1);
+        a.run("solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [40, 0, 0]})).unwrap();
+        assert!(a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "busy shared turn keeps forms on switch"
+        );
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "retry must not release while shared turn is busy"
+        );
+        crate::agent_chat::disconnect(&mut a);
+        assert!(!a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "finishing shared turn retries release for idle background tab"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 1 keeps its forms");
     }
 }

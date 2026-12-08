@@ -33,6 +33,16 @@ pub(crate) mod cell_grid {
 }
 #[path = "."]
 pub(crate) mod component {
+    #[path = "."]
+    pub(crate) mod drag {
+        #[path = "component_drag_tests.rs"]
+        mod tests;
+    }
+    #[path = "."]
+    pub(crate) mod foreign {
+        #[path = "component_foreign_tests.rs"]
+        mod tests;
+    }
     #[path = "component_history_tests.rs"]
     mod history_tests;
 }
@@ -90,6 +100,7 @@ pub(crate) mod features {
     mod single_hole_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
+    mod sweep_options_tests;
     mod sweep_rails_tests;
 }
 #[path = "."]

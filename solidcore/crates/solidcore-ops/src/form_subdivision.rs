@@ -1,5 +1,5 @@
 //! Record-coordinate access to subdivision stencils.
-use solidcore::geom::form_subdivision as kernel;
+use solidcore::form_subdivision as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
