@@ -25843,13 +25843,14 @@ mod tests {
     #[test]
     fn construction_point_is_pickable_only_while_visible() {
         let mut s = solidcraft_engine::Session::default();
-        s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
+        let point = s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap()["feature"].clone();
         s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
         let pos = proj.to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap();
-        let is_point =
-            |hit: &Hit| hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1"}));
+        let is_point = |hit: &Hit| {
+            hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1","feature":point}))
+        };
         for prefer_free in [false, true] {
             app.preferences.prefer_free_sketch_points = prefer_free;
             assert!(pick(&app, &proj, pos).iter().any(is_point));

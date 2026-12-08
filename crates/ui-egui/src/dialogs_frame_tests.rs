@@ -3347,11 +3347,11 @@ fn a_changed_member_face_target_follows_its_actual_face() {
 #[test]
 fn editing_a_trim_resolves_a_renamed_construction_plane_by_id() {
     let mut app = post_and_rail();
-    app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap();
+    let cut = app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap()["feature"].as_u64();
     let trim = app.run("frame.trim", json!({"members": ["Rail"], "to": {"plane": "Cut"}})).unwrap()["feature"].clone();
     app.run("timeline.rename", json!({"feature": "Cut", "name": "Renamed cut"})).unwrap();
     let d = edit_dialog(&app, trim.as_u64().unwrap(), None).unwrap();
-    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into(), feature: None }]);
+    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into(), feature: cut }]);
     let c = apply_commands(&app, &d).unwrap();
     run_all(&mut app, c);
 

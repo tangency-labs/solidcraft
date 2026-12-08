@@ -614,14 +614,18 @@ pub(crate) fn delete_params(features: &[u64], groups: &[u64]) -> Value {
 
 /// The feature a selection item stands for in the Features list and the History: a picked
 /// feature itself, or the construction plane, axis or point the 3D view or the Construction
-/// folder picked by name. One mapping for both directions with [`viewport_sel_of_feature`], so
+/// folder picked. One mapping for both directions with [`viewport_sel_of_feature`], so
 /// the lists, the History and the 3D view agree on a construction feature (#17000).
 pub(crate) fn feature_of_sel(doc: &Document, sel: &solidcraft_engine::Sel) -> Option<u64> {
     use solidcraft_engine::Sel;
     match sel {
         Sel::Feature { id } => Some(*id),
         Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } => {
-            doc.features.iter().find(|f| f.kind.is_construction() && solidcraft_engine::browser_find::construction_sel(f) == *sel).map(|f| f.id)
+            // As a command finds it: by the pick's id, or by its name when it carries none (#28984).
+            let same_kind = |f: &&solidcraft_engine::doc::Feature| {
+                std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
+            };
+            sel.construction_key().and_then(|key| doc.find_feature(&key)).filter(|f| f.kind.is_construction()).filter(same_kind).map(|f| f.id)
         }
         _ => None,
     }

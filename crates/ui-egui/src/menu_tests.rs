@@ -2271,7 +2271,11 @@ fn construction_plane_row_opens_its_menu() {
     );
     let reset = menu["items"].as_array().unwrap().iter().find(|i| i["label"] == "Reset Size").unwrap();
     assert_eq!(reset["enabled"], false, "a plane never resized has no size to reset: {reset}");
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "Cut".into(), feature: None }], "the right-click picks the plane");
+    assert_eq!(
+        h.app.session.selection,
+        vec![solidcraft_engine::Sel::Plane { name: "Cut".into(), feature: Some(id) }],
+        "the right-click picks the plane"
+    );
     context_menu::close(&mut h.app);
 
     let t = Target::Plane { id };

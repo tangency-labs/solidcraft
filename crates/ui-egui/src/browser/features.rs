@@ -1708,8 +1708,11 @@ mod tests {
             h.frames(2);
             assert!(drawn_rows().iter().any(|(l, ..)| l == label), "{label}: {:?}", drawn_rows());
             assert!(h.app.tree.reveal_construction.is_none(), "{label}: the row was drawn and scrolled to");
-            let sel =
-                if label == "Datum" { Sel::Plane { name: label.into(), feature: None } } else { Sel::Axis { name: label.into(), feature: None } };
+            let sel = if label == "Datum" {
+                Sel::Plane { name: label.into(), feature: Some(plane) }
+            } else {
+                Sel::Axis { name: label.into(), feature: Some(axis) }
+            };
             assert_eq!(h.app.session.selection, [sel], "{label}");
         }
         // The origin planes are not construction features: nothing to find.
