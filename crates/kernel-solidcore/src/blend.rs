@@ -1436,9 +1436,9 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there. The walls and the floor carried on lie on the same
             // surfaces, so where every edge's two faces lean clearly apart the face facing up most
-            // (down most with `flip`) is the same one there; where they lean alike the face order
-            // chooses, which carrying them on may change, and SMLib's refusal stands.
-            if edges.iter().any(|pick| first_face_normal(body, *pick, flip).is_none()) {
+            // (down most with `flip`) is the same one there; where they lean alike, even exactly,
+            // the face order chooses, which carrying them on may change, and SMLib's refusal stands.
+            if edges.iter().any(|pick| !leans_clearly_apart(body, *pick, flip) || first_face_normal(body, *pick, flip).is_none()) {
                 return Err(e);
             }
             filled_past_rim(body, edges, reach, |carried| chamfer_sides(carried, edges, d1, side, flip))?.ok_or(e)
@@ -1459,6 +1459,19 @@ const LEANS_APART: f64 = 1e-9;
 /// decides there, and SMLib's own copy of the body need not round as the copy asked here.
 fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
     (l0 == l1 || (l1 - l0).abs() > LEANS_APART).then_some(l1 > l0)
+}
+
+/// Whether the two faces of the edge `pick` takes lean along up (down with `flip`) more than
+/// [`LEANS_APART`] apart, so that the face facing up most takes a two-sided chamfer's first
+/// distance and not the faces' order ([`second_face_first`] lets an exact tie through, to the
+/// first face, as SMLib gives it on the body asked). `false` where they cannot be told.
+fn leans_clearly_apart(body: &Body, pick: Vec3, flip: bool) -> bool {
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return false };
+    let [e] = picked.as_slice() else { return false };
+    let Some(form) = body.ops_body() else { return false };
+    let (ops, order) = &*form;
+    let up = [0.0, 0.0, if flip { -1.0 } else { 1.0 }];
+    matches!(solidcore_ops::edge_faces_along_ordered(ops, order, *e, up), Ok([(_, l0), (_, l1)]) if (l1 - l0).abs() > LEANS_APART)
 }
 
 /// The outward unit normal, at the middle of the edge `pick` takes, of the face [`chamfer_sides`]
@@ -2229,6 +2242,29 @@ mod tests {
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s slot, its
+    /// floor edges chamfered by two distances, 0.3 and 0.5. The floor and the walls run along the
+    /// rod's axis, so along up they lean alike (0 each) and the faces' order gives the first
+    /// distance: on this body the floor takes it at one edge and the wall at the other, as the
+    /// chamfers that fit (0.576 times these or less) take it. Carried on past the rims the body is
+    /// another and its order may differ (there both edges gave it to the floor, adding the
+    /// floor-first sections, not these), so the fill is refused and SMLib's refusal stands.
+    #[test]
+    fn a_two_distance_chamfer_past_a_rim_whose_faces_lean_alike_keeps_smlibs_refusal() {
+        let (big, w, h, length) = (10.0_f64, 2.0_f64, 9.5_f64, 20.0);
+        let rod = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, big, length).unwrap();
+        let slot = crate::box_solid(Vec3::new(h, -w, -1.0), Vec3::new(big + 1.0, w, length + 1.0)).unwrap();
+        let body = crate::boolean(&rod, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(h, -w, length / 2.0), Vec3::new(h, w, length / 2.0)];
+        let firsts = picks.map(|pick| first_face_normal(&body, pick, false).map(|n| n.x.abs() > 0.5));
+        assert!(firsts == [Some(true), Some(false)], "floor first at each edge: {firsts:?}");
+        for (d1, d2) in [(0.3, 0.5), (0.5, 0.3)] {
+            assert!(chamfer_sides(&body, &picks, d1, ChamferSide::Distance(d2), false).is_err());
+            let out = chamfer_sides_carrying_face(&body, &picks, d1, ChamferSide::Distance(d2), false);
+            assert!(matches!(out, Err(KernelError::TooLarge(_))), "{d1} and {d2}: {:?}", out.map(|b| crate::measure(&b).map(|m| m.volume)));
+        }
     }
 
     /// A groove like [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s
