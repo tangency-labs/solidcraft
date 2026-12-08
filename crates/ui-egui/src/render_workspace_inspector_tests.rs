@@ -1068,7 +1068,12 @@ fn contextual_scope_notes_wrap_with_native_tokens_instead_of_clipping() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
     h.frames(3);
-    let rect = crate::scenario::rect_of("dialog:note:render.scene_preserves_design").unwrap();
+    let top = "dialog:note:render.scene_preserves_design";
+    let bottom = "dialog:note:render.scene_reminder";
+    for id in [top, bottom] {
+        assert_eq!(crate::scenario::rects(id).iter().filter(|(name, _)| name == id).count(), 1, "{id} has a single publisher");
+    }
+    let rect = crate::scenario::rect_of(top).unwrap();
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
     assert!(rect.height() > Tokens::get().font_small + Tokens::get().space_8, "long scope notice must have more than one line");
     assert!(inspector.contains_rect(rect));
@@ -3134,6 +3139,95 @@ mod quality_button_contract {
         h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
         h.frames(3);
         h
+    }
+
+    #[test]
+    fn quick_setup_environment_buttons_open_native_review_without_editing_shot() {
+        for (key, id, hdr) in [
+            ("studio", "NATIVE-STUDIO-001", "HDR-001"),
+            ("workbench", "NATIVE-STUDIO-006", "HDR-013"),
+            ("dark", "NATIVE-STUDIO-005", "HDR-003"),
+            ("overcast", "NATIVE-STUDIO-017", "HDR-015"),
+        ] {
+            let mut h = gpu_fixture();
+            h.call("ui.resize", json!({"width":1440,"height":1600}));
+            h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+            let document = h.app.session.doc.clone();
+            let history = (h.app.session.revision, h.app.session.undo.len());
+            h.frames(3);
+            let target = format!("render:quick:environment:{key}");
+            reveal_inspector_target(&mut h, &target);
+            h.step(&json!({"click":{"handle":target}})).unwrap();
+            let review = h.app.render_workspace.view.library.review.as_ref().unwrap();
+            assert_eq!(review.variant, "studio");
+            assert_eq!(review.plan["source"]["id"], id);
+            assert_eq!(review.plan["source"]["hdr"], hdr);
+            assert!(!review.acknowledged);
+            assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+            assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
+            assert!(h.app.render_workspace.view.job.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_setup_quality_buttons_keep_resolution_camera_and_other_shot_settings() {
+        let mut h = gpu_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.width = 1200;
+        h.app.render_workspace.view.draft.height = 800;
+        h.app.render_workspace.view.draft.exposure_ev = 0.42;
+        h.app.render_workspace.view.studio.intensity = 0.5;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        for (index, (key, samples, depth, denoise)) in
+            [("quick", 64, 4, false), ("standard", 512, 8, true), ("final", 2048, 12, true)].into_iter().enumerate()
+        {
+            h.frames(3);
+            let before = setups::snapshot(&h.app).unwrap();
+            let history = (h.app.session.revision, h.app.session.undo.len());
+            let target = format!("render:quick:quality:{key}");
+            reveal_inspector_target(&mut h, &target);
+            h.step(&json!({"click":{"handle":target}})).unwrap();
+            let mut after = setups::snapshot(&h.app).unwrap();
+            let solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options, .. } = after.job.as_mut().unwrap() else {
+                panic!("quick quality cannot switch job methods");
+            };
+            assert_eq!((options.samples, options.max_depth, options.seed, options.denoise), (samples, depth, 21026, denoise));
+            let solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options: old, .. } = before.job.as_ref().unwrap() else {
+                panic!("GPU fixture");
+            };
+            (options.samples, options.max_depth, options.seed, options.denoise) = (old.samples, old.max_depth, old.seed, old.denoise);
+            assert_eq!(after, before);
+            assert_eq!((after.width, after.height), (1200, 800));
+            assert_eq!(quality_selection_with_size(&h.app, false), index);
+            assert_eq!((h.app.session.revision, h.app.session.undo.len()), (history.0 + 1, history.1 + 1));
+            assert!(h.app.render_workspace.view.library.review.is_none());
+            assert!(h.app.render_workspace.view.job.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_setup_resolution_changes_only_dimensions_and_keeps_quality() {
+        let mut h = gpu_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.exposure_ev = 0.42;
+        h.app.render_workspace.view.studio.intensity = 0.5;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        prepare_quality_choices(&mut h.app);
+        choose_quality_with_size(&mut h.app, 2, false).unwrap();
+        h.frames(3);
+        let before = setups::snapshot(&h.app).unwrap();
+        let target = "render:quick:resolution";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"render:quick:resolution:1080"}})).unwrap();
+        h.frames(3);
+        let mut after = setups::snapshot(&h.app).unwrap();
+        assert_eq!((after.width, after.height), (1920, 1080));
+        (after.width, after.height) = (before.width, before.height);
+        assert_eq!(after, before);
+        assert_eq!(quality_selection_with_size(&h.app, false), 2);
+        assert!(h.app.render_workspace.view.job.is_none());
     }
 
     #[test]

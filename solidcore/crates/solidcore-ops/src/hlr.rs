@@ -10,7 +10,7 @@
 use serde::Serialize;
 use solidcore::hlr as k;
 use solidcore_convert::{record_seg2, record_vec3, vec3};
-use solidcore_record::brep::{Brep, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 use solidcore_record::{Seg2, Vec3};
 
 pub use k::{
@@ -201,6 +201,10 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact curve it is, where it is a spline (a revolution's profile
+    /// turned onto its outline, seen square to the axis): in space, placed, with the
+    /// parameters of its ends and the ends themselves. `None` otherwise.
+    pub exact: Option<(Curve, [f64; 2], [Vec3; 2])>,
 }
 
 /// How far face `face` of `b` may be drawn from what it is: a blend's net certified again
@@ -435,6 +439,21 @@ pub fn silhouettes_on(
                 geometry: s.geometry.iter().map(record_seg2).collect(),
                 accuracy: accuracy(s.accuracy),
                 points: s.points,
+                exact: s.spline.map(|sp| {
+                    let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
+                    let curve = if polynomial {
+                        Curve::Spline {
+                            knots: sp.knots,
+                            points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+                        }
+                    } else {
+                        Curve::RationalSpline {
+                            knots: sp.knots,
+                            homogeneous: sp.homogeneous,
+                        }
+                    };
+                    (curve, sp.range, sp.ends.map(Vec3::from))
+                }),
             })
             .collect(),
     )

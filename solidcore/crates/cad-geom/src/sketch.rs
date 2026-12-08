@@ -87,6 +87,71 @@ pub fn casteljau(c: &[Vec2], t: f64) -> (Vec2, Vec<Vec2>, Vec<Vec2>) {
     (left.last().copied().unwrap_or(Vec2::ZERO), left, right)
 }
 
+/// Smallest radius, positive curve weight or absolute sweep accepted when checking a sketch curve.
+pub const MIN_POSITIVE: f64 = 1e-12;
+
+/// Check a circular arc's parameters and ends before using it as sketch geometry.
+pub fn check_arc(
+    center: Vec2,
+    radius: f64,
+    start: f64,
+    sweep: f64,
+    max_abs: f64,
+) -> Result<(), &'static str> {
+    use std::f64::consts::TAU;
+    if ![center.x, center.y]
+        .into_iter()
+        .all(|v| v.is_finite() && v.abs() <= max_abs)
+    {
+        return Err("non-finite or excessive coordinate");
+    }
+    if !radius.is_finite() || !(MIN_POSITIVE..=max_abs).contains(&radius) {
+        return Err("arc radius");
+    }
+    if !start.is_finite() || start.abs() > 1e6 {
+        return Err("arc start angle");
+    }
+    if !sweep.is_finite() || !(MIN_POSITIVE..=TAU + 1e-12).contains(&sweep.abs()) {
+        return Err("arc sweep");
+    }
+    let arc = Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    };
+    if !seg_start(&arc).is_finite() || !seg_end(&arc).is_finite() {
+        return Err("non-finite curve endpoint");
+    }
+    Ok(())
+}
+
+/// The exact box of a circular arc, from its two ends and every quarter turn it covers.
+pub fn arc_bounds(center: Vec2, radius: f64, start: f64, sweep: f64) -> crate::Aabb2 {
+    use crate::Aabb2;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let arc = Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    };
+    let mut bounds: Aabb2 = [seg_start(&arc), seg_end(&arc)].into_iter().collect();
+    let quarters = [
+        (0.0, Vec2::new(1.0, 0.0)),
+        (FRAC_PI_2, Vec2::new(0.0, 1.0)),
+        (PI, Vec2::new(-1.0, 0.0)),
+        (3.0 * FRAC_PI_2, Vec2::new(0.0, -1.0)),
+    ];
+    for (at, way) in quarters {
+        let along = if sweep >= 0.0 { at - start } else { start - at };
+        if along.rem_euclid(TAU) <= sweep.abs() {
+            bounds.add(center + way * radius);
+        }
+    }
+    bounds
+}
+
 /// Where the segment starts.
 pub fn seg_start(s: &Seg2) -> Vec2 {
     match *s {

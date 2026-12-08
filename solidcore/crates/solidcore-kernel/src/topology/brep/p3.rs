@@ -4880,6 +4880,28 @@ pub fn collapse_zero_area_two_edge_faces_among(
     env: &mut NotifyEnv<'_>,
     faces: &[FaceId],
 ) -> Result<bool> {
+    collapse_two_edge_faces_among_inner(k, b, env, faces, true)
+}
+
+/// Like [`collapse_zero_area_two_edge_faces_among`], but allows collapsing faces whose
+/// edges were already certified coincident in 3D even when small tolerances leave a
+/// microscopic nonzero or inverted UV loop area (`require_zero_area == false`).
+pub(crate) fn collapse_certified_two_edge_faces_among(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    faces: &[FaceId],
+) -> Result<bool> {
+    collapse_two_edge_faces_among_inner(k, b, env, faces, false)
+}
+
+fn collapse_two_edge_faces_among_inner(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    faces: &[FaceId],
+    require_zero_area: bool,
+) -> Result<bool> {
     let mut collapsed = false;
     for &f in faces {
         if b.face(f).is_err() {
@@ -4912,7 +4934,7 @@ pub fn collapse_zero_area_two_edge_faces_among(
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 area => area,
             };
-        if !matches!(area, Ok(OrientType::Unknown)) {
+        if require_zero_area && !matches!(area, Ok(OrientType::Unknown)) {
             continue;
         }
         // each edge is used by this face and by one other, as a solid edge is
@@ -4930,10 +4952,17 @@ pub fn collapse_zero_area_two_edge_faces_among(
         } else {
             [rest_drop[1], rest_drop[0]]
         };
+        let (Some(r_keep), Some(r_drop)) =
+            (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+        else {
+            continue;
+        };
         if eu1::orientation(b, drop_pair[0])? != primary
             || eu1::orientation(b, rest_keep[1])? == primary
             || eu1::orientation(b, drop_pair[1])? == primary
-            || is_upward_use(b, rest_keep[0])? == is_upward_use(b, drop_pair[0])?
+            || eu1::face(b, r_keep)? != Some(f)
+            || eu1::face(b, r_drop)? != Some(f)
+            || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
         {
             continue;
         }
@@ -5002,12 +5031,209 @@ fn other_face_edge_uses(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<[Edgeus
     Ok(Some([first, second]))
 }
 
-/// Whether the edge use is on its face's upward face use.
-fn is_upward_use(b: &Brep, eu: EdgeuseId) -> Result<bool> {
-    let Some(f) = eu1::face(b, eu)? else {
+/// Moves every vertex use of `del_vertex` onto `survivor`, updates edge vertex caches,
+/// notifies `MergeInBrep` and vertex `Destruction`, and deletes `del_vertex`.
+/// Requires `del_vertex != survivor` and no remaining edges referencing `del_vertex` without
+/// moving their vertex uses (all vertex uses of `del_vertex` move to `survivor`).
+pub(crate) fn merge_vertex_into(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    survivor: VertexId,
+    del_vertex: VertexId,
+) -> Result<()> {
+    if survivor == del_vertex {
+        return Ok(());
+    }
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::MergeInBrep,
+        [
+            arg(EntityRef::Vertex(survivor)),
+            arg(EntityRef::Vertex(del_vertex)),
+            brep_arg(b),
+        ],
+    ))?;
+    for vu in vertex::vertexuses(b, del_vertex)? {
+        vertex_remove_vertexuse(b, del_vertex, vu)?;
+        b.vertex_mut(survivor)?.vertexuses.push(vu);
+        b.vertexuse_mut(vu)?.vertex = Some(survivor);
+    }
+    for e in vertex::edges(b, survivor, None)? {
+        let verts = &mut b.edge_mut(e)?.vertices;
+        for slot in verts.iter_mut() {
+            if *slot == del_vertex {
+                *slot = survivor;
+            }
+        }
+    }
+    let vref = (env.key_of)(EntityRef::Vertex(del_vertex));
+    let key_of = env.key_of;
+    ignore_soft(vertex::notify(
+        b,
+        del_vertex,
+        &mut *env.records,
+        &mut *env.attributes,
+        env.context.as_deref_mut(),
+        NotifyOperation::Destruction,
+        vref,
+        [Some(vref), None, None],
+        &|vu| key_of(EntityRef::Vertexuse(vu)),
+    ))?;
+    b.remove_from_vertex_list(del_vertex);
+    b.remove_vertex_record(del_vertex)?;
+    let _ = k;
+    Ok(())
+}
+
+/// Folds a consecutive coincident pair `(keep, gone)` out of `face`'s `loop_id`, stitching
+/// `other_keep` and `other_gone` onto `keep` and destroying `gone`.
+/// Both edges must share the same start/end vertices and each have four uses (two on `face`
+/// among `unlink_eus`, two on a distinct adjacent face), with `loop_id` holding at least four
+/// edgeuses before the fold. Returns `Ok(false)` cleanly if radial or orientation checks fail.
+pub(crate) fn fold_two_edge_hairpin(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+    loop_id: crate::topology::LoopId,
+    unlink_eus: [EdgeuseId; 4],
+    keep: EdgeId,
+    gone: EdgeId,
+) -> Result<bool> {
+    if keep == gone {
+        return Ok(false);
+    }
+    let ends = edge::start_end_vertices(b, keep)?;
+    if ends != edge::start_end_vertices(b, gone)? || ends.0 == ends.1 || ends.0.is_none() {
+        return Ok(false);
+    }
+    let (Some(rest_keep), Some(rest_drop)) = (
+        other_face_edge_uses(b, keep, face)?,
+        other_face_edge_uses(b, gone, face)?,
+    ) else {
         return Ok(false);
     };
-    Ok(face2::upward_faceuse(b, f)? == eu1::faceuse(b, eu)?)
+    let primary = eu1::orientation(b, rest_keep[0])?;
+    let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
+        rest_drop
+    } else {
+        [rest_drop[1], rest_drop[0]]
+    };
+    let (Some(r_keep), Some(r_drop)) =
+        (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+    else {
+        return Ok(false);
+    };
+    if eu1::orientation(b, drop_pair[0])? != primary
+        || eu1::orientation(b, rest_keep[1])? == primary
+        || eu1::orientation(b, drop_pair[1])? == primary
+        || eu1::face(b, r_keep)? != Some(face)
+        || eu1::face(b, r_drop)? != Some(face)
+        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
+    {
+        return Ok(false);
+    }
+    let Some(other_face) = eu1::face(b, drop_pair[0])? else {
+        return Ok(false);
+    };
+    if other_face == face || eu1::face(b, rest_keep[0])? == Some(other_face) {
+        return Ok(false);
+    }
+    let (lu0, Some(lu1)) = lu1::loop_loopuses(b, loop_id)? else {
+        return Ok(false);
+    };
+    let (mut c0, mut c1) = (0_usize, 0_usize);
+    for &eu in &unlink_eus {
+        if eu1::face(b, eu)? != Some(face) {
+            return Ok(false);
+        }
+        let Some(e) = eu1::edge(b, eu)? else {
+            return Ok(false);
+        };
+        if e != keep && e != gone {
+            return Ok(false);
+        }
+        let lu = eu1::loopuse(b, eu)?;
+        if lu == Some(lu0) {
+            c0 += 1;
+        } else if lu == Some(lu1) {
+            c1 += 1;
+        } else {
+            return Ok(false);
+        }
+    }
+    if c0 != 2
+        || c1 != 2
+        || lu1::edgeuses(b, lu0, None, None)?.len() < 4
+        || lu1::edgeuses(b, lu1, None, None)?.len() < 4
+    {
+        return Ok(false);
+    }
+
+    ignore_soft(face_notify(
+        b,
+        face,
+        env,
+        NotifyOperation::PreEdit,
+        [arg(EntityRef::Face(face)), brep_arg(b), None],
+    ))?;
+
+    for &eu in &unlink_eus {
+        b.edgeuse_mut(eu)?.uv_trim_curve = None;
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        let lu = eu1::loopuse(b, eu)?.ok_or(null_deref("edge use without loop use"))?;
+        if b.loopuse(lu)?.start == LoopuseStart::Edgeuse(Some(eu)) {
+            b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(eu_cw));
+        }
+        b.edgeuse_mut(eu_cw)?.ccw = Some(eu_ccw);
+        b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
+
+        let vu = eu1::vertexuse(b, eu)?.ok_or(null_deref("edge use without vertex use"))?;
+        let v = vertexuse::vertex(b, vu)?.ok_or(null_deref("vertex use without vertex"))?;
+        let e = eu1::edge(b, eu)?.ok_or(null_deref("edge use without edge"))?;
+        edge_remove_edgeuse(b, e, eu)?;
+        vertex_remove_vertexuse(b, v, vu)?;
+        {
+            let rec = b.edgeuse_mut(eu)?;
+            rec.ccw = None;
+            rec.cw = None;
+        }
+        crate::topology::edgeuse::p2::destroy(k, b, eu, env)?;
+        b.remove_vertexuse_record(vu)?;
+    }
+
+    let mut remaining_edges = Vec::new();
+    for eu in lu1::edgeuses(b, lu0, None, None)? {
+        let rec = b.edgeuse(eu)?;
+        remaining_edges.push(crate::topology::LoopEdge {
+            edge: rec.edge.ok_or(null_deref("loop edgeuse without edge"))?,
+            forward: rec.orientation == OrientType::Same,
+        });
+    }
+    b.loop_mut(loop_id)?.edges = remaining_edges;
+
+    for eu in drop_pair {
+        b.edgeuse_mut(eu)?.edge = Some(keep);
+    }
+    let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
+    {
+        let kept = b.edge_mut(keep)?;
+        kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
+        kept.tolerance = tolerance;
+    }
+    b.edge_mut(gone)?.edgeuses.clear();
+    for l in face2::loops(b, other_face, false, None)? {
+        for used in &mut b.loop_mut(l)?.edges {
+            if used.edge == gone {
+                used.edge = keep;
+            }
+        }
+    }
+    edge::destroy(k, b, gone, env)?;
+    Ok(true)
 }
 
 /// Not upstream (tangency-labs/solidcore#746, the fork's

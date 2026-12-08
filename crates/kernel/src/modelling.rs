@@ -916,8 +916,9 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     }
 }
 
-/// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
-/// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
+/// [`loft_to_point`] following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
+/// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
+/// plain loft to a point.
 ///
 /// # Errors
 /// As [`loft_to_point`], and rails that miss the loop or the apex.
@@ -1592,6 +1593,8 @@ mod tests {
         assert_eq!(got_faces.0.face_count(), want_faces.0.face_count());
         assert_eq!(got_faces.0.history(), want_faces.0.history(), "split_faces: solidcore's history, renumbered");
         assert_eq!(got_faces.1, want_faces.1, "split_faces: the face map, read from the history");
+        assert!(want_faces.0.split_lines().is_some_and(|l| l.len() == 4), "a line across each side");
+        assert_eq!(got_faces.0.split_lines(), want_faces.0.split_lines(), "split_faces: solidcore's split lines, so the pieces stay apart");
         for (what, got, want) in [("split_body by a plane", &got_parts, &want_parts), ("split_body by a face", &got_by_face, &want_by_face)] {
             assert_eq!(got.len(), want.len(), "{what}");
             for (g, w) in got.iter().zip(want) {
@@ -1608,6 +1611,7 @@ mod tests {
         assert_eq!(got_split.0.history(), want_split.0.history(), "split where crossed: solidcore's history, renumbered");
         assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
         assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
+        assert_eq!(got_split.0.split_lines(), want_split.0.split_lines(), "split where crossed: solidcore's split lines");
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
