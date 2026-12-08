@@ -13,7 +13,18 @@ autotests = false
 workspace = true
 
 [features]
-default = ["plugins"]
+default = ["plugins", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+# Convert Mesh's Standard method and its Repair option (solidcraft-doc's `mesh-convert`, which
+# still needs solidcore). Not a default: the app roots turn it on, so the kernel stub build can
+# leave it out; the engine's own tests turn it on through the dev-dependency below.
+mesh-convert = ["solidcraft-doc/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes (solidcraft-io's `cadir`). Not a default:
+# the app roots turn it on, the kernel stub build leaves it out; the engine's tests turn it on
+# through their dev-dependency on solidcraft-io.
+cadir = ["solidcraft-io/cadir"]
 plugins = ["dep:craft-plugin-wasm"]
 # Optional authored texture/HDR bytes; the command registry and metadata remain available.
 bundled-render-library = []
@@ -56,6 +67,7 @@ required-features = ["solver-profiling"]
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-contact = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
@@ -74,12 +86,12 @@ tiny-skia = { workspace = true }
 crc32fast = { workspace = true }
 png = { workspace = true }
 solidcraft-views = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
@@ -110,6 +122,8 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# Convert Mesh's tests run its Standard method (the `mesh-convert` feature above).
+solidcraft-doc = { workspace = true, features = ["mesh-convert"] }
 # The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
 # hold over 60,000 of them; crates/derive/src/json.rs).
 solidcraft-derive = { workspace = true }
@@ -117,7 +131,7 @@ solidcraft-derive = { workspace = true }
 craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 # Export tests simulate portal destinations. Model-cache tests also run without a git commit.
-solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
+solidcraft-io = { workspace = true, features = ["cadir", "dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
 # Sheet metal tests read the joints of a sheet made from surfaces.

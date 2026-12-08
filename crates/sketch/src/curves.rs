@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -43,8 +43,8 @@ const ALONG_SAMPLES: usize = 64;
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
 /// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[solidcraft_kernel::api::record::Seg2], at: f64) -> Option<Vec2> {
-    use solidcraft_kernel::api::record::Seg2;
+pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+    use cad_values::Seg2;
     let first = segs.first()?;
     if !at.is_finite() {
         return None;
@@ -145,6 +145,24 @@ pub fn arc_nurbs(o: Vec2, from: Vec2, to: Vec2) -> (Vec<Vec2>, crate::Nurbs) {
     (pts, crate::Nurbs { knots, weights })
 }
 
+/// The middle of the counter-clockwise arc about `o` from `start` to `end`, at the radius of
+/// `start`. `None` for an arc of no radius.
+pub fn arc_middle(o: Vec2, start: Vec2, end: Vec2) -> Option<Vec2> {
+    let (u, v) = (start - o, end - o);
+    let r = u.x.hypot(u.y);
+    if r <= f64::EPSILON || !r.is_finite() {
+        return None;
+    }
+    let a0 = u.y.atan2(u.x);
+    let mut sweep = v.y.atan2(v.x) - a0;
+    // Equal ends: a full turn, as the planar arc draws it.
+    while sweep <= 1e-12 {
+        sweep += std::f64::consts::TAU;
+    }
+    let half = a0 + sweep / 2.0;
+    Some(Vec2::new(o.x + r * half.cos(), o.y + r * half.sin()))
+}
+
 pub fn ellipse_polyline(c: Vec2, m: Vec2, r: f64) -> Vec<Vec2> {
     let n = SPAN_SAMPLES * 4;
     (0..=n).map(|i| ellipse_point(c, m, r, TAU * i as f64 / n as f64)).collect()
@@ -237,7 +255,7 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
         return p.first().copied().unwrap_or_default();
     }
     if control {
-        return bspline_at(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize, t);
+        return bspline_at(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize, t);
     }
     let spans = fit_spans(p);
     let n = spans.len().max(1);
@@ -774,7 +792,7 @@ pub fn spline_polyline(p: &[Vec2], control: bool, degree: u8) -> Vec<Vec2> {
         return p.to_vec();
     }
     if control {
-        return bspline_polyline(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize);
+        return bspline_polyline(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize);
     }
     let mut out = Vec::new();
     for (p0, p1, t0, t1) in fit_spans(p) {

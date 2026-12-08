@@ -1114,7 +1114,7 @@ impl DropStop {
     /// The stop's [`ErrorKind`]: [`ErrorKind::OutsideDomain`] and
     /// [`ErrorKind::NotWithinTolerance`] for those two stops, [`ErrorKind::Failed`] for the
     /// other named ones (an unwritten record too, for now), and the status's kind
-    /// ([`ErrorKind::of_status`]) for a failed step.
+    /// ([`super::kind_of_status`]) for a failed step.
     #[must_use]
     pub const fn kind(self) -> ErrorKind {
         match self {
@@ -1123,7 +1123,7 @@ impl DropStop {
             Self::DegenerateSurface | Self::NoDegenerateParameter | Self::Unrecorded => {
                 ErrorKind::Failed
             }
-            Self::Step(status) => ErrorKind::of_status(status),
+            Self::Step(status) => super::kind_of_status(status),
         }
     }
 }
@@ -3290,7 +3290,7 @@ mod tests {
     }
 
     /// A stop gives back the status it was made from, and `DropFailed` keeps the status and
-    /// the kind it had when it carried that status (`ErrorKind::of_status`); only a drop that
+    /// the kind it had when it carried that status (`kind_of_status`); only a drop that
     /// succeeded makes no stop (RFC 0024 §8.4). The statuses are every number a goldens
     /// runner writes into a drop record (0 to 1100), the named stops, both sides of them and
     /// the extremes.
@@ -3304,7 +3304,11 @@ mod tests {
             assert_eq!(stop.status(), status, "{stop:?}");
             let failure = TopologyFailure::DropFailed { stop };
             assert_eq!(failure.comparison_status(), status, "{stop:?}");
-            assert_eq!(failure.kind(), ErrorKind::of_status(status), "{stop:?}");
+            assert_eq!(
+                failure.kind(),
+                crate::error::kind_of_status(status),
+                "{stop:?}"
+            );
         }
         for (status, stop) in [
             (SM_ERR_DEGENERATE_SURFACE, DropStop::DegenerateSurface),

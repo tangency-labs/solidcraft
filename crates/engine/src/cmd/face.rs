@@ -2,11 +2,12 @@
 //! with `face`, Press Pull). The face boundary is copied into a new sketch on the face: straight
 //! edges become lines, circular edges circles or arcs, anything else a chain of lines.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{EmbossFace, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::SketchPlane;
 
 use crate::params::{bad, str_, vec3};
 use crate::{Result, Session};
@@ -45,11 +46,28 @@ pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option
 }
 
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
-/// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
-/// a normal too. `None` for a mesh body, which has no exact faces, or no body of that name.
+/// kernel gives it: `Some(None)` for a face that is not a plane ([`flat_normal`]), which the
+/// display mesh's first triangle gave a normal too. A blend or a revolution the kernel finds flat
+/// (a disc a record keeps as a revolution) is a plane, as New Sketch's picker takes it
+/// (`Body::sketch_plane_of_face`). `None` for a mesh body, which has no exact faces (its
+/// triangles answer), and for no body of that name.
 fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
     let b = st.body(name)?;
-    (!b.body.is_mesh()).then(|| b.body.planar_face(f as usize).map(|plane| plane.normal()))
+    if b.body.is_mesh() {
+        return None;
+    }
+    Some(flat_normal(b.body.sketch_plane_of_face(f as usize)))
+}
+
+/// A B-rep face's plane normal from the kernel's answer, `None` when it is not a plane. A face the
+/// kernel stopped on before it decided (cancelled, re-entered or out of fuel) is not taken as a
+/// plane either: only a blend or a revolution goes undecided, and a triangle of its display mesh
+/// would give a curved one a normal.
+fn flat_normal(plane: SketchPlane) -> Option<Vec3> {
+    match plane {
+        SketchPlane::Flat(plane) => Some(plane.normal()),
+        SketchPlane::NotFlat | SketchPlane::Undecided => None,
+    }
 }
 
 /// Is a face `d` from a point near enough to hold it: within a thousandth of the body's
@@ -365,7 +383,7 @@ pub(super) fn face_groups(s: &Session, points: &[Vec3], cmd: &str, face_body: Op
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut groups: Vec<(String, solidcore_record::Plane, Vec<Vec3>)> = Vec::new();
+    let mut groups: Vec<(String, cad_values::Plane, Vec<Vec3>)> = Vec::new();
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));
@@ -399,7 +417,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     }
     let state = s.model.state();
     let mut picked = Vec::new();
-    let mut common: Option<(String, solidcore_record::Plane)> = None;
+    let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));

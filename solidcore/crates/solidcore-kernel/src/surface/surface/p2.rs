@@ -1604,6 +1604,19 @@ impl Surface {
         self.cache_slot.with(|s| s.trim = TrimCacheSlot::CheckedOut);
     }
 
+    /// Whether this surface's cache slot holds a stored trimmed surface cache (not in use)
+    /// for which `keep` holds; the slot is only read (not upstream: lets a lookup that
+    /// would reuse that cache as it is tell so before it takes it).
+    pub fn stored_trim_cache_is(
+        &self,
+        keep: impl FnOnce(&TrimSrfCache<EntityRef>) -> bool,
+    ) -> bool {
+        self.cache_slot.with(|s| match &s.trim {
+            TrimCacheSlot::Stored(cache) => keep(cache),
+            TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => false,
+        })
+    }
+
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
     /// SM_OC_TRIMSRF, ..)`), or ends a checkout without returning a cache (a build that
     /// failed).
@@ -3879,6 +3892,33 @@ impl Surface {
         scale: Option<Vec3>,
     ) -> Result<()> {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
+    }
+
+    /// Whether [`Surface::transform`] is this surface's own edit of its own data: a plane, a
+    /// cone, a sphere, a torus or a B-spline that is the net of no kept definition. `false` for
+    /// a kind with no transform (the base `SM_ERR`: curve bounded, step), for a kind that moves
+    /// through other geometry it holds (a revolution's or an extrusion's curve, an offset's
+    /// base, a volume's, a blend's supports), and for the net of a kept definition, which
+    /// moves with it and may refuse. Read by a caller that must know before it moves a copy
+    /// whether the move is the surface's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        self.definition.is_none()
+            && match &self.kind {
+                SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+                | SurfaceKind::BSpline(_) => true,
+                SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::ProceduralBlend(_)
+                | SurfaceKind::BallPatch(_)
+                | SurfaceKind::CurveBounded(_)
+                | SurfaceKind::Step(_)
+                | SurfaceKind::OffsetSurface(_)
+                | SurfaceKind::SrfInVolume(_) => false,
+            }
     }
 
     /// Carry geometry depth through only the branches the native transform visits.
@@ -8430,6 +8470,13 @@ impl Surface {
                     stack.push(&pb.def.supports[1]);
                     stack.push(&pb.def.supports[0]);
                 }
+                // check-once: an offset (a shell's or a thicken's face), as it evaluates: its
+                // distance, flags and extension, then its base
+                SurfaceKind::OffsetSurface(s) => {
+                    d.tag(9);
+                    s.content_head(d, Surface::eval_content)?;
+                    stack.push(s.base_surface());
+                }
                 _ => return None,
             }
         }
@@ -8442,8 +8489,10 @@ impl Surface {
 /// tolerance recorded from the face reached (a copy has neither) and the notification
 /// identity say which object the surface is and who owns it, not what it is; a digest of a
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
-/// A surface that keeps a blend's definition, and the kinds that hold curves, other surfaces
-/// or volumes with state of their own, have no digest yet.
+/// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
+/// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none), and
+/// an offset its base's (none for a base with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8461,15 +8510,27 @@ impl crate::geom::content::Content for Surface {
             fitted_net: _,
         } = self;
         // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
-        // (a thread's or a coil's), written before its net with whether the net is fitted to
-        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
-        // their faces are never clean
+        // (a thread's or a coil's), a certified offset sheet's and an exact round's (check-once:
+        // a shell's faces and a plane or cylinder fillet's, so a later feature's check meets them
+        // as clean instead of testing them against their exact definitions again), each written
+        // before its net with whether the net is fitted to it; the others (corners, drafts,
+        // section and foot blends) have none yet, so their faces are never clean
         if let Some(definition) = definition {
-            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
-                return None;
-            };
-            d.tag(0x5EE9);
-            sweep.content(d)?;
+            match definition.as_ref() {
+                KeptDefinition::Sweep(sweep) => {
+                    d.tag(0x5EE9);
+                    sweep.content(d)?;
+                }
+                KeptDefinition::Offset(offset) => {
+                    d.tag(0x0FF5);
+                    offset.content(d)?;
+                }
+                KeptDefinition::Round(round) => {
+                    d.tag(0xE0D7);
+                    round.content(d)?;
+                }
+                _ => return None,
+            }
             d.bool(self.net_is_fitted());
         }
         match self.kind() {
@@ -8493,6 +8554,18 @@ impl crate::geom::content::Content for Surface {
                 d.tag(5);
                 s.content(d)
             }
+            // check-once: a surface of revolution or of extrusion (a plane or cylinder fillet's
+            // round, a revolved or extruded face), as it evaluates: its generator through the
+            // curve's own digest (none for a curve kind with none), with the tags
+            // [`Surface::eval_content`] writes them under
+            SurfaceKind::SurfOfRevolution(s) => {
+                d.tag(6);
+                s.content(d)
+            }
+            SurfaceKind::SurfOfExtrusion(s) => {
+                d.tag(7);
+                s.content(d)
+            }
             // Not upstream: a procedural blend (a round rolled between two faces), as it
             // evaluates and drops points ([`Surface::eval_content`]: its net and definition)
             // with whether its net is fitted, and its two supports' own digests. So the faces
@@ -8510,6 +8583,15 @@ impl crate::geom::content::Content for Surface {
                     support.content(d)?;
                 }
                 Some(())
+            }
+            // check-once: an offset (a shell's or a thicken's face): its distance, flags and
+            // extension ([`OffsetSurface::content_head`]) and its base's own digest, under the
+            // tag [`Surface::eval_content`] writes it with. So an edge's gap to such a face is
+            // sampled once (`FitGapMemo`) and the body check keeps the face clean.
+            SurfaceKind::OffsetSurface(s) => {
+                d.tag(9);
+                s.content_head(d, crate::geom::content::Content::content)?;
+                s.base_surface().content(d)
             }
             _ => None,
         }

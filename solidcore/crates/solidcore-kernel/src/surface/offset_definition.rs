@@ -213,6 +213,31 @@ pub struct OffsetDefinition {
     uncertified: bool,
 }
 
+/// Not upstream (check-once): the content digest ([`crate::geom::content`]) of everything an
+/// offset sheet's definition evaluates and states: its base, distance, bound and parameter map,
+/// and whether the bound was proved. So the faces of a shell are tested once by the body check,
+/// and a later feature that leaves them as they were finds them clean.
+impl crate::geom::content::Content for OffsetDefinition {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            base,
+            distance,
+            bound,
+            map: OffsetMap { a, b, swapped },
+            uncertified,
+        } = self;
+        d.tag(0x0FFD);
+        base.content(d)?;
+        d.f64(*distance);
+        d.f64(*bound);
+        d.f64s(a);
+        d.f64s(b);
+        d.bool(*swapped);
+        d.bool(*uncertified);
+        Some(())
+    }
+}
+
 impl OffsetDefinition {
     /// The offset of `base` by `distance`, its net certified within `bound`, at the base's
     /// own parameters.
@@ -738,6 +763,23 @@ pub fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> 
     proved_net_bound(k, base, net, &OffsetMap::default(), d)
 }
 
+/// Keeps `bound` as [`sheet_bound`]'s answer for `base`, `net` and `d` in the kernel's
+/// certificates, for a builder that took it on every patch of the net while building it (the
+/// same value bit for bit): the sheet's record writer and reader then read it instead of proving
+/// it ([`crate::geom::certificates::Proof::OffsetNet`]). Keeps nothing where a net has no NURBS
+/// form.
+pub fn keep_sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64, bound: f64) {
+    let Ok(Some(base)) = as_b_spline(k, base) else {
+        return;
+    };
+    let (Some(s), Some(g)) = (base.gw_nurb(), net.gw_nurb()) else {
+        return;
+    };
+    if let Ok((g, map)) = OffsetMap::default().oriented(g) {
+        crate::offset::construction::sheets::keep_offset_net_bound(k, s, &g, map, d, bound);
+    }
+}
+
 /// The most partials in either parameter [`OffsetDefinition::evaluate_definition_partials`]
 /// gives: the base's partials one order higher reach the B-spline evaluation's cap
 /// ([`MAX_DERIVATIVE`]); three, the order an offset's normal derivative needs.
@@ -910,6 +952,62 @@ mod tests {
         let bound = sheet_bound(k, &base, &net, 2.0).unwrap();
         let s = certified_sheet_surface(made.surface, base, 2.0, bound).unwrap();
         (s, bound)
+    }
+
+    /// check-once: a certified offset sheet has a content digest (the body check keeps its faces
+    /// clean): the same for its copy, another for an offset by another distance, and its net
+    /// alone (no definition) another again.
+    #[test]
+    fn an_offset_sheet_has_a_digest_of_its_definition_and_net() {
+        use crate::geom::content::{Content, Digest};
+        let k = Kernel::default();
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let (s, _) = sheet(&k);
+        let a = digest(&s);
+        assert!(a.is_some(), "a certified sheet has a digest");
+        assert_eq!(a, digest(&s.clone()), "its copy has the same");
+        let base = parabola();
+        let made = certified_offset(&k, &base, 2.5, 1e-6).unwrap();
+        let base_s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let bound = sheet_bound(&k, &base_s, &net, 2.5).unwrap();
+        let other = certified_sheet_surface(made.surface, base_s, 2.5, bound).unwrap();
+        assert!(digest(&other).is_some());
+        assert_ne!(a, digest(&other), "another distance, another digest");
+        let SurfaceKind::BSpline(bare) = s.kind() else {
+            panic!("a certified sheet is a B-spline net");
+        };
+        assert_ne!(
+            a,
+            digest(&Surface::from(bare.clone())),
+            "the net without its definition is another content"
+        );
+    }
+
+    /// check-once: a bound the builder took on every patch of the net it made, kept with
+    /// `keep_sheet_bound`, is what the sheet's proof reads back on that kernel: the same bits, one
+    /// hit, no proof run.
+    #[test]
+    fn a_sheet_bound_the_builder_kept_is_read_not_proved() {
+        use crate::geom::certificates::lock;
+        let base = parabola();
+        let made = certified_offset(&Kernel::default(), &base, 2.0, 1e-6).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let proved = sheet_bound(&Kernel::default(), &base, &net, 2.0).unwrap();
+        let told = Kernel::default();
+        keep_sheet_bound(&told, &base, &net, 2.0, proved);
+        let before = lock(&told).counts();
+        let read = sheet_bound(&told, &base, &net, 2.0).unwrap();
+        assert_eq!(read.to_bits(), proved.to_bits());
+        assert_eq!(
+            lock(&told).counts(),
+            (before.0 + 1, before.1),
+            "read, not proved"
+        );
     }
 
     /// 35 parameters off any grid the certificate used: the largest `|net - definition|`.

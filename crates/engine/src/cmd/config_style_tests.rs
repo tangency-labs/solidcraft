@@ -132,7 +132,7 @@ fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
     let look = solidcraft_doc::appearance::library("ABS - Red").unwrap();
     s.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body: body.clone(),
-        point: solidcore_record::Vec3::new(5., 5., 10.),
+        point: cad_values::Vec3::new(5., 5., 10.),
         name: Some(format!("F{other}:+z")),
         strict_name: true,
         certificate: None,
@@ -152,11 +152,11 @@ fn face_occurrence_pick_uses_definition_identity_and_coordinates() {
     let world = s.world_state().unwrap();
     let placed = world.bodies.iter().find(|body| body.name != body.definition_name()).unwrap();
     let placed_name = placed.name.clone();
-    let point = solidcraft_doc::apply_point(&placed.source_transform, solidcore_record::Vec3::new(5., 5., 10.));
+    let point = solidcraft_doc::apply_point(&placed.source_transform, cad_values::Vec3::new(5., 5., 10.));
     let key = face_column(&mut s, &placed_name, json!(point));
     let Column::FaceAppearance(target) = &s.doc.configs.columns[0] else { panic!() };
     assert_eq!(target.body, body);
-    assert!(target.point.dist(solidcore_record::Vec3::new(5., 5., 10.)) < 1e-8);
+    assert!(target.point.dist(cad_values::Vec3::new(5., 5., 10.)) < 1e-8);
     run(&mut s, "config.row", json!({"name":"Paint","values":{key:"ABS - Blue"}}));
     run(&mut s, "config.activate", json!({"row":"Paint"}));
     assert!(s.world_state().unwrap().bodies.iter().all(|body| s.doc.face_colors(body).len() == 1));
@@ -214,13 +214,8 @@ fn hostile_and_uncertified_face_targets_are_rejected() {
     let mut s = Session::default();
     let body = block(&mut s);
     let id = s.doc.features[0].id;
-    let target = ConfigFaceTarget {
-        body: body.clone(),
-        origin_feature: id,
-        name: format!("F{id}:face:0"),
-        point: solidcore_record::Vec3::ZERO,
-        certificate: None,
-    };
+    let target =
+        ConfigFaceTarget { body: body.clone(), origin_feature: id, name: format!("F{id}:face:0"), point: cad_values::Vec3::ZERO, certificate: None };
     assert!(s.doc.certify_config_face(&target).is_err());
     for value in [
         json!({"body":body,"origin_feature":id,"name":"x".repeat(1_000_000),"point":[0,0,0]}),
@@ -244,7 +239,7 @@ fn configuration_face_indices_verifies_exact_planar_faces() {
         body: body_name.clone(),
         origin_feature: id,
         name: format!("F{id}:+z"),
-        point: solidcore_record::Vec3::new(5., 5., 10.),
+        point: cad_values::Vec3::new(5., 5., 10.),
         certificate: None,
     };
     let indices = s.doc.configuration_face_indices(mb, &target).unwrap();

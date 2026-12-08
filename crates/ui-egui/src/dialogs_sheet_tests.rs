@@ -2000,14 +2000,14 @@ fn tab_dialog_joins_the_profile_to_the_sheet() {
         // From (30, 50) to (70, 90) on the top face: over its y = 60 edge by 30 mm.
         use solidcraft_engine::geom::prelude::*;
         let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-        let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+        let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
         app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
         app.run("sketch.finish", json!({})).unwrap();
         let ear = app.session.model.state().sketches.last().map(|ss| ss.feature).unwrap();
         // The face's projected outline parts the profile: the region past the y = 60 edge.
-        let past = plane.to_local(solidcore_record::Vec3::new(50.0, 80.0, 2.5));
+        let past = plane.to_local(cad_values::Vec3::new(50.0, 80.0, 2.5));
         let ss = crate::open_meshing::session_world(&app.session).sketch(ear).unwrap().clone();
-        let index = ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(past.x, past.y))).unwrap();
+        let index = ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(past.x, past.y))).unwrap();
         app.start("sheet.tab");
         let mut d = app.dialog.clone().unwrap();
         assert!(matches!(&d.kind, Kind::Sheet(Sm::Tab {})));
@@ -2037,7 +2037,7 @@ fn an_unchanged_tab_edit_keeps_every_profile() {
     app.run("sketch.create", json!({"plane": {"face": [50, 30, 2.5]}, "name": "Ear"})).unwrap();
     use solidcraft_engine::geom::prelude::*;
     let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-    let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+    let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
     app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
     app.run("sheet.tab", json!({"sketch": "Ear"})).unwrap();
@@ -2466,6 +2466,60 @@ fn hem_handle_runs_along_the_hem_to_its_tip() {
         assert!(dir.dist(Vec3::Y) < 1e-6, "flip={flipped}: the handle points along the hem to its tip, got {dir:?}");
         assert!((at.z - centre_z).abs() < 0.05, "flip={flipped}: the handle starts on the hem's centre line: {at:?} vs z={centre_z}");
         assert!((at.y + 5.0 - tip_y).abs() < 0.05, "flip={flipped}: start plus Length reaches the tip: {at:?} vs y={tip_y}");
+    }
+}
+
+/// An edge flange's Height arrow lies along the flange at its angle and points at its far edge
+/// (#26178): at 45° it leans out over the edge, not straight up out of the sheet. Checked against
+/// the flange built: past the bend, the leg's faces are either along the arrow (its two sides and
+/// its inner and outer faces) or square to it (its far edge, which lies ahead of the pick).
+#[test]
+fn flange_height_arrow_lies_along_the_flange_at_its_angle() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (deg, flipped, want) in [
+        (45.0, false, Vec3::new(0.0, -h, h)),
+        (45.0, true, Vec3::new(0.0, -h, -h)),
+        (90.0, false, Vec3::Z),
+        (90.0, true, -Vec3::Z),
+        (135.0, false, Vec3::new(0.0, h, h)),
+    ] {
+        let case = format!("{deg}° flip={flipped}");
+        let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+        app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+        let body = app.session.model.state().surface_sheets[0].body.clone();
+        let pick = Vec3::new(50.0, 0.0, 2.5);
+        app.session.selection = vec![edge_sel(&app.session, pick).unwrap()];
+        app.start("sheet.flange");
+        let mut d = app.dialog.clone().unwrap();
+        let Kind::Sheet(Sm::Flange { height, angle, flip, .. }) = &mut d.kind else { panic!("flange dialog") };
+        *height = "40 mm".into();
+        *angle = format!("{deg} deg");
+        *flip = flipped;
+        // As each frame does: the picks make it an edge flange, whose Height the arrow drives.
+        assert_eq!(d.primary().map(|p| p.0), Some("Height"), "{case}");
+        let dir = arrow(&app, &d).unwrap_or_else(|| panic!("{case}: an edge flange has an arrow"));
+        assert!(dir.dist(want) < 1e-6, "{case}: the arrow lies along the flange, got {dir:?}");
+        let (_, drawn) = crate::canvas::anchor(&app, &d).unwrap();
+        assert!(drawn.is_some_and(|v| v.dist(dir) < 1e-9), "{case}: the viewport draws that arrow");
+        let commands = apply_commands(&app, &d).unwrap();
+        run_all(&mut app, commands);
+        let m = crate::open_meshing::session_world(&app.session).body(&body).unwrap().mesh();
+        // The leg past the bend: more than 15 mm along the arrow from the pick and clear of the
+        // plate's thickness (at 135° the arrow leans back over the plate, whose far end is ahead).
+        let in_leg = |v: &Vec3| (*v - pick).dot(dir) > 15.0 && (v.z - 1.25).abs() > 5.0;
+        let leg: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).filter(|tri| tri.iter().all(in_leg)).collect();
+        assert!(!leg.is_empty(), "{case}: the flange reaches 15 mm along the arrow");
+        let mut ahead = 0;
+        for [a, b, c] in &leg {
+            let Some(n) = (*b - *a).cross(*c - *a).normalized() else { continue };
+            let along = n.dot(dir).abs();
+            assert!(along < 1e-6 || along > 1.0 - 1e-6, "{case}: a leg face slants across the arrow: normal {n:?}");
+            if along > 1.0 - 1e-6 {
+                ahead += 1;
+                assert!((*a - pick).dot(dir) > 30.0, "{case}: the face square to the arrow is the far edge, ahead of the pick");
+            }
+        }
+        assert!(ahead > 0, "{case}: the far edge stands square to the arrow");
     }
 }
 
