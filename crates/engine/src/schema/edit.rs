@@ -177,7 +177,7 @@ impl JsonSchema for CheckpointId {
 
 /// Go back to a checkpoint, undo history included; or, with `forget`, drop it without going
 /// back. Going back uses it up and every later checkpoint with it: take a new one to go back
-/// again. Forgetting drops only this one.
+/// again, or give `keep`. Forgetting drops only this one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RestoreCheckpointParams {
@@ -186,6 +186,11 @@ pub struct RestoreCheckpointParams {
     /// True to drop the checkpoint without going back; later checkpoints stay. Default: false.
     #[serde(default)]
     pub forget: Option<bool>,
+    /// True to keep the checkpoint and the later ones when going back, so each can be restored
+    /// again (build one alternative, go back, build another, restore the better one). Not with
+    /// `forget`. Default: false.
+    #[serde(default)]
+    pub keep: Option<bool>,
 }
 
 // The timeline editing commands (#12547): `timeline.compute_all`, `delete`, `rename`,
@@ -1709,7 +1714,7 @@ mod tests {
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
         assert_keys(input_schema_for::<CheckpointParams>(), &[]);
-        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget"]);
+        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);

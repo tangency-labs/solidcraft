@@ -546,6 +546,8 @@ joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
 joint.edit .translate_world Point3
+markup.add .at Point3
+markup.edit .at Point3
 mesh.convert .tolerance LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3
@@ -578,6 +580,7 @@ occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>[] LengthExpr
 occurrence.copy .translate Move3
 occurrence.drag .at Point3
 occurrence.drag .point Point3
+occurrence.drag .rotate<DragRotate>.origin Point3
 occurrence.move .matrix<MoveMatrixExprs> LengthExpr
 occurrence.move .origin PointExpr3
 occurrence.move .origin<PointExpr3>.x LengthExpr
@@ -593,9 +596,11 @@ occurrence.move .translate<PointExpr3>[] LengthExpr
 occurrence.properties .about Point3
 parts.fastener .at Point3
 parts.fastener .at[] Point3
+parts.fastener .picks[]<BorePick>.point Point3
 parts.fastener .point Point3
 parts.insert .at Point3
 parts.insert .at[] Point3
+parts.insert .picks[]<BorePick>.point Point3
 parts.insert .point Point3
 parts.seats .picks[]<BorePick>.point Point3
 plastic.boss .diameter LengthExpr
@@ -1572,3 +1577,13 @@ weld.create .root_gap LengthExpr
 weld.create .size[] LengthExpr
 weld.create .spans<WeldSpansParams>.length_mm LengthExpr
 weld.create .spans<WeldSpansParams>.pitch_mm LengthExpr
+weld.size_up_to .target<WeldPickParams>.edge Point3
+weld.size_up_to .target<WeldPickParams>.face Point3
+weld.size_up_to .target<WeldPickParams>.point Point3
+weld.size_up_to .weld<WeldToMeasure>.overlap LengthExpr
+weld.size_up_to .weld<WeldToMeasure>.picks[][]<WeldPickParams>.edge Point3
+weld.size_up_to .weld<WeldToMeasure>.picks[][]<WeldPickParams>.face Point3
+weld.size_up_to .weld<WeldToMeasure>.picks[][]<WeldPickParams>.point Point3
+weld.size_up_to .weld<WeldToMeasure>.root_gap LengthExpr
+weld.size_up_to .weld<WeldToMeasure>.spans<WeldSpansParams>.length_mm LengthExpr
+weld.size_up_to .weld<WeldToMeasure>.spans<WeldSpansParams>.pitch_mm LengthExpr

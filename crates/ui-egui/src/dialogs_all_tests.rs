@@ -974,13 +974,13 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere") => return None, // Diameter | Radius
-        "Continuity" | "Corners" | "Cells" | "Profile" => return None,
+        "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
         "Operation" | "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
-        "Measure" if command == "sheet.jog" => Role::ComboBox,
+        "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -1153,7 +1153,7 @@ fn a_dialog_takes_features_from_the_browser_history_rows() {
     assert!(h.app.session.selection.is_empty(), "a dialog pick does not replace the ordinary selection");
 }
 
-form_case!(loft, "solid.loft", ["Operation"]);
+form_case!(loft, "solid.loft", ["Operation", "Start continuity", "End continuity"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
@@ -1878,7 +1878,7 @@ form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
 form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
-form_case!(surface_loft, "surface.loft", []);
+form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
 form_case!(surface_unstitch, "surface.unstitch", []);
 form_case!(surface_reverse, "surface.reverse_normal", []);
@@ -1890,7 +1890,7 @@ form_case!(surface_match, "surface.match", ["Continuity"]);
 form_case!(surface_fillet, "surface.fillet", ["Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
-form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance"]);
+form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
@@ -1899,7 +1899,7 @@ form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
 form_case!(tab, "sheet.tab", []);
 form_case!(hem, "sheet.hem", ["Type", "Length", "ui.sheet_gap"]);
 form_case!(fold, "sheet.fold", ["Bend Line Position", "Angle", "Bend Radius"]);
-form_case!(jog, "sheet.jog", ["Offset", "Measure", "Bend Line Position", "Angle", "Bend Radius"]);
+form_case!(jog, "sheet.jog", ["Offset", "ui.sheet_jog.measure", "Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(unfold, "sheet.unfold", []);
 form_case!(refold, "sheet.refold", []);
 form_case!(sheet_convert, "sheet.convert", ["Rule"]);
@@ -4870,6 +4870,77 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// #27872: a pattern started with a component selected in the Browser opens with Object Type
+/// Components and that component, not with its bodies. Bodies still holds the bodies, a selection
+/// that also holds a body opens as Bodies, and Mirror takes the component too (#8400).
+#[test]
+fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 4, "body_name": "Base"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let world: Vec<String> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).collect();
+    let bodies: Vec<Sel> = world.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    assert_eq!(bodies.len(), 1);
+    let component = vec![Sel::Occurrence { path: vec![first] }];
+
+    for command in ["solid.pattern.rectangular", "solid.pattern.circular", "solid.pattern.path"] {
+        h.app.session.selection = component.clone();
+        h.app.start(command);
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES, "{command}");
+        assert_eq!(d.inputs[0].label, "Components", "{command}");
+        assert_eq!(d.inputs[0].items, component, "{command}");
+        mirror_object_type(&mut h, "Bodies");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, bodies, "{command}");
+        mirror_object_type(&mut h, "Components");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, component, "{command}");
+        h.app.dialog = None;
+    }
+    h.app.session.selection = component.clone();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["components"], json!(["Bracket"]));
+    assert!(commands[0].1.get("bodies").is_none());
+    h.app.dialog = None;
+
+    h.app.session.selection = vec![component[0].clone(), bodies[0].clone()];
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, bodies);
+    h.app.dialog = None;
+
+    h.app.session.selection = component.clone();
+    h.app.start("solid.mirror");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
+    assert_eq!(d.inputs[0].items, component);
+    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    // What Join was set to for bodies is not sent with components.
+    d.extra.insert("combine".into(), json!(true));
+    d.extra.insert("name".into(), json!("Twin"));
+    d.extra.insert("feature_edit_name".into(), json!("Twin"));
+    d.extra.insert("as".into(), json!("opposite_hand"));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1, json!({"plane": "YZ", "components": [first.to_string()], "as": "opposite_hand"}));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+
+    mirror_object_type(&mut h, "Bodies");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, bodies);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
+}
+
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
 /// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
 /// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
@@ -4919,6 +4990,40 @@ fn editing_a_pattern_of_components_sends_components_not_occurrences() {
     assert_eq!(params["components"], json!(["Pin"]), "{params}");
     assert!(params.get("occurrences").is_none(), "an edit must not send picked placements: {params}");
     h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+}
+
+/// A new pattern of a component's first placement sends `components`, so it is a timeline
+/// feature that can be reopened; a pattern of a later placement is placed once
+/// (`occurrences`), as the engine keeps no feature for that (#22942).
+#[test]
+fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let params_for = |h: &Harness, path: Vec<u64>| {
+        let mut p = json!({});
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        p
+    };
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!(["Peg"]), "{p}");
+    assert!(p.get("occurrences").is_none(), "{p}");
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    assert!(h.app.session.doc.features.iter().any(|f| f.name == "Row"), "the pattern is in the timeline");
+    // A name that two components share does not say which one: the id is sent.
+    let other = h.app.run("component.create", json!({"name": "Other"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).components.iter_mut().find(|c| c.id == other).unwrap().name = "Peg".into();
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!([comp.to_string()]), "{p}");
+    // A second placement of the same component is placed once, as before.
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let p = params_for(&h, vec![second]);
+    assert_eq!(p["occurrences"], json!([[second]]), "{p}");
+    assert!(p.get("components").is_none(), "{p}");
 }
 
 #[test]
@@ -5461,4 +5566,31 @@ fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
     assert_eq!(params["faces"], json!([name]));
     assert_eq!(params["body"], "Cylinder");
     h.app.run(command, params.clone()).unwrap();
+}
+
+/// Draft's Faces keep what was picked when a click moves the pointer a few pixels (#27315): the
+/// view reads that as a box, which takes no whole face and must not clear the faces picked.
+#[test]
+fn a_box_that_takes_nothing_keeps_drafts_faces() {
+    let faces = |h: &Harness| h.app.dialog.as_ref().map_or(0, |d| d.inputs[0].items.len());
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.session.selection.clear();
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"start": "solid.draft"})).unwrap();
+    h.frames(2);
+    for face in [[10, 0, 10], [20, 10, 10]] {
+        h.step(&json!({"click": {"world": face}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(faces(&h), 2, "two clicks pick two faces");
+    h.step(&json!({"drag": [{"world": [10, 10, 20]}, {"world": [10, 10.6, 20]}], "steps": 2})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(faces(&h), 2, "a box over part of a face leaves the picked faces");
+    h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(faces(&h), 3, "Shift+click adds one more face");
 }

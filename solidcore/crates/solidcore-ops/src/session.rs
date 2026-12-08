@@ -50,6 +50,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::BrepEdit;
 use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
@@ -1082,16 +1083,23 @@ pub(crate) fn with_body_proof<T: Answer>(
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
 /// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
-/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
-/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
-/// the proof and the template dropped, a failure reported as any call's is.
+/// in place where [`with_body`]'s mutable access drops it. The B-rep is lent copy on write
+/// ([`Brep::with_rollback_on_write`]): the snapshot is taken at the solve's first lazy edit,
+/// not before every ray, and put back on a refusal, a failure, a cancellation or a panic, so
+/// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
+/// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
+/// template dropped, a failure reported as any call's is.
 ///
 /// # Errors
 /// As [`with_body`].
 pub(crate) fn with_body_rays<T: Answer>(
     call: &'static str,
     body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+    f: impl FnOnce(
+        &mut Kernel,
+        BrepEdit<'_>,
+        &mut Option<crate::body::RayCache>,
+    ) -> solidcore::Result<T>,
 ) -> Result<T> {
     if body.is_poisoned() {
         return Err(unfinished(call));
@@ -1102,7 +1110,7 @@ pub(crate) fn with_body_rays<T: Answer>(
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback(
+            brep.with_rollback_on_write(
                 |br| f(k, br, rays),
                 |result| {
                     committed = kept(result);

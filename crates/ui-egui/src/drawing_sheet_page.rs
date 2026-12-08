@@ -590,7 +590,7 @@ fn scene_for_frame(app: &mut SolveApp, sheet: u64) -> solidcraft_engine::Result<
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.shown = None;
     let Ok(drawing) = app.session.drawing(drawing_scene::CMD).cloned() else {
-        if crate::drawing_workspace::placing_view(app) {
+        if crate::drawing_workspace::placing_view(app) || crate::drawing_workspace::placing_break(app) {
             crate::drawing_workspace::close_panel(app);
         }
         app.drawing_workspace.page = Page::default();
@@ -706,6 +706,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
+    let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
+    if placing_break {
+        crate::drawing_workspace::breaks::on_sheet(
+            app,
+            &placement_painter,
+            at,
+            &view,
+            sheet,
+            on_paper,
+            response.clicked() && !response.double_clicked(),
+        );
+    }
     let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
@@ -747,7 +759,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing =
+        placing || placing_break || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -913,6 +926,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::View => "view",
         ObjectKind::Sketch => "sketch",
         ObjectKind::Fill => "fill",
+        ObjectKind::PlacedSymbol => "placed_symbol",
         ObjectKind::Dimension => "dimension",
         ObjectKind::Note => "note",
         ObjectKind::CentreMark => "centre_mark",
@@ -1132,7 +1146,8 @@ pub(crate) struct Marks {
 }
 
 /// What a sheet's tessellated marks were painted for: where the sheet is on screen and at what
-/// scale, what of it shows, in which ink, at how many pixels a point, inside which clip.
+/// scale, what of it shows, in which ink, at how many pixels a point, inside which clip, with which
+/// tessellation options.
 #[derive(Clone, Copy, PartialEq)]
 struct InkKey {
     centre: Pos2,
@@ -1142,6 +1157,7 @@ struct InkKey {
     ink: Color32,
     ppp: u32,
     clip: Rect,
+    options: egui::epaint::TessellationOptions,
 }
 
 struct GroupMarks {
@@ -1237,6 +1253,7 @@ impl Marks {
             ink,
             ppp: ppp.to_bits(),
             clip: painter.clip_rect(),
+            options: painter.ctx().tessellation_options(|options| *options),
         };
         let Ok(mut kept) = self.ink.lock() else {
             self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
@@ -1248,9 +1265,11 @@ impl Marks {
         }
         let shapes = self.ink_shapes(at, visible, ink, ppp, None, false);
         let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(key.clip, shape)).collect();
-        let meshes: Vec<egui::Shape> = painter
-            .ctx()
-            .tessellate(clipped, ppp)
+        // Without the font atlas's prepared discs: their texture coordinates are fractions of the
+        // atlas as it is now, which a kept mesh would get wrong once text grows the atlas. The line
+        // ends are tessellated as polygons instead, which use only the atlas's white texel.
+        let meshes: Vec<egui::Shape> = egui::epaint::Tessellator::new(ppp, key.options, [1, 1], Vec::new())
+            .tessellate_shapes(clipped)
             .into_iter()
             .filter_map(|primitive| match primitive.primitive {
                 egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),

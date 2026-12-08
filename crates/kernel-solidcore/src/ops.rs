@@ -72,6 +72,23 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
     })
 }
 
+/// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
+/// mirror image in the plane through `origin` square to `normal`
+/// ([`solidcore_ops::symmetry::mirror_symmetric`]). A mesh body is refused.
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<bool> {
+    const WHAT: &str = "mirror symmetry";
+    let failed = |e| crate::body::ops_failure(WHAT, e);
+    let copies = parts
+        .iter()
+        .map(|b| {
+            let form = b.ops_body_result(WHAT, || KernelError::Invalid("a mesh body has no exact symmetry".into()))?;
+            form.0.copy().map_err(failed)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    solidcraft_smlib::start();
+    solidcore_ops::symmetry::mirror_symmetric(copies, [origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]).map_err(failed)
+}
+
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
 /// record's tolerance (as [`union_apart`] takes them), do not meet. Never for a mesh body. The
 /// way to skip work on bodies that cannot meet: a mesh's box is not the body's.
@@ -104,7 +121,7 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
 /// A boolean's result with what its operands' faces stood for carried over: regularization
 /// protection, the lines they were split along on purpose, exact imported face identities carried
 /// through [`Body::history`], and the planar construction and shell roles on supports it kept.
-fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
+pub(crate) fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
     let r = r
         .map(|result| result.map(|body| body.inherit_regularization_protection(a).inherit_regularization_protection(b).inherit_split_lines(&[a, b])));
     match op {
@@ -254,9 +271,14 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// of full-circle/full-ellipse edges (regardless of seam angle), and sampled interior points on
 /// its other curved edges, so cylinders/revolved solids whose vertices all sit on one seam line
 /// still have a full 3D inner box. Strictly inside the body's exact box, and reads pending lazy
-/// rigid moves directly from their source record without materializing the moved record.
+/// rigid moves directly from their source record without materializing the moved record. `None`
+/// for a body another kernel holds (no record is read for it).
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
+    // Another kernel's body gives no record to read for it: its box alone says where it is.
+    if x.held_body().is_some() && x.own().is_none() {
+        return None;
+    }
     let target = x.own().unwrap_or(x);
     let (rec, motion) = match target.record.lazy().filter(|_| target.record.pending()) {
         Some(lazy) => (lazy.source(), Some(lazy.motion())),
@@ -296,7 +318,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
                 add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
             }
             curve => {
-                if let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(curve) {
+                if let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(curve) {
                     for i in 1..samples {
                         if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
                             let p = map_point([p.x, p.y, p.z]);
@@ -543,7 +565,7 @@ fn moved_from(history: Option<&History>, f: usize) -> Option<usize> {
 
 /// `body` moved by a matrix that is not a rigid motion, in SMLib, its history from SMLib's tags.
 fn transformed(body: &Body, m: &[[f64; 4]; 4]) -> Result<Body> {
-    let failed = |what: &str, e: solidcraft_smlib::Error| KernelError::smlib(format!("SMLib transform: {what}"), e);
+    let failed = |what: &str, e: solidcraft_smlib::Error| crate::smlib_error(format!("SMLib transform: {what}"), e);
     let (handle, order) = crate::native::smlib_body_ordered(body)?;
     let moved = handle.tagged(0).map_err(|e| failed("tag", e))?.transformed(m).map_err(|e| failed("operation", e))?;
     let (result, result_order) = crate::native::body_from_smlib_ordered(&moved)?;
@@ -613,9 +635,7 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
         kept.operands = 2;
         return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
-    // Through the router, so a second kernel in the build makes the cut too (solidcore's own
-    // boolean otherwise, as before).
-    Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
+    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -650,14 +670,12 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
         let side = half_box(body, plane, false)?;
         region = Some(match region {
             None => side,
-            Some(r) => {
-                crate::route::boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?
-            }
+            Some(r) => boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?,
         });
     }
     let Some(region) = region else { return Ok((Some(body.clone()), None)) };
     let region = region.with_face_sources(None);
-    Ok((crate::route::boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+    Ok((boolean(body, &region, BoolOp::Intersect)?, Some(region)))
 }
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
