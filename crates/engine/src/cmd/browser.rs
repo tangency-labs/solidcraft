@@ -744,8 +744,10 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     let world = s.world_state()?;
     let keep: Vec<String> = keys
         .iter()
-        .map(|k| match shown_item(s, &world, k) {
-            Some(Shown::Body(name)) => Ok(name),
+        .map(|k| match (k, shown_item(s, &world, k)) {
+            // A plane or sketch with a body's name does not hide the body from Isolate (#28152).
+            (ItemKey::Name(name), _) if world.bodies.iter().any(|b| b.name == *name) => Ok(name.clone()),
+            (_, Some(Shown::Body(name))) => Ok(name),
             _ => Err(bad(cmd, format!("no body `{k}`"))),
         })
         .collect::<Result<_>>()?;
@@ -1134,9 +1136,18 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Every item is found before anything changes.
             let world = s.world_state()?;
-            keys.iter()
-                .map(|k| shown_item(s, &world, k).ok_or_else(|| bad(cmd, format!("no sketch, body, construction item or joint `{k}`"))))
-                .collect::<Result<_>>()?
+            let mut found = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let item = shown_item(s, &world, k).ok_or_else(|| bad(cmd, format!("no sketch, body, construction item or joint `{k}`")))?;
+                // The Browser sends a body by its name: one a construction item shares goes to both (#28152).
+                if let (ItemKey::Name(name), Shown::Origin(_)) = (k, &item)
+                    && world.bodies.iter().any(|b| b.name == *name)
+                {
+                    found.push(Shown::Body(name.clone()));
+                }
+                found.push(item);
+            }
+            found
         }
         (None, None) => return Err(bad(cmd, "`items` or `folder` is required")),
     };
