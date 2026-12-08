@@ -177,7 +177,7 @@ two such cases, and only where that point decides exactly one edge:
 
 Tests: `a_join_that_makes_the_body_bigger_leaves_round_walls_it_never_touched_alone`,
 `a_chamfer_saved_under_a_top_faces_old_neighbours_is_found_at_its_pick`,
-`a_chamfer_whose_old_name_and_pick_fit_two_edges_asks_again` (`crates/engine/src/face_name_tests.rs`).
+`a_chamfer_whose_old_name_and_pick_fit_two_edges_asks_again` (`crates/engine/tests/unit/face_name_tests.rs`).
 
 Numbered round faces (#16602): 0.30.1 split a cylinder's or cone's round side into numbered pieces
 (`F1:side#2`) and built a round tool's wall in several pieces (`F4:bore:side:1`, now
@@ -191,7 +191,7 @@ construction feature made it. Tests:
 `a_thread_saved_under_a_numbered_side_piece_of_a_cylinder_is_found_at_its_pick`,
 `a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick`,
 `a_shell_saved_under_a_numbered_side_piece_of_a_cylinder_still_asks_to_reselect`
-(`crates/engine/src/face_name_tests.rs`).
+(`crates/engine/tests/unit/face_name_tests.rs`).
 
 Numbered pieces (#16535): 0.30.1 split a round face into numbered pieces (`F302:side#1`), and a
 design saved then can still name a fillet or chamfer edge that way, though the kernel now builds
@@ -199,7 +199,7 @@ the face whole. The edge is found when the name without its piece numbers names 
 whose faces are each whole, and the saved pick lies on that edge. A pick on another edge, or a
 face still in several pieces, asks to be picked again. Test:
 `a_chamfer_saved_under_numbered_side_pieces_of_a_peg_is_found_at_its_pick`
-(`crates/engine/src/face_name_tests.rs`).
+(`crates/engine/tests/unit/face_name_tests.rs`).
 
 Pieces of a folded panel's cap (#21300): where a Fold parts a sheet metal panel into pieces that
 the faces around them do not tell apart (a round base flange's, whose rims are all one circle's),
@@ -231,7 +231,7 @@ a face or edge (a sketch on a cap, a projection, a later feature on the round's 
 the number. Test:
 `a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on` and
 `a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick`
-(`crates/engine/src/naming_history_tests.rs`).
+(`crates/engine/tests/unit/naming_history_tests.rs`).
 
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the
 same two faces (`F2:side:c1|F2:side:l1~2`), 0.30.1 wrote an edge of that round in the older form,
@@ -244,4 +244,4 @@ them, so the pick, not the number, tells those faces apart. A pick on an edge be
 asks to be picked again, and so do other references (holes, joints, construction geometry) with
 such a name. Test:
 `a_chamfer_saved_on_a_rounds_edge_with_its_number_at_the_end_is_found_at_its_pick`
-(`crates/engine/src/face_name_tests.rs`).
+(`crates/engine/tests/unit/face_name_tests.rs`).

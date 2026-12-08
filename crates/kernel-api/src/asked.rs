@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::HeldKernel;
@@ -24,6 +25,7 @@ static FALLBACKS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 thread_local! {
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
+    static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
 }
 
 /// Registers `kernel` for the whole program and asks it first for every operation it takes
@@ -131,6 +133,51 @@ pub fn fell_back(what: &str) -> bool {
     *count == 1
 }
 
+/// What happens to an operation the route sends to a kernel that does not make it: it declines
+/// it, fails, or does not hold its operands ([`set_fallback`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fallback {
+    /// Solidcore runs it and the user gets solidcore's answer, counted ([`fell_back`]): what
+    /// every build does unless a measurement asks otherwise.
+    #[default]
+    Solidcore,
+    /// The operation is refused, naming the kernel and why, instead of answered by solidcore:
+    /// a measurement of what the kernel itself makes (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`).
+    Refuse,
+}
+
+static REFUSE: AtomicBool = AtomicBool::new(false);
+
+/// Sets what happens to an operation the routed kernel does not make, for the whole program
+/// ([`Fallback`]). The composition root calls this once, at start, with the route.
+pub fn set_fallback(fallback: Fallback) {
+    REFUSE.store(fallback == Fallback::Refuse, Ordering::Relaxed);
+}
+
+/// What happens to an operation the routed kernel does not make on this thread: what
+/// [`with_fallback`] set, else the program's ([`set_fallback`]).
+pub fn fallback() -> Fallback {
+    if let Some(scoped) = SCOPED_FALLBACK.with(Cell::get) {
+        return scoped;
+    }
+    if REFUSE.load(Ordering::Relaxed) { Fallback::Refuse } else { Fallback::Solidcore }
+}
+
+/// `f` run with `fallback` on this thread only, whatever the program's: for a test, or a
+/// measurement beside other work. The thread's earlier policy comes back after, even when `f`
+/// panics.
+pub fn with_fallback<R>(fallback: Fallback, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Fallback>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SCOPED_FALLBACK.with(|s| s.set(before));
+        }
+    }
+    let _restore = Restore(SCOPED_FALLBACK.with(|s| s.replace(Some(fallback))));
+    f()
+}
+
 /// What a kernel the route asked did with an operation ([`counted`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -140,6 +187,12 @@ pub enum Outcome {
     Declined,
     /// It failed or panicked: solidcore ran it.
     Failed,
+    /// It was not asked: an operand is not its body (solidcore's, or another kernel's) and it
+    /// did not import it, so solidcore ran it.
+    NotHeld,
+    /// An operand was not its body, and it imported it ([`crate::HeldKernel::import`]) to be
+    /// asked: once per body and kernel, counted against the operation that first needed it.
+    Imported,
 }
 
 /// Per operation and kernel, how often it was asked and what came of it ([`counts`]).
@@ -148,6 +201,15 @@ pub struct Counts {
     pub made: u64,
     pub declined: u64,
     pub failed: u64,
+    /// Of those failed, the ones solidcore's rerun refused too ([`refused_too`]): a refusal
+    /// both kernels make, so no fallback.
+    pub refused_too: u64,
+    /// Routed to the kernel, but an operand was not its body.
+    pub not_held: u64,
+    /// Operands the kernel imported to be asked for the operation ([`Outcome::Imported`]).
+    pub imported: u64,
+    /// The time those imports took, in nanoseconds ([`import_took`]).
+    pub import_nanos: u64,
 }
 
 static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::new());
@@ -160,7 +222,35 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
         Outcome::Made => c.made += 1,
         Outcome::Declined => c.declined += 1,
         Outcome::Failed => c.failed += 1,
+        Outcome::NotHeld => c.not_held += 1,
+        Outcome::Imported => c.imported += 1,
     }
+}
+
+/// An operation `op` the kernel `kernel` failed whose rerun on solidcore was refused as well:
+/// both refuse it, so it is a refusal, not a fallback. The fallback counted when the kernel
+/// failed (`fallback`, [`fell_back`]) is taken back, and the failure counted as refused by
+/// solidcore too ([`Counts::refused_too`]).
+pub fn refused_too(op: &str, kernel: &str, fallback: &str) {
+    {
+        let mut all = FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = all.get_mut(fallback) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                all.remove(fallback);
+            }
+        }
+    }
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry((op.to_owned(), kernel.to_owned())).or_default().refused_too += 1;
+}
+
+/// Adds the time one import of an operand of `op` into `kernel` took ([`Counts::import_nanos`]):
+/// what exchanging bodies into a kernel the route asks costs a run.
+pub fn import_took(op: &str, kernel: &str, took: std::time::Duration) {
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+    c.import_nanos = c.import_nanos.saturating_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
 }
 
 /// Every ask since the program started, by (operation, kernel): what a run on a route reports,
@@ -215,6 +305,18 @@ mod tests {
         assert_eq!(active_name(), None);
     }
 
+    /// A failure solidcore refuses too takes its fallback back and is counted as that.
+    #[test]
+    fn a_failure_refused_too_is_no_fallback() {
+        let (op, what) = ("asked::tests refused", "asked::tests refused: probe failed");
+        counted(op, "probe", Outcome::Failed);
+        assert!(fell_back(what));
+        refused_too(op, "probe", what);
+        assert!(!fallbacks().iter().any(|(k, _)| k == what), "the fallback is taken back");
+        let got = counts().into_iter().find(|((o, _), _)| o == op).map(|(_, c)| (c.failed, c.refused_too));
+        assert_eq!(got, Some((1, 1)));
+    }
+
     /// The first fallback of a kind says so (the caller logs it once); all are counted.
     #[test]
     fn fallbacks_count_every_one_and_flag_the_first() {
@@ -256,13 +358,37 @@ mod tests {
         counted(op, "probe", Outcome::Made);
         counted(op, "probe", Outcome::Declined);
         counted(op, "alt", Outcome::Failed);
+        counted(op, "alt", Outcome::NotHeld);
+        counted(op, "alt", Outcome::Imported);
+        import_took(op, "alt", std::time::Duration::from_micros(3));
+        import_took(op, "alt", std::time::Duration::from_micros(4));
         let got: Vec<_> = counts().into_iter().filter(|((o, _), _)| o == op).collect();
         assert_eq!(
             got,
             [
-                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1 }),
-                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0 })
+                (
+                    (op.to_owned(), "alt".to_owned()),
+                    Counts { made: 0, declined: 0, failed: 1, refused_too: 0, not_held: 1, imported: 1, import_nanos: 7000 }
+                ),
+                (
+                    (op.to_owned(), "probe".to_owned()),
+                    Counts { made: 2, declined: 1, failed: 0, refused_too: 0, not_held: 0, imported: 0, import_nanos: 0 }
+                )
             ]
         );
+    }
+
+    /// Solidcore answers what the routed kernel does not make unless the program refuses it.
+    #[test]
+    fn the_fallback_is_solidcore_unless_set_to_refuse() {
+        let _routing = routing();
+        assert_eq!(fallback(), Fallback::Solidcore);
+        set_fallback(Fallback::Refuse);
+        assert_eq!(fallback(), Fallback::Refuse);
+        with_fallback(Fallback::Solidcore, || assert_eq!(fallback(), Fallback::Solidcore));
+        set_fallback(Fallback::Solidcore);
+        assert_eq!(fallback(), Fallback::Solidcore);
+        with_fallback(Fallback::Refuse, || assert_eq!(fallback(), Fallback::Refuse));
+        assert_eq!(fallback(), Fallback::Solidcore, "the thread's policy comes back");
     }
 }

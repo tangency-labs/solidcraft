@@ -23,7 +23,7 @@ use crate::weld_groove_revolved::revolved_groove_weld;
 use crate::weld_passes::weld_passes;
 use crate::weld_plug::{PlugFace, PlugStyle, plug_weld};
 use crate::weld_projection::{Projection, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
-use crate::weld_seam::{SeamLook, SeamPiece, SeamWeld, Turn, seam_site, seam_weld};
+use crate::weld_seam::{SeamLook, SeamPiece, SeamShows, SeamWeld, Turn, seam_site, seam_weld};
 use crate::weld_spot::{SpotLook, SpotSide, SpotWeld, spot_site, spot_weld};
 use crate::weld_stake::{StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudProcess, stud_site_from_side};
@@ -156,6 +156,7 @@ fn a_resistance_seam_follows_its_sheets() {
             thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
             width: 5.0,
             look: SeamLook::Band,
+            shows: SeamShows::Marks,
             room: s.room,
         };
         seam_weld(&weld).unwrap().pieces.into_iter().map(|p| p.body).collect()
@@ -289,6 +290,8 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             face: FilletFace::Convex { height: 1.0 },
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
@@ -314,6 +317,8 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             face: FilletFace::Flat,
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
@@ -341,6 +346,8 @@ fn a_fillet_weld_follows_its_part() {
             face: FilletFace::Convex { height: 1.0 },
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,

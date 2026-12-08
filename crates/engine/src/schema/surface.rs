@@ -165,6 +165,13 @@ pub struct ThickenParams {
     /// How the thickened bodies combine with existing ones. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on, by name. Default: every body in the active
     /// component.
     #[serde(default)]
@@ -759,7 +766,7 @@ fn loft_continuity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
         return Err(D::Error::custom(whole("`continuity` must be two words, one per end")));
     };
     for word in words {
-        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::Bridge).map_err(|e| D::Error::custom(whole(message(e))))?;
+        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::LoftEnds).map_err(|e| D::Error::custom(whole(message(e))))?;
     }
     Ok(Some(v))
 }
@@ -964,8 +971,8 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let (lowest, highest) = Construction::Patch.orders();
-    solidcraft_kernel::Continuity::words(lowest, highest)
+    let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
+    solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 
 /// One `{edge, g}` list of a patch's `continuity`, read as `patch_continuity` reads it, with its
@@ -1185,7 +1192,3 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })
 }
-
-#[cfg(test)]
-#[path = "surface_tests.rs"]
-mod tests;

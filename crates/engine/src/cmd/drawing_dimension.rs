@@ -12,8 +12,8 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved,
-    SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
+    Reference, Resolved, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
@@ -82,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              nearest first; a target before the origin along the line, or in line with it, can't be measured} or {ordinate: as a \
              baseline's, with 1 to 64 targets: each target's distance at the end of a leader from it, the origin's as 0, numbers that \
              would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
-             corner a point, {point}, {edges: [2 to 16 edges]} or {centre: an edge that is a circle or an arc}, and a face a point on \
+             corner a point, {point}, {edges: [2 to 16 edges]}, {centre: an edge that is a circle or an arc} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
              occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} \n             shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
@@ -131,6 +131,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
+/// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
+/// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
+fn body_is_drawn(drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|view| crate::drawing_view::left_out(view, path, name).is_none())
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     if request.dry_run == Some(true) {
@@ -154,9 +160,15 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         _ => None,
     };
     let is_overall = overall.is_some();
+    // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
+    // one the view draws (#25952). A view that can't be resolved keeps today's errors.
+    let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
-    let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
+    let corner = |c: &CornerParam| {
+        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+            .map_err(|why| bad(ADD, why.to_string()))
+    };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
@@ -341,6 +353,11 @@ pub(crate) fn placed(
             read = resolve(&dimension)?;
         }
     }
+    if let Some(resolved) = read.first()
+        && let Err(why) = super::drawing_break::check_dimension_anchors(record, &dimension, resolved, cmd)
+    {
+        return Ok(Err(Refused::NotDrawn(why)));
+    }
     if new.offset_mm.is_none()
         && let DimensionKind::Linear { direction, .. }
         | DimensionKind::Length { direction, .. }
@@ -374,7 +391,17 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let fits = |dimension: &Dimension| {
-        let paper = paper_group(dimension, resolved, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, Default::default())?;
+        let paper = paper_group(
+            dimension,
+            resolved,
+            &on.frame,
+            on.rotation,
+            on.breaks.as_ref(),
+            on.line_group,
+            TextDirection::of(d),
+            &fonts,
+            Default::default(),
+        )?;
         let bounds = crate::drawing_scene::group_bounds(&paper.group, &paper.fonts);
         if paper.pending || bounds.is_empty() {
             return None;
@@ -419,8 +446,10 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(REPAIR, e.to_string()))?;
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
+        let view = copy.dimension(id).map(|d| d.view).ok_or_else(unknown)?;
+        let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick)?;
+        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
         if let DimensionKind::Silhouettes { a, b, .. } = &record.kind
             && let Ok(DimensionKind::Cylinder { .. }) = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), None)
@@ -431,10 +460,14 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         let read = crate::drawing_view::ViewSessions::new(s)
             .read_on(copy, &[(id, view)], solidcraft_doc::Document::resolve_dimensions)
             .map_err(|e| bad(REPAIR, e.to_string()))?;
-        match read.first().map(|r| &r.status) {
-            Some(Status::Unmeasurable(why)) => Err(bad(REPAIR, why.clone())),
-            _ => Ok(()),
+        if let Some(resolved) = read.first() {
+            if let Status::Unmeasurable(why) = &resolved.status {
+                return Err(bad(REPAIR, why.clone()));
+            }
+            let dimension = copy.dimension(id).ok_or_else(unknown)?;
+            super::drawing_break::check_dimension_anchors(copy, dimension, resolved, REPAIR)?;
         }
+        Ok(())
     })?;
     answer(s, REPAIR, id)
 }
@@ -449,21 +482,47 @@ pub(super) enum Slot<'a> {
 impl Slot<'_> {
     /// `pick` named as `add` names one, on the reference's own occurrence path, and put in its
     /// place. A reference that still finds the one thing it names is kept, and a pick of another
-    /// kind is refused, naming the kind it takes.
-    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam) -> Result<()> {
+    /// kind is refused, naming the kind it takes. `drawn` is the view as it draws, when the caller
+    /// has one: a corner is then the body that view draws (#25952). None counts every body.
+    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam, drawn: Option<&crate::drawing_view::DrawnView>) -> Result<()> {
         let (doc, model) = (&s.doc, &s.model);
-        let reference = match &self {
-            Slot::Edge(edge) => Reference::Edge(edge),
-            Slot::Point(point) => Reference::Point(point),
-            Slot::Face(face) => Reference::Face(face),
+        let finds_one = match &self {
+            Slot::Edge(edge) => doc.finds_one(model, Reference::Edge(edge)),
+            Slot::Point(point) => doc.finds_one_point(model, point),
+            Slot::Face(face) => doc.finds_one(model, Reference::Face(face)),
         };
-        if doc.finds_one(model, reference) {
+        if finds_one {
             return Err(bad(cmd, "this reference still finds what it names: only a lost or ambiguous one is repaired"));
         }
         let named = |why: solidcraft_doc::DocError| bad(cmd, why.to_string());
         match (self, pick) {
             (Slot::Edge(edge), PickParam::Edge(p)) => *edge = doc.edge_reference(model, p, &edge.path).map_err(named)?,
-            (Slot::Point(point), PickParam::Corner(p)) => *point = doc.corner_reference(model, p, &point.path).map_err(named)?,
+            (Slot::Point(point), PickParam::Corner(p)) => {
+                if let CornerPick::Intersection { a, b } = p {
+                    let (path_a, path_b) = match &*point {
+                        ModelPoint::Intersection(old) => (old.intersection.a.path().to_vec(), old.intersection.b.path().to_vec()),
+                        ModelPoint::Body(old) => (old.path.clone(), old.path.clone()),
+                    };
+                    let with_path = |line: &LinePick, path: Vec<u64>| match line {
+                        LinePick::Edge { pick, .. } => LinePick::Edge { pick: pick.clone(), path },
+                        LinePick::Axis { pick, .. } => LinePick::Axis { pick: pick.clone(), path },
+                    };
+                    let repaired = CornerPick::Intersection { a: with_path(a, path_a), b: with_path(b, path_b) };
+                    *point = doc.corner_reference_drawn(model, &repaired, &[], |_| true).map_err(named)?;
+                } else {
+                    let path = match &*point {
+                        ModelPoint::Body(old) => old.path.clone(),
+                        ModelPoint::Intersection(old) if old.intersection.a.path() == old.intersection.b.path() => old.intersection.a.path().to_vec(),
+                        ModelPoint::Intersection(_) => {
+                            return Err(bad(
+                                cmd,
+                                "this intersection spans two occurrences: repair it with {corner: {intersection: …}} or add a new dimension",
+                            ));
+                        }
+                    };
+                    *point = doc.corner_reference_drawn(model, p, &path, |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+                }
+            }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
@@ -564,17 +623,35 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             // A set's targets change what it measures. Their numbers and their count are checked
             // first, so a refused edit looks nothing up; then the added ones are named as add names
             // them.
-            let record = s.drawing(EDIT)?;
-            let kind = &record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.kind;
-            let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
-            let kept = kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(
-                |why| match why {
-                    ByNumber::Past { last } => bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default())),
-                    ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
-                    ByNumber::Count(why) => bad(EDIT, why.to_string()),
-                },
-            )?;
-            let name = |c: &CornerParam| s.doc.corner_reference(&s.model, &c.pick, &c.path).map_err(|why| bad(EDIT, why.to_string()));
+            let (view, kept) = {
+                let record = s.drawing(EDIT)?;
+                let dimension = record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+                let kind = &dimension.kind;
+                let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
+                let kept =
+                    kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(|why| {
+                        match why {
+                            ByNumber::Past { last } => {
+                                bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default()))
+                            }
+                            ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
+                            ByNumber::Count(why) => bad(EDIT, why.to_string()),
+                        }
+                    })?;
+                (dimension.view, kept)
+            };
+            // Named as add names them, among the bodies this view draws (#25952). The drawing
+            // borrow ended above, so the view can be resolved before the picks borrow `s`.
+            let drawn = {
+                let record = s.drawing(EDIT)?;
+                record.resolve_view(view).ok()
+            }
+            .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+            let name = |c: &CornerParam| {
+                s.doc
+                    .corner_reference_drawn(&s.model, &c.pick, &c.path, |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+                    .map_err(|why| bad(EDIT, why.to_string()))
+            };
             let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
             Some(kept.into_iter().chain(added).collect::<Vec<_>>())
         }
@@ -583,7 +660,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // dimension, where its view draws its parts (#13048); a drag places the dimension as the rest of
     // the edit leaves it.
     let mut placed = None;
-    if targets.is_some() || drag.is_some() {
+    let drawing = s.drawing(EDIT)?;
+    let view = drawing.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.view;
+    let broken = drawing.view(view).is_some_and(|view| view.breaks.is_some());
+    if targets.is_some() || drag.is_some() || broken {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, targets.clone(), None, tolerance.clone())?;
         if targets.is_some() {
@@ -594,6 +674,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 .map_err(|e| bad(EDIT, e.to_string()))?;
             if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
                 return Err(bad(EDIT, why.clone()));
+            }
+        }
+        // Baseline/ordinate targets are unsupported on broken views. Keep their existing
+        // validation separate from the exact anchor check for a broken linear dimension.
+        if broken {
+            let dimension = staged.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+            let read = crate::drawing_view::ViewSessions::new(s)
+                .read_on(&staged, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+                .map_err(|e| bad(EDIT, e.to_string()))?;
+            if let Some(resolved) = read.first() {
+                super::drawing_break::check_dimension_anchors(&staged, dimension, resolved, EDIT)?;
             }
         }
         if let Some(drag) = drag {
@@ -657,7 +748,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
-    dragged(dimension, &r, &on.frame, on.rotation, TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
+    dragged(dimension, &r, &on.frame, on.rotation, on.breaks.as_ref(), TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
             NotDragged::NoPlace => NO_PLACE,
             NotDragged::ChainText => "a chain's texts sit on its members: drag its line",
@@ -1023,7 +1114,8 @@ fn alone_on_sheet(
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, shape) else {
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, TextDirection::of(d), &fonts, shape)
+    else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;

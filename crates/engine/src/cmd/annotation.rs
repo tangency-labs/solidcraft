@@ -33,6 +33,10 @@ use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, PickKind, standard
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+#[path = "annotation_import.rs"]
+mod import;
+pub(super) use import::add_step_pmi;
+
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
 const PLANE_DELETE: &str = "annotation.plane.delete";
@@ -65,19 +69,19 @@ const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_ADD, "Add Annotation Plane", crate::checked!("annotation.plane.add", plane_add))
-        .icon("new").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
+        .icon("plane").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id → removed, with its dimensions, frames and datums, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+        .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
-        .icon("new").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -89,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect").noundo().read_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
-        .icon("new").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
         .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -131,6 +135,12 @@ fn view_axes(view: &str) -> Option<(Vec3, Vec3, &'static str)> {
         "left" => (v(0.0, -1.0, 0.0), v(0.0, 0.0, 1.0), "Left"),
         _ => return None,
     })
+}
+
+/// The plane `annotation.plane.add {on: {view}}` makes for standard view `view`: square to it,
+/// through the origin, Z up.
+pub fn view_plane(view: &str) -> Option<Plane> {
+    view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
 fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -240,7 +250,10 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let mut after = s.doc.annotations.clone();
     after.planes.retain(|other| other.id != id);
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
-    s.doc_mut().annotations = after;
+    let doc = s.doc_mut();
+    doc.annotations = after;
+    // The notes on it go with it, as its frames and datums do.
+    doc.notes.retain(|note| note.plane != Some(id));
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
 
@@ -450,6 +463,17 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     }
 }
 
+/// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
+/// is lost with what the dimension measures.
+pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    }
+}
+
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
 fn attention(
     s: &Session,
@@ -459,13 +483,7 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        // A frame on a size dimension is lost with what the dimension measures.
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
-        status => status,
-    };
+    let status = reference_status(s, plane, controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {

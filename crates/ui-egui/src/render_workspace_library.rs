@@ -443,6 +443,11 @@ pub(super) fn tile_sphere(entry: &Value) -> ui_kit::Sphere {
 fn user_count(entry: &Value) -> usize {
     crate::dialogs_appearance::IN_DESIGN_USERS.iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
 }
+/// Where a design look comes from (`assigned`, `material`, `imported`), as an `appearance.list`
+/// `in_design` entry gives it; empty for a library entry the design does not use.
+fn usage_sources(usage: &Value) -> Vec<String> {
+    usage["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
     let parameters = preview_parameters(entry);
@@ -660,6 +665,12 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         catalog_pages(app, ui, &mut view);
         if let Some(reason) = &reason {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:light:reason"));
+        }
+        if view.kind == "hdr"
+            && view.details.as_ref().is_some_and(|d| d["projection"]["status"] != "blocked")
+            && let Some(id) = view.selected.clone()
+        {
+            source_preview(app, ui, &mut view, &id);
         }
         let apply = ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Enabled(view.selected.is_some() && reason.is_none()));
         crate::scenario::publish_target("render:light:review", apply.rect);
@@ -1137,7 +1148,10 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                 .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
                 .collect();
             let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
-            format!(
+            // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
+            let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
+            let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
+            let tip = format!(
                 "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
                 entry["name"].as_str().unwrap_or(id),
                 entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
@@ -1160,7 +1174,8 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                         "native_appearance"
                     }))
                 )
-            )
+            );
+            format!("{tip}{sources}")
         })
         .collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
@@ -1403,7 +1418,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if view.kind == "surfaces" {
+        if matches!(view.kind.as_str(), "surfaces" | "hdr") {
             source_preview(app, ui, &mut view, &id);
         }
         if !native_composition {
@@ -1428,6 +1443,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str) {
     if view.preview.as_ref().is_none_or(|preview| preview.id != id) && view.preview_error.is_none() {
+        view.preview = None;
         let result = (|| -> Result<SourcePreview, String> {
             let reply = app.run("render.library.preview", json!({"id":id}))?;
             let bytes: Vec<u8> = serde_json::from_value(reply["bytes"].clone()).map_err(|e| e.to_string())?;
@@ -1455,7 +1471,8 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
         }
     }
     if let Some(preview) = &view.preview {
-        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), 64.0)).shrink_to_fit());
+        let height = if view.kind == "hdr" { 128.0 } else { 64.0 };
+        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), height)).shrink_to_fit());
     }
     if let Some(error) = &view.preview_error {
         ui.small(error);
@@ -2717,6 +2734,23 @@ mod studio_browser_tests {
         h.app.run("render.library.appearance.apply", json!({"id":"SURF-001","variant":"uniform_opaque","bodies":["Sample"]})).unwrap();
         let reply = h.app.run("appearance.list", json!({})).unwrap();
         assert_eq!(user_count(usage_for(&entry, reply["in_design"].as_array().unwrap()).unwrap()), 1);
+    }
+    #[test]
+    fn a_design_looks_tooltip_source_comes_from_its_in_design_entry() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
+        let mut view = View { collection: 3, ..Default::default() };
+        refresh(&mut h.app, &mut view).unwrap();
+        let used = h.app.run("appearance.list", json!({})).unwrap()["in_design"].as_array().cloned().unwrap();
+        let usage = usage_for(&view.entries[0], &used).unwrap_or(&view.entries[0]);
+        assert_eq!(usage_sources(usage), ["assigned"]);
+        let both = usage_sources(&json!({"sources":["material","imported"]}));
+        let text = crate::dialogs_appearance::sources_text(&h.app, &both);
+        assert_eq!(text.split(", ").count(), 2, "{text}");
+        // A library entry the design does not use has no source, so its tooltip gets no source line.
+        assert!(usage_sources(&json!({"name":"ABS - Blue"})).is_empty());
+        assert_eq!(crate::dialogs_appearance::sources_text(&h.app, &[]), "");
     }
     #[test]
     fn preferences_round_trip_favorites_and_recent_without_saving_them_in_design() {

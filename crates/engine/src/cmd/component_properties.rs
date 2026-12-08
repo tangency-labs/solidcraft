@@ -23,8 +23,8 @@ fn descendants(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
-/// Principal moments this close (a share of the largest) count as equal: a round body's
-/// tessellation tells its two equal moments apart by about 1e-4, which turns their axes at random.
+/// Principal moments this close (a share of the largest) count as equal: a round mesh body's
+/// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
 const EQUAL_MOMENTS: f64 = 1e-3;
 
 /// The point `about` asks for the inertia tensor about, if any.
@@ -425,7 +425,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     let mut warnings: Vec<String> = Vec::new();
     // Bodies the kernel could not measure: left out, named here and in `warnings`.
     let mut unmeasured: Vec<String> = Vec::new();
-    // Closed bodies whose inertia is unknown (their mesh does not close): they leave the total's null.
+    // Closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a failed
+    // exact integration): they leave the total's null.
     let mut inertia_omitted: Vec<String> = Vec::new();
     let selected_placements = if selected.is_empty() {
         subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
@@ -448,8 +449,9 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     if watch.as_ref().is_some_and(|w| w.cancelled()) {
         return Err(bad(cmd, "cancelled"));
     }
-    // How each closed body's volume spreads about its centre of mass (#8095): one tessellation
-    // however often it is placed, which each placement then turns.
+    // How each closed body's volume spreads about its centre of mass (#8095): measured once
+    // however often it is placed, which each placement then turns; on the exact surfaces, or the
+    // mesh of a body the kernel does not integrate (#27197).
     let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _)| *component).collect();
     let spread_bodies: Vec<usize> =
         components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
@@ -460,7 +462,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             return None;
         }
         let body = state.bodies.get(i)?;
-        let mut measured = solidcraft_io::mass_properties(&body.body).ok().flatten()?;
+        let mut measured = solidcraft_io::inertia_properties(&body.body).ok().flatten()?;
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
             sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }
@@ -599,7 +601,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         let density = doc.density(&body.name);
         let body_mass = body_volume * density / 1000.0;
         let closed = measured.closed;
-        // The mesh's spread with the exact mass, so the tensor agrees with the mass shown.
+        // The body's spread with the exact mass, so the tensor agrees with the mass shown.
         let body_inertia = spread
             .get(&index)
             .filter(|_| closed)
@@ -648,7 +650,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         return Err(bad(cmd, "center of mass exceeds supported numeric range"));
     }
     // About the centre of mass: each body's own tensor, plus its mass at its distance from that
-    // centre (parallel axes). Unknown when any closed body's mesh did not close.
+    // centre (parallel axes). Unknown when any closed body's inertia is.
     let at_centre = centroid.and_then(|c| {
         parts.iter().try_fold([[0.0f64; 3]; 3], |sum, (m, at, i)| {
             let i = inertia::shifted(&(*i)?, *m, *at - c);

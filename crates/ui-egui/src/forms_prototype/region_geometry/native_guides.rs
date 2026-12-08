@@ -8,12 +8,9 @@ use solidcraft_engine::{
         forms::{NativeGuide, NativeGuides},
         kernel::{Body, DisplayGuidePoint},
     },
-    geom::{
-        brep::eval::SurfaceEval,
-        bspline::{CurveN, HPoint, NurbsSurface},
-        tess::{EvalSurface, from_kernel},
-    },
+    geom::bspline::{CurveN, HPoint, NurbsSurface},
 };
+use solidcraft_kernel::api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
 use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -160,15 +157,14 @@ fn guide_surface(surface: &Surface, remaining: &mut usize) -> Result<GuideSurfac
             );
         }
     }
-    match SurfaceEval::new(surface).map_err(|error| error.to_string())? {
-        SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
-            Ok(GuideSurface::Plane { origin: from_kernel(origin), du: from_kernel(du), dv: from_kernel(dv) })
-        }
-        SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, ctrl, .. }, _) => {
+    let evaluated = solidcraft_kernel::record_eval().surface(surface).map_err(|error| error.to_string())?;
+    match evaluated.form() {
+        SurfaceForm::Plane { origin, du, dv } => Ok(GuideSurface::Plane { origin, du, dv }),
+        SurfaceForm::Nurbs { degree, knots, ctrl, .. } => {
             let surface = NurbsSurface::from_homogeneous(
                 degree,
-                knots,
-                ctrl.into_iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
+                knots.map(<[f64]>::to_vec),
+                ctrl.iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
             )
             .map_err(|error| error.to_string())?;
             Ok(GuideSurface::Nurbs(surface))

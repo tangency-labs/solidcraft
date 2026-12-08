@@ -1,8 +1,8 @@
 //! Fillets and chamfers where a curved wall runs out into a flat face in a knife edge (#851).
+use crate::services::tess::EvaluateMesh as _;
 use crate::*;
 use solidcore_record::Vec3;
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 const R_WALL: f64 = 21.0;
@@ -378,11 +378,25 @@ fn a_ball_as_wide_as_the_round_it_rolls_on_is_refused_saying_why() {
         other => panic!("{:?}", other.map(|b| b.face_count())),
     };
     assert!(why.contains("the ball is as wide as a face it rolls on, so its centre stays put and the round cannot end at the edge's end"), "{why}");
-    // 2 less solidcore's fit margin.
-    let largest: f64 = why
-        .split_once("the largest radius that fits is ")
-        .and_then(|(_, n)| n.split_once(" mm"))
-        .and_then(|(n, _)| n.parse().ok())
-        .unwrap_or_else(|| panic!("{why}"));
+    // 2 less solidcore's fit margin, to three digits, as a radius solidcore built the round at.
+    assert!(why.contains("it builds at a radius of "), "{why}");
+    let largest = crate::named_fit(&why).unwrap_or_else(|| panic!("{why}"));
     assert!(largest < 2.0 && largest > 1.9, "{why}");
+}
+
+/// A round of radius 1000 on the three edges at the arc's front corner: no corner geometry is
+/// found where they meet ("Unable to Compute Geometry"), which solidcore refuses as too large,
+/// naming no size, so a fillet with `fit: reduce` searches for a radius that builds rather than
+/// failing (it builds at 2, 5 and 9 and fails from 10).
+#[test]
+fn a_corner_failure_of_a_huge_round_is_too_large_and_a_reduced_one_builds() {
+    let body = part();
+    let picks = [tf(), arc_top(), fu()];
+    let e = fillet(&body, &picks, 1000.0).map(|b| b.face_count()).unwrap_err();
+    let KernelError::TooLarge(why) = &e else { panic!("{e:?}") };
+    assert!(why.contains("no corner where its rounds meet could be built at this size"), "{why}");
+    assert!(crate::named_fit(why).is_none(), "{why}");
+    let (radii, made) = fillet_max_each(&body, &picks, 1000.0, FilletTurn::Mitre).unwrap().unwrap_or_else(|| panic!("nothing builds"));
+    assert!(radii.iter().all(|r| *r > 2.0 && *r < 10.0), "{radii:?}");
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
 }

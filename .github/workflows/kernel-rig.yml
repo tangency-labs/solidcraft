@@ -3,7 +3,7 @@
 # when a file its tests/kernel-cases/<area>/PATHS lists changes, or one of its cases; every area
 # runs when the shared core in tests/kernel-cases/PATHS-ALL changes, including the vendored
 # SolidCore source in solidcore; the ladder runs whenever any
-# area does. One job then builds solidcraft-cli once (release), checks that every
+# area does. One job then builds solidcraft-cli once (the profiling profile: release without LTO), checks that every
 # registry command has a case or an exemption (tests/kernel-cases/EXEMPT), and hands the CLI to a
 # matrix of shards as an artifact, one per selected area plus the ladder, in parallel, so the
 # wall time is the build plus the slowest shard. See tests/kernel-cases/README.md.
@@ -13,12 +13,13 @@
 #   request, so the list only shrinks).
 # - The ladder fails on any case whose status or counts differ from
 #   tests/kernel-cases/ladder/golden.json; a right change is re-recorded (`--record "why"`).
-# - On pull requests, merge groups and batch branches, the speed and quality gate (#26304,
-#   xtask/src/kernel_perf.rs) compares every case with what main recorded for it on its own rig run
-#   (the results.json each main run keeps): no second build. A case this change makes more than 2x
-#   and 0.25 s slower (confirmed by more runs of this build), or worse (an open or twice as dense
-#   mesh, twice the faces, twice the kernel calls with a slower case), fails it, unless the change
-#   accepts it in tests/kernel-cases/SLOWDOWNS_ACCEPTED. The comparison is in each shard's job summary.
+# - On pull requests, merge groups and batch branches, the result-number check (#28683,
+#   xtask/src/kernel_perf.rs, --versions-only) compares every case's features with what main
+#   recorded for it on its own rig run (the results.json each main run keeps): a feature whose
+#   bodies changed with the same inputs and result numbers fails. No time is compared and nothing
+#   runs twice. Speed is compared nightly on main (kernel-speed-nightly.yml) and locally with
+#   `cargo xtask perf`, never per pull request: the per-PR timing cost a second build and repeated
+#   runs. The check is in each shard's job summary.
 #
 # Pull requests and merge groups run the rig inside CI: ci.yml calls this workflow (workflow_call)
 # for them, and its required `ci` check fails when the rig does. A called workflow sees the
@@ -79,7 +80,7 @@ env:
   CARGO_TERM_COLOR: always
   # The build job keeps target/ on a Blacksmith sticky disk that main's pushes write, as ci.yml's
   # build jobs do (WARM_TARGET there); change it to start the disk afresh.
-  WARM_TARGET: target-v1
+  WARM_TARGET: target-v2
   SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
@@ -166,7 +167,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
-    # actions: read lets the speed and quality gate download main's recorded results (another run's
+    # actions: read lets the result-number check download main's recorded results (another run's
     # artifacts); nothing else here uses it.
     permissions:
       contents: read
@@ -233,7 +234,7 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-      # The speed and quality gate's base: what main recorded for the cases on its own rig run of the
+      # The result-number check's base: what main recorded for the cases on its own rig run of the
       # main commit this change is merged onto (a pull request's merge HEAD~1, a merge group's base,
       # a batch's base). Nothing is built for it: each main run keeps its results.json (90 days). If
       # main has no finished run of that commit (a newer push cancelled it, or it is still running), a
@@ -241,9 +242,9 @@ jobs:
       # between its commit and the base, so its results are what the base's would be. Failing that,
       # main's last finished run before the base is compared in report-only mode (the shards get
       # KERNEL_PERF_GATE=older): kernel code changed on main since, so a finding may be main's own and
-      # is shown, not failed. Without any run, the gate is left out with a warning; the change is
+      # is shown, not failed. Without any run, the check is left out with a warning; the change is
       # never failed or slowed down for it.
-      - name: Fetch main's recorded results, for the speed and quality gate
+      - name: Fetch main's recorded results, for the result-number check
         id: base_results
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || inputs.batch_base != '')
         continue-on-error: true
@@ -252,7 +253,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
         run: |
-          warn() { echo "::warning::The speed and quality gate is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
+          warn() { echo "::warning::The result-number check is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || warn "no main commit to compare with ('$BASE_SHA')."
           out="$RUNNER_TEMP/bin/base"
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA" || warn "main's commit $BASE_SHA could not be fetched."
@@ -299,29 +300,30 @@ jobs:
           done
           rm -rf "$out/download"
           compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
-          # The base's accepted slowdowns: history, not this change's acceptances.
-          git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Speed and quality gate, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
+            echo "::notice::Result-number check, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
           else
-            echo "::notice::Speed and quality gate: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
+            echo "::notice::Result-number check: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
       # A fetch stopped by its time limit says nothing itself.
-      - name: Say that the speed and quality gate is left out
+      - name: Say that the result-number check is left out
         if: steps.base_results.outcome == 'failure'
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
-          echo "::warning::The speed and quality gate is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
-      - name: Build the CLI (release) and the rig's runner
+          echo "::warning::The result-number check is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
+      # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
+      # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
+      # results were the same as the release build's, with 2 percent more instructions.
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
         run: |
-          cargo build --release --locked -p solidcraft-cli
+          cargo build --profile profiling --locked -p solidcraft-cli
           cargo build --locked -p xtask
       # A tar keeps the executable bits, which an artifact drops. xtask finds the repository from
       # the path it was built in (CARGO_MANIFEST_DIR), which is the same checkout path in every
       # job of this workflow.
       # Every registry command is used by a case or listed in tests/kernel-cases/EXEMPT.
       - name: Every command has a case
-        run: target/debug/xtask kernel-cases --coverage --cli target/release/solidcraft-cli
+        run: target/debug/xtask kernel-cases --coverage --cli target/profiling/solidcraft-cli
       - name: Seal the build directory
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -329,8 +331,8 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target release/solidcraft-cli debug/xtask
-          # Main's recorded results for the speed and quality gate, when fetched: target/base/.
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.shards != '[]'
@@ -381,17 +383,18 @@ jobs:
       - name: Run the cases against the known-failing list (the ladder against its golden)
         env:
           AREAS: ${{ matrix.group.areas }}
-          # `warn` (a repository variable) reports the speed and quality gate without failing, for
-          # a rollout that watches before it blocks; unset, the gate fails what it finds.
+          # `warn` (a repository variable) reports the result-number check without failing, for
+          # a rollout that watches before it blocks; unset, the check fails what it finds.
           KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
           failed=
           for area in $AREAS; do
             echo "::group::$area"
-            # The speed and quality gate, when the build job fetched main's results for this area.
+            # The result-number check, when the build job fetched main's results for this area. Only
+            # that: no time is compared here and no case runs twice (speed is nightly and local).
             perf=()
             if [ -f "target/base/results/$area/results.json" ]; then
-              perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/SLOWDOWNS_ACCEPTED)
+              perf=(--base-results "target/base/results/$area/results.json" --versions-only)
               # An older main run (kernel code changed since): report only, unless already warn.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
             fi
@@ -400,7 +403,7 @@ jobs:
             else
               set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
             fi
-            target/debug/xtask kernel-cases "$@" --cli target/release/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
+            target/debug/xtask kernel-cases "$@" --cli target/profiling/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
               || failed="$failed $area"
             echo "::endgroup::"
           done
