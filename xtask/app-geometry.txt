@@ -668,7 +668,7 @@ crates/engine/src/cmd/parameter_sweep.rs:degrees acos=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross=2,dot=1
 crates/engine/src/cmd/parts.rs:crown hypot=1
 crates/engine/src/cmd/parts.rs:head_direction normalized=1
-crates/engine/src/cmd/parts.rs:hole_wall_in dot=4
+crates/engine/src/cmd/parts.rs:hole_wall_in dot=3
 crates/engine/src/cmd/parts.rs:insert acos=1,cross=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:outward_normal dot=1,normalized=1
 crates/engine/src/cmd/parts.rs:picked_wall dot=2
@@ -1374,9 +1374,6 @@ crates/feature-sheet-metal/src/flat/slit.rs:slit_side_across cross=2,dot=2,norma
 crates/feature-sheet-metal/src/flat/slit.rs:stretch_through cross=2,dot=3,normalized=2
 crates/feature-sheet-metal/src/flat/slit.rs:tear_slit dot=3,normalized=1
 crates/feature-sheet-metal/src/flat/slit.rs:wall_to_corner dot=1,normalized=1
-crates/feature-weld/src/run.rs:across cross=1,normalized=1
-crates/feature-weld/src/run.rs:corner_standoff cross=1,dot=1,normalized=1
-crates/feature-weld/src/run.rs:fractions dot=1
 crates/feature-weld/src/symbol_place.rs:frame cross=1,dot=2,normalized=1
 crates/feature-weld/src/up_to.rs:corner atan2=1
 crates/feature-weld/src/weld_seam.rs:Lens::side atan2=1
@@ -1590,6 +1587,8 @@ crates/io/src/urdf.rs:xyz_rpy atan2=4,hypot=1
 crates/io/src/vrml_in.rs:Reader::face triangles=2
 crates/io/src/vrml_in.rs:Reader::indexed_triangle_set triangles=2
 crates/io/src/vrml_in.rs:Reader::push_triangle triangles=2
+crates/kernel-api/src/assembly.rs:Assembly::line components=5,sqrt=1
+crates/kernel-api/src/brep_values.rs:sketch_record_curve components=3
 crates/kernel-api/src/face_surface.rs:dot components=5
 crates/kernel-probe/src/lib.rs:ProbeBox::tessellate triangles=1
 crates/kernel-probe/src/lib.rs:ProbeKernel::split_body components=9
@@ -1631,7 +1630,6 @@ crates/kernel-solidcore/src/build.rs:PathSeg::points_after_start normalized=1
 crates/kernel-solidcore/src/build.rs:PathSeg::tangents cross=2,normalized=8
 crates/kernel-solidcore/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
-crates/kernel-solidcore/src/build.rs:continues_straight cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:frame_ok dot=1
 crates/kernel-solidcore/src/build.rs:loft_regions_by components=3
 crates/kernel-solidcore/src/build.rs:loft_reversed cross=1,dot=1
@@ -1868,18 +1866,11 @@ crates/kernel/services/src/brep/eval.rs:SurfaceEval::partials components=1
 crates/kernel/services/src/brep/eval.rs:SurfaceEval::project_with atan2=2,hypot=3
 crates/kernel/services/src/brep/eval.rs:angle atan2=1
 crates/kernel/services/src/brep/eval.rs:solve3 cross=3,dot=1
-crates/kernel/services/src/brep/form.rs:affine components=2
-crates/kernel/services/src/brep/form.rs:axes cross=1,normalized=3
-crates/kernel/services/src/brep/form.rs:on_frame atan2=1,cross=1,dot=5,normalized=1
-crates/kernel/services/src/brep/form.rs:on_tube atan2=1,cross=1,dot=5,normalized=2
-crates/kernel/services/src/brep/form.rs:revolution_frame cross=1,dot=1,normalized=2
-crates/kernel/services/src/brep/form.rs:surface_on dot=3
-crates/kernel/services/src/brep/form.rs:tube_on_grid atan2=1,dot=2
-crates/kernel/services/src/brep/form.rs:turned cross=2
 crates/kernel/services/src/brep/normal_section.rs:normal_section cross=1,dot=7
 crates/look/src/compass.rs:axis_tip_scaled normalized=1
 crates/math/src/aabb2.rs:Aabb2::relative components=6
 crates/math/src/chain.rs:Ring::area_vector cross=1
+crates/math/src/numbered.rs:continues_straight cross=1,dot=1
 crates/math/src/plane.rs:Plane::dir_to_world components=3
 crates/math/src/plane.rs:Plane::from_normal cross=2,dot=2,normalized=2
 crates/math/src/plane.rs:Plane::height dot=1
@@ -2498,7 +2489,7 @@ crates/ui-egui/src/inference.rs:Tracking::update distance=3
 crates/ui-egui/src/inference.rs:tangent dot=1,normalized=1
 crates/ui-egui/src/inference.rs:through_center cross=1,dot=1,normalized=1
 crates/ui-egui/src/inference.rs:track_and_show distance=1
-crates/ui-egui/src/input_sources.rs:stylus_touches distance=1
+crates/ui-egui/src/input_sources.rs:stylus_touches components=2
 crates/ui-egui/src/insert_handles.rs:apply components=4
 crates/ui-egui/src/insert_handles.rs:show normalized=1
 crates/ui-egui/src/insert_handles.rs:spot components=3
@@ -2544,6 +2535,7 @@ crates/ui-egui/src/navigation.rs:snapped_quarter_roll components=2,dot=3
 crates/ui-egui/src/navigation.rs:view_middle distance=1,dot=2
 crates/ui-egui/src/navigation.rs:zoom_point dot=2
 crates/ui-egui/src/occurrence_drag.rs:to dot=2
+crates/ui-egui/src/occurrence_rotate.rs:turn_to components=1
 crates/ui-egui/src/operations.rs:paint_row components=1
 crates/ui-egui/src/pencil.rs:filter distance=1
 crates/ui-egui/src/pencil.rs:is_pen_release distance=1
@@ -2616,7 +2608,7 @@ crates/ui-egui/src/selection.rs:ray_quad cross=1,dot=7
 crates/ui-egui/src/selection.rs:segments_cross components=7
 crates/ui-egui/src/shortcut_box.rs:show components=1
 crates/ui-egui/src/sketch3d.rs:click distance=1
-crates/ui-egui/src/sketch3d.rs:drag_start components=1,distance=1,dot=3,sqrt=1
+crates/ui-egui/src/sketch3d.rs:drag_start distance=1
 crates/ui-egui/src/sketch3d.rs:drawn_at distance=1
 crates/ui-egui/src/sketch3d.rs:point_at cross=2,distance=2
 crates/ui-egui/src/sketch3d.rs:seg_ray_closest dot=5
@@ -2910,6 +2902,7 @@ crates/viewport/src/hatch.rs:segment_distance cross=1,dot=2
 crates/viewport/src/hatch.rs:touching components=4,cross=1,dot=2,normalized=1
 crates/viewport/src/pick.rs:distance hypot=1
 crates/viewport/src/pick.rs:nearest_drawn_point components=4
+crates/viewport/src/point_snap.rs:snap_points hypot=1
 crates/viewport/src/raster.rs:Light::new normalized=2
 crates/viewport/src/raster.rs:Light::shade dot=4,powi=1
 crates/viewport/src/raster.rs:cap_plane cross=1,dot=1
