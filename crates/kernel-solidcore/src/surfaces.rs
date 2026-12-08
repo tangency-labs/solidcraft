@@ -3022,6 +3022,61 @@ mod imp {
     }
 }
 
+/// Why an emboss is refused where the pick is as near two sides of the body under a profile.
+const AMBIGUOUS_SIDE: &str = "emboss: the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
+/// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
+const AT_POLE: &str = "emboss: not supported yet: the profiles cover a pole of the selected face, where it cannot be offset; move them off the pole";
+
+/// The slab between offsets `lo` and `hi` of the part of face `face` of `body` under the
+/// `regions`' boxes (on the sketch `plane`, run through the body) on the side picked at `at`, so
+/// a pole elsewhere on a freeform face is not offset (#21347). `None` where no piece of the face
+/// lies under the profiles.
+///
+/// # Errors
+/// A refusal, as an emboss's, where a profile cannot be boxed, the pick is as near two sides of
+/// the body, or the pieces under the profiles reach a pole; the kernel's, offsetting them.
+pub fn emboss_slab_under(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], lo: f64, hi: f64) -> Result<Option<Body>> {
+    use solidcore_record::Loop2;
+    let reach = hi - lo;
+    let mut outlines = Vec::new();
+    for r in regions {
+        let points: Vec<[f64; 2]> = r.outer.polyline(1e-4).iter().map(|p| [p.x, p.y]).collect();
+        outlines.push(solidcore_ops::emboss::patch_outline(&points, reach).ok_or_else(|| invalid("emboss: invalid profiles"))?);
+    }
+    let boxes: Vec<Region2> = outlines.iter().map(|o| Region2 { outer: Loop2::polygon(&o.map(|[x, y]| Vec2::new(x, y))), holes: vec![] }).collect();
+    let bounds = body.exact_bounds()?;
+    let heights = [bounds.min.x, bounds.max.x]
+        .into_iter()
+        .flat_map(|x| [bounds.min.y, bounds.max.y].into_iter().flat_map(move |y| [bounds.min.z, bounds.max.z].map(|z| Vec3::new(x, y, z))))
+        .map(|p| (p - plane.origin).dot(plane.normal()));
+    let (h0, h1) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+    let hull = crate::prism::extrude_planar_regions(plane, &boxes, h0 - reach, h1 + reach)?;
+    let Some(crop) = crate::ops::boolean(body, &hull, crate::BoolOp::Intersect)? else { return Ok(None) };
+    let found = solidcore_ops::emboss::pieces_of(body.record(), face, crop.record()).map_err(|e| failed(format!("emboss: {e}")))?;
+    let a3 = |v: Vec3| [v.x, v.y, v.z];
+    let inside: Vec<[f64; 3]> = found.iter().map(|(_, p)| *p).collect();
+    let faces: Vec<usize> = found.iter().map(|(f, _)| *f).collect();
+    let group = solidcore_ops::emboss::joined_groups(crop.record(), &faces);
+    let mut distance = Vec::new();
+    for f in &faces {
+        let hit = crate::distance::point_closest(at, &crop, crate::Members::Faces(&[*f]))?.ok_or_else(|| invalid("emboss: selected face"))?;
+        distance.push(hit.distance);
+    }
+    let tol = body.record().tolerance.max(crop.record().tolerance);
+    let frame = [a3(plane.origin), a3(plane.x), a3(plane.y)];
+    let picked = solidcore_ops::emboss::picked_pieces(frame, &outlines, &inside, &group, &distance, tol).ok_or_else(|| invalid(AMBIGUOUS_SIDE))?;
+    let pieces: Vec<usize> = picked.iter().filter_map(|&i| found.get(i).map(|(f, _)| *f)).collect();
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    if solidcore_ops::emboss::reaches_pole(crop.record(), &pieces).map_err(|e| failed(format!("emboss: {e}")))? {
+        return Err(invalid(AT_POLE));
+    }
+    let sheet = offset_faces(&crop, &pieces, lo, (body.size() * 1e-7).max(1e-7))?;
+    let slabs = sheet.lumps()?.iter().map(|s| thicken(s, hi - lo, false)).collect::<Result<Vec<_>>>()?;
+    crate::ops::join_pieces(slabs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4458,59 +4513,4 @@ mod tests {
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
     }
-}
-
-/// Why an emboss is refused where the pick is as near two sides of the body under a profile.
-const AMBIGUOUS_SIDE: &str = "emboss: the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
-/// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
-const AT_POLE: &str = "emboss: not supported yet: the profiles cover a pole of the selected face, where it cannot be offset; move them off the pole";
-
-/// The slab between offsets `lo` and `hi` of the part of face `face` of `body` under the
-/// `regions`' boxes (on the sketch `plane`, run through the body) on the side picked at `at`, so
-/// a pole elsewhere on a freeform face is not offset (#21347). `None` where no piece of the face
-/// lies under the profiles.
-///
-/// # Errors
-/// A refusal, as an emboss's, where a profile cannot be boxed, the pick is as near two sides of
-/// the body, or the pieces under the profiles reach a pole; the kernel's, offsetting them.
-pub fn emboss_slab_under(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], lo: f64, hi: f64) -> Result<Option<Body>> {
-    use solidcore_record::Loop2;
-    let reach = hi - lo;
-    let mut outlines = Vec::new();
-    for r in regions {
-        let points: Vec<[f64; 2]> = r.outer.polyline(1e-4).iter().map(|p| [p.x, p.y]).collect();
-        outlines.push(solidcore_ops::emboss::patch_outline(&points, reach).ok_or_else(|| invalid("emboss: invalid profiles"))?);
-    }
-    let boxes: Vec<Region2> = outlines.iter().map(|o| Region2 { outer: Loop2::polygon(&o.map(|[x, y]| Vec2::new(x, y))), holes: vec![] }).collect();
-    let bounds = body.exact_bounds()?;
-    let heights = [bounds.min.x, bounds.max.x]
-        .into_iter()
-        .flat_map(|x| [bounds.min.y, bounds.max.y].into_iter().flat_map(move |y| [bounds.min.z, bounds.max.z].map(|z| Vec3::new(x, y, z))))
-        .map(|p| (p - plane.origin).dot(plane.normal()));
-    let (h0, h1) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
-    let hull = crate::prism::extrude_planar_regions(plane, &boxes, h0 - reach, h1 + reach)?;
-    let Some(crop) = crate::ops::boolean(body, &hull, crate::BoolOp::Intersect)? else { return Ok(None) };
-    let found = solidcore_ops::emboss::pieces_of(body.record(), face, crop.record()).map_err(|e| failed(format!("emboss: {e}")))?;
-    let a3 = |v: Vec3| [v.x, v.y, v.z];
-    let inside: Vec<[f64; 3]> = found.iter().map(|(_, p)| *p).collect();
-    let faces: Vec<usize> = found.iter().map(|(f, _)| *f).collect();
-    let group = solidcore_ops::emboss::joined_groups(crop.record(), &faces);
-    let mut distance = Vec::new();
-    for f in &faces {
-        let hit = crate::distance::point_closest(at, &crop, crate::Members::Faces(&[*f]))?.ok_or_else(|| invalid("emboss: selected face"))?;
-        distance.push(hit.distance);
-    }
-    let tol = body.record().tolerance.max(crop.record().tolerance);
-    let frame = [a3(plane.origin), a3(plane.x), a3(plane.y)];
-    let picked = solidcore_ops::emboss::picked_pieces(frame, &outlines, &inside, &group, &distance, tol).ok_or_else(|| invalid(AMBIGUOUS_SIDE))?;
-    let pieces: Vec<usize> = picked.iter().filter_map(|&i| found.get(i).map(|(f, _)| *f)).collect();
-    if pieces.is_empty() {
-        return Ok(None);
-    }
-    if solidcore_ops::emboss::reaches_pole(crop.record(), &pieces).map_err(|e| failed(format!("emboss: {e}")))? {
-        return Err(invalid(AT_POLE));
-    }
-    let sheet = offset_faces(&crop, &pieces, lo, (body.size() * 1e-7).max(1e-7))?;
-    let slabs = sheet.lumps()?.iter().map(|s| thicken(s, hi - lo, false)).collect::<Result<Vec<_>>>()?;
-    crate::ops::join_pieces(slabs)
 }
