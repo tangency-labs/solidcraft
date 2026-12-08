@@ -18527,3 +18527,170 @@ fn chamfer_ends_at_a_pole_of_a_narrow_sphere_slice() {
         );
     }
 }
+
+/// solidcraft#28695: a 16.5 mm thick slab bounded by two large-radius cylinders (R ≈ 937.5 mm
+/// and R ≈ 980.19 mm) at imported STEP tolerance (`zone_tol_3d = 1e-5`, from STEP uncertainty
+/// `2e-5`) fillets cleanly along the bottom edge across radii that fit its faces (`9.3..16.0 mm`).
+/// Previously `end_sections_fit` checked a trailing tangent stub against `approx_tol` (`4e-5`)
+/// instead of the classification's edge intersection tolerance (`approx_tol + edge_tol = 5e-5`),
+/// falsely flagging `cliff_overflow` for `r = 9.35..14.0 mm` and failing to sew in
+/// `trim_at_creases`.
+#[test]
+fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
+    all_fixes();
+    let top_c = [0.0_f64, 40.789_469_000_592_064, -901.389_711_000_043_1];
+    let top_r = 937.499_999_999_561_9_f64;
+    let bot_c = [0.0_f64, 39.101_035_000_369_33, 968.592_821_000_038];
+    let bot_r = 980.186_009_002_999_3_f64;
+    let pt_on = |c: [f64; 3], r: f64, theta: f64| {
+        [0.0, c[1] + r * det::cos(theta), c[2] - r * det::sin(theta)]
+    };
+    let top_a0 = det::atan2(
+        -34.645_906_294_674_04 + top_c[2],
+        -11.589_660_000_148_271 - top_c[1],
+    );
+    let top_a1 = det::atan2(
+        -33.105_473_577_218_29 + top_c[2],
+        115.789_469_007_848_33 - top_c[1],
+    );
+    let bot_a0 = det::atan2(
+        8.588_583_007_648_465 + bot_c[2],
+        115.789_468_983_561_5 - bot_c[1],
+    );
+    let bot_a1 = det::atan2(
+        10.281_566_082_190_92 + bot_c[2],
+        -11.589_659_999_980_2 - bot_c[1],
+    );
+    let p_tl = pt_on(top_c, top_r, top_a0);
+    let p_tr = pt_on(top_c, top_r, top_a1);
+    let p_br = pt_on(bot_c, bot_r, bot_a0);
+    let p_bl = pt_on(bot_c, bot_r, bot_a1);
+
+    let profile = [
+        Curve::Line {
+            start: p_bl,
+            end: p_tl,
+        },
+        Curve::Arc {
+            center: top_c,
+            axis: [-1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: top_r,
+            start: top_a0,
+            end: top_a1,
+        },
+        Curve::Line {
+            start: p_tr,
+            end: p_br,
+        },
+        Curve::Arc {
+            center: bot_c,
+            axis: [-1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: bot_r,
+            start: bot_a0,
+            end: bot_a1,
+        },
+    ];
+    let make_slab = |tol: Option<f64>| {
+        let body = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            16.5,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        if let Some(t) = tol {
+            let (mut rec, _) = body.to_record().unwrap();
+            let mut near_verts = Vec::new();
+            let mut far_verts = Vec::new();
+            // Match the sub-nanometre STEP x-drift on the two vertical edges of the +X face:
+            // Δx = 1.0e-10 mm (near) and 1.4e-10 mm (far) yield tangent stub lengths
+            // Δz ≈ sqrt(2 * r * Δx) in (4e-5, 5e-5] for r = 9.4..14.0 mm — strictly above
+            // approx_tol (4e-5) yet within the curve classifier's boundary xsect_tol_3d (5e-5).
+            for (idx, v) in rec.vertices.iter_mut().enumerate() {
+                if (v.point[0] - 16.5).abs() < 1e-4 {
+                    if v.point[1] < 0.0 {
+                        v.point[0] -= 1.0e-10;
+                        near_verts.push(idx as u32);
+                    } else if v.point[1] > 100.0 {
+                        v.point[0] -= 1.4e-10;
+                        far_verts.push(idx as u32);
+                    }
+                }
+                if v.tolerance < t {
+                    v.tolerance = t;
+                }
+            }
+            assert_eq!(near_verts.len(), 2);
+            assert_eq!(far_verts.len(), 2);
+            for e in &mut rec.edges {
+                let dx = if near_verts.contains(&e.vertices[0])
+                    && near_verts.contains(&e.vertices[1])
+                {
+                    1.0e-10
+                } else if far_verts.contains(&e.vertices[0]) && far_verts.contains(&e.vertices[1]) {
+                    1.4e-10
+                } else {
+                    0.0
+                };
+                if dx > 0.0 {
+                    if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve {
+                        start[0] -= dx;
+                        end[0] -= dx;
+                    }
+                    e.nurbs = None;
+                }
+                if e.tolerance < t {
+                    e.tolerance = t;
+                }
+            }
+            rec.tolerance = t;
+            let (rebuilt, _) = Body::from_record(&rec, false).unwrap();
+            return rebuilt;
+        }
+        body
+    };
+    let mid_bot = pt_on(bot_c, bot_r, 0.5 * (bot_a0 + bot_a1));
+    let on_edge = [16.5, mid_bot[1], mid_bot[2]];
+
+    // Native tolerance reference at r = 9.5 mm.
+    let native = make_slab(None);
+    let e_native = edge_at(&native, on_edge);
+    blend(
+        &native,
+        Blend::Round,
+        &[e_native],
+        &[9.5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(native.check(CheckLevel::All).unwrap().is_valid());
+    let native_vol_95 = native.volume(1e-9).unwrap();
+
+    // STEP tolerance (uncertainty 2e-5 -> zone_tol_3d = 1e-5) across the previously failing band and beyond.
+    let mut prev_vol = f64::INFINITY;
+    for r in [9.3, 9.4, 9.5, 10.0, 12.0, 14.0, 16.0] {
+        let body = make_slab(Some(2.000_000_022_961_087_4e-5));
+        let e = edge_at(&body, on_edge);
+        blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r={r}: {err:?}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "r={r}: invalid {check:?}");
+        let v = body.volume(1e-9).unwrap();
+        assert!(
+            v < prev_vol,
+            "r={r}: volume {v} did not decrease from {prev_vol}"
+        );
+        prev_vol = v;
+        if (r - 9.5).abs() < 1e-12 {
+            assert!(
+                (v - native_vol_95).abs() < 1e-3,
+                "r=9.5 vol {v} differs from native {native_vol_95}"
+            );
+        }
+    }
+}

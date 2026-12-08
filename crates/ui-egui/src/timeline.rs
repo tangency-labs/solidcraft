@@ -1215,6 +1215,11 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
         }
         return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
+    // A pattern or Mirror opened at Bodies (or Components) switches to Features when a feature is
+    // picked in History or Browser Features, instead of silently ignoring the pick (#28549).
+    if let Some(d) = app.dialog.as_mut() {
+        d.switch_pattern_to_features(&app.session, id);
+    }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
     };
@@ -4361,6 +4366,46 @@ mod tests {
             let names: Vec<_> = h.app.session.doc.features.iter().map(|feature| feature.name.as_str()).collect();
             assert_eq!(names, ["First", "Second"], "left={left}: crossing the marker keeps the order");
         }
+    }
+
+    /// #28536: a feature dragged to an end of a long history and held there scrolls it, so it can
+    /// be dropped where it was out of view.
+    #[test]
+    fn a_drag_held_at_an_end_of_the_history_scrolls_it() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..80 {
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": i + 1, "name": format!("P{i}")})).unwrap();
+        }
+        h.settle();
+        // The bar starts at its end: the wheel brings it back to the start.
+        let marker = rect_of("history:marker").unwrap();
+        for _ in 0..4 {
+            h.frame_with(vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, marker.center().y)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 10000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            h.frames(8);
+        }
+        let first = handle_at("timeline:P0").unwrap();
+        let start = egui::pos2(first.x, first.y);
+        let end = egui::pos2(h.ctx.content_rect().right() - 2.0, first.y);
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(start), button(true, start)]);
+        h.frame_with(vec![egui::Event::PointerMoved(start + egui::vec2(20.0, 0.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frames(240);
+        h.frame_with(vec![button(false, end)]);
+        h.settle();
+        let at = h.app.session.doc.features.iter().position(|f| f.name == "P0").unwrap();
+        assert_eq!(at, 79, "held at the end, the bar scrolls to its end and the drop lands there");
     }
 
     #[test]

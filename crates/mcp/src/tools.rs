@@ -955,8 +955,8 @@ impl CallContext {
 
 /// Engine/control commands that only read design or document state (never mutate the design,
 /// undo history, or files). Used by `server::side_call` so concurrent read-only inspections never
-/// stall behind an in-flight call on the primary connection.
-#[cfg(not(target_arch = "wasm32"))]
+/// stall behind an in-flight call on the primary connection, and by `server` to skip redundant
+/// post-call `document.revision` polling.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.list",
     "document.revision",
@@ -985,7 +985,6 @@ const READ_ONLY_COMMANDS: &[&str] = &[
 
 /// Whether `command` (resolved case-insensitively and trimmed as the engine does, or matched
 /// directly for control-only command names) is a pure read-only command.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_read_only_command(command: &str) -> bool {
     let Some(trimmed) = solidcraft_engine::normalize_command_id(command) else {
         return false;
@@ -1088,6 +1087,11 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
         self.inner.design_state()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
+        self.inner.subscribe_changes(on_event)
     }
 }
 

@@ -109,6 +109,9 @@ pub struct CutShort {
 pub struct MeetRead {
     /// The angle (radians) between the two faces at the middle of the first joint found.
     pub angle: f64,
+    /// The first joint's point at its middle, where [`MeetRead::angle`] is read: on the stretch
+    /// the faces really meet along, where a part ends first.
+    pub middle: [f64; 3],
     /// The joints found that are cut short where a part ends, in the joints' order.
     pub cut_short: Vec<CutShort>,
     /// The first joint's start and end, in the order its spans count from.

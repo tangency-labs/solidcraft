@@ -2455,6 +2455,11 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
     slider_with_clamping(ui, value, range, options, edits_only)
 }
 
+/// Keep saved values outside the slider's range or between its steps until the user edits them.
+pub fn slider_preserving<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    slider_with_clamping(ui, value, range, options, true)
+}
+
 pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
     ui: &mut Ui,
     value: &mut T,

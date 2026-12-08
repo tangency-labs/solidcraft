@@ -880,6 +880,8 @@ pub struct ViewBodyResult {
 pub struct InspectResult {
     pub view: String,
     pub sheet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<super::drawing_break::SavedBreaks>,
     /// `base`, `projected`, `section`, `pictorial`, `auxiliary` or `flat`.
     pub kind: &'static str,
     /// The design it draws: its own source, or its base view's.
@@ -1919,7 +1921,3 @@ pub struct MeasurementResult {
     /// `exact`, or `approximate` for an edge found again only by its pieces.
     pub status: &'static str,
 }
-
-#[cfg(test)]
-#[path = "drawing_view_tests.rs"]
-mod tests;

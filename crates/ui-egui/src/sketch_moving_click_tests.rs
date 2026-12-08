@@ -739,3 +739,311 @@ fn arcs_follow_one_another_each_tangent_to_the_last_and_a_pause_after_one_switch
     let joined = line_start == arc_end || sk.point(line_start).unwrap().dist(sk.point(arc_end).unwrap()) < 1e-6;
     assert!(joined, "the line starts where the arc ends");
 }
+
+#[test]
+fn pen_strokes_draw_chain_at_the_last_end_and_start_elsewhere_without_a_bridge() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for (pencil_mode, line_drag) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut h = harness("sketch.line");
+        h.app.preferences.pencil_mode = pencil_mode;
+        h.app.preferences.line_drag_draws_one = line_drag;
+        let mut stroke = |from: [f64; 2], to: [f64; 2], expected: usize| {
+            let screen = |h: &mut Harness, at| {
+                let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+                Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+            };
+            let (a, b) = (screen(&mut h, from), screen(&mut h, to));
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            h.frame_with_taps(
+                vec![Event::PointerMoved(a), button(a, true)],
+                PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() },
+            );
+            assert_eq!(curves(&h), expected - 1, "down only places the start");
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1);
+            h.frame_with_taps(vec![Event::PointerMoved(b)], PlatformTaps { pen_down: true, ..Default::default() });
+            assert_eq!(curves(&h), expected - 1, "drag previews without creating geometry");
+            let preview = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+            assert!(preview.dist(solidcraft_kernel::api::record::Vec2::new(to[0], to[1])) < 0.5);
+            h.frame_with_taps(vec![button(b, false)], PlatformTaps { pen_release: Some(b), ..Default::default() });
+            h.settle();
+            assert_eq!(curves(&h), expected, "one stroke, one line: {:?}", h.app.status);
+        };
+        stroke([-25.0, -15.0], [0.0, -15.0], 1);
+        stroke([0.1, -14.9], [0.0, 10.0], 2);
+        stroke([20.0, 20.0], [35.0, 20.0], 3);
+        let sk = sketch(&h);
+        assert_eq!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "a nearby start snaps to the last end");
+        assert_ne!(sk.resolve_point("l2.end"), sk.resolve_point("l3.start"), "a separate stroke starts its own chain");
+        let drawn = lines(&h);
+        assert!(drawn[2][0].dist(solidcraft_kernel::api::record::Vec2::new(20.0, 20.0)) < 0.5);
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Horizontal { .. })),
+            "stroke inference adds horizontal constraints"
+        );
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(curves(&h), 2, "each stroke is one undo step");
+    }
+}
+
+#[test]
+fn a_lost_pen_stroke_discards_its_preview() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = harness("sketch.line");
+    let p = h.call("ui.at", json!({"sketch":[-20.0, -10.0]}))["result"].clone();
+    let a = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+    h.frame_with_taps(
+        vec![Event::PointerMoved(a), Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+        PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() },
+    );
+    h.frame_with_taps(vec![Event::WindowFocused(false), Event::PointerGone], PlatformTaps { lost: true, ..Default::default() });
+    h.settle();
+    assert_eq!(curves(&h), 0);
+    assert!(h.app.viewport.pen_line_stroke.is_none());
+    assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+}
+
+#[test]
+fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        let mut h = harness("sketch.line");
+        let screen = |h: &mut Harness, at| {
+            let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+            Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+        };
+        let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with_taps(vec![Event::PointerMoved(a), button(a, true)], PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+        let owner = h.app.viewport.pen_line_stroke.as_ref().unwrap().0;
+        // This owner is not painted while the contact loss and later empty frames arrive.
+        h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(if owner == Some(u64::MAX) { u64::MAX - 1 } else { u64::MAX });
+        let events = vec![Event::WindowFocused(false), Event::PointerGone];
+        if native {
+            h.app.raw_input_hook_with_pointers(
+                &h.ctx,
+                &mut egui::RawInput::default(),
+                crate::input_sources::PointerFrame { lost: true, ..Default::default() },
+            );
+            h.frame_with(events);
+        } else {
+            h.frame_with_taps(events, PlatformTaps { lost: true, ..Default::default() });
+        }
+        h.frames(2);
+        if let Some(stroke) = h.app.viewport.pen_line_stroke.as_mut() {
+            stroke.0 = owner;
+        }
+        h.frame_with(vec![Event::WindowFocused(true), Event::PointerMoved(b), button(b, true)]);
+        h.frame_with(vec![button(b, false)]);
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "mouse click starts a fresh line after a hidden contact is lost");
+        assert_eq!(curves(&h), 0, "the abandoned pen start did not make a line");
+        click_at(&mut h, [-10.0, 15.0]);
+        assert_eq!(curves(&h), 1, "the mouse's next click completes its own line");
+    }
+}
+
+#[test]
+fn a_pen_stroke_replays_its_press_after_typing() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        let mut h = harness("sketch.line");
+        let screen = |h: &mut Harness, at| {
+            let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+            Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+        };
+        let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let frame = |phase, pos| {
+            let mut e = PointerEvent::new(Source::Pen, 9, phase, pos, 0.0);
+            e.buttons = u16::from(phase != Phase::Up);
+            e.button = (phase != Phase::Move).then_some(0);
+            PointerFrame { events: vec![e], ..Default::default() }
+        };
+        let events = vec![Event::Text("2".into()), Event::PointerMoved(a), button(a, true)];
+        if native {
+            h.frame_with_input(events, frame(Phase::Down, a));
+            h.frame_with_input(Vec::new(), PointerFrame::default());
+        } else {
+            h.frame_with_taps(events, PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+            h.frame_with_taps(Vec::new(), PlatformTaps { pen_down: true, ..Default::default() });
+        }
+        assert!(h.app.viewport.pen_line_stroke.is_some(), "the deferred pen-down starts its stroke when it replays");
+        if native {
+            h.frame_with_input(vec![Event::PointerMoved(b)], frame(Phase::Move, b));
+            h.frame_with_input(vec![button(b, false)], frame(Phase::Up, b));
+        } else {
+            h.frame_with_taps(vec![Event::PointerMoved(b)], PlatformTaps { pen_down: true, ..Default::default() });
+            h.frame_with_taps(vec![button(b, false)], PlatformTaps { pen_release: Some(b), ..Default::default() });
+        }
+        h.settle();
+        assert_eq!(curves(&h), 1, "the replayed stroke places its segment");
+    }
+}
+
+#[test]
+fn a_lost_pen_press_after_typing_never_replays_a_click() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        for released in [false, true] {
+            let mut h = harness("sketch.line");
+            let p = h.call("ui.at", json!({"sketch": [-20.0, -10.0]}))["result"].clone();
+            let a = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+            let button = |pressed| Event::PointerButton { pos: a, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut events = vec![Event::Text("2".into()), Event::PointerMoved(a), button(true)];
+            let mut down = PointerEvent::new(Source::Pen, 9, Phase::Down, a, 0.0);
+            down.buttons = 1;
+            down.button = Some(0);
+            let mut input = PointerFrame { events: vec![down], ..Default::default() };
+            if released {
+                events.push(button(false));
+                let mut up = PointerEvent::new(Source::Pen, 9, Phase::Up, a, 0.1);
+                up.button = Some(0);
+                input.push(up);
+            }
+            if native {
+                let mut raw = egui::RawInput { events, ..Default::default() };
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, input);
+            } else {
+                h.frame_with_input(events, input);
+            }
+            assert!(h.app.viewport.pen_line_stroke.is_none());
+            let lost = PointerFrame { lost: true, ..Default::default() };
+            if native {
+                let mut raw = egui::RawInput::default();
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, lost);
+                assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "a lost deferred pen press never reaches egui");
+                h.frame_with(raw.events);
+            } else {
+                h.frame_with_input(Vec::new(), lost);
+            }
+            assert!(!h.ctx.input(|i| i.pointer.primary_down()), "a lost deferred pen press never reaches egui");
+            assert!(h.app.pen_release.is_none());
+            h.frames(2);
+            assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "a lost deferred pen tap leaves no draft point");
+            assert!(h.app.viewport.pen_line_stroke.is_none());
+            click_at(&mut h, [20.0, 10.0]);
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the next mouse click starts its own line");
+            assert_eq!(curves(&h), 0);
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_pen_stroke_keeps_a_finished_chain_finished() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for continues in [false, true] {
+        let mut h = harness("sketch.line");
+        click_at(&mut h, [-25.0, -15.0]);
+        click_at(&mut h, [0.0, -15.0]);
+        assert_eq!(curves(&h), 1);
+        let previous = h.app.tool.as_ref().unwrap().clone();
+        let at = if continues { [0.0, -15.0] } else { [20.0, 20.0] };
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        let a = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with_taps(vec![Event::PointerMoved(a), button(a, true)], PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+        h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(u64::MAX);
+        h.frame_with_taps(vec![Event::WindowFocused(false), Event::PointerGone], PlatformTaps { lost: true, ..Default::default() });
+        h.frames(2);
+        let tool = h.app.tool.as_ref().unwrap();
+        if continues {
+            assert_eq!(tool.pts, previous.pts, "cancelling a continuation keeps the live chain");
+            assert_eq!(tool.picks, previous.picks);
+        } else {
+            assert!(tool.pts.is_empty(), "cancelling a separate pen stroke keeps its old chain finished");
+            assert!(tool.picks.is_empty());
+        }
+        h.frame_with(vec![Event::WindowFocused(true)]);
+        click_at(&mut h, [-10.0, 15.0]);
+        assert_eq!(curves(&h), if continues { 2 } else { 1 }, "the next mouse click continues only a live chain");
+    }
+}
+
+#[test]
+fn reported_pen_input_draws_a_segment_without_pencil_mode() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = harness("sketch.line");
+    assert!(!h.app.preferences.pencil_mode);
+    let screen = |h: &mut Harness, at| {
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+    };
+    let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+    for (phase, pos, time) in [(Phase::Down, a, 0.0), (Phase::Move, b, 0.1), (Phase::Up, b, 0.2)] {
+        let mut sample = PointerEvent::new(Source::Pen, 7, phase, pos, time);
+        sample.buttons = if phase == Phase::Up { 0 } else { 1 };
+        sample.button = (phase != Phase::Move).then_some(0);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if phase != Phase::Move {
+            events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: phase == Phase::Down, modifiers: Default::default() });
+        }
+        if phase == Phase::Up {
+            events.push(Event::PointerGone);
+        }
+        h.frame_with_input(events, PointerFrame { events: vec![sample], ..Default::default() });
+    }
+    h.settle();
+    assert_eq!(curves(&h), 1, "{:?}", h.app.status);
+    let line = lines(&h)[0];
+    assert!(line[0].dist(solidcraft_kernel::api::record::Vec2::new(-20.0, -10.0)) < 0.5);
+    assert!(line[1].dist(solidcraft_kernel::api::record::Vec2::new(20.0, 10.0)) < 0.5);
+}
+
+#[test]
+fn escape_cancels_a_pen_stroke_until_the_tip_lifts() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = harness("sketch.line");
+    let screen = |h: &mut Harness, at| {
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+    };
+    let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_taps(vec![Event::PointerMoved(a), button(a, true)], PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+    h.frame_with_taps(vec![Event::PointerMoved(b)], PlatformTaps { pen_down: true, ..Default::default() });
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frame_with_taps(vec![button(b, false)], PlatformTaps { pen_release: Some(b), ..Default::default() });
+    h.settle();
+    assert_eq!(curves(&h), 0, "Esc keeps the unfinished line out of the sketch");
+    assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "the lift does not restart the chain");
+    assert!(h.app.viewport.pen_line_stroke.is_none());
+}
+
+#[test]
+fn a_pen_stroke_with_the_line_tool_belongs_to_the_one_segment_path() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = harness("sketch.line");
+    let screen = |h: &mut Harness, at| {
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+    };
+    let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+    for (phase, pos) in [(Phase::Down, a), (Phase::Move, b)] {
+        let mut sample = PointerEvent::new(Source::Pen, 7, phase, pos, 0.0);
+        sample.buttons = 1;
+        sample.button = (phase == Phase::Down).then_some(0);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if phase == Phase::Down {
+            events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        }
+        h.frame_with_input(events, PointerFrame { events: vec![sample], ..Default::default() });
+        assert!(h.app.viewport.pen_line_stroke.is_some(), "the one-segment path owns the stroke from pen-down");
+        assert!(h.app.viewport.pen_sketch_stroke.is_none(), "drawing on a face never claims a Line tool stroke");
+    }
+    h.frame_with_input(vec![Event::WindowFocused(false), Event::PointerGone], PointerFrame { lost: true, ..Default::default() });
+    h.settle();
+    assert!(h.app.viewport.pen_line_stroke.is_none(), "a lost stroke cancels the one-segment path");
+    assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+    assert_eq!(curves(&h), 0);
+}
