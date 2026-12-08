@@ -1133,3 +1133,70 @@ fn tilted_rational_sections_with_three_interior_rails() {
         assert!(sampled_off(&k, &made, rail, 50) <= 1e-3);
     }
 }
+
+/// A request below the certificate roundoff floor cannot be met by adding
+/// stations, even when the guides themselves can be interpolated.
+#[test]
+fn nonconverging_three_rail_loft_stops_before_the_station_cap() {
+    let mut k = Kernel::default();
+    let square = |z| {
+        let p = [
+            Point3::new(1.0, -1.0, z),
+            Point3::new(1.0, 1.0, z),
+            Point3::new(-1.0, 1.0, z),
+            Point3::new(-1.0, -1.0, z),
+        ];
+        (0..4)
+            .map(|i| line(p[i], p[(i + 1) % 4]))
+            .collect::<Vec<_>>()
+    };
+    let lower = square(0.0);
+    let upper = square(10.0);
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let a = line(Point3::new(1.0, -1.0, 0.0), Point3::new(1.0, -1.0, 10.0));
+    let b = line(Point3::new(1.0, 1.0, 0.0), Point3::new(1.0, 1.0, 10.0));
+    // This quadratic has z(t) = 10t and x(t) = -1 + 84t(1-t).
+    // Three stations interpolate it exactly: residual approximation error cannot
+    // justify continuing to add wires below the certificate's roundoff floor.
+    let c = spline(
+        2,
+        &[
+            Point3::new(-1.0, 1.0, 0.0),
+            Point3::new(41.0, 1.0, 5.0),
+            Point3::new(-1.0, 1.0, 10.0),
+        ],
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    let mut opts = RailLoftOptions::new(1e-14);
+    opts.max_wires = 17;
+    match loft_rails(&mut k, &sections, &[&a, &b, &c], &opts) {
+        Err(SolidError::Failed(f)) => match f.reason {
+            Reason::Sweep(SweepFailure::RailPastStationCap {
+                asked,
+                reached,
+                wires,
+            }) => {
+                assert_eq!(asked, 1e-14);
+                assert!(reached > asked);
+                assert!(wires <= 5, "refinement continued to {wires} wires");
+            }
+            other => panic!("{other:?}"),
+        },
+        Ok(made) => panic!(
+            "unexpected certificate: {} wires, {:?}",
+            made.wires, made.bounds
+        ),
+        Err(other) => panic!("{other:?}"),
+    }
+}
