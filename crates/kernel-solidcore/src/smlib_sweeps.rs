@@ -1154,6 +1154,7 @@ mod imp {
             crate::sweep_path::crossing_check(plane, &tangents, false)?;
         } else {
             turning_check(plane, pieces, path)?;
+            in_path_plane_check(plane, path)?;
         }
         let runs = smooth_runs(path)?;
         if runs.len() > 1 {
@@ -1187,6 +1188,23 @@ mod imp {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(()) };
         if path_starts_in(plane, pieces, start) {
             crate::sweep_path::crossing_check(plane, &[t0], true)?;
+        }
+        Ok(())
+    }
+
+    /// A profile turning with a path that runs in the profile's own plane all the way (every
+    /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
+    /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
+    /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
+    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume.
+    fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
+        let n = plane.normal().normalized().ok_or_else(|| KernelError::Invalid("sweep frame".into()))?;
+        let mut tangents = path.iter().flat_map(|s| (0..=CROSSING_SAMPLES).map(move |i| seg_at(s, i as f64 / CROSSING_SAMPLES as f64)));
+        if tangents.all(|at| at.is_some_and(|(_, t)| n.dot(t).abs() < 1e-6)) && !path.is_empty() {
+            return Err(KernelError::Invalid(
+                "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
+            ));
         }
         Ok(())
     }
