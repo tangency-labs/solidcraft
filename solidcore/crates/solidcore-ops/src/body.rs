@@ -1146,6 +1146,7 @@ impl Expect {
                 Ok(Expect {
                     solid,
                     touching: false,
+                    valid: false,
                 })
             }
         }
