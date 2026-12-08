@@ -11,8 +11,8 @@ use crate::{KernelError, Result};
 
 mod pmi;
 pub use pmi::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiItem, PmiMaterial, PmiMeasured, PmiSize, PmiTolerance, PmiToleranceKind, PmiZone,
-    StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiZone, StepPmi,
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
@@ -425,7 +425,7 @@ mod tests {
     /// the bottom, datum B on the left end; flatness on A, perpendicularity of the right end to A,
     /// Ø position Ⓜ of the top to A and B Ⓜ, and circular runout of the front to A.
     fn sample_pmi(body: &Body) -> StepPmi {
-        let face = |axis, high| PmiFace { body: 0, face: box_face(body, axis, high) };
+        let face = |axis, high| PmiItem::Face(PmiFace { body: 0, face: box_face(body, axis, high) });
         let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
         let tolerance = |kind, name: &str, value_mm, zone, material, datums, faces| PmiTolerance {
             kind,
@@ -434,10 +434,10 @@ mod tests {
             zone,
             material,
             datums,
-            faces,
+            items: faces,
         };
         StepPmi {
-            datums: vec![PmiDatum { label: "A".into(), faces: vec![face(2, false)] }, PmiDatum { label: "B".into(), faces: vec![face(0, false)] }],
+            datums: vec![PmiDatum { label: "A".into(), items: vec![face(2, false)] }, PmiDatum { label: "B".into(), items: vec![face(0, false)] }],
             tolerances: vec![
                 tolerance(PmiToleranceKind::Flatness, "F1", 0.05, PmiZone::Width, None, vec![], vec![face(2, false)]),
                 tolerance(PmiToleranceKind::Perpendicularity, "F2", 0.1, PmiZone::Width, None, vec![to("A", None)], vec![face(0, true)]),
@@ -599,6 +599,8 @@ mod tests {
                     measured: PmiMeasured::Size { size: PmiSize::Diameter, items: vec![PmiItem::Face(PmiFace { body: 1, face: side })] },
                     value_mm: 10.0,
                     deviations: Some([0.1, -0.05]),
+                    qualifier: None,
+                    fit: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -607,6 +609,8 @@ mod tests {
                     },
                     value_mm: 40.0,
                     deviations: Some([0.2, -0.2]),
+                    qualifier: None,
+                    fit: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -615,6 +619,8 @@ mod tests {
                     },
                     value_mm: 30.0,
                     deviations: None,
+                    qualifier: None,
+                    fit: None,
                 },
             ],
             ..StepPmi::default()
@@ -723,6 +729,127 @@ mod tests {
         assert_eq!(read.bodies.len(), 2);
     }
 
+    /// Datums and tolerances on edges (RFC 0025 S3): a datum feature and a straightness tolerance
+    /// each name the very `EDGE_CURVE` the export wrote for their record edge, in the B-rep
+    /// representation that holds the edge's faces; an edge the export did not write refuses it.
+    #[test]
+    fn datums_and_tolerances_on_edges_name_the_exported_edge_curves() {
+        let on_edges = |p: &mut StepPmi| {
+            let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+            let (left, right) = (bottom_edge_along_y(&block, 0.0), bottom_edge_along_y(&block, 40.0));
+            p.datums.push(PmiDatum { label: "A".into(), items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: left })] });
+            p.tolerances.push(PmiTolerance {
+                kind: PmiToleranceKind::Straightness,
+                name: "F1".into(),
+                value_mm: 0.02,
+                zone: PmiZone::Width,
+                material: None,
+                datums: vec![],
+                items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: right })],
+            });
+        };
+        let (block, _, written) = dimension_export(on_edges);
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let usages = |aspect: u64| -> Vec<(u64, u64)> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, e)| e.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, e)| (e.params()[3].as_ref_id().unwrap(), e.params()[4].as_ref_id().unwrap()))
+                .collect()
+        };
+        let ids = &written.edge_ids[0];
+        let feature = named("DATUM_FEATURE");
+        let [(feature, _)] = feature.as_slice() else { panic!("one datum feature") };
+        let datum_uses = usages(*feature);
+        assert_eq!(datum_uses.iter().map(|u| u.1).collect::<Vec<_>>(), [ids[bottom_edge_along_y(&block, 0.0)]]);
+        let tolerance = named("STRAIGHTNESS_TOLERANCE");
+        let [(_, tolerance)] = tolerance.as_slice() else { panic!("one straightness tolerance") };
+        let tolerance_uses = usages(tolerance.params()[3].as_ref_id().unwrap());
+        assert_eq!(tolerance_uses.iter().map(|u| u.1).collect::<Vec<_>>(), [ids[bottom_edge_along_y(&block, 40.0)]]);
+        for (rep, item) in datum_uses.iter().chain(&tolerance_uses) {
+            assert_eq!(ex.get(*item).unwrap().name(), "EDGE_CURVE");
+            assert_eq!(ex.get(*rep).unwrap().name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+        }
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        let refused = dimension_export(|p| {
+            on_edges(p);
+            p.tolerances[0].items[0] = PmiItem::Edge(PmiEdge { body: 0, edge: 99 });
+        });
+        assert!(matches!(refused.2, Err(KernelError::Invalid(_))));
+    }
+
+    /// Basic and reference dimensions and ISO 286 classes (RFC 0025 S3): the pin's Ø10 as H7
+    /// reads back as a `PLUS_MINUS_TOLERANCE` of `LIMITS_AND_FITS('H','hole','7','')`, the 40 as a
+    /// basic dimension and the 30 as a reference one each carry their `dimensional note` in their
+    /// value's representation, with no tolerance; a basic dimension with a tolerance, a fit with
+    /// deviations, or a class that isn't one refuses the export.
+    #[test]
+    fn basic_and_reference_dimensions_and_fits_are_written_as_the_recommended_practice_says() {
+        let qualified = |p: &mut StepPmi| {
+            p.dimensions[0].deviations = None;
+            p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
+            p.dimensions[1].deviations = None;
+            p.dimensions[1].qualifier = Some(PmiQualifier::Theoretical);
+            p.dimensions[2].qualifier = Some(PmiQualifier::Auxiliary);
+        };
+        let (_, _, written) = dimension_export(qualified);
+        let text = written.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let fits = named("LIMITS_AND_FITS");
+        let [(fit, class)] = fits.as_slice() else { panic!("one class\n{text}") };
+        assert_eq!(class.params().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>(), ["H", "hole", "7", ""]);
+        let tolerances = named("PLUS_MINUS_TOLERANCE");
+        let [(_, tolerance)] = tolerances.as_slice() else { panic!("only the class is a tolerance\n{text}") };
+        assert_eq!(tolerance.params()[0].as_ref_id(), Some(*fit));
+        assert_eq!(ex.get(tolerance.params()[1].as_ref_id().unwrap()).unwrap().name(), "DIMENSIONAL_SIZE");
+        // Each dimension's note, read through its characteristic representation.
+        let note = |kind: &str| -> Vec<String> {
+            let (dimension, _) = named(kind).into_iter().next().unwrap();
+            named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                .iter()
+                .filter(|(_, c)| c.params()[0].as_ref_id() == Some(dimension))
+                .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                .filter_map(|item| {
+                    let item = ex.get(item.as_ref_id().unwrap()).unwrap();
+                    (item.name() == "DESCRIPTIVE_REPRESENTATION_ITEM").then(|| {
+                        assert_eq!(item.params()[0].as_str(), Some("dimensional note"));
+                        item.params()[1].as_str().unwrap().to_owned()
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(note("DIMENSIONAL_SIZE"), Vec::<String>::new());
+        let locations: Vec<Vec<String>> = named("DIMENSIONAL_LOCATION")
+            .iter()
+            .map(|(id, _)| {
+                named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                    .iter()
+                    .filter(|(_, c)| c.params()[0].as_ref_id() == Some(*id))
+                    .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                    .filter_map(|item| ex.get(item.as_ref_id().unwrap()).unwrap().params().get(1).and_then(|p| p.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(locations, [vec!["theoretical".to_owned()], vec!["auxiliary".to_owned()]]);
+        assert_eq!(crate::step_import(&text).unwrap().bodies.len(), 2);
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 4] = [
+            ("basic with a tolerance", &|p| p.dimensions[1].deviations = Some([0.1, -0.1])),
+            ("fit and deviations", &|p| p.dimensions[0].deviations = Some([0.1, -0.1])),
+            ("not a class", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "x".into() })),
+            ("mixed case", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "Js".into(), grade: "6".into() })),
+        ];
+        for (what, edit) in refused {
+            let result = dimension_export(|p| {
+                qualified(p);
+                edit(p);
+            });
+            assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
+        }
+    }
+
     /// A dimension the writer cannot write as given refuses the whole export.
     #[test]
     fn dimensions_that_cannot_be_written_refuse_the_export() {
@@ -778,8 +905,8 @@ mod tests {
         assert!(try_with(&|_| {}).is_ok());
         let refused: [(&str, &dyn Fn(&mut StepPmi)); 6] = [
             ("unknown datum", &|p| p.tolerances[1].datums[0].label = "C".into()),
-            ("face not written", &|p| p.datums[0].faces[0].face = 99),
-            ("body not written", &|p| p.tolerances[0].faces[0].body = 1),
+            ("face not written", &|p| p.datums[0].items[0] = PmiItem::Face(PmiFace { body: 0, face: 99 })),
+            ("body not written", &|p| p.tolerances[0].items[0] = PmiItem::Face(PmiFace { body: 1, face: 0 })),
             ("datum on a form tolerance", &|p| p.tolerances[0].datums.push(PmiDatumRef { label: "A".into(), material: None })),
             ("no datum where one is needed", &|p| p.tolerances[1].datums.clear()),
             ("zero zone", &|p| p.tolerances[0].value_mm = 0.0),
