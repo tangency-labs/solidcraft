@@ -14,5 +14,6 @@ solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }
 cad-values = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 thiserror = { workspace = true }
