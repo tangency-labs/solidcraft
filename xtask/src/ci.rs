@@ -5,7 +5,7 @@
 //!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
 //!
-//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/17] clippy -D
+//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/18] clippy -D
 //! warnings: ok in 3m12s`), and a failure names its step. `--status-file PATH` also keeps one
 //! line of JSON about the current step in that file, for scripts and agents that watch a run.
 
@@ -181,7 +181,7 @@ fn runner(check: &str) -> Option<Runner> {
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 17;
+const ALWAYS_STEPS: usize = 18;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {

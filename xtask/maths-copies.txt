@@ -40,7 +40,6 @@ crates/kernel/src/affine.rs:linear_determinant named like cad-geom/src/affine.rs
 crates/kernel/src/planar.rs:three_point_circle named like solidcore-ops/src/sketch_arc.rs:three_point_circle
 crates/kernel/src/points.rs:best_fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
 crates/kernel/src/points.rs:line_plane_point named like solidcore-ops/src/measure.rs:line_plane_point
-crates/math/src/interval.rs:Ivl named like solidcore-kernel/src/blend/fillet_section/interval.rs:Ivl
 crates/math/src/rigid.rs:Rigid2 named like solidcore-kernel/src/develop/rigid.rs:Rigid2
 crates/math/src/rigid.rs:Rigid3 named like solidcore-kernel/src/develop/rigid.rs:Rigid2
 crates/ui-egui/src/gizmo.rs:axis_angle named like cad-geom/src/affine.rs:rotation

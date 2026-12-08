@@ -4,7 +4,7 @@
 # names and xtask/maths-copies.txt does not list it, and when a home here defines no such item. Add a
 # line when you find another copy of solidcore maths, under the name the copy uses.
 Aabb3 cad-geom/src/values.rs:Aabb3
-Ivl solidcore-kernel/src/blend/fillet_section/interval.rs:Ivl
+Ivl cad-geom/src/interval/rounded.rs:Ivl
 Rigid2 solidcore-kernel/src/develop/rigid.rs:Rigid2
 Rigid3 solidcore-kernel/src/develop/rigid.rs:Rigid2
 angle_between cad-geom/src/vector.rs:angle_between
@@ -33,7 +33,7 @@ plane_distance cad-geom/src/constraint.rs:plane_distance
 point_on_circle cad-geom/src/constraint.rs:point_on_circle
 point_on_line cad-geom/src/constraint.rs:point_on_line
 polygon_area solidcore-ops/src/mid_sheet.rs:polygon_area
-sin_cos_certified solidcore-kernel/src/blend/fillet_section/interval.rs:sin_cos_certified
+sin_cos_certified cad-geom/src/interval/rounded.rs:sin_cos_certified
 symmetric3 cad-geom/src/eigen.rs:symmetric3
 three_point_circle solidcore-ops/src/sketch_arc.rs:three_point_circle
 triple_product cad-geom/src/vector.rs:triple_product
