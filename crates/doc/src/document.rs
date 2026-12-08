@@ -6722,6 +6722,9 @@ pub struct Document {
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
+    /// Named motion envelope analyses, kept as the inputs needed to show them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_motion_envelopes: Vec<crate::SavedMotionEnvelope>,
     /// Construction planes dragged to a size of their own, by feature id: `[x0, y0, x1, y1]` in the
     /// plane's own coordinates, mm. Others are drawn at their automatic size. Display only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -7148,6 +7151,7 @@ impl Document {
             named_selections: Vec::new(),
             home_view: None,
             saved_sections: Vec::new(),
+            saved_motion_envelopes: Vec::new(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
@@ -7162,8 +7166,9 @@ impl Document {
     }
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
-    /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order. (The features are the rename command's to change.)
+    /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets,
+    /// components, saved analyses, and the browser's groups and order. (The features are the rename
+    /// command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -7242,6 +7247,16 @@ impl Document {
                 o.insert(key.into(), serde_json::Value::from(new));
             } else if named.as_deref() == Some(new) {
                 o.insert("gone".into(), serde_json::Value::Bool(true));
+            }
+        }
+        for envelope in &mut self.saved_motion_envelopes {
+            for body in std::iter::once(&mut envelope.body).chain(&mut envelope.against).filter(|body| !body.missing) {
+                if body.name == old {
+                    body.name = new.to_string();
+                } else if body.name == new {
+                    // A surviving pattern sibling can have both the absent body's feature and its name.
+                    body.missing = true;
+                }
             }
         }
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {

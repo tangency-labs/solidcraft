@@ -547,6 +547,16 @@ listed in `touching_at_start` and stop the sweep only once they pass into each o
 they start. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
+**Motion Envelope** (ASSEMBLE › Motion) shows the space a body occupies over a slider joint's
+travel. Pick the body on the moving side of a slider connected directly to a fixed part, enter
+the start and end values in the design's length units, and preview the swept solid. The enabled
+joint limits supply omitted values. Select fixed bodies to check whether they overlap this space
+anywhere along the requested travel.
+
+Save a named envelope to use it again from the Browser's **Analysis** folder. It keeps the body,
+joint, travel values and fixed bodies. Showing it again computes the envelope from the current
+design. Check the space again after moving mounting tabs, covers or other surrounding parts.
+
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,
 turning or sliding each way from where the joint is now, and ticks its limits. It searches the

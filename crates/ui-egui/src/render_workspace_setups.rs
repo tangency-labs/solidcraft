@@ -526,6 +526,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         named_views,
         named_selections,
         home_view,
+        saved_motion_envelopes,
         saved_sections,
         plane_extents,
         notes,

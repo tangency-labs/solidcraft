@@ -1063,6 +1063,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_selections: _,
         home_view,
         saved_sections,
+        // Motion envelopes are read-only analyses and never affect feature evaluation.
+        saved_motion_envelopes: _,
         visibility,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.

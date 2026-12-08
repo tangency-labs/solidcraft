@@ -35,9 +35,12 @@ use crate::viewport::Proj;
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
 mod markers;
+#[path = "dialogs_motion_envelope.rs"]
+mod motion_envelope;
 #[path = "dialogs_trace.rs"]
 mod trace;
 pub use markers::{joint_frames_world, origins_world};
+pub(crate) use motion_envelope::open as open_motion_envelope;
 pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
@@ -190,6 +193,7 @@ pub enum Asm {
     Coupling(Box<crate::dialogs_coupling::CouplingForm>),
     Cam(Box<crate::dialogs_coupling::cam::CamForm>),
     Constrain(Box<crate::dialogs_constrain::ConstrainForm>),
+    MotionEnvelope(Box<motion_envelope::Form>),
     Interference {
         result: Option<Value>,
         overlaps: Vec<Mesh>,
@@ -477,6 +481,7 @@ impl Asm {
             },
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
+            Asm::MotionEnvelope(_) => "cmd.inspect.motion_envelope",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
             Asm::Trace(_) => "MOTION TRACE",
@@ -523,6 +528,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
+        motion_envelope::COMMAND => (
+            Asm::MotionEnvelope(Box::new(motion_envelope::form(app))),
+            vec![SelInput::new("motion_envelope.moving_body", BODIES, false), SelInput::new("motion_envelope.obstacles", BODIES, true)],
+        ),
         "joint.motion_link" => {
             let moving = movable(s);
             let a = moving.first().copied().unwrap_or_default();
@@ -2481,6 +2490,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
         }
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
+        Asm::MotionEnvelope(f) => enter |= motion_envelope::rows(app, host, f, inputs),
     }
     enter
 }
@@ -3837,6 +3847,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         // The check runs from its Compute button; OK only closes.
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
+        Asm::MotionEnvelope(f) => return motion_envelope::commands(s, f, inputs),
     })
 }
 
@@ -4047,10 +4058,9 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
             let k = 0.55 + 0.45 * facing;
             let shade = |c: u8| (f64::from(c) * k) as u8;
             let fill = Color32::from_rgba_unmultiplied(shade(colour.r()), shade(colour.g()), shade(colour.b()), alpha);
-            let sp: Vec<Pos2> = ps.iter().filter_map(|p| proj.to_screen(*p)).collect();
-            if sp.len() == 3 {
+            if let [Some(a), Some(b), Some(c)] = ps.map(|p| proj.to_screen(p)) {
                 let base = em.vertices.len() as u32;
-                for p in sp {
+                for p in [a, b, c] {
                     em.colored_vertex(p, fill);
                 }
                 em.add_triangle(base, base + 1, base + 2);
@@ -4082,6 +4092,20 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .and_then(|side| primary_alignment_frame(&app.session, d, side));
     let t = Tokens::get();
     let Kind::Assembly(k) = &mut d.kind else { return };
+    if let Asm::MotionEnvelope(f) = k {
+        if let Some(shown) = motion_envelope::shown(&app.session, f, &d.inputs) {
+            shaded_mesh(painter, proj, &shown.mesh, t.accent, 78);
+            let world = crate::open_meshing::session_world(&app.session);
+            for obstacle in &shown.interferences {
+                if obstacle.status == solidcraft_engine::schema::motion_envelope::MotionEnvelopeInterferenceStatus::Intersects
+                    && let Some(body) = world.body(&obstacle.body)
+                {
+                    shaded_mesh(painter, proj, &body.mesh(), t.interference, 155);
+                }
+            }
+        }
+        return;
+    }
     if let Asm::Interference { overlaps, .. } = k {
         for m in overlaps.iter() {
             shaded_mesh(painter, proj, m, t.interference, 210);
@@ -4173,6 +4197,10 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         }
         None => *hover = None,
     }
+}
+
+pub(crate) fn motion_envelope_can_save(app: &SolveApp, d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Assembly(Asm::MotionEnvelope(form)) if motion_envelope::can_save(&app.session, form, &d.inputs))
 }
 
 /// Convert a raw viewport hover to the pose used by persisted primary picks.

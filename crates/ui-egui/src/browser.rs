@@ -3150,16 +3150,16 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
     ]
 }
 
-/// The Analysis folder: a row per saved section of the design, each with an eye to show it beside
-/// the others or hide it, a double-click to edit it, a slow second click to rename it and a menu
-/// to delete it; then a row per plane of the section that is no saved section (a temporary one,
-/// or made from a face's Section View), with its eye, double-click and menu (#822).
+/// The Analysis folder lists saved sections, motion envelopes and temporary section planes. A
+/// double-click opens an analysis. Sections have separate visibility controls and context menus.
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
         app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
     planes.sort_unstable_by_key(|(c, _)| c.id);
     let saved: Vec<String> = app.session.doc.saved_sections.iter().map(|s| s.name.clone()).collect();
-    if planes.is_empty() && saved.is_empty() {
+    let envelopes: Vec<String> = app.session.doc.saved_motion_envelopes.iter().map(|s| s.name.clone()).collect();
+    let has_sections = !planes.is_empty() || !saved.is_empty();
+    if !has_sections && envelopes.is_empty() {
         return;
     }
     let folder_shown = app.session.section_folder.is_none();
@@ -3175,7 +3175,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             eye: (!planes.is_empty()).then_some(folder_shown),
             icon: "folder",
             label: "Analysis",
-            dim: !folder_shown,
+            dim: !folder_shown && envelopes.is_empty(),
             ..Default::default()
         },
     );
@@ -3185,7 +3185,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     if r.eye {
         set_analysis_shown(app, !folder_shown);
     }
-    if let Some(p) = r.secondary {
+    if let Some(p) = r.secondary.filter(|_| has_sections) {
         acts.menu = Some((p, Target::Analysis));
     }
     if !open {
@@ -3218,6 +3218,17 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::SavedSection { name }));
+        }
+    }
+    for name in envelopes {
+        let key = format!("motion_envelope:{name}");
+        let row = node_row(
+            rows,
+            Spec { key: &key, ..Default::default() },
+            Row { depth: depth + 1, icon: "interference", label: &name, name: true, ..Default::default() },
+        );
+        if row.double {
+            crate::dialogs_assembly::open_motion_envelope(app, &name);
         }
     }
     let unsaved: Vec<_> = planes.into_iter().filter(|(c, _)| crate::dialogs::saved_section_of(app, c).is_none()).collect();

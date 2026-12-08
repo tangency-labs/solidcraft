@@ -86,6 +86,8 @@ pub mod midsurface;
 pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
+pub mod motion_envelope;
+pub use motion_envelope::{MotionEnvelopeBodyRef, SavedMotionEnvelope};
 pub mod notes;
 pub use notes::Note;
 mod name_lookup;

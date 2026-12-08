@@ -6448,6 +6448,61 @@ mod tests {
     }
 
     #[test]
+    fn saved_motion_envelopes_round_trip_with_body_and_joint_identity() {
+        use solidcraft_doc::{MotionEnvelopeBodyRef, SavedMotionEnvelope};
+
+        let mut doc = Document::new("Hinge design");
+        let empty = crate::write_design(&doc).unwrap();
+        let mut older: serde_json::Value = serde_json::from_slice(&empty).unwrap();
+        assert!(older.get("saved_motion_envelopes").is_none());
+        older["format"] = json!("solidcraft/80");
+        older.as_object_mut().unwrap().remove("format_pending");
+        assert!(crate::read_design(&serde_json::to_vec(&older).unwrap()).unwrap().saved_motion_envelopes.is_empty());
+
+        let mut wall = MotionEnvelopeBodyRef { name: "Wall".into(), feature: 7, path: Vec::new(), missing: false };
+        doc.saved_motion_envelopes.push(SavedMotionEnvelope {
+            name: "Door travel".into(),
+            body: MotionEnvelopeBodyRef { name: "Door".into(), feature: 2, path: vec![15], missing: false },
+            joint: 32,
+            from: -10.0,
+            to: 95.5,
+            against: vec![wall.clone()],
+        });
+        doc.rename_body_keys("Door", "Side door");
+        assert_eq!(
+            doc.saved_motion_envelopes[0].body,
+            MotionEnvelopeBodyRef { name: "Side door".into(), feature: 2, path: vec![15], missing: false },
+        );
+        assert_eq!(doc.saved_motion_envelopes[0].against, [wall.clone()]);
+        doc.rename_body_keys("Replacement", "Wall");
+        doc.rename_body_keys("Wall", "Replacement wall");
+        wall.missing = true;
+        assert_eq!(doc.saved_motion_envelopes[0].against, [wall], "an absent reference stays absent through both renames");
+
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw["saved_motion_envelopes"][0]["against"][0].get("path").is_none());
+        assert!(raw["saved_motion_envelopes"][0]["body"].get("missing").is_none());
+        assert_eq!(raw["saved_motion_envelopes"][0]["against"][0]["missing"], true);
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            assert_eq!(crate::read_design(&bytes).unwrap().saved_motion_envelopes, doc.saved_motion_envelopes);
+        }
+
+        // An older reader keeps the field it could not read when it saves an unrelated edit.
+        let mut old_view = raw.clone();
+        old_view.as_object_mut().unwrap().remove("saved_motion_envelopes");
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format: solidcraft_doc::format::FORMAT,
+            reads_up_to: 80,
+            unknown_changes: vec!["saved-motion-envelopes".into()],
+        });
+        keep.compare(&raw, &old_view, "newer_file_feature", &[]);
+        old_view["name"] = json!("Hinge revision 2");
+        assert!(keep.restore_into(&mut old_view).is_empty());
+        assert_eq!(old_view["saved_motion_envelopes"], raw["saved_motion_envelopes"]);
+    }
+
+    #[test]
     fn metadata_round_trip_preserves_new_and_existing_fields() {
         let mut doc = Document::new("Empty");
         doc.units = "in".into();

@@ -276,6 +276,7 @@ mod mesh;
 mod metadata;
 mod model_selection;
 pub(crate) mod motion;
+mod motion_envelope;
 mod motion_simulate;
 mod named_selection;
 mod notes;
@@ -831,6 +832,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
+    v.extend(motion_envelope::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());

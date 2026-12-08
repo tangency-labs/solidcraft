@@ -131,6 +131,189 @@ fn rail() -> Session {
     s
 }
 
+fn rail_body_name(s: &Session, component: &str) -> String {
+    let component = s.doc.find_component(component).unwrap();
+    s.world_state().unwrap().bodies.iter().find(|body| body.component == component).unwrap().name.clone()
+}
+
+#[test]
+fn motion_envelope_covers_the_continuous_slider_range() {
+    let mut s = rail();
+    let moving = rail_body_name(&s, "B");
+    let base = rail_body_name(&s, "A");
+    // At slider values 0 and 30, B spans X 10…20 and 40…50. A collides only on
+    // the single starting face. The 1 mm tab at X=28 lies between both endpoint solids.
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": 0, "max": 30}));
+    for (name, y) in [("Mid-travel tab", 2), ("Far tab", 15)] {
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [28, y, 2], "body_name": name}));
+    }
+    let before = s.doc.clone();
+    let r = run(&mut s, "inspect.motion_envelope", json!({"body": moving, "joint": "Rail", "against": ["Mid-travel tab", "Far tab", base]}));
+    assert_eq!(*s.doc, *before, "preview leaves the design and joints alone");
+    assert_eq!((r["from"].as_f64(), r["to"].as_f64()), (Some(0.0), Some(30.0)));
+    assert!((r["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1e-6, "{r}");
+    assert_eq!(
+        r["interferences"],
+        json!([{"body": "Mid-travel tab", "status": "intersects"}, {"body": "Far tab", "status": "clear"}, {"body": base, "status": "clear"}]),
+    );
+    let mut xs = r["mesh"]["vertices"].as_array().unwrap().iter().map(|v| v[0].as_f64().unwrap()).collect::<Vec<_>>();
+    xs.sort_by(f64::total_cmp);
+    assert!((xs.first().unwrap() - 10.0).abs() < 1e-8 && (xs.last().unwrap() - 50.0).abs() < 1e-8, "{r}");
+    assert!(!r["mesh"]["triangles"].as_array().unwrap().is_empty());
+
+    let back = run(&mut s, "inspect.motion_envelope", json!({"body": moving, "joint": "Rail", "from": 30, "to": 0, "against": ["Mid-travel tab"]}));
+    assert!((back["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1e-6, "{back}");
+    assert_eq!(back["interferences"][0]["status"], "intersects");
+}
+
+#[test]
+fn motion_envelope_is_saved_without_adding_a_model_body() {
+    let mut s = rail();
+    let moving = rail_body_name(&s, "B");
+    let bodies_before = s.world_state().unwrap().bodies.len();
+    let initial = s.doc.assembly.joints[0].values.clone();
+    let id = solidcraft_doc::ids::encode(s.doc.assembly.joints[0].id);
+    let saved = run(&mut s, "inspect.motion_envelope.save", json!({"name": " Travel ", "body": moving, "joint": id, "from": 0, "to": 30}));
+    assert_eq!(saved["name"], "Travel");
+    assert_eq!(s.world_state().unwrap().bodies.len(), bodies_before);
+    assert_eq!(s.doc.assembly.joints[0].values, initial, "save leaves the slider where it was");
+    let list = run(&mut s, "inspect.motion_envelope.list", json!({}));
+    assert_eq!(list["envelopes"][0]["joint"], id);
+
+    let mut loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let shown = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "Travel"}));
+    assert!((shown["volume_mm3"].as_f64().unwrap() - saved["volume_mm3"].as_f64().unwrap()).abs() < 1e-6, "{shown}");
+    run(&mut loaded, "inspect.motion_envelope.delete", json!({"name": "Travel"}));
+    assert!(loaded.doc.saved_motion_envelopes.is_empty());
+    run(&mut loaded, "edit.undo", json!({}));
+    assert_eq!(loaded.doc.saved_motion_envelopes.len(), 1);
+}
+
+#[test]
+fn motion_envelope_show_and_delete_prefer_an_exact_loaded_name() {
+    let mut s = rail();
+    let moving = rail_body_name(&s, "B");
+    run(&mut s, "inspect.motion_envelope.save", json!({"name": "Travel", "body": moving, "joint": "Rail", "from": 0, "to": 30}));
+    let mut original = s.doc.saved_motion_envelopes[0].clone();
+    original.name = " Travel ".into();
+    original.to = 10.0;
+    s.doc_mut().saved_motion_envelopes.push(original);
+
+    let mut loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let original = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": " Travel "}));
+    assert_eq!(original["name"], " Travel ");
+    assert_eq!(original["to"].as_f64(), Some(10.0));
+    let deleted = run(&mut loaded, "inspect.motion_envelope.delete", json!({"name": " Travel "}));
+    assert_eq!(deleted["name"], " Travel ");
+    let canonical = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "  Travel  "}));
+    assert_eq!(canonical["name"], "Travel");
+    assert_eq!(canonical["to"].as_f64(), Some(30.0));
+}
+
+#[test]
+fn motion_envelope_does_not_rebind_a_removed_pattern_copy_to_a_renamed_sibling() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Rail cart", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cart"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Cart"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 30}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Rail cart", "name": "Travel"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Rail Stop"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Rail Stop"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 30}));
+
+    let cases = [
+        ("Removed moving body", "Cart (3)", "Rail Stop"),
+        ("Removed obstacle", "Cart", "Rail Stop (3)"),
+        ("Renamed bodies", "Cart (2)", "Rail Stop (2)"),
+    ];
+    for (name, body, obstacle) in cases {
+        run(
+            &mut s,
+            "inspect.motion_envelope.save",
+            json!({"name": name, "body": body, "joint": "Travel", "from": 0, "to": 10, "against": [obstacle]}),
+        );
+    }
+    let list = |s: &mut Session| run(s, "inspect.motion_envelope.list", json!({}))["envelopes"].as_array().unwrap().clone();
+    let missing = |entries: &[Value]| entries.iter().map(|e| e["has_missing_bodies"].as_bool().unwrap()).collect::<Vec<_>>();
+    assert_eq!(missing(&list(&mut s)), [false, false, false]);
+
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "2"}));
+    assert_eq!(missing(&list(&mut s)), [true, true, false]);
+    run(&mut s, "body.rename", json!({"body": "Cart (2)", "name": "Cart (3)"}));
+    run(&mut s, "body.rename", json!({"body": "Rail Stop (2)", "name": "Rail Stop (3)"}));
+    let placed = s.world_state().unwrap();
+    assert_eq!(placed.body("Cart (3)").unwrap().feature, s.doc.saved_motion_envelopes[0].body.feature);
+    assert_eq!(placed.body("Rail Stop (3)").unwrap().feature, s.doc.saved_motion_envelopes[1].against[0].feature);
+
+    let mut loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let entries = list(&mut loaded);
+    assert_eq!(missing(&entries), [true, true, false]);
+    assert_eq!(entries[0]["body"], "Cart (3)");
+    assert_eq!(entries[1]["against"], json!(["Rail Stop (3)"]));
+    assert_eq!(entries[2]["body"], "Cart (3)");
+    assert_eq!(entries[2]["against"], json!(["Rail Stop (3)"]));
+
+    let err = loaded.execute("inspect.motion_envelope.show", &json!({"name": "Removed moving body"})).unwrap_err().to_string();
+    assert!(err.contains("is missing or has changed identity"), "{err}");
+    let stale_obstacle = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "Removed obstacle"}));
+    assert_eq!(stale_obstacle["interferences"][0]["status"], "unchecked");
+    let renamed = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "Renamed bodies"}));
+    assert_eq!(renamed["body"], "Cart (3)");
+    assert_eq!(renamed["interferences"][0]["status"], "clear");
+}
+
+#[test]
+fn motion_envelope_follows_an_oblique_slider_in_world_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Cart", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 3, "corner": [0, 0, 0], "body_name": "Sliding box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({
+            "type": "slider", "a": 0, "b": "Cart", "name": "Oblique rail",
+            "at": {"occurrence": 0, "point": [0, 0, 0], "z": [0.6, 0.8, 0]}
+        }),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Oblique rail", "value": 4}));
+    let before = s.doc.clone();
+
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let params = json!({"body": "Sliding box", "joint": "Oblique rail", "from": 0, "to": 10});
+    let reply: crate::schema::motion_envelope::MotionEnvelopeResult = serde_json::from_value(run(&mut s, "inspect.motion_envelope", params)).unwrap();
+    assert_eq!(*s.doc, *before);
+    // The box moves by (6, 8, 0). Its volume plus the exclusive prisms of its two
+    // leading faces is 10*5*3 + 6*5*3 + 8*10*3.
+    assert!((reply.volume_mm3 - 480.0).abs() < 1e-6, "{}", reply.volume_mm3);
+    for (axis, high) in [16.0, 13.0, 3.0].into_iter().enumerate() {
+        let points = reply.mesh.vertices.iter().map(|p| p[axis]);
+        let lo = points.clone().fold(f64::INFINITY, f64::min);
+        let hi = points.fold(f64::NEG_INFINITY, f64::max);
+        assert!(lo.abs() < 1e-8 && (hi - high).abs() < 1e-8, "axis {axis}: {lo}…{hi}");
+    }
+}
+
+#[test]
+fn motion_envelope_refuses_invalid_travel_and_a_moving_obstacle() {
+    let mut s = rail();
+    let moving = rail_body_name(&s, "B");
+    let cmd = "inspect.motion_envelope";
+    let err = s.execute(cmd, &json!({"body": moving, "joint": "Rail"})).unwrap_err().to_string();
+    assert!(err.contains("enable the slider joint's limits"), "{err}");
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": 0, "max": 30}));
+    let invalid = [
+        (json!({"body": moving, "joint": "Rail", "from": 3, "to": 3}), "nonzero travel"),
+        (json!({"body": moving, "joint": "Rail", "to": 40}), "outside the slider joint's limits"),
+        (json!({"body": moving, "joint": "Rail", "against": [moving]}), "stationary obstacle bodies"),
+    ];
+    for (p, expected) in invalid {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
 /// B is pushed 1 mm a step from 10 mm away to 5 mm into A: the faces touch at step 10 and the
 /// blocks overlap from step 11 to the end, 100 mm³ more each step.
 #[test]

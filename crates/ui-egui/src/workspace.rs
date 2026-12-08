@@ -864,7 +864,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "ASSEMBLE",
         panel: "MOTION",
         promoted: 4,
-        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "explode.create"],
+        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "inspect.motion_envelope", "explode.create"],
     },
     Section {
         tab: "ASSEMBLE",
@@ -3078,6 +3078,7 @@ mod tests {
         let joints = ids("ASSEMBLE", "JOINTS");
         assert_eq!(joints.first().copied(), Some("joint.create"));
         assert!(ids("ASSEMBLE", "MOTION").contains(&"joint.drive"));
+        assert!(ids("ASSEMBLE", "MOTION").contains(&"inspect.motion_envelope"));
         assert!(ids("ASSEMBLE", "COMPONENTS").contains(&"component.create"));
         let sheet = ids("SHEET METAL", "CREATE");
         assert_eq!(sheet.first().copied(), Some("sheet.flange"));
