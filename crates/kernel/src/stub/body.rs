@@ -536,6 +536,75 @@ impl Body {
         (Some(self.solid_id()), None)
     }
 
+    /// Edge `edge` read in `plane` as a cylinder's rim seen along its axis: none, in the stub
+    /// build, which reads no edge's curve.
+    #[must_use]
+    pub fn cylinder_edge_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Edge `edge` read in `plane` as the circle its ends and end directions give: none, in the
+    /// stub build.
+    #[must_use]
+    pub fn end_tangent_circle_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Face `face_index`'s principal curvatures at `point`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_curvatures_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face curvature")
+    }
+
+    /// How far face `face` strays along `direction`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_straying(&self, _face: usize, _direction: [f64; 3]) -> Result<Option<f64>> {
+        refused("face straying")
+    }
+
+    /// Whether every face keeps clear of the column above `plane_limit`: not shown, in the stub
+    /// build (`false` is the answer for any doubt).
+    #[must_use]
+    pub fn faces_clear_above_plane_in_box(
+        &self,
+        _origin: Vec3,
+        _normal: Vec3,
+        _radius: f64,
+        _top: f64,
+        _column_box: cad_geom::Aabb3,
+        _plane_limit: f64,
+        _margin: f64,
+    ) -> bool {
+        false
+    }
+
+    /// Where the outline `outline` over `interval` crosses faces `faces`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn outline_cuts(
+        &self,
+        _faces: &[usize],
+        _outline: &solidcraft_kernel_api::record::brep::Curve,
+        _interval: [f64; 2],
+        _point: Vec3,
+        _normal: Vec3,
+    ) -> Result<Vec<f64>> {
+        refused("outline cuts")
+    }
+
+    /// The same body: the stub keeps no extrude cap certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
+        Ok(self)
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first.
     ///
     /// # Errors
