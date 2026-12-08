@@ -34,7 +34,7 @@ fn field(source: Source, key: &str) -> Part {
 
 fn shown(d: &Drawing, sheet: usize, component: Option<Component>, parts: Vec<Part>) -> String {
     let component = component.map_or(Documented::Nothing, Documented::Present);
-    Values { drawing: d, sheet, component, answers: None }.text(&Content(parts))
+    Values { drawing: d, sheet, component, model_units: Some("mm"), answers: None }.text(&Content(parts))
 }
 
 /// The drawing's own fields: its name, its number (its part number property), its organization
@@ -78,7 +78,38 @@ fn the_drawings_language_reads_as_its_code_in_capitals() {
     assert_eq!(shown(&d, 0, None, language()), "EN");
     d.language = "pt-br".into();
     assert_eq!(shown(&d, 0, None, language()), "PT-BR");
-    assert!(Values { drawing: &d, sheet: 0, component: Documented::Nothing, answers: None }.empty_fields(&Content(language())).is_empty());
+    assert!(
+        Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: Some("mm"), answers: None }
+            .empty_fields(&Content(language()))
+            .is_empty()
+    );
+}
+
+/// The drawing's `units` field resolves fixed units directly and follows the model's units when
+/// set to `FollowModel` (ASME Y14.5-2018 §1.6 / ISO 129-1).
+#[test]
+fn the_drawings_units_field_follows_fixed_and_model_units() {
+    let mut d = drawing();
+    let units = || vec![field(Source::Drawing, "units")];
+    assert!(has_key(Source::Drawing, "units") && !has_key(Source::Sheet, "units"));
+    assert_eq!(
+        Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: Some("mm"), answers: None }.text(&Content(units())),
+        "mm"
+    );
+    assert_eq!(
+        Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: Some("in"), answers: None }.text(&Content(units())),
+        "in"
+    );
+    assert_eq!(
+        Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: None, answers: None }.state(Source::Drawing, "units"),
+        FieldState::Empty
+    );
+    d.units = crate::drawing::Units::Fixed { unit: "in".into() };
+    assert_eq!(
+        Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: Some("mm"), answers: None }.text(&Content(units())),
+        "in"
+    );
+    assert_eq!(Values { drawing: &d, sheet: 0, component: Documented::Nothing, model_units: None, answers: None }.text(&Content(units())), "in");
 }
 
 /// The built-in block's new cells read what the drawing knows: the sheet's scale, the drawing's
@@ -93,6 +124,7 @@ fn the_built_in_blocks_iso_7200_cells_follow_the_drawing() {
         shown(&d, 0, None, text.content.0.clone())
     };
     assert_eq!(read("language"), "EN");
+    assert_eq!(read("units"), "mm");
     for own in ["document_type", "document_status", "department"] {
         assert_eq!(read(own), "", "{own}");
     }
@@ -144,16 +176,18 @@ fn empty_fields_are_named_by_source_and_key() {
         field(Source::Prompt, "checked_by"),
         field(Source::Revision, "date"),
     ]);
-    let empty = |d: &Drawing| Values { drawing: d, sheet: 0, component: Documented::Present(bracket), answers: None }.empty_fields(&content);
+    let empty = |d: &Drawing| {
+        Values { drawing: d, sheet: 0, component: Documented::Present(bracket), model_units: None, answers: None }.empty_fields(&content)
+    };
     assert_eq!(empty(&d), ["component.part_number", "prompt.checked_by"]);
     Arc::make_mut(&mut d.revisions).add(None, 901).unwrap();
     assert_eq!(empty(&d), ["component.part_number", "prompt.checked_by", "revision.date"]);
     Arc::make_mut(&mut d.revisions).set(901, Field::Date, "2026-11-07").unwrap();
     assert_eq!(empty(&d), ["component.part_number", "prompt.checked_by"]);
-    let lost = Values { drawing: &d, sheet: 0, component: Documented::Gone, answers: None }.empty_fields(&content);
+    let lost = Values { drawing: &d, sheet: 0, component: Documented::Gone, model_units: None, answers: None }.empty_fields(&content);
     assert_eq!(lost, ["component.name", "component.part_number", "prompt.checked_by"], "a component since deleted");
     let unknown = Content(vec![field(Source::Component, "weight"), field(Source::Sheet, "page")]);
-    let present = Values { drawing: &d, sheet: 0, component: Documented::Present(bracket), answers: None };
+    let present = Values { drawing: &d, sheet: 0, component: Documented::Present(bracket), model_units: None, answers: None };
     assert_eq!(present.empty_fields(&unknown), ["component.weight", "sheet.page"], "a drawing saved with fields its sources lack");
 }
 
@@ -259,7 +293,7 @@ fn sheet_metal_fields_show_only_what_every_sheet_body_agrees_on() {
     let metadata = Metadata::default();
     let plain = Component { name: "Bracket", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: None };
     let content = Content(vec![field(Source::Component, "name"), field(Source::Component, "thickness"), field(Source::Component, "flat_length")]);
-    let values = |component| Values { drawing: &d, sheet: 0, component, answers: None };
+    let values = |component| Values { drawing: &d, sheet: 0, component, model_units: None, answers: None };
     assert_eq!(values(Documented::Present(plain)).state(Source::Component, "thickness"), FieldState::Empty);
     assert_eq!(values(Documented::Present(plain)).empty_fields(&content), ["component.thickness", "component.flat_length"]);
     let sheet = Component { sheet_metal: Some(&differ), ..plain };
@@ -336,7 +370,7 @@ fn each_field_is_shown_empty_or_lost() {
     let bracket =
         Component { name: "Bracket", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: None };
     let blank = BTreeMap::from([("finish".to_string(), String::new())]);
-    let state = |component, source, key| Values { drawing: &d, sheet: 0, component, answers: None }.state(source, key);
+    let state = |component, source, key| Values { drawing: &d, sheet: 0, component, model_units: None, answers: None }.state(source, key);
     let present = Documented::Present(bracket);
     assert_eq!(state(present, Source::Component, "name"), FieldState::Shown("Bracket".into()));
     assert_eq!(state(present, Source::Component, "material"), FieldState::Empty);
@@ -351,7 +385,7 @@ fn each_field_is_shown_empty_or_lost() {
     assert_eq!(state(Documented::Gone, Source::Sheet, "name"), FieldState::Shown("Sheet 1".into()));
     let parts = Content(vec![Part::Text("Material: ".into()), field(Source::Component, "material"), Part::Text(".".into())]);
     for component in [Documented::Gone, Documented::Nothing, present] {
-        assert_eq!(Values { drawing: &d, sheet: 0, component, answers: None }.text(&parts), "Material: .");
+        assert_eq!(Values { drawing: &d, sheet: 0, component, model_units: None, answers: None }.text(&parts), "Material: .");
     }
 }
 
@@ -485,7 +519,7 @@ fn a_field_its_source_lacks_reads_unknown() {
     let metadata = Metadata::default();
     let bracket =
         Component { name: "Bracket", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: None };
-    let values = Values { drawing: &d, sheet: 0, component: Documented::Present(bracket), answers: None };
+    let values = Values { drawing: &d, sheet: 0, component: Documented::Present(bracket), model_units: None, answers: None };
     assert_eq!(values.state(Source::Component, "weight"), FieldState::Unknown);
     assert_eq!(values.state(Source::Sheet, "scales"), FieldState::Unknown);
     assert_eq!(values.state(Source::Component, "name"), FieldState::Shown("Bracket".into()));
@@ -507,7 +541,7 @@ fn a_placed_symbols_answers_fill_its_prompts() {
     let answers = BTreeMap::from([("rev".to_string(), "C".to_string()), ("by".to_string(), String::new())]);
     let parts = vec![Part::Text("Rev ".into()), field(Source::Prompt, "rev"), field(Source::Prompt, "by"), field(Source::Sheet, "number")];
     let content = Content(parts);
-    let values = Values { drawing: &d, sheet: 1, component: Documented::Nothing, answers: Some(&answers) };
+    let values = Values { drawing: &d, sheet: 1, component: Documented::Nothing, model_units: None, answers: Some(&answers) };
     assert_eq!(values.text(&content), "Rev C2", "the sheet's own fields read as before");
     assert_eq!(values.state(Source::Prompt, "rev"), FieldState::Shown("C".into()));
     assert_eq!(values.state(Source::Prompt, "date"), FieldState::Empty, "a key it doesn't answer");

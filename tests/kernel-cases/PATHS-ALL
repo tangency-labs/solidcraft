@@ -17,6 +17,9 @@ crates/geom/**
 # The kernel's core, which every case goes through: bodies, extrude/revolve/primitives, booleans
 # and placements, the planar prisms, the sweeps and booleans, history and provenance, the
 # native bridge to the kernel, tessellation, and what the grader measures (measure, validity, counts).
+# The router crate, solidcraft-kernel: its manifest forwards the adapter's features, and its lib re-exports the adapter.
+crates/kernel/Cargo.toml
+crates/kernel/src/lib.rs
 crates/kernel-solidcore/Cargo.toml
 crates/kernel-solidcore/src/body.rs
 crates/kernel-solidcore/src/boolean_record.rs

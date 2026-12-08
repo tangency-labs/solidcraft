@@ -108,6 +108,14 @@ impl DocSlot {
     pub(crate) fn is_busy_for_edit_in_place(&self) -> bool {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
+
+    fn is_idle_for_background_release(&self) -> bool {
+        self.session.active_sketch.is_none()
+            && self.pending_feature_edit.is_none()
+            && !self.work.is_working()
+            && self.jobs.is_idle()
+            && !self.agent_chat.has_active_turn()
+    }
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -689,6 +697,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
     let work = take_work(app, presenting);
@@ -853,7 +862,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     };
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
-    let out = swap_in(app, incoming, false);
+    let mut out = swap_in(app, incoming, false);
+    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
+        out.session.release_background_forms();
+    }
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
@@ -1098,6 +1110,7 @@ struct ViewMotion {
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
     device_pivot: Option<cad_values::Vec3>,
+    kept_selection_pivot: Option<(Vec<solidcraft_engine::Sel>, cad_values::Vec3)>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
     hover: Option<crate::viewport::Hit>,
@@ -1139,6 +1152,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.trackpad_gesture_bracketed, &mut app.viewport.trackpad_gesture_bracketed);
         std::mem::swap(&mut self.trackpad_coast, &mut app.viewport.trackpad_coast);
         std::mem::swap(&mut self.device_pivot, &mut app.viewport.device_pivot);
+        std::mem::swap(&mut self.kept_selection_pivot, &mut app.viewport.kept_selection_pivot);
         std::mem::swap(&mut self.key_hold, &mut app.viewport.key_hold);
         std::mem::swap(&mut self.mouse, &mut app.viewport.mouse);
         std::mem::swap(&mut self.hover, &mut app.viewport.hover);
@@ -2513,14 +2527,9 @@ pub(crate) fn same_path(a: &str, b: &str) -> bool {
         {
             return a == b;
         }
-        // A deleted file can still select its live editing session. Path equality also
-        // accepts redundant separators and `.` without guessing how symlinks resolve `..`.
-        if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
-            return a == b;
-        }
     }
-    // Browser VFS keys are exact strings, independent of the host's path conventions.
-    false
+    // A deleted file can still select its live editing session.
+    solidcraft_engine::io::vfs::same_path_text(a, b)
 }
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
@@ -2739,14 +2748,25 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
     // A design already open in a tab is shown, as the control channel's loader shows it: opening
     // it again would make a second copy and could lose the unsaved edits of the first.
+    let request_read_only = params.get("read_only").and_then(Value::as_bool) == Some(true);
     if id == "doc.open"
         && let Some(path) = params.get("path").and_then(Value::as_str)
-        && params.as_object().is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null()))
+        && params
+            .as_object()
+            .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
+        && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
         && reuse_path(app, path)?
     {
+        if request_read_only && let Some(s) = session_at_mut(app, path) {
+            s.read_only = true;
+        }
         let s = session_at(app, path).unwrap_or(&app.session);
-        return Ok(json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name}));
+        let mut reply = json!({"path": path, "features": s.doc.features.len(),
+            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+        if s.read_only {
+            reply["read_only"] = json!(true);
+        }
+        return Ok(reply);
     }
     if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
@@ -4561,9 +4581,14 @@ fn revert_now(app: &mut SolveApp) {
         app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
+    let read_only = app.session.read_only;
     let active = app.docs.active;
     close(app, active, true);
-    app.open_path_async(&path);
+    if read_only {
+        app.open_path_async_with_options(&path, serde_json::json!({"read_only": true}));
+    } else {
+        app.open_path_async(&path);
+    }
 }
 
 /// The question File > Revert to Saved asks when the design has unsaved changes.
@@ -6219,6 +6244,20 @@ mod tests {
         h.settle();
         assert_eq!(h.app.session.doc.features.len(), 2);
         assert_eq!(h.app.docs.count(), 1);
+    }
+
+    #[test]
+    fn revert_to_saved_preserves_read_only() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("readonly.solidcraft");
+        h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
+        h.app.run("file.save_as", json!({"path":file.to_string_lossy()})).unwrap();
+        h.app.open_path_async_with_options(&file.to_string_lossy(), json!({"read_only": true}));
+        h.settle();
+        assert!(h.app.session.read_only, "opened read-only");
+        crate::toolbar::FileAction::Revert.run(&mut h.app);
+        h.settle();
+        assert!(h.app.session.read_only, "Revert to Saved keeps the design read-only");
     }
 
     #[test]

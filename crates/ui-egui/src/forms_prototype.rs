@@ -6,7 +6,7 @@ use serde_json::json;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -1532,7 +1532,7 @@ mod tests {
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let at = projection.to_screen(point).unwrap();
@@ -3145,7 +3145,7 @@ mod tests {
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         (h, point, projection)
     }
@@ -3212,7 +3212,7 @@ mod tests {
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         let points = [projection.to_screen(first).unwrap(), projection.to_screen(second).unwrap()];
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
