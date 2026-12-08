@@ -712,7 +712,9 @@ mod tests {
             let mesh = rounded.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
             let rec = crate::native::brep_record(&rounded).unwrap();
             let round: Vec<u32> = (0..rec.faces.len() as u32)
-                .filter(|f| !matches!(rec.faces[*f as usize].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. }))
+                .filter(|f| {
+                    !matches!(rec.faces[*f as usize].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. })
+                })
                 .collect();
             assert!(!round.is_empty(), "{name}: the round's face");
             let boundaries: Vec<usize> = (0..mesh.edges.len())
@@ -723,7 +725,11 @@ mod tests {
                 .collect();
             assert!(boundaries.len() >= 2, "{name}: the round ends on the top face and on the outer wall: {boundaries:?}");
             for e in boundaries {
-                assert!(mesh.shaded_edge_visible(e) && mesh.edge_pickable(e), "{name}: boundary {e} is drawn (smooth: {:?})", mesh.smooth_edges.get(e));
+                assert!(
+                    mesh.shaded_edge_visible(e) && mesh.edge_pickable(e),
+                    "{name}: boundary {e} is drawn (smooth: {:?})",
+                    mesh.smooth_edges.get(e)
+                );
             }
         }
     }
