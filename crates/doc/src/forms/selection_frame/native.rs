@@ -1,10 +1,9 @@
 //! Directed stations on the accepted native Form Surface routes and cells.
 use super::*;
-use crate::kernel::{Body, DisplayGuidePoint};
-use solidcraft_geom::tess::EvalSurface;
+use crate::kernel::{Body, DisplayGuidePoint, RecordEvaluator, RecordSurface};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _, SurfaceForm};
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
-use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
 
 const MAX_FACES: usize = 256;
 const MAX_GUIDES: usize = 544;
@@ -130,7 +129,7 @@ fn vertex(body: &Brep, station: DisplayGuidePoint) -> Option<u32> {
 struct Eval<'a> {
     body: &'a Brep,
     sense: BTreeMap<usize, Option<bool>>,
-    surfaces: BTreeMap<usize, SurfaceEval>,
+    surfaces: BTreeMap<usize, RecordSurface>,
 }
 impl<'a> Eval<'a> {
     fn new(body: &'a Brep, remaining: &mut usize) -> Option<Self> {
@@ -165,18 +164,19 @@ impl<'a> Eval<'a> {
                     // native Profile guide routes. No display UV remapping.
                     _ => return None,
                 }
-                entry.insert(SurfaceEval::new(source).ok()?)
+                entry.insert(RecordEvaluator::default().surface(source).ok()?)
             }
         };
-        let uv = match surface {
-            SurfaceEval::Eval(EvalSurface::Plane { .. }, _) => {
+        let uv = match surface.form() {
+            SurfaceForm::Plane { .. } => {
                 spend(remaining, 12)?;
                 uv
             }
-            SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, .. }, domain) => {
+            SurfaceForm::Nurbs { degree, knots, .. } => {
+                let domain = solidcraft_kernel::api::eval::SurfaceEval::domain(surface);
                 let [(u0, u1), (v0, v1)] = [domain.range[0]?, domain.range[1]?];
                 let uv = [bounded(uv[0], [u0, u1])?, bounded(uv[1], [v0, v1])?];
-                if !(0..2).all(|d| regular_knot(&knots[d], degree[d], uv[d])) {
+                if !(0..2).all(|d| regular_knot(knots[d], degree[d], uv[d])) {
                     return None;
                 }
                 spend(remaining, 4 * (degree[0] + 1) * (degree[1] + 1))?;
@@ -246,7 +246,7 @@ impl<'a> Eval<'a> {
             }
             _ => return None,
         }
-        let (point, derivative) = CurveEval::new(curve).ok()?.derivs(parameter)?;
+        let (point, derivative) = RecordEvaluator::default().curve(curve).ok()?.derivs(parameter)?;
         let tangent = unit(derivative)? * direction;
         let tolerance = edge.tolerance.max(1e-7);
         if !point.is_finite() || !edge.tolerance.is_finite() || !(0.0..=1.0).contains(&edge.tolerance) {
