@@ -407,6 +407,13 @@ fn another_sketchs_curve_is_projected_even_when_ids_collide() {
         "tangent to the projection: {:?}",
         h.app.status
     );
+    // The click is one undo step (#28355): the constraint and the projection go together,
+    // and no projection is left behind without its constraint.
+    let constraints = sk.constraints.len();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(sk.links.is_empty(), "the projection is undone with the constraint: {:?}", sk.links.len());
+    assert_eq!(sk.constraints.len(), constraints - 1, "the constraint is undone");
 }
 
 #[test]
