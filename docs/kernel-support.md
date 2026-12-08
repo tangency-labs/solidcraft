@@ -34,7 +34,7 @@ logged) where they don't name alike. Its other results carry no history yet.
 
 ### Open CASCADE, measured 2026-11-27
 
-`cargo run --release -p solidcraft-kernel-solidcore --features backend-occt --example occt_matrix` builds
+`cargo run --release -p solidcraft-kernel --features backend-occt --example occt_matrix` builds
 each case through the router on both kernels and grades it against its closed-form volume and
 area and the shared check (OCCT 8.0.1; the primitives, booleans and fillets at `main` 339a5119f5,
 extrude and revolve at 058b6c9807):

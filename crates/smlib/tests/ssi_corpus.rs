@@ -538,8 +538,8 @@ fn runner_output(
     b: &solidcraft_smlib::ssi::Surface,
     ms: f64,
 ) -> Outcome {
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_record::brep::Curve2;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
     use solidcraft_smlib::ssi::{CurveType, Surface};
     let r = match r {
         Ok(r) => r,
@@ -566,7 +566,7 @@ fn runner_output(
             CurveType::NearTangent => "NEAR_TANGENT",
             CurveType::RegionBoundary => "REGION_BOUNDARY",
         };
-        let xyz = match CurveEval::new(&c.curve) {
+        let xyz = match ExactCurve::read(&c.curve) {
             Ok(e) => params(c.interval).filter_map(|t| e.point(t)).map(|p| [p.x, p.y, p.z]).collect(),
             Err(e) => return Outcome::Crashed(format!("an intersection curve: {e}")),
         };

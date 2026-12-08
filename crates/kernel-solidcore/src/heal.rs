@@ -3,10 +3,10 @@
 //! (`Brep::merge_faces`, its `SmBrep::RemoveTopologicalEdgesAndVertices`; its booleans do the
 //! same at their end), keeping apart the faces split on purpose along the body's split lines.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::Result;
 use crate::body::Body;
@@ -61,7 +61,7 @@ pub(crate) fn edge_points(b: &Brep, e: u32) -> Vec<Vec3> {
 
 /// [`edge_points`] of an edge on `curve` over `interval`.
 pub(crate) fn curve_points(curve: &solidcore_record::brep::Curve, interval: [f64; 2]) -> Vec<Vec3> {
-    let Ok(c) = CurveEval::new(curve) else { return Vec::new() };
+    let Ok(c) = ExactCurve::read(curve) else { return Vec::new() };
     let [t0, t1] = interval;
     (0..=4).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 4.0)).collect()
 }

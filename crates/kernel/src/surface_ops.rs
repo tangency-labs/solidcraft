@@ -21,7 +21,7 @@ use solidcraft_kernel_solidcore::{adopt, checks};
 type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
 
 /// `what` on `bodies`, made by the registered kernel the route asks first for it when that kernel
-/// holds every body and `check` takes the inputs, with what the operation also gives back (`T`),
+/// holds (or imports) every body and `check` takes the inputs, with what the operation also gives back (`T`),
 /// adopted by `adopt`. `None` when no kernel is asked, it does not hold a body (counted), or it
 /// does not take the operation: solidcore runs it then, checking the inputs itself.
 fn held_as<M, T>(
@@ -31,10 +31,11 @@ fn held_as<M, T>(
     ask: impl FnOnce(&dyn HeldKernel, &[&dyn HeldBody]) -> Option<std::result::Result<M, BackendError>>,
     adopt: impl FnOnce(M) -> Result<T>,
 ) -> Option<Result<T>> {
-    if let Err(e) = crate::held_kernel::holds_all(bodies, what)? {
-        return Some(Err(e));
-    }
-    let held: Vec<&dyn HeldBody> = bodies.iter().map(|b| b.held_body()).collect::<Option<_>>()?;
+    let operands = match crate::held_kernel::holds_all(bodies, what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let held: Vec<&dyn HeldBody> = operands.iter().map(crate::held_kernel::Operand::held).collect();
     if let Err(e) = check() {
         return Some(Err(e));
     }
@@ -63,11 +64,12 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
     let bodies = [target, base, control];
     // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let kernel = k.backend().0;
         let faces = match &options.faces {
-            Some(f) if !f.is_empty() => Some(adopt::face_ids(target, f)?),
+            Some(f) if !f.is_empty() => Some(adopt::face_ids(target, kernel, f)?),
             _ => None,
         };
-        let (base_id, control_id) = (adopt::face_ids(base, &[base_face])?, adopt::face_ids(control, &[control_face])?);
+        let (base_id, control_id) = (adopt::face_ids(base, kernel, &[base_face])?, adopt::face_ids(control, kernel, &[control_face])?);
         let ([t, b, c], [bf], [cf]) = (held, base_id.as_slice(), control_id.as_slice()) else { return None };
         k.morph(*t, *b, *bf, *c, *cf, &adopt::held_morph(options, faces))
     };
@@ -97,7 +99,7 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
     let bodies = [body, support];
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
-        let ids = adopt::face_ids(support, &[face])?;
+        let ids = adopt::face_ids(support, k.backend().0, &[face])?;
         let ([hb, hs], [id]) = (held, ids.as_slice()) else { return None };
         k.patch_edges_on_face(*hb, at, *hs, *id, tolerance)
     };
@@ -153,7 +155,7 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no faces given, or every face).
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.remove_faces(h, &adopt::face_ids(body, faces)?);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.remove_faces(h, &adopt::face_ids(body, k.backend().0, faces)?);
     if let Some(made) = held_one(body, "delete face", || checks::remove_faces(faces), ask) {
         return made;
     }
