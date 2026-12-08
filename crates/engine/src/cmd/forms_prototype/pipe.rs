@@ -2,7 +2,7 @@
 use super::*;
 use crate::doc::forms::{Definition, Pipe, PipeSource, Placement};
 use crate::forms_prototype::validation::{authoring_frame, pipe_source_state};
-use crate::geom::subdivision::{
+use solidcraft_feature_forms::{
     pipe_network::{PipeSettings, SegmentOverride},
     primitives::Parameters,
 };

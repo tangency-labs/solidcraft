@@ -1280,6 +1280,116 @@ fn disjoint_squares_intersect_in_nothing() {
     assert!(union.iter().all(|r| (area(r) - 100.0).abs() < 1e-9));
 }
 
+/// A closed outline in z = 0.
+type Outline = Vec<solidcore_ops::sweep::Curve>;
+
+/// The outline of the rectangle [x0, x1] x [y0, y1] of z = 0, counter-clockwise from (x0, y0).
+fn rectangle_curves(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
+    let p = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
+    (0..4)
+        .map(|i| solidcore_ops::sweep::Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        })
+        .collect()
+}
+
+/// The circle of radius `r` about (x, y) in z = 0, counter-clockwise from angle `start`.
+fn circle_curve(x: f64, y: f64, r: f64, start: f64) -> solidcore_ops::sweep::Curve {
+    solidcore_ops::sweep::Curve::Arc {
+        center: [x, y, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start,
+        end: start + TAU,
+    }
+}
+
+/// The area left of the `stock` outline's face less the `tool`'s faces in 2D, the tool one sheet
+/// of a planar face per closed outline (`planar_faces`), not united first: how `PCBCraft` builds
+/// the copper it cuts from a board, so faces that touch at a point keep a vertex each there.
+/// `None` for an empty result.
+fn cut_by_faces(
+    stock: &[solidcore_ops::sweep::Curve],
+    tool: &[solidcore_ops::sweep::Curve],
+) -> Result<Option<f64>, Error> {
+    let stock = solidcore_ops::sweep::planar_faces(stock)?;
+    let tool = solidcore_ops::sweep::planar_faces(tool)?;
+    solidcore_ops::boolean::boolean2d(stock, tool, BooleanOp::Subtract)?
+        .map(|b| b.area(1e-9))
+        .transpose()
+}
+
+/// The tool of a unit square and a circle of radius 0.5 about (1.5, 0.5), which touches the
+/// square's right side at its middle, (1, 0.5), cut from the face [-1, 3] x [-1, 2]. The two
+/// faces touch at a point and overlap nowhere, so the cut takes both whole: 12 - 1 - pi / 4 is
+/// left. Right with the circle starting at angle 0, away from the touch; see
+/// [`tool_faces_touching_at_a_point_cut_nothing_known_failing`] for the angles it is wrong at.
+fn touching_square_and_circle(start: f64) -> (Outline, Outline, f64) {
+    let mut tool = rectangle_curves(0.0, 0.0, 1.0, 1.0);
+    tool.push(circle_curve(1.5, 0.5, 0.5, start));
+    (
+        rectangle_curves(-1.0, -1.0, 3.0, 2.0),
+        tool,
+        12.0 - 1.0 - FRAC_PI_4,
+    )
+}
+
+/// [`touching_square_and_circle`] with the circle from angle 0 is cut right.
+#[test]
+fn tool_faces_touching_at_a_point_cut_both_whole() {
+    all_fixes();
+    let (stock, tool, want) = touching_square_and_circle(0.0);
+    let left = cut_by_faces(&stock, &tool).unwrap().unwrap();
+    assert!((left - want).abs() < 1e-9 * want, "{left}, want {want}");
+}
+
+/// [`touching_square_and_circle`] with the circle starting at pi / 2 (the touch inside its edge)
+/// or at pi (its vertex at the touch): the 2D boolean gives no faces at all, an empty result,
+/// where 12 - 1 - pi / 4 should be left (tangency-labs/solidcraft#27249). Fails when it comes
+/// out right.
+#[test]
+fn tool_faces_touching_at_a_point_cut_nothing_known_failing() {
+    all_fixes();
+    let mut passing = Vec::new();
+    for start in [FRAC_PI_2, PI] {
+        let (stock, tool, want) = touching_square_and_circle(start);
+        if let Ok(Some(left)) = cut_by_faces(&stock, &tool) {
+            if (left - want).abs() < 1e-9 * want {
+                passing.push(format!("circle from {start}"));
+            }
+        }
+    }
+    assert!(
+        passing.is_empty(),
+        "passes, though listed as failing: {passing:#?}"
+    );
+}
+
+/// `PCBCraft`'s cut that is refused: the face (-5, -2)-(2, 6) less squares of side 0.9 about
+/// (-2.9, 1.05) and (-1.5, 1.05) and a circle of radius 0.25 about (-2.2, 1.05) from angle 0,
+/// which touches the left square's right side and the right square's left side at their middles,
+/// (-2.45, 1.05) inside its edge and (-1.95, 1.05) at its vertex. Nothing overlaps, so the cut
+/// takes all three whole: 7 x 8 less 2 (0.9^2) and pi 0.25^2, 56 - 1.62 - pi / 16, is left.
+/// Today the 2D boolean refuses: "solidcore failed (status 1001)", the kernel's reason
+/// "`boolean::topology_intersector::p1::record`: relating the operands' entities failed: an
+/// entity of the B-rep is related to an entity and was asked for an entity: another entity is
+/// already related to the other one" (tangency-labs/solidcraft#27249). The left square and the
+/// circle alone give an empty result, as in
+/// [`tool_faces_touching_at_a_point_cut_nothing_known_failing`]. Fails when it comes out right.
+#[test]
+fn tool_faces_touching_at_two_points_refused_known_failing() {
+    all_fixes();
+    let mut tool = rectangle_curves(-3.35, 0.6, -2.45, 1.5);
+    tool.push(circle_curve(-2.2, 1.05, 0.25, 0.0));
+    tool.extend(rectangle_curves(-1.95, 0.6, -1.05, 1.5));
+    let want = 56.0 - 2.0 * 0.81 - PI / 16.0;
+    let out = cut_by_faces(&rectangle_curves(-5.0, -2.0, 2.0, 6.0), &tool);
+    let passes = matches!(out, Ok(Some(left)) if (left - want).abs() < 1e-9 * want);
+    assert!(!passes, "passes, though listed as failing: {out:?}");
+}
+
 /// Whether `a` and `b` are the same regions in the same order: loop for loop, segment for
 /// segment of the same kind, every number within 1e-12.
 fn same_regions(a: &[Region2], b: &[Region2]) -> bool {

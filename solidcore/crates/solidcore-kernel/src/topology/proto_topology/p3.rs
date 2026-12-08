@@ -705,8 +705,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let along = [
-                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -738,8 +738,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let along = [
-                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -3325,6 +3325,13 @@ fn crossing_region<O: ClassObject>(
 /// an intersection curve running within the tolerance of the seam does not cross it at
 /// that end, and its angle to the seam fixes no reach along it ([`crossing_region`]).
 ///
+/// Not upstream (#24628): the same holds for any edge the run lies along up to a vertex of
+/// the other B-rep (`other_end`): the vertex fixes where the run ends, and the curve, lying
+/// along the edge, crosses it nowhere. Counted as a crossing, the run's curve and the edge are
+/// one line, no reach is proved and the end's region spans the capture distance along the
+/// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
+/// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
+///
 /// # Errors
 ///
 /// Those of the edge's use walk.
@@ -3332,15 +3339,19 @@ fn runs_along_seam<O: ClassObject>(
     geometry: &impl ProtoBrep<O>,
     end: &PointClassification<O>,
     mid: &PointClassification<O>,
+    other_end: &PointClassification<O>,
     other_mid: &PointClassification<O>,
 ) -> Result<bool> {
-    if other_mid.point_class() != PointClassType::Face {
-        return Ok(false);
-    }
     let Some(e) = end.edge_object() else {
         return Ok(false);
     };
     if mid.edge_object() != Some(e) {
+        return Ok(false);
+    }
+    if other_end.point_class() == PointClassType::Vertex {
+        return Ok(true);
+    }
+    if other_mid.point_class() != PointClassType::Face {
         return Ok(false);
     }
     let faces = geometry.edge_use_faces(e)?;
