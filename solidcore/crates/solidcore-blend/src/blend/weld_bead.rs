@@ -2556,6 +2556,39 @@ pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> R
         .collect())
 }
 
+/// How many stretches the joints with ends `ends` make, joints whose ends meet within `reach` one
+/// stretch (a ring of arcs, or an edge split by a vertex, is one), and the sum of `lengths`, their
+/// lengths: a joint in more than one stretch stops at a gap and restarts past it (#24180 W19).
+pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize, f64) {
+    fn root(up: &[usize], mut i: usize) -> usize {
+        while let Some(&next) = up.get(i) {
+            if next == i {
+                break;
+            }
+            i = next;
+        }
+        i
+    }
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= reach
+    };
+    // each joint's stretch: the lowest joint it is joined to, end to end
+    let mut up: Vec<usize> = (0..ends.len()).collect();
+    for (i, a) in ends.iter().enumerate() {
+        for (j, b) in ends.iter().enumerate().skip(i + 1) {
+            if a.iter().any(|&p| b.iter().any(|&q| near(p, q))) {
+                let (ri, rj) = (root(&up, i), root(&up, j));
+                if let Some(slot) = up.get_mut(ri.max(rj)) {
+                    *slot = ri.min(rj);
+                }
+            }
+        }
+    }
+    let count = (0..ends.len()).filter(|&i| root(&up, i) == i).count();
+    (count, lengths.iter().sum())
+}
+
 /// A joint [`joints_found_between`] found: its curve, and where the other face's part ends
 /// before the edge it lies along does, how much shorter it is than that edge.
 #[derive(Clone, Debug)]
