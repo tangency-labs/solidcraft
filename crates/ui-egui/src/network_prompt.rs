@@ -18,7 +18,7 @@ use crate::ui_kit;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
     /// Update Links (`component.update_links`, off the window thread).
-    UpdateLinks,
+    UpdateLinks(Option<Vec<u64>>),
     /// Open Linked Design: open this file.
     OpenLinked(String),
     /// Reload from file: read this point cloud's file again (`pointcloud.reload`, off the window
@@ -58,12 +58,21 @@ pub(crate) fn blocked_hosts<'a>(paths: impl IntoIterator<Item = &'a str>, design
 
 /// Update Links from the toolbar: ask first when a link is on a server not allowed yet.
 pub(crate) fn update_links(app: &mut SolveApp) {
+    update_links_for(app, None);
+}
+
+/// Update only these components, or all links when no subset is given.
+pub(crate) fn update_links_for(app: &mut SolveApp, components: Option<Vec<u64>>) {
     let design = app.session.path.as_deref();
-    let hosts = blocked_hosts(app.session.doc.links.values().map(|l| l.path.as_str()), design);
+    let hosts = blocked_hosts(
+        app.session.doc.links.iter().filter(|(id, _)| components.as_ref().is_none_or(|ids| ids.contains(id))).map(|(_, l)| l.path.as_str()),
+        design,
+    );
+    let then = Then::UpdateLinks(components);
     if hosts.is_empty() {
-        run(app, Vec::new(), Then::UpdateLinks);
+        run(app, Vec::new(), then);
     } else {
-        app.network_prompt = Some(NetworkPrompt { hosts, then: Then::UpdateLinks });
+        app.network_prompt = Some(NetworkPrompt { hosts, then });
     }
 }
 
@@ -103,8 +112,11 @@ pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: u64, source: &str) {
 /// Run the action with `hosts` allowed for it alone.
 fn run(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
     match then {
-        Then::UpdateLinks => {
+        Then::UpdateLinks(components) => {
             let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
+            if let Some(components) = components {
+                request.options.insert("components".into(), serde_json::json!(components));
+            }
             request.allow_hosts = hosts;
             let _ = crate::file_load::begin_request(app, request);
         }
@@ -236,7 +248,7 @@ mod tests {
         update_links(&mut app);
         assert_eq!(link_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "update_links must not execute component.links");
         assert_eq!(file_calls(), calls_before, "update_links must make zero VFS calls");
-        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks }));
+        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None) }));
 
         // Allowing one host removes only that host, case-insensitively, and a design opened from
         // a host allows links on its own host without prompting.
