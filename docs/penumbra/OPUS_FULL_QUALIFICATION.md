@@ -14,6 +14,183 @@ Penumbra now accepts bounded mixed rectangles, point lights and spotlights. Poin
 
 Hardware and software Vulkan also verify the independent distance and cone references. The 20 mm versus 40 mm center control yields about 3.986×, near the ideal 4× once area sampled across the center crop. Below the minimum distance and outside the spot cone, the relevant pixels are exactly black. The original source-light data, raw captures and the Opus project are not redistributed. Explicit light radiance is preserved; this change adds neither sun-disk transport nor general transparent shadows.
 
+## Shell-by-shell audit of the original optical geometry
+
+A separate native CPU diagnostic now checks up to 100,000 retained triangles
+per closed boundary, without changing production render admission. On the
+original archive, it matched all 30 stable optical targets and all 192,198
+triangle counts to the native inventory without changing the source. It read
+the original hashed blobs and tested their own local frame after centering
+and conversion to retained Float32. No curve was retessellated.
+
+**29 of 30 shells passed** topology, contact and exact plane enumeration, for
+192,148 triangles. The largest shell (89,600 triangles, 89,600 exact planes)
+passed with a 14.7 MiB contact index and 918,978 exact pair tests, not the
+approximately four billion exhaustive pairs. The exact lattice was too wide
+for four shells; a capped robust equality fallback enumerated their planes.
+A synthetic 65,536-triangle tetrahedron independently retained the analytical
+volume and four plane classes.
+
+The only local refusal was a 50-triangle body. A separate exhaustive search
+using the original archive Float64 coordinates, with no camera translation
+or Float32 conversion, found a non-topological contact. Two individual
+candidate pairs were then confirmed in both coordinate representations.
+Clipping the first source pair against both triangle planes gives a crossing
+segment approximately **5.784 mm** long. This is not a Float32-only defect.
+Do not repair or substitute geometry silently or weaken the contact guard.
+
+### Authored placement and the two optical–optical candidate pairs
+
+The checker replayed the saved column-major occurrence paths. All 30 optical
+world AABBs reproduced the native inventory without a mismatch at the
+1e-8 mm gate. Both conservative optical–optical pairs are false alarms for
+surface contact: in shot-relative Float64 and retained Float32, the
+broadphase found no potentially touching triangle pairs.
+The independent solid-angle check sampled three face centroids in each
+direction and found no containment; the largest winding residual was
+1.28e-16. The synthetic check also confirmed the expected inside and outside
+winding on an analytical tetrahedron.
+
+### Optical boundaries against authored non-optical geometry
+
+The same solved-placement workflow checked all 134 remaining conservative
+optical–non-optical pairs. It matched and verified the stored mesh artifacts
+and world AABBs of all 91 candidate non-optical bodies (191,980 triangles).
+Of the 134 pairs, **131 had no surface contact; three did**, with exactly
+the same classifications in Float64 and retained Float32. This is a
+surface-contact audit only. An opaque component wholly inside a transparent
+shell would not create a crossing; those relationships must be checked
+separately before loosening runtime admission. No pair in the audit was
+rendered or suppressed.
+
+General nested-media support, compatibility shadows, optical slot/budget
+growth and full render acceptance remain separate. No runtime scene
+admission was relaxed.
+
+### Containment check for the non-contact cases
+
+The component diagnostic matched contact and containment data by SHA-256
+in the same shot-relative coordinates, then re-certified each used optical
+shell in both Float64 and retained Float32 without recentering or welding.
+Of the 134 optical–non-optical pairs, three real surface contacts were
+excluded by design and two pairs were withheld because their optical body
+is the original crossed M2. Each of the remaining **129 pairs** had only
+outside components in both precisions: **607 component checks per precision**,
+no embedded component, ambiguous result or disagreement. Counts are
+component checks per pair, not unique bodies. For a certified closed shell
+and a pair already proven free of exact surface contact, an exact-vertex
+connected component cannot change side without touching the shell.
+
+Parity uses robust projected edge and plane predicates and abandons
+ambiguous axis rays rather than assuming a miss. The native tests include
+an inside component attached through shared vertices, a separate outside
+component in the same open subject, and a grazing-ray control. This proof
+does not alter production admission, shadow semantics or material rules.
+
+[Component evidence](../../tools/penumbra/evidence/opus-optical-component-audit.json)
+
+After producing a fresh private pair receipt using the commands below, run
+`tools/penumbra/run_opus_component_audit.py` with the built
+`penumbra_optical_component_check` executable, the same private directory,
+the contact receipt and a new private component receipt. It refuses using a
+receipt for different input bytes.
+
+### Capacity of the native optical volume table
+
+An isolated host now verifies up to 32 entries in the GPU optical table.
+Both Radeon and software Vulkan completed 30 disjoint closed-mesh objects
+and 32 analytic boxes; reversing the capture order preserved exact EXR
+bytes. Changing absorption in entry 29 produced the expected local color
+change. The isolated straight-shadow control also tested entry 31: its high
+bit changed the local hard-directional shadow, and moving the marked body
+from the last slot to the first preserved identical bytes. Coverage did
+not change in these A/B renders.
+
+The qualification host still refuses 33 entries, touching boundaries and
+straight-shadow compatibility with finite emitters. The production host
+still admits at most four optical volumes. This only tests capacity and
+indexing on synthetic boundaries; it does not qualify 32 full-sized Opus
+shells, nested media, or the real light rig.
+
+![Native capacity checks on Radeon](gallery/optical-slot-capacity.jpg)
+
+[Capacity evidence](../../tools/penumbra/evidence/optical-slot-capacity.json)
+
+### Render of the largest original shell in isolation
+
+The highest-density original Opus optical shell (**89,600 triangles**) now
+renders natively by itself. The witness reads the original hashed retained
+coordinates and recenters them without retessellating or substituting a
+primitive. The fixture still checks closed topology, exact self-contact and
+exact retained interface-plane IDs before uploading. It keeps the authored
+IOR, Beer absorption and shadow request and uses a separate striped
+radiometry chart. This is not a crop of a full Opus render.
+
+The authored-scale host is deliberately separate: one 5,121–100,000 triangle
+polished shell, at most eight total bodies, a bounded image and a fixed
+preparation budget. The old 5,120-triangle compatibility host still refuses
+the same input. Radeon and software Vulkan both completed the 384×248,
+24 spp shadow A/B with exact alpha. The native Radeon fixture took 2.199 s
+end-to-end for the authored shadow arm (0.594 s for preflight). As before,
+this confirms the **hard-directional straight-shadow compatibility** path,
+not refracted shadowing or caustics in the authored mixed light rig.
+
+![Actual largest authored glass shell, native Radeon isolated witness](gallery/authored-large-glass-native.jpg)
+
+Normal-path regression: rebuilt the 8K tiled producer's small seam fixture,
+the seven-layer aging suite and the HDRI suite against the new GPU layout.
+All 94 archived fixture exports (47 per backend) were byte-identical to their
+respective previous same-backend references. This is not a full app or
+large-resolution regression sweep.
+
+[Native large-shell evidence](../../tools/penumbra/evidence/authored-large-glass-native.json).
+Run `penumbra_authoring_scale_glass SOURCE.tri SOURCE_OPTICS.json NEW_OUT`
+using the private single-body output of the hash-verified preparer and its
+exact saved optical record; no source payloads are redistributed.
+
+### Copy-only repair witness for the crossed filter
+
+The small mesh contains two identical five-point rims separated by 0.5 mm.
+Its outer triangles go from the second-lowest plane back to the lowest
+plane before rising, folding one strip over another. A narrowly validated
+diagnostic produced two **separate copies** using the original 50 triangles
+and preserving all rim coordinates and the bounding envelope:
+
+| Candidate | Changed vertex positions | Result |
+|---|---:|---|
+| Reorder the two rims, retain the original underside center | 0 | Certified Float32 shell; no forbidden Float64 pair |
+| Reorder the two rims, flatten the underside | 1 center vertex, 0.5 mm | Certified Float32 shell; no forbidden Float64 pair |
+
+The first is the minimum-coordinate-change baseline, not a judgment that
+the modeled underside is intended. Both were explicitly rendered in a small
+native comparison using the same original IOR, extinction and closed-mesh
+shadow request under the directional-only compatibility fixture. The original
+crossed mesh was still refused. At 384×248 and 48 spp, both Vulkan backends
+preserved identical coverage between the alternatives while their raw RGB
+differed. This is not a render of the full Opus shot. No repair was applied
+to the asset and no mode silently rewrites meshes.
+
+![Actual Radeon renders of the two repair copies](gallery/opus-m2-filter-repair.jpg)
+
+[Repair and native evidence](../../tools/penumbra/evidence/opus-m2-filter-repair.json)
+
+[Aggregate audit evidence](../../tools/penumbra/evidence/opus-optical-shell-audit.json)
+
+```sh
+python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json NEW_PRIVATE_DIRECTORY
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --synthetic
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- NEW_PRIVATE_DIRECTORY
+# Append --world-pairs to preparation to stage verified placement probes.
+# Read private-pairs.json, then run one candidate in both precisions:
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f32 PRIVATE_A.world32 PRIVATE_B.world32
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f64 PRIVATE_A.world64 PRIVATE_B.world64
+# To stage all remaining pairs, append --other-candidates to preparation.
+python tools/penumbra/run_opus_optical_pair_audit.py AUDIT_EXECUTABLE PRIVATE_DIRECTORY PRIVATE_PAIR_RECEIPT.json
+# Optional exact source witness: --witness PRIVATE_SHELL.tri64
+```
+
+Staged mesh payloads and private stable targets are not part of this PR.
+
 ## Acceptance checklist
 
 1. **Keep the real shot whole.** Use the exact original stable-target inventory and saved appearance records. Capture hashes and an immutable CAD/shot receipt, and compare before and after the render. Do not substitute opaque surfaces, trivialize the transparent shadow model, lower geometry without explicit accounting, or replace scanned assets with generic colors.
