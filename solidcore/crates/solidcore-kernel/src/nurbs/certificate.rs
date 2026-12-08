@@ -2243,6 +2243,12 @@ mod halving_tests {
 
     /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in `spans` even spans along u.
     fn plane(spans: u32) -> Surface {
+        lifted(spans, spans + 1, 0.0)
+    }
+
+    /// [`plane`] with its control points from column `from` on lifted to `z`: the same patches
+    /// below `u = (from - 1) / spans`, others above it.
+    fn lifted(spans: u32, from: u32, z: f64) -> Surface {
         let n = f64::from(spans);
         let mut u = vec![0.0];
         u.extend((0..=spans).map(|i| f64::from(i) / n));
@@ -2250,10 +2256,8 @@ mod halving_tests {
         let net = (0..=spans)
             .map(|i| {
                 let x = 100.0 * f64::from(i) / n;
-                vec![
-                    CPoint::new(x, 0.0, 0.0, NOW),
-                    CPoint::new(x, 10.0, 0.0, NOW),
-                ]
+                let z = if i >= from { z } else { 0.0 };
+                vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 10.0, z, NOW)]
             })
             .collect();
         let nurb =
@@ -2289,6 +2293,39 @@ mod halving_tests {
         };
         let patches = BezierPatches::of(&k, &surf).unwrap();
         span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// The bound on `surf` of the rail's span from `t = 0.1` to `0.2`, x from 5.5 to 12, its
+    /// nodes the rail's points there on [`plane`].
+    fn short_span_on(surf: &Surface) -> f64 {
+        let k = Kernel::default();
+        let nurb = rail();
+        let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let start = Point3::new(5.5, 5.0, 0.0);
+        let spans = RailSpans::about(&nurb, start).unwrap();
+        let a = Node {
+            t: 0.1,
+            uv: Point2::new(0.055, 0.5),
+        };
+        let b = Node {
+            t: 0.2,
+            uv: Point2::new(0.12, 0.5),
+        };
+        let patches = BezierPatches::of(&k, surf).unwrap();
+        span_bound(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// A span's correspondence runs between its nodes, here x from 5.5 to 12 on the plane in 64
+    /// spans of 1.5625: it meets only the patches from x = 4.6875 to 12.5. The bound is made
+    /// from the patches it meets, so it is the same bits on a plane whose patches past x = 48.4
+    /// are lifted 1000 off it (#25084: a railed loft's one wall holds every span's patches,
+    /// and each span's bound took all of them).
+    #[test]
+    fn a_span_is_bounded_by_the_patches_it_meets_alone() {
+        let flat = short_span_on(&plane(64));
+        let far_lifted = short_span_on(&lifted(64, 32, 1000.0));
+        assert!(flat.is_finite(), "not bounded: {flat}");
+        assert_eq!(flat.to_bits(), far_lifted.to_bits(), "{flat} against {far_lifted}");
     }
 
     /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
