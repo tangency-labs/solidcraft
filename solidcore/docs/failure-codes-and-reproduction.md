@@ -116,12 +116,12 @@ The phrase-cause and stage-failure counts are one file per library file: `src/er
 
 ### 1. Keep the status
 
-This rule comes first. A conversion keeps the numeric status the site reports today. The goldens compare the status exactly, so a changed status fails them.
+This rule comes first. A conversion keeps the numeric status the site reports today. The nightly results check compares the status exactly, so a changed status is a move its PR must declare.
 
 - Stay on the typed record: `Failure::new(OP, cause)`, or the area's constructor (`SolidError::curve(OP, cause)`).
 - Each cause has a default status. When the site's status is not the default, keep it with `.with_status(status)`.
 - Do not convert a site to `SolidError::InvalidInput` or `SolidError::PortInvariant`. They report no status.
-- A change of status is a separate PR. That PR re-blesses the goldens and says why.
+- A change of status is a separate PR. That PR says `Results change: yes`, lists the cases and says why.
 
 ### 2. A missing thing
 
