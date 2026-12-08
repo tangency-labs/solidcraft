@@ -10,8 +10,8 @@
 //! an application's certified bounds compute with (solidcore's `blend::fillet_section::interval`
 //! re-exports it).
 
-pub use solidcore_numerics::{next_down, next_up};
 pub use rounded::{Ivl, UNIT, cmax, cmin, gamma, round_down, round_up, sin_cos_certified};
+pub use solidcore_numerics::{next_down, next_up};
 
 mod rounded;
 
