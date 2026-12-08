@@ -15,6 +15,7 @@ pub mod cylinder;
 pub mod det;
 pub mod eigen;
 pub mod exact;
+pub mod forms;
 pub mod frame;
 pub mod interval;
 pub mod mass;
