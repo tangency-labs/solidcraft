@@ -335,19 +335,6 @@ fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&B
     crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
 }
 
-/// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
-/// and `keep` within a box `room` larger each way than `bounds` (the added material's box):
-/// `body` joined to the added material within `keep`, without taking that material on its own.
-/// `None` where a step fails.
-fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds: solidcraft_geom::Aabb3, room: f64) -> Option<Body> {
-    let pad = Vec3::new(room, room, room);
-    let block = crate::box_solid(bounds.min - pad, bounds.max + pad).ok()?;
-    let outside = crate::boolean(&block, keep, crate::BoolOp::Cut).ok()??;
-    let waste = crate::boolean(&outside, slab, crate::BoolOp::Union).ok()??;
-    let waste = crate::boolean(&waste, body, crate::BoolOp::Cut).ok()??;
-    crate::boolean(rounded, &waste, crate::BoolOp::Cut).ok()?
-}
-
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
 /// it failed with where `why` is that call's words ([`KernelError::Wrapper`]).
 type FailedStep = (&'static str, String, Option<KernelError>);
@@ -421,9 +408,9 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
         .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
 }
 
-/// [`concave_overflow_round`]'s steps.
+/// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
+/// ([`solidcore_ops::carry_on`]) on this body's operations.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -435,99 +422,98 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let size = body.size();
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    // The step `what` failed with `cause`; or gave nothing.
-    let failed = |what: &'static str| {
-        move |cause: KernelError| -> Option<FailedStep> {
-            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
-            Some((what, why, Some(cause)))
-        }
-    };
-    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned(), None)) };
-    let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
-    // A face whose carried-on blend fails at a step gives way to the edge's other face. `None`:
-    // the blend itself fails with the face carried on, so carrying it on does not apply.
-    let carry = |c: &solidcore_ops::CarriedFace| -> std::result::Result<Body, Option<FailedStep>> {
-        let plane = Plane { origin: v(c.origin), x: v(c.along), y: v(c.across) };
-        let rect = Loop2::polygon(&c.outline.map(|p| Vec2::new(p[0], p[1])));
-        let what = "building the slab that carries the face on";
-        let slab = crate::build::extrude(&plane, &[Region2 { outer: rect, holes: vec![] }], c.depth[0], c.depth[1]).map_err(failed(what))?;
-        let slab = slab.into_iter().next().ok_or_else(|| nothing(what))?;
-        let what = "joining the slab to the body";
-        let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
-        let rolled_onto_other =
-            rolled_off_other_face(body, &rec, e, c.face, &carried, &rounded, c.along).map_err(failed("checking the rolled face"))?;
-        let what = "cutting the carried-on body from the blended one";
-        let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        // the face itself, by its index, for its sheet
-        let sheet = crate::surfaces::taken(body, &rec.rec, &[(c.face, false)]).map_err(failed("taking the flat face's sheet"))?;
-        // The fill touches the edge, so it stands no further off the face's plane or the edge's
-        // line than its own box is across.
-        let bounds = fill.exact_bounds().map_err(failed("measuring the added material's box"))?;
-        let room = bounds.min.dist(bounds.max) + size * 1e-3 + 1.0;
-        let prism = crate::thicken(&sheet, 2.0 * room, true).map_err(failed("thickening the flat face's sheet"))?;
-        // Past the edge's line the fill stands over the other face, not over the flat face's
-        // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
-        let what = "building the box past the edge's line";
-        let beyond = c.past_edge(room).map_err(|e| failed(what)(KernelError::Failed(e.to_string())))?;
-        let beyond = Loop2::polygon(&beyond.map(|p| Vec2::new(p[0], p[1])));
-        let beyond = crate::build::extrude(&plane, &[Region2 { outer: beyond, holes: vec![] }], -room, room).map_err(failed(what))?;
-        let beyond = beyond.into_iter().next().ok_or_else(|| nothing(what))?;
-        let what = "joining the face's prism and the box past the edge's line";
-        let keep = crate::boolean(&prism, &beyond, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        let what = "keeping the added material within the face's outline";
-        let kept = crate::boolean(&fill, &keep, crate::BoolOp::Intersect).map_err(failed(what)).and_then(|k| k.ok_or_else(|| nothing(what)));
-        let (joined, history) = match kept {
-            Ok(kept) => {
-                let what = "joining the added material to the body";
-                (crate::boolean(body, &kept, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?, true)
-            }
-            // Where the contact line runs only just past the face's outline, the added material
-            // is thinner there than the boolean's tolerance and cutting it at the outline fails.
-            // The blended body less what lies outside the body, the slab and the kept region is
-            // the same body and does not cut that sliver on its own. Deliberate: where that fails
-            // too, the first route's failure is the one reported. Its history would run through
-            // four more booleans and is not composed: the result has none.
-            Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
-        };
-        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
-        if rolled_onto_other {
-            let carried_survives = if history {
-                joined
-                    .history()
-                    .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })))
-            } else {
-                let what = "checking the carried face";
-                let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into())).map_err(failed(what))?;
-                solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across)
-                    .map_err(|err| failed(what)(crate::body::ops_failure(what, err)))?
-            };
-            if !carried_survives {
-                return Err(None);
-            }
-        }
-        let what = "measuring the result";
-        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-            Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
-        } else {
-            Err(Some(("checking that the result adds material", "it adds none".to_owned(), None)))
-        }
-    };
-    let mut first: Option<FailedStep> = None;
-    for c in &found {
-        match carry(c) {
-            Ok(b) => return Ok(Some(b)),
-            Err(None) => {}
-            Err(Some(f)) => {
-                first.get_or_insert(f);
-            }
-        }
+    let steps = CarryOn { body, faces: Some((&rec, e)) };
+    match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
+        Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
+        Ok(None) => Ok(None),
+        Err(f) => Err(carried_on_failure(failed_step(f))),
     }
-    match first {
-        Some(step) => Err(carried_on_failure(step)),
-        None => Ok(None),
+}
+
+/// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
+/// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
+/// the picked edge, for the steps that read them.
+struct CarryOn<'a> {
+    body: &'a Body,
+    faces: Option<(&'a Faces, usize)>,
+}
+
+impl solidcore_ops::CarryOnOps for CarryOn<'_> {
+    type Body = Body;
+    type Error = KernelError;
+
+    fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Body>> {
+        crate::build::extrude(plane, regions, from, to)
+    }
+
+    fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
+        crate::build::cylinder(base, axis, radius, height)
+    }
+
+    fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Body> {
+        crate::box_solid(min, max)
+    }
+
+    fn boolean(&self, a: &Body, b: &Body, op: solidcore_ops::CarryOnBool) -> Result<Option<Body>> {
+        let op = match op {
+            solidcore_ops::CarryOnBool::Union => crate::BoolOp::Union,
+            solidcore_ops::CarryOnBool::Cut => crate::BoolOp::Cut,
+            solidcore_ops::CarryOnBool::Intersect => crate::BoolOp::Intersect,
+        };
+        crate::boolean(a, b, op)
+    }
+
+    fn face_sheet(&self, face: usize) -> Result<Body> {
+        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // the face itself, by its index, for its sheet
+        crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+    }
+
+    fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {
+        crate::thicken(sheet, thickness, true)
+    }
+
+    fn exact_bounds(&self, b: &Body) -> Result<solidcraft_geom::Aabb3> {
+        b.exact_bounds()
+    }
+
+    fn volume(&self, b: &Body) -> Result<f64> {
+        crate::measure(b).map(|m| m.volume)
+    }
+
+    fn closed(&self, b: Body) -> Result<Body> {
+        closed(self.body, b)
+    }
+
+    fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Body, rounded: &Body) -> Result<bool> {
+        let Some((rec, e)) = self.faces else { return Ok(false) };
+        rolled_off_other_face(self.body, rec, e, c.face, carried, rounded, c.along)
+    }
+
+    fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
+        if history {
+            return Ok(joined
+                .history()
+                .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
+        }
+        let what = "checking the carried face";
+        let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
+        solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across).map_err(|err| crate::body::ops_failure(what, err))
+    }
+}
+
+/// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
+/// does, why (a failed call's own words without its fit note), and the failed call.
+fn failed_step(f: solidcore_ops::StepFailure<KernelError>) -> FailedStep {
+    let because = |cause: KernelError| -> FailedStep {
+        let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+        (f.what, why, Some(cause))
+    };
+    match f.cause {
+        solidcore_ops::StepCause::Failed(cause) => because(cause),
+        solidcore_ops::StepCause::Kernel(err) => because(KernelError::Failed(err.to_string())),
+        solidcore_ops::StepCause::Nothing => (f.what, "it gave no body".to_owned(), None),
+        solidcore_ops::StepCause::AddsNone => (f.what, "it adds none".to_owned(), None),
     }
 }
 
@@ -563,9 +549,9 @@ fn filled_past_rim_failure((what, why, _): FailedStep) -> KernelError {
     ))
 }
 
-/// [`filled_past_rim`]'s steps.
+/// [`filled_past_rim`]'s steps: where it applies, the kernel's recipe
+/// ([`solidcore_ops::fill_past_rim`]) on this body's operations.
 fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
     if picked.is_empty() {
         return Ok(None);
@@ -574,71 +560,10 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    let failed = |what: &'static str| {
-        move |cause: KernelError| -> FailedStep {
-            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
-            (what, why, Some(cause))
-        }
-    };
-    let nothing = |what: &'static str| -> FailedStep { (what, "it gave no body".to_owned(), None) };
-    let bool_op = |what: &'static str, a: &Body, b: &Body, op: crate::BoolOp| -> std::result::Result<Body, FailedStep> {
-        crate::boolean(a, b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
-    };
-    let solid = |what: &'static str, bound: &solidcore_ops::RimBound| -> std::result::Result<Body, FailedStep> {
-        match *bound {
-            solidcore_ops::RimBound::Prism { origin, x, y, outline, from, to } => {
-                let plane = Plane { origin: v(origin), x: v(x), y: v(y) };
-                let square = Loop2::polygon(&outline.map(|p| Vec2::new(p[0], p[1])));
-                let made = crate::build::extrude(&plane, &[Region2 { outer: square, holes: vec![] }], from, to).map_err(failed(what))?;
-                made.into_iter().next().ok_or_else(|| nothing(what))
-            }
-            solidcore_ops::RimBound::Cylinder { base, axis, radius, height } => {
-                crate::build::cylinder(v(base), v(axis), radius, height).map_err(failed(what))
-            }
-        }
-    };
-    let steps = || -> std::result::Result<Option<Body>, FailedStep> {
-        let what = "building the box the walls are carried on within";
-        let mut block = crate::box_solid(v(plan.bounds[0]), v(plan.bounds[1])).map_err(failed(what))?;
-        for end in &plan.ends {
-            let behind = solid("building the solid behind a face the chain ends on", end)?;
-            block = bool_op("cutting the box back to a face the chain ends on", &block, &behind, crate::BoolOp::Intersect)?;
-        }
-        let inside = solid("building the solid inside the outside surface", &plan.inside)?;
-        let inside = bool_op("taking the solid inside the outside surface within the box", &inside, &block, crate::BoolOp::Intersect)?;
-        let outside = bool_op("taking what lies outside the outside surface within the box", &block, &inside, crate::BoolOp::Cut)?;
-        let what = "building the groove's column";
-        let column = crate::build::extrude(&plan.plane, std::slice::from_ref(&plan.profile), plan.levels[0], plan.levels[1]).map_err(failed(what))?;
-        let column = column.into_iter().next().ok_or_else(|| nothing(what))?;
-        // the groove filled and the box past the outside surface joined on, then the groove
-        // cut again in one piece: each wall is then one face from the floor up (a wall joined
-        // on at its rim need not merge with the wall it carries on, an edge of the part's own
-        // being looser than its faces)
-        let below = solid("building the solid below the floor", &plan.below)?;
-        let groove = bool_op("cutting what lies below the floor from the groove's column", &column, &below, crate::BoolOp::Cut)?;
-        let filling = bool_op("taking the groove's column inside the outside surface", &column, &inside, crate::BoolOp::Intersect)?;
-        let filled = bool_op("filling the groove", body, &filling, crate::BoolOp::Union)?;
-        let collared = bool_op("joining the box past the outside surface to the body", &filled, &outside, crate::BoolOp::Union)?;
-        let carried = bool_op("cutting the groove again, carried on past the rims", &collared, &groove, crate::BoolOp::Cut)?;
-        // the chamfer failing with the walls carried on: carrying them on does not apply
-        let chamfered = match blend(&carried) {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
-        };
-        let fill = bool_op("cutting the carried-on body from the chamfered one", &chamfered, &carried, crate::BoolOp::Cut)?;
-        let kept = bool_op("keeping what the chamfer adds inside the outside surface", &fill, &inside, crate::BoolOp::Intersect)?;
-        let joined = bool_op("joining what the chamfer adds to the body", body, &kept, crate::BoolOp::Union)?;
-        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
-        let what = "measuring the result";
-        let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
-        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-            Ok(Some(joined.without_history()))
-        } else {
-            Err(("checking that the result adds material", "it adds none".to_owned(), None))
-        }
-    };
-    steps().map_err(filled_past_rim_failure)
+    let steps = CarryOn { body, faces: None };
+    solidcore_ops::fill_past_rim(&steps, body, &plan, blend)
+        .map(|joined| joined.map(Body::without_history))
+        .map_err(|f| filled_past_rim_failure(failed_step(f)))
 }
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
