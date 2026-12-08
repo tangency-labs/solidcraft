@@ -99,6 +99,12 @@ pub enum WeldNotice {
     PlugGap {
         gap: f64,
     },
+    /// A hole lies under a toe of joint `joint`'s bead in the part named `part`, without crossing
+    /// the joint: the bead is built over it (#24180 W19 item 2).
+    HoleUnderToe {
+        joint: usize,
+        part: String,
+    },
     /// The weld asks for its passes, which are shown on straight grooves only for now.
     PassesNotShown,
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
@@ -124,6 +130,8 @@ pub enum WeldNotice {
 pub struct Told {
     pub code: &'static str,
     pub values: Vec<(&'static str, f64)>,
+    /// The words its text takes, by name (a part's name).
+    pub words: Vec<(&'static str, String)>,
 }
 
 impl WeldNotice {
@@ -131,8 +139,13 @@ impl WeldNotice {
     /// `None` for the others, which `weld.status` gives in the builder's words only.
     pub fn told(&self) -> Option<Told> {
         match self {
-            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => {
-                Some(Told { code: "stops_at_gap", values: vec![("joint", *joint as f64), ("stretches", *stretches as f64), ("length", *length)] })
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => Some(Told {
+                code: "stops_at_gap",
+                values: vec![("joint", *joint as f64), ("stretches", *stretches as f64), ("length", *length)],
+                words: Vec::new(),
+            }),
+            WeldNotice::HoleUnderToe { joint, part } => {
+                Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
             _ => None,
         }
@@ -668,7 +681,17 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
                     source: None,
                 })
             });
-            Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))
+            // a hole under a toe named by its part's name, as the weld knows it
+            let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
+            let notices = f
+                .notices
+                .into_iter()
+                .map(|n| match n {
+                    crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
+                    n => WeldNotice::Fillet(n),
+                })
+                .collect();
+            Ok((BuiltWeld { bodies: vec![f.body], notices }, start))
         }
         // two parts apart: the fillet across the gap between them along each joint picked (flat
         // faces only for now), the joints' beads one body wrapped round the corners they meet at
