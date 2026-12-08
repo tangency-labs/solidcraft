@@ -10,5 +10,25 @@
   "ca": {
     "prefs.animation_legacy_export_resolution": "Fes servir la resolució anterior d’exportació d’animacions",
     "prefs.animation_legacy_export_resolution_help": "Inicia els espais de treball d’animació nous a 800 × 500 en lloc de Full HD (1920 × 1080). No canvia la resolució ja seleccionada a l’espai de treball actual."
+  },
+  "ar": {
+    "prefs.animation_legacy_export_resolution": "استخدم دقة التصدير السابقة للحركة",
+    "prefs.animation_legacy_export_resolution_help": "ابدأ مساحات عمل الحركة الجديدة بدقة 800 × 500 بدلاً من Full HD (1920 × 1080). تبقى الدقة المحددة في مساحة العمل الحالية كما هي."
+  },
+  "he": {
+    "prefs.animation_legacy_export_resolution": "השתמש ברזולוציית הייצוא הקודמת של האנימציה",
+    "prefs.animation_legacy_export_resolution_help": "פתח סביבות עבודה חדשות של אנימציה ברזולוציה 800 × 500 במקום Full HD (1920 × 1080). הרזולוציה שכבר נבחרה בסביבת העבודה הנוכחית תישאר ללא שינוי."
+  },
+  "ja": {
+    "prefs.animation_legacy_export_resolution": "以前のアニメーション書き出し解像度を使用",
+    "prefs.animation_legacy_export_resolution_help": "新しいアニメーションワークスペースを、Full HD（1920 × 1080）ではなく 800 × 500 で開始します。現在のワークスペースで選択済みの解像度は変更されません。"
+  },
+  "vi": {
+    "prefs.animation_legacy_export_resolution": "Dùng độ phân giải xuất hoạt ảnh trước đây",
+    "prefs.animation_legacy_export_resolution_help": "Mở không gian làm việc Hoạt ảnh mới ở độ phân giải 800 × 500 thay vì Full HD (1920 × 1080). Độ phân giải đã chọn trong không gian làm việc hiện tại không thay đổi."
+  },
+  "zh": {
+    "prefs.animation_legacy_export_resolution": "使用旧版动画导出分辨率",
+    "prefs.animation_legacy_export_resolution_help": "新建动画工作区默认使用 800 × 500，而不是全高清（1920 × 1080）。当前工作区中已选定的分辨率保持不变。"
   }
 }
