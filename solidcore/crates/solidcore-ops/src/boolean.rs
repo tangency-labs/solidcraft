@@ -493,14 +493,16 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 }
 
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
-/// any other pair is `SmApiBoolean`'s union. Either result gets [`after_boolean`]'s update, so
-/// both routes leave the same tolerances for the next level.
+/// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
+/// `b` goes only into a region of `a` that all its mated edges border), so a list unites a pair
+/// as [`boolean`] does. Either result gets [`after_boolean`]'s update, so both routes leave the
+/// same tolerances for the next level.
 fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
-        Apart::NotProved(a, b) => sm::boolean(k, *a, *b, BooleanOperation::Union)?.result,
+        Apart::NotProved(a, b) => sm::boolean_union_constrained(k, *a, *b)?,
     };
     after_boolean(k, &mut r)?;
     Ok(r)

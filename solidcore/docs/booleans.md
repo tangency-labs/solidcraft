@@ -116,7 +116,8 @@ it already shares with A borders. In a difference, where the region found for an
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
 (`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
-the radial-sector recovery in `solidcore-ops`.
+the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all`
+unite with that lookup from the start (`boolean_union_constrained`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
