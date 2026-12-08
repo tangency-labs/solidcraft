@@ -40,6 +40,7 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod rim_cone;
 pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
 pub mod seam_pieces;
