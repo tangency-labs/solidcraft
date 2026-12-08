@@ -5797,8 +5797,14 @@ fn ledge() -> Body {
 /// is not picked: the concave round runs on smoothly into that face there, so the convex ball
 /// rolls onto it and, touching the wall and that face, rounds that edge. The chain cannot end
 /// there, and the refusal says so ([`Error::ContinuesInto`]: the rib, and the edge it runs on
-/// into), not the step that failed past it (before, the trim's leak past its rails; with the
-/// Join at the rib's foot built on its shared ball, the rollover's).
+/// into), not the step that failed past it.
+///
+/// Before, `Error::BlendFailed` with status 1001 and the trim's "the faces the rails enclose
+/// reach past the rails": the trim of a corner the old Join placed at the rib's foot, the same
+/// corner whose face comes to a point, by the first blend's search wherever it found its rail
+/// on the smooth edge. With that Join built on the rounds' one ball, the step that fails is the
+/// rollover's, a bare step failure (class `Failed`, "Unable to Process Rollover"); neither
+/// names the rib's top, where the chain cannot end.
 #[test]
 fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
     rig_fixes();

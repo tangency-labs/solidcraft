@@ -217,13 +217,20 @@ pub fn continuation_at(
 /// edge.
 ///
 /// # Errors
-/// Those of [`tangent_chain`].
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)`, as
+/// [`tangent_chain`]; those of its walk.
 pub fn chain_continuation(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, false)? {
             if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {

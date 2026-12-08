@@ -5720,9 +5720,73 @@ fn rim_edges(b: &Body, open: bool) -> Vec<usize> {
     points.iter().map(|&p| edge_at(b, p)).collect()
 }
 
+/// How far the rounds' fitted pieces may make the removed volume differ from the oracle's.
+///
+/// The round is exact (a cylinder, a torus, a procedural round by its definition) except where
+/// its ball rolls on an outer round: from each end of a corner's arc to [`leaves_round`], two
+/// pieces an arc, `pieces` in all, which are fitted. A fitted piece lies within its solver's
+/// approximation tolerance `fit` of the round, and the volume between them is at most the
+/// piece's area times `fit`. A piece's area is at most its section's arc times its spine's
+/// length times the ratio of the round's farthest point from the corner's axis to its spine's
+/// (26 / 24): the section turns from the wall's normal to the outer round's, a quarter turn and
+/// at most asin(2.5 / 10) more (the contact 2.5 past the tangent line at the arc's end), on the
+/// ball of radius 2; the spine runs `24 leaves_round()` round the axis and climbs from
+/// z = 10 + sqrt 60 to 18.
+fn fitted_bound(pieces: f64, fit: f64) -> f64 {
+    let turn = PI / 2.0 + det::asin(RIM * OUTER / (OUTER - RIM) / OUTER);
+    let climb =
+        (THICK - RIM) - (THICK - OUTER + ((OUTER - RIM) * (OUTER - RIM) - RIM * RIM).sqrt());
+    let spine = RS * leaves_round() + climb;
+    pieces * RIM * turn * spine * (RS + RIM) / RS * fit
+}
+
+/// The solver's approximation tolerance for the rim's edges of `b`: `SetFilletParameters` fits
+/// a round to 4 times how accurately its edge is known (`TOL_FACTOR`), which is at most the
+/// larger of the edge's stored tolerance and the body's.
+fn rim_fit_tolerance(b: &Body, rim: &[usize]) -> f64 {
+    let (record, _) = b.to_record().unwrap();
+    let (_, brep) = common::kernel_copy(b);
+    let stored = rim
+        .iter()
+        .map(|&e| record.edges[e].tolerance)
+        .fold(brep.tolerance(), f64::max);
+    4.0 * stored
+}
+
+/// The Joins where the rim's straight meets a corner's arc, at `z_wall` and `z_top` (the
+/// ball's contacts on the wall and on the outer round): each a vertex on the wall's upright
+/// seam and one on the outer round, the one ball both rounds share there
+/// (`10 + sqrt 60`, `10 + sqrt 60 * 10 / 8` at the top; mirrored at the bottom).
+fn join_points(open: bool) -> Vec<[f64; 3]> {
+    let zw = THICK - OUTER + ((OUTER - RIM) * (OUTER - RIM) - RIM * RIM).sqrt();
+    let zt = THICK - OUTER + 60.0_f64.sqrt() * OUTER / (OUTER - RIM);
+    let out = POCKET + RIM * OUTER / (OUTER - RIM);
+    let a = POCKET - CORNER;
+    let levels: &[(f64, f64)] = if open {
+        &[(zw, zt), (THICK - zw, THICK - zt)]
+    } else {
+        &[(zw, zt)]
+    };
+    let xs: &[f64] = if open { &[-1.0] } else { &[-1.0, 1.0] };
+    let mut points = Vec::new();
+    for &(w, t) in levels {
+        for &sx in xs {
+            for sy in [-1.0, 1.0] {
+                points.push([sx * a, sy * POCKET, w]);
+                points.push([sx * a, sy * out, t]);
+                points.push([sx * POCKET, sy * a, w]);
+                points.push([sx * out, sy * a, t]);
+            }
+        }
+    }
+    points
+}
+
 fn assert_rim_round(open: bool, removed: f64) {
     fixes();
     let v0 = pocket_volume(open);
+    // two fitted pieces at each corner arc: four arcs either way
+    let pieces = 8.0;
     for reversed in [false, true] {
         let b = rounded_pocket(open);
         let before = b.volume(1e-10).unwrap();
@@ -5734,6 +5798,7 @@ fn assert_rim_round(open: bool, removed: f64) {
         if reversed {
             rim.reverse();
         }
+        let fit = rim_fit_tolerance(&b, &rim);
         blend(
             &b,
             Blend::Round,
@@ -5748,14 +5813,36 @@ fn assert_rim_round(open: bool, removed: f64) {
             report.is_valid(),
             "open {open}, reversed {reversed}: {report}"
         );
-        let after = b.volume(1e-10).unwrap();
-        // the rounds' pieces on the outer rounds are splines fitted within the solver's
-        // tolerance (4e-5 here): over the rim's 900 mm^2 of round, well within 0.02
+        // the volume the round takes, measured on this body, against the oracle's: the
+        // fixture's own error cannot hide the round's
+        let taken = before - b.volume(1e-10).unwrap();
+        let bound = fitted_bound(pieces, fit);
         assert!(
-            (after - (v0 - removed)).abs() < 0.02,
-            "open {open}, reversed {reversed}: {after}, expected {} (removed {removed})",
-            v0 - removed
+            (taken - removed).abs() <= bound,
+            "open {open}, reversed {reversed}: took {taken}, the round takes {removed} \
+             (within {bound} for its fitted pieces)"
         );
+        // each Join ends both rounds on their one ball: its vertices at the ball's contacts,
+        // within the fit's tolerance (the ordinary end search's is no looser)
+        let (record, _) = b.to_record().unwrap();
+        for q in join_points(open) {
+            let nearest = record
+                .vertices
+                .iter()
+                .map(|v| {
+                    let p = v.point;
+                    (det::powi(p[0] - q[0], 2)
+                        + det::powi(p[1] - q[1], 2)
+                        + det::powi(p[2] - q[2], 2))
+                    .sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest <= fit,
+                "open {open}, reversed {reversed}: the Join's vertex {q:?} is {nearest} off \
+                 (fit tolerance {fit})"
+            );
+        }
     }
 }
 

@@ -2867,11 +2867,18 @@ fn blend_impl(
         }),
         made => made,
     };
-    // a failure the kernel gave no reason for, of edges whose tangent chain runs on past an end
-    // of theirs: the blend cannot end there (the kernel builds such an end only for a round
-    // alone, WR-674), so it is refused naming that end, not the step that failed past it
+    // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
+    // whose tangent chain runs on past an end of theirs: the blend cannot end there (the kernel
+    // builds such an end only for a round alone, WR-674), so it is refused naming that end, not
+    // the step that failed past it. A failure of any other class keeps its class, status and
+    // statement.
     let made = match made {
-        Err(e @ Error::BlendFailed { .. }) => match chain_runs_on(body, order, edges) {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) => match chain_runs_on(body, order, edges) {
             Some((edge, continues_into)) => Err(Error::ContinuesInto {
                 edge,
                 continues_into,

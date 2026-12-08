@@ -869,9 +869,10 @@ fn joined_ball_on_side_edge(
 /// offset) nor its rollover guesses (its first rail crossing, the rollover's, which can lie far
 /// along it) start the search from. Where the other blend's ball at `v` is one of the piece's
 /// offsets and its contact on the piece's rail lies on the side edge
-/// ([`seed_from_joined_ball`], [`joined_ball_on_side_edge`]), `tsect` becomes that ball and the
-/// side edge's parameter there is returned. `None` otherwise: `tsect` is left as it is and the
-/// search runs as before.
+/// ([`seed_from_joined_ball`], [`joined_ball_on_side_edge`]), both within the tolerance the
+/// ordinary search accepts its end at (the solver's approximation tolerance and the side
+/// edge's), `tsect` becomes that ball and the side edge's parameter there is returned. `None`
+/// otherwise: `tsect` is left as it is and the search runs as before.
 ///
 /// # Errors
 /// Those of the lookups, evaluations, drops and the point solve.
@@ -895,8 +896,13 @@ fn joined_rollover_end(
     if other == g || fb.geom(g)?.fillet_geom_type() != super::p1::FilletGeomType::TangentRollover {
         return Ok(None);
     }
+    // the tolerance the ordinary search accepts its rail end at
+    // (`FilletSolver::rail_edgeuse_intersect`): the solver's and the side edge's
     let fs = solvers.solver(RailSolvers::geom_solver(fb, g)?)?;
-    let tol = 10.0 * fs.approx_tol_3d.max(target.tolerance());
+    let Some(side_edge) = eu1::edge(target, side_eu)? else {
+        return Ok(None);
+    };
+    let tol = fs.approx_tol_3d + edge::tolerance(target, side_edge)?;
     let Some(seeded) = seed_from_joined_ball(fb, k, solvers, v, g, other, tsect, tol)? else {
         return Ok(None);
     };
@@ -5170,20 +5176,24 @@ impl FilletBrep {
             // the section's two faces, a rolled rail on the face beyond (`join::rolled_sides`
             // puts the section's end there when only the other blend rolls over); a blend
             // still on its own face there has its feet on that face's surface, not the face
-            // beyond's
-            let first = if !any_rolled {
-                (gg == 0).then_some(usize::from(eu1::face(target, eu)? != Some(first_face)))
+            // beyond's. Not the fork's either: where the first blend has no rail on the
+            // section's first face (a side where its face comes to a point at the vertex, which
+            // `join::cusp_sides` ends on the other blend's face), those of the blend whose rails
+            // lie on the section's two faces, so each foot's parameters are on its face's
+            // surface
+            let fs = solvers.solver(sid)?;
+            let mut rolls_on = [None; 2];
+            for (rail, slot) in rolls_on.iter_mut().enumerate() {
+                *slot = match fs.rolled_faces.get(rail).copied().flatten() {
+                    Some(face) => Some(face),
+                    None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
+                };
+            }
+            let first = if !any_rolled && gg == 0 && rolls_on.contains(&Some(first_face)) {
+                Some(usize::from(eu1::face(target, eu)? != Some(first_face)))
             } else if ends.is_some() {
                 None
             } else {
-                let fs = solvers.solver(sid)?;
-                let mut rolls_on = [None; 2];
-                for (rail, slot) in rolls_on.iter_mut().enumerate() {
-                    *slot = match fs.rolled_faces.get(rail).copied().flatten() {
-                        Some(face) => Some(face),
-                        None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
-                    };
-                }
                 match rolls_on {
                     [a, b] if a == Some(first_face) && b == Some(other_face) => Some(0),
                     [a, b] if b == Some(first_face) && a == Some(other_face) => Some(1),
@@ -5210,8 +5220,10 @@ impl FilletBrep {
         if let Some((uv_first, p_first, uv_other, p_other)) = ends {
             self.set_processed(v, uv_first, p_first)?;
             self.set_processed(mate, uv_other, p_other)?;
-        } else if any_rolled {
-            // no blend of the join rolls on the two faces its shared section ends on
+        } else {
+            // no blend of the join rolls on the two faces its shared section ends on (before
+            // the cusp's case, only a rolled blend could leave none: the first blend's rail on
+            // the first face always placed the ends)
             return Err(SolidError::blend(
                 OP,
                 BlendFailure::JoinBlendsRollOffSection,
