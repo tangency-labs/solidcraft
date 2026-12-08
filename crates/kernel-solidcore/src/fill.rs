@@ -320,6 +320,7 @@ fn general_fill(
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    refuse_flat_corners(&made)?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
@@ -331,6 +332,33 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's
+/// u and v directions are parallel. A patch's corners at the loop are the loop's own corners, and
+/// where two edges meet tangent to each other there and the loop turns back (a cusp), the patch's
+/// two sides leave that corner along one line: no four-sided patch on them has a corner the
+/// kernel's check accepts (`SmSurface::Test #1 Bad Surf FlatCorner`), and Stitch runs that check
+/// (#27709). Whether a corner is flat is the kernel's own test of the built faces
+/// ([`solidcraft_smlib::Brep::face_flat_corners`], as Surface Boundary asks it); the refusal names
+/// the first such corner. (A planar loop is its plane and a height field's directions are its
+/// plane's, so neither has a flat corner.)
+fn refuse_flat_corners(made: &Body) -> Result<()> {
+    let smlib = made.smlib()?;
+    for face in 0..made.face_count() {
+        let flat = smlib.face_flat_corners(face).map_err(|e| crate::smlib_error("patch: SMLib flat corners", e))?;
+        if let Some(&[x, y, z]) = flat.first() {
+            // to the thousandth, with no "-0.000"
+            let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+            return Err(KernelError::Invalid(format!(
+                "patch: two edges of the loop meet tangent to each other at ({:.3}, {:.3}, {:.3}), so the patch's two directions run parallel at that corner, which the kernel's check (and so Stitch) refuses. Fill a loop whose edges meet at an angle at every corner",
+                mm(x),
+                mm(y),
+                mm(z)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How far (degrees) the loop may turn at a vertex for it not to be a corner of the loop.
