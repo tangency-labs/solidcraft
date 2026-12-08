@@ -175,6 +175,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         solidcraft_kernel_api::BackendId(NAME)
     }
 
+    /// A body from its record alone, as another kernel imports one: what a route that sends
+    /// single operations here (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`) runs them on. Only the
+    /// record crosses (nothing solidcore keeps beside it: its faces' construction sources, its
+    /// rounds), so the run measures what the exchange format carries. Its ids are its record's
+    /// indices.
+    fn import(&self, exported: &Exported) -> Option<Result<solidcraft_kernel_api::Imported, BackendError>> {
+        let body = match Body::from_record_unheld(exported.record.clone()) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let ids = |n: usize| (0u64..).take(n).collect::<Vec<u64>>();
+        let (faces, edges) = (ids(body.record().faces.len()), ids(body.record().edges.len()));
+        Some(Ok(solidcraft_kernel_api::Imported { body: Arc::new(Loopback { body }), faces, edges }))
+    }
+
     fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.primitive(p))
@@ -754,6 +769,12 @@ impl HeldBody for Loopback {
         Some(self.body.is_surface())
     }
 
+    fn geometry_bytes(&self) -> Option<usize> {
+        // Its geometry is its record, charged as solidcore charges its own body's
+        // ([`Body::retained_bytes`]): a placed copy by its part's record, unmoved.
+        Some(self.body.record.topology().heap_bytes().saturating_add(std::mem::size_of::<solidcore_record::brep::Brep>()))
+    }
+
     fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
         let made = self.body.mesh(&crate::MeshTolerance { chord, angle });
         Some(made.map(held_mesh).map_err(BackendError::from))
@@ -930,6 +951,27 @@ mod tests {
         crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap()
     }
 
+    /// An import is taken only when it maps the record one to one: one id per face and edge, none
+    /// twice, each one its body's topology has. Anything else is refused, never matched by guessing.
+    #[test]
+    fn an_import_that_does_not_map_the_record_one_to_one_is_refused() {
+        use solidcraft_kernel_api::HeldKernel;
+        let solid = boxed();
+        let exported = Exported { record: solid.record().clone(), history: None };
+        let good = LoopbackKernel.import(&exported).unwrap().unwrap();
+        assert!(crate::held::Exchanged::of(good.clone(), solid.record()).is_ok());
+        let mut short = good.clone();
+        short.faces.pop();
+        let mut twice = good.clone();
+        twice.faces[1] = twice.faces[0];
+        let mut unknown = good.clone();
+        unknown.edges[0] = 999;
+        for (what, bad) in [("a face left out", short), ("a face id twice", twice), ("an edge id its topology lacks", unknown)] {
+            let e = crate::held::Exchanged::of(bad, solid.record()).expect_err(what);
+            assert!(matches!(e, crate::KernelError::Invalid(_)), "{what}: {e}");
+        }
+    }
+
     #[test]
     fn a_held_body_is_drawn_counted_and_picked_as_solidcore_draws_it_with_no_record() {
         let solid = boxed();
@@ -1037,17 +1079,24 @@ mod tests {
         }
     }
 
-    /// The evaluation cache weighs a held body by the topology its kernel gives, with no record
-    /// made. solidcore's own body is charged that same topology plus what its record holds
-    /// (#19629), so the two differ by exactly the record's heap and the `Brep` itself.
+    /// The evaluation cache weighs a held body by the topology its kernel gives and the bytes its
+    /// kernel keeps for its geometry, with no record made. The loopback keeps solidcore's body,
+    /// so the held body costs what solidcore's own body costs (#19629), splines included.
     #[test]
-    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+    fn a_held_body_is_weighed_by_its_topology_and_geometry_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
-        let held = hold(drilled.clone());
-        let record = drilled.record().heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>();
-        assert_eq!(held.retained_bytes() + record, drilled.retained_bytes());
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        // A variable round's face is a spline: charged its knots and control points, held or not.
+        let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
+        assert!(round.record().faces.iter().any(|f| matches!(
+            f.nurbs.as_ref().unwrap_or(&f.surface),
+            solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+        )));
+        for (what, solid) in [("drilled box", drilled), ("variable round", round)] {
+            let held = hold(solid.clone());
+            assert_eq!(held.retained_bytes(), solid.retained_bytes(), "{what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
@@ -1338,6 +1387,27 @@ mod tests {
             let held = Body::held(LoopbackKernel::hold_made(made.clone()));
             assert_eq!(held.size().to_bits(), made.size().to_bits(), "{} faces", made.face_count());
         }
+    }
+
+    /// The loopback's split of a face, as the router adopts it, keeps what solidcore's own split
+    /// keeps beside the shape: the line the face was split along, so the coplanar pieces stay
+    /// apart through later rebuilds, as solidcore's do.
+    #[test]
+    fn a_held_split_keeps_its_pieces_apart_as_solidcores_does() {
+        use solidcraft_kernel_api::HeldKernel as _;
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let top = solid.face_at(Vec3::new(5.0, 10.0, 30.0), 1e-6).unwrap();
+        let plane = solidcore_record::Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let want = crate::split_faces(&solid, &[top], &crate::SplitTool::Plane(plane)).unwrap();
+        let tool = solidcraft_kernel_api::HeldSplitTool::Plane(plane);
+        let made = LoopbackKernel.split_faces(held.held_body().unwrap(), &[top as u64], &tool).unwrap().unwrap();
+        let (got, map) = crate::adopt::split_faces(made, &held).unwrap();
+        assert_eq!((got.face_count(), want.face_count()), (7, 7));
+        assert_eq!(map.iter().filter(|&&f| f == top).count(), 2, "the top, in two pieces");
+        assert_eq!(want.split_keep().len(), 1, "one line across the top");
+        assert_eq!(got.split_keep(), want.split_keep());
+        assert!(got.regularization_protected && want.regularization_protected, "an authored boundary");
     }
 
     #[test]

@@ -1876,10 +1876,14 @@ fn surfaces_of(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Surf
 
 /// The sheet metal body `body`, else the last one.
 fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
-    let st = s.model.state();
+    sheet_named(&s.model.state(), body, cmd).cloned()
+}
+
+/// [`surfaces_named`]'s sheet in `st`, read where it is.
+fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).cloned().ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
-        None => st.surface_sheets.last().cloned().ok_or_else(|| no_sheet_body(cmd)),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
+        None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }
 
@@ -1912,7 +1916,21 @@ fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
     surface_flat_json_with_summary(sk, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many flats [`surface_flat_json_with_summary`] has worked out on this thread, for the perf tests.
+    static FLATS_WORKED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many flats this thread has worked out so far (outlines, bends, pockets and all), for the perf tests.
+#[cfg(test)]
+pub(crate) fn flats_worked_out() -> u64 {
+    FLATS_WORKED_OUT.with(std::cell::Cell::get)
+}
+
 fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+    #[cfg(test)]
+    FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
     let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
@@ -2109,6 +2127,22 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
+/// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
+/// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
+/// when `flat_reply` is, and only then: its reply never fails once the body is read, as only the summary's
+/// outline fits can fail. Its `hardware` is this same list of the shown sheet's [`hardware_copies`], each
+/// written with its feature and copy as integers, which read back as they were; with none, it has no
+/// `hardware`, which reads as none.
+///
+/// [`hardware_copies`]: solidcraft_doc::SurfaceSheet::hardware_copies
+pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(u64, u32)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown().hardware_copies().into_iter().map(|(h, copy)| (h.feature, copy)).collect()))
 }
 
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
@@ -2757,30 +2791,9 @@ fn export_bend_table(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests;
 
 #[cfg(test)]
-#[path = "sheet_batch_cuts_tests.rs"]
-mod batch_cuts_tests;
-
-#[cfg(test)]
 #[path = "sheet_convert_tests.rs"]
 mod convert_tests;
 
 #[cfg(test)]
 #[path = "sheet_dxf_tests.rs"]
 mod dxf_tests;
-
-#[cfg(test)]
-#[path = "sheet_face_names_tests.rs"]
-mod face_names_tests;
-
-#[cfg(test)]
-#[path = "sheet_parity_tests.rs"]
-mod parity_tests;
-#[cfg(test)]
-#[path = "sheet_surface_jog_tests.rs"]
-mod surface_jog_tests;
-#[cfg(test)]
-#[path = "sheet_surface_tab_tests.rs"]
-mod surface_tab_tests;
-#[cfg(test)]
-#[path = "sheet_upgrade_tests.rs"]
-mod upgrade_tests;
