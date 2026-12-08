@@ -657,7 +657,8 @@ fn step_export_with_pmi_writes_datums_and_frames_on_edges_on_their_edge_curves()
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
 /// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
 /// two side edges as a linear distance between those very edges, and lists a vertex-to-vertex
-/// height and a fit-coded dimension as not written.
+/// height as not written. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
+/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
 #[test]
 fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     let mut s = model_fixture();
@@ -742,14 +743,18 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     for limit in ["LENGTH_MEASURE(-0.05)", "LENGTH_MEASURE(0.1)", "LENGTH_MEASURE(-0.2)", "LENGTH_MEASURE(0.2)"] {
         assert!(text.contains(limit), "{limit}\n{text}");
     }
-    // A fit code is listed, not written.
-    let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
-    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "tolerance": {"fit": "H7"}}));
+    // An ISO 286 class and a basic dimension.
+    let ids: Vec<String> = s.doc.annotations.planes[0].sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.clone()).collect();
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": ids[0], "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": ids[1], "tolerance": null, "role": "exact"}));
     std::fs::create_dir_all(&dir).unwrap();
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
-    assert!(reply["pmi"]["not_written"].to_string().contains("fit H7"), "{reply}");
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
+    assert!(text.contains("LIMITS_AND_FITS('H','hole','7','')"), "{text}");
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','theoretical')"), "{text}");
+    assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
 }
 
 #[test]

@@ -8,21 +8,23 @@
 //!   datums as a datum system, Ⓜ and Ⓛ as modifiers, and a Ø or SØ zone as its zone form.
 //! - A Ø or R dimension becomes a `diameter` or `radius` size on the same faces; a distance
 //!   between two projected model edges (or faces seen edge-on) a linear distance between those
-//!   edges. ± deviations and limits become the dimension's lower and upper limits.
+//!   edges. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
+//!   class its limits-and-fits class; an exact (basic) or auxiliary dimension is qualified as
+//!   theoretical or auxiliary.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
-//!   angles and other dimension kinds, distances from a circle's centre or a model corner, exact
-//!   (basic) and auxiliary dimensions, counts of like features, and fit codes.
+//!   angles and other dimension kinds, distances from a circle's centre or a model corner, counts
+//!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
-    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiItem, PmiMaterial, PmiMeasured, PmiSize, PmiTolerance, PmiToleranceKind,
-    PmiZone, StepPmi,
+    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiZone, StepPmi,
 };
 use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
 
@@ -184,10 +186,13 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
 /// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance
 /// between the model edges its two ends lie on.
 fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
-    match c.role {
-        DimensionRole::Normal => {}
-        DimensionRole::Exact => return Err("an exact (basic) dimension is not written yet".into()),
-        DimensionRole::Auxiliary => return Err("an auxiliary dimension is not written yet".into()),
+    let qualifier = match c.role {
+        DimensionRole::Normal => None,
+        DimensionRole::Exact => Some(PmiQualifier::Theoretical),
+        DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
+    };
+    if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
+        return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
     }
     if c.count.is_some_and(|n| n > 1) {
         return Err("a count of like features is not written yet".into());
@@ -234,13 +239,22 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one edge; the length of an edge is not written yet".into());
     }
-    let deviations = match &c.tolerance {
-        None => None,
-        Some(DimensionTolerance::PlusMinus { plus, minus }) => Some([*plus, -*minus]),
-        Some(DimensionTolerance::Limits { upper, lower }) => Some([upper - value, lower - value]),
-        Some(DimensionTolerance::Fit { fit }) => return Err(format!("its fit {fit} is not written yet")),
+    let (deviations, fit) = match &c.tolerance {
+        None => (None, None),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
+        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
+        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
     };
-    Ok(PmiDimension { measured, value_mm: value, deviations })
+    Ok(PmiDimension { measured, value_mm: value, deviations, qualifier, fit })
+}
+
+/// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
+fn fit_class(fit: &str) -> Result<PmiFit, String> {
+    if !solidcraft_sketch::tolerance::valid_fit(fit) {
+        return Err(format!("its fit {fit} is not one ISO 286 tolerance class; a fit between two classes is not written yet"));
+    }
+    let deviation = fit.trim_end_matches(|c: char| c.is_ascii_digit());
+    Ok(PmiFit { deviation: deviation.to_owned(), grade: fit[deviation.len()..].to_owned() })
 }
 
 /// The faces or edge a datum or frame controls.
