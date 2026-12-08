@@ -349,7 +349,7 @@ fn split_body_by_faces_meets_a_moved_tool_where_it_is_shown() {
 /// segment under it, cut off by the chord between the arc's ends) × 60.
 #[test]
 fn a_swept_surface_whose_edges_only_touch_the_body_splits_it() {
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     // Where the sides meet the arc: from (±62.5, 100) at 15° off −y, on the circle about (0, 75).
     let (x, y): (f64, f64) = (38.565435068231494, 10.674987617583618);
