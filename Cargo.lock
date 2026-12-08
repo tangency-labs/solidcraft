@@ -6540,7 +6540,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-app"
-version = "0.58.3"
+version = "0.59.0"
 dependencies = [
  "solidcraft-engine",
  "solidcraft-engine-cam",
@@ -6548,7 +6548,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-cam"
-version = "0.58.3"
+version = "0.59.0"
 dependencies = [
  "serde_json",
  "solidcraft-engine",
