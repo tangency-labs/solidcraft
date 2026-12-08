@@ -10,6 +10,13 @@ publish = false
 workspace = true
 
 [features]
+default = ["cadir", "mesh-convert", "solidcore"]
+# Ship the same kernel as the other app roots; workspace dependencies disable defaults.
+solidcore = ["solidcraft-engine/solidcore"]
+# Keep the native app's existing exact imports and mesh conversion after those
+# capabilities became explicit app-root features in the shared engine.
+cadir = ["solidcraft-engine/cadir"]
+mesh-convert = ["solidcraft-engine/mesh-convert"]
 # Local XCUITest builds isolate preferences, recovery and documents per test launch.
 # No input injection or model inspection is exposed by this feature.
 ui-tests = []

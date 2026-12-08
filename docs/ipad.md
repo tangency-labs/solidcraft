@@ -10,28 +10,76 @@ The vendored winit iOS backend keeps a separate `UIWindowScene`, eframe app, egu
 input state and Metal renderer for each native window. **File → New Window** requests a new
 scene. Preferences and recovery use the persistent scene identifier encoded without collisions.
 Backgrounding or temporarily disconnecting one scene does not close its documents or suspend
-another scene. The host lays out controls inside UIKit's safe area, below the status bar and
-above the home indicator. See Apple's [scene lifecycle documentation](https://developer.apple.com/documentation/uikit/managing-your-app-s-life-cycle).
+another scene. The host hides the native status bar and lays out controls inside UIKit's
+remaining safe area, above the home indicator. See Apple's [scene lifecycle documentation](https://developer.apple.com/documentation/uikit/managing-your-app-s-life-cycle).
 The Metal surface uses the full drawable window size on iOS, matching egui's input coordinates;
 safe-area insets reduce only the UI content rectangle. Using winit's smaller safe-area
 `inner_size` for the surface would stretch the rendered image and clip the bottom History row.
 
-The host enables the tablet layout, Pencil mode and touchscreen navigation on first launch.
-The iPad uses SolidCraft's existing ribbon, workspace switcher, category tabs and command
-groups, together with the familiar Browser and History panels. Saved panel visibility and ribbon
-customisations are respected. Application controls, tabs and navigation provide larger touch
-targets. The shared ribbon keeps its command overflow and Sketch exit group; the existing
-viewport OK/Cancel controls also appear at 48 points for tablet use. A folded ribbon stays open
-between finger taps until a command starts, the active tab is tapped again or the user taps outside.
-Group menus also stay open when the Pencil lifts, including with hover-follow enabled for a mouse
-or trackpad. Ribbon labels are shown for tablet use without changing the saved desktop setting.
-Collapsed group menus and command overflow respect the same running-tool toggle preference as
-the full ribbon buttons; a second tap can end Dimension on a small iPad too.
-When the keyboard leaves too little room for an active editor's confirmation controls, the
-tablet ribbon temporarily folds to its tab row. Closing the keyboard restores the saved ribbon
-layout. This also keeps extrusion confirmation reachable on an iPad mini in landscape.
+The host selects the shared Touch host and enables tablet layout, Pencil mode and touchscreen
+navigation on first launch. The tablet shell follows the [iPad wireframes](https://claude.ai/artifact/GqCuwqVPCEwVUeDZFUz188)
+and the [maintainer discussion](https://github.com/tangency-labs/solidcraft/pull/25639#issuecomment-7485420430).
+A floating document card replaces the full-width desktop app bar and ribbon; the model viewport
+extends behind it to the top safe-area edge. A scrollable side rail reads
+its sections, pinned commands, variants and availability from the shared CommandCatalog module.
+Commands form quiet grouped lists with thin grey separators and touch targets of at least 48 points. Opening a section
+shows all of its commands as full-width rows, without a separate pin-button column. The
+section resets when its contextual tab or document changes. Existing ribbon customisation
+still supplies the overview's command choices.
 
-The header switches between Pencil and Finger input. In Pencil mode, a short finger tap near a
+A small blue dot at the trailing edge marks commands that apply to the current selection,
+matching the wireframe's selection view (an edge marks Fillet and Chamfer; a face marks face
+tools). The shared catalog derives `Hints::selection_applicable` from the engine's existing
+`CommandSpec::for_selection` contract and refreshes it when selection changes. The same row
+painter handles the overview and expanded sections, reserves the marker's space even when
+absent, suppresses it for disabled/busy actions and exposes its meaning to VoiceOver. It does
+not change command order, availability, activation or the current-tool highlight.
+
+The top card contains flat Home, document-title and workspace dropdowns, Search and Menu controls,
+with thin vertical separators. The workspace label uses the accent colour; a quiet SolidCraft
+mark sits beside the card when space permits. Undo and Redo share a separate card at the far right,
+beside the existing orientation control, and are always available in Menu. Portrait layouts move
+the document card left and elide long titles without shrinking the 48-point touch targets. Only
+the actual cards intercept touches, leaving the model between them interactive. File sheets use
+the existing save, import, export, share and document-switching actions. Browser and History have
+corner buttons and continue to display their existing real panel contents. A fresh installation
+starts with these panels closed, leaving room for the model. Existing saved panel visibility is
+respected. Docked panels begin below the tucked tool handle, so the handle cannot intercept taps
+on their rows. This inset applies only to panel placement; the model keeps its full render domain.
+The floating header stays below tool and settings windows. View controls continue to use the
+shared navigation bar and camera handler.
+
+Menu and Preferences → Layout offer **Tools on right** and **Automatically hide tools**. While
+a tool or feature editor is running, the rail can tuck into its tab. Tap the tab to reopen it;
+finishing or cancelling restores the previous state. The rail also tucks while Browser or History
+is open, so it cannot cover their controls. Sections scroll at full touch size in portrait and
+when the software keyboard leaves less room. Feature editors retain their shared fixed placement,
+native text/number entry and 48-point confirmation controls. Model-anchored tool cards and the
+wireframe's animated edge effects are not part of this first implementation.
+
+The shared `ui_kit::touch` components follow the [component board](https://claude.ai/artifact/GqCuwqVPCEwVUeDZFUz188#play-ec43105d198e):
+20-point card radii, 16-point bar radii, 12-point controls/sections and 8-point rows; three
+button hierarchies, selected icon buttons, switches, segmented choices, bounded steppers,
+text/search fields, a 52-point icon column, circular corner buttons and vertical edge tabs.
+Menu offers **Labels / Icons only**. All controls retain at least 48-point touch targets,
+including the visual 50 × 30 switch. Narrow steppers put the value above their two buttons.
+The host scopes the metrics to the existing shared form builders; desktop metrics are restored
+on leaving the scope. Command search uses the same native field with a visible Clear control.
+The live gallery demonstrates every component, including both selected and disabled states.
+Thin grey row separators remain the owner's requested variation from the component board.
+Changing row highlighting in the shared component updates the rail and sheets together. The shell does not
+introduce a parallel command table, geometry picker or camera path. Desktop layout remains
+unchanged when tablet layout is off. This prototype remains iPad-only; no iPhone support or
+App Store upload is enabled by building it.
+The same controls support the built-in **Light** (white) and **Dark** themes, selected under
+Menu → Preferences → Appearance. Both use the shared theme tokens for surfaces, text, disabled
+states and thin grey separators; the command layout and touch targets are identical. Switching
+both ways was checked in the native iPad Pro Simulator and captured with the same sample design.
+
+Touch lists accept the first drag without requiring a previous finger tap to detect a touchscreen;
+this also supports the pointer events used by Pencil input.
+
+Menu switches between Pencil and Finger input. In Pencil mode, a short finger tap near a
 model edge adds it to the selection; tapping it again removes it. Touch edge picking uses a
 14-point screen-space reach through the existing geometry picker. With no sketch tool active,
 finger drags navigate rather than select. Finger navigation uses the existing camera handler.
@@ -376,7 +424,7 @@ repeat the option to select several related workflows for a regression run.
 Test execution is serial on the selected Simulator, without cloned devices.
 An empty or misspelled test selection cannot produce a successful runner exit.
 
-The suite uses English app labels. Its 18 cases exercise these independent workflows;
+The suite uses English app labels. Its 22 cases exercise these independent workflows;
 their presence in the suite does not establish that the current build has passed them:
 
 | XCTest workflow | Observable result |
@@ -399,6 +447,11 @@ their presence in the suite does not establish that the current build has passed
 | 16 Recovery after relaunch | An unsaved profile is recovered after backgrounding and terminating the app; the recovered sketch can produce an extrusion |
 | 17 Touch paste | Text from the Simulator's system clipboard enters the focused dimension field through the native Paste control; software Return commits the value |
 | 18 API data sharing | The endpoint and data disclosure are visible; UIKit taps enable and revoke the checkbox, then cancel the unsaved endpoint. A reserved `.invalid` address avoids a real provider. |
+| 19 Touch tool shell | Tabs, complete sections, real Extrude activation, automatic/explicit hiding, restoring and the Browser/History corner buttons work after rotation. |
+| 20 Document sheet and search | The file sheet survives rotation; the command search accepts native keyboard input and opens the real Extrude editor. |
+| 21 Touch layout preferences | Menu moves the tools between screen edges and changes automatic hiding; disabled automatic hiding keeps the list visible while a real tool is active. |
+| 22 Floating header | The status bar stays hidden; the document and history cards retain separate 48-point controls, visible workspace text and usable workspace selection in both orientations. |
+| 23 Shared touch components | Labels/Icons only changes the real tool list; full sections retain 48-point targets without pin buttons, and the automatic-hiding switch remains operable. |
 
 Assertions inspect visible text, keyboard accessibility and rendered edge pixels. They do
 not equate a successful screenshot or a running process with a successful modelling action.
@@ -410,7 +463,7 @@ The earlier nine-case baseline was verified on 2026-12-03 with Xcode 27.2 and iO
 Simulator: all nine XCTest UI cases passed in one serial run (435 seconds), with the
 software keyboard visible in the keyboard cases. This run includes the fix preventing
 automatic dimension focus from opening the keyboard during a shape drag. It predates the
-Files/Share/multiple-window integration and does not validate the current 18-case suite.
+Files/Share/multiple-window integration and does not validate the current 22-case suite.
 
 On 2026-12-04 the expanded suite ran on both the 13-inch iPad Pro (M5) and iPad mini (A17 Pro)
 Simulators with iOS 27.0 and Xcode 27.2. The retained result bundles show the fixes and reruns:
@@ -429,6 +482,58 @@ All failures from the full runs have successful targeted reruns. These are full 
 by targeted regression runs, not a single uninterrupted 34-case pass.
 Each result bundle retains its screenshots and UIKit assertions; the dedicated test app
 and normal development app use separate bundles and data locations.
+
+The wireframe prototype was checked on the same two Simulators on **2026-12-07**. The
+21-case Pro suite and the mini's targeted workflows have successful runs after the fixes:
+
+| Result bundle | Result and follow-up |
+| --- | --- |
+| `pro-all-v4.xcresult` | Cases 01–03 passed before case 04 exposed a nested dimension-editor borrow when switching from the number pad to the system keyboard. Occlusion is now resolved before borrowing the editor, with a host regression test. |
+| `pro-04-21-v5.xcresult` | 16 passed, 2 failed. Case 11 still expected the old Share label; case 20 exposed the opening touch taking focus back from the new search editor. |
+| `pro-final-v6.xcresult` | Cases 11/19/20 passed: native sharing, complete tool sections, rotation, command search, keyboard entry and real Extrude activation/cancellation. Search now waits for the opening gesture to finish before taking keyboard focus. |
+| `mini-keyboard-v5.xcresult`, `mini-touch-v4.xcresult` | Cases 06/13 and 19/21 passed. Separate dimension arrowheads confused OCR in 04/17; 20 showed the same search-focus bug. |
+| `mini-final-v6.xcresult` | Cases 04/17/19/20 passed with the final native bundle. Dimension assertions retain exact numeric values and units, allowing only separate leader marks around them. |
+
+All 21 Pro scenarios have successful results across these runs; the mini covers cases
+04/06/13/17/19/20/21. This is not a single uninterrupted pass on both devices. The final
+Simulator build includes the grouped cards and thin grey separators. The complementary host
+checks passed all 11 iPad layout cases, 30 desktop search cases, the desktop ribbon/search
+geometry case and all 11 live gallery tests (including the touch controls). Eight shared touch
+control tests and 31 search-component tests also passed. The iPad layout matrix covers six
+sizes/orientations, German labels, safe areas and keyboard insets. Clippy with warnings denied
+passed for all targets of the UI kit, UI host and gallery. Formatting, UI-container/module,
+asset, locale/list, skill and mesh-decision checks and the six iOS packaging tests passed.
+
+The subsequent floating-header revision was also checked on **2026-12-07**. The first native
+run exposed an outdated test region for the now-hidden status bar; the next exposed the tucked
+tool handle intercepting the Browser's Origin row. The common panel placement inset fixes the
+latter without reserving a full-width band in the viewport. The final `header-pro-v9.xcresult`
+passes cases 03/08/19/20/22, and `header-mini-v9.xcresult` passes 03/19/20/22. These include real
+finger drawing, Undo/Redo, panel restoration, search with the native keyboard, workspace selection
+and both header orientations. All 12 host iPad layout cases, including panel/header separation
+at six sizes, passed, together with the desktop geometry check, eight touch-control tests,
+11 gallery tests, formatting and the container/module checks. Clippy again passed with warnings
+denied for all targets of the UI kit, UI host and gallery. This is a targeted header regression
+run, not another full run of all 22 native cases.
+
+The component-board revision was checked on **2026-12-08** in the iPad Pro 13-inch (M5)
+Simulator. `selection-dots-20261208/components-native-v1.xcresult` passes cases 03/19/23;
+its keyboard cases 04/20 exposed a Simulator configuration problem: hardware-keyboard
+emulation left the software keys offscreen. With that emulation disabled,
+`components-native-v2.xcresult` passes 04/20/23 on the final bundle, including real software
+key input, Return, command search and switching between labelled/icon-only tools. The
+shared footer now reserves padding around its larger actions; the touch button contrast
+check composites translucent fills over their card before choosing text colours.
+
+All 13 host iPad layout cases, the desktop ribbon/search geometry case, 13 shared touch
+component tests, seven command-catalog tests, 20 intent vocabulary tests and 11 gallery
+tests passed. Clippy passed with warnings denied for all targets of the UI kit, UI host,
+intent crate and gallery. Formatting, diff whitespace, container/module and locale checks
+passed. The final Simulator app was also inspected in Light and Dark: a finger tap on the
+sample boss's outer rim highlights the edge and adds blue dots beside Fillet and Chamfer,
+without shifting the rows. Expanded command sections have no pin-button column. This is
+targeted component coverage across two native runs, not a full 23-case rerun or a physical
+Apple Pencil test. No distribution upload is part of these checks.
 
 These tests cover UIKit event delivery and the rendered app. Simulator touches are fingers;
 they do not prove physical Pencil pressure, tilt, hover, palm rejection feel or device memory

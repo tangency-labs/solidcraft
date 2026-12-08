@@ -357,6 +357,10 @@ pub(crate) fn activate_command(app: &mut SolveApp, id: &'static str) {
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
+    let touch = crate::tablet::chrome(app);
+    let minimum = if touch { ui_kit::touch::target_size() } else { t.control_height };
+    static SEARCH: std::sync::LazyLock<Result<CommandSearch, crate::ui_intent::IdError>> = std::sync::LazyLock::new(CommandSearch::new);
+    let Ok(search) = SEARCH.as_ref() else { return };
     let screen = ctx.content_rect();
     let open = app.ui.palette_open;
     // Respect egui's instant/reduced animation policy, with a 120 ms upper bound.
@@ -373,7 +377,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if progress == 0.0 {
             app.sbox.at = None;
         }
-        if ribbon.is_none() && progress == 0.0 {
+        // The touch host owns its magnifier button; do not layer a second closed
+        // desktop field over that button. The shared search opens at the same anchor.
+        if (touch || ribbon.is_none()) && progress == 0.0 {
+            if touch {
+                app.record_search(ctx, search, SearchResults::default(), false);
+            }
             return;
         }
     }
@@ -395,11 +404,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             vec2(width, t.control_height),
         )
     });
-    let field_size = egui::lerp(closed.size()..=vec2(width, t.control_height + t.space_12), progress);
-    let pos = pos2(closed.right() - field_size.x, closed.top());
+    let field_size = egui::lerp(closed.size()..=vec2(width, (t.control_height + t.space_12).max(minimum)), progress);
+    let x = closed.right() - field_size.x;
+    // The tablet's centred header can sit left of a full search sheet's width,
+    // especially beside Undo/Redo in portrait. Keep the expanding field on screen.
+    let x = if touch { x.clamp(screen.left() + t.space_4, (screen.right() - field_size.x - t.space_4).max(screen.left() + t.space_4)) } else { x };
+    let pos = pos2(x, closed.top());
     let height = (screen.bottom() - pos.y - field_size.y - t.space_8).max(t.space_24 * 4.0);
-    static SEARCH: std::sync::LazyLock<Result<CommandSearch, crate::ui_intent::IdError>> = std::sync::LazyLock::new(CommandSearch::new);
-    let Ok(search) = SEARCH.as_ref() else { return };
     let sink = app.ui_runtime.post();
     let mut pending = false;
     let mut post = |node: &NodeId, act, phase| {
@@ -453,13 +464,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui_kit::scope(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().interact_size.y = minimum;
                     let invalid = typed(&query).is_some_and(|(_, result)| result.is_err());
                     let key = crate::keymap::display_for(app, "ui.palette");
+                    // The opening finger tap belongs to the magnifier, outside the new
+                    // editor. Finish that gesture before requesting focus: a second egui
+                    // layout pass otherwise treats its release as a click away from it.
+                    let opening_touch = touch && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+                    let focus = app.sbox.focus && ui.is_visible() && !ui.is_sizing_pass() && !opening_touch;
+                    if app.sbox.focus && !focus {
+                        ctx.request_repaint();
+                    }
                     let field = ui_kit::CommandSearch::field(
                         ui,
                         &mut query,
                         invalid,
-                        std::mem::take(&mut app.sbox.focus),
+                        focus,
                         open,
                         ui_kit::SearchFieldGeometry {
                             height: field_size.y,
@@ -469,6 +489,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         key.as_deref(),
                         MAX_QUERY,
                     );
+                    if focus {
+                        app.sbox.focus = false;
+                    }
+                    // Search is an explicit text-entry action. Allow its keyboard once
+                    // the field actually owns focus, including after an Area sizing pass.
+                    if touch && open && field.has_focus() {
+                        crate::touch_keyboard::allow(ctx, field.id);
+                    }
                     if !open && progress == 0.0 {
                         if field.clicked()
                             || ui.interact(Rect::from_min_size(pos, field_size), ui.scope_id().with("search_open"), egui::Sense::click()).clicked()
@@ -508,7 +536,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui.add_space(t.space_6 * progress);
                     ui.add_enabled_ui(open, |ui| {
                         ui_kit::CommandSearch::sheet(ui, field_size.x, progress, mode.is_some(), |ui| {
-                            egui::ScrollArea::vertical().max_height((height - t.control_height * 4.0).max(t.control_height)).show(ui, |ui| {
+                            let scroll = if touch { ui_kit::touch::scroll_area() } else { egui::ScrollArea::vertical() };
+                            scroll.max_height((height - t.control_height * 4.0).max(minimum)).show(ui, |ui| {
                                 if let Some(TypedResult { command: id, params: result, row: result_row }) = mode {
                                     let label = ui_kit::present::resolve(&result_row.label);
                                     let icon = result_row.icon.as_ref().map_or("", |i| i.0.as_str());

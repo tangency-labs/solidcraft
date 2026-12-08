@@ -67,24 +67,26 @@ final class SolidCraftUITests: XCTestCase {
         let portraitTitle = try waitForText("Sample Plate", region: header)
         XCTAssertTrue(header.contains(portraitTitle.frame))
         _ = try nativeButton("Model", region: ribbon)
-        try tapText("Pencil", region: header)
-        _ = try waitForText("Finger", region: header)
+        try setInputMode("Finger")
+        try assertInputMode("Finger")
         attachScreenshot("Portrait workspace responds to a finger tap")
 
         XCUIDevice.shared.orientation = .landscapeLeft
         try waitForState("UIKit rotates back to landscape") { self.screenFrame.width > self.screenFrame.height }
         _ = try waitForText("Sample Plate", region: header)
-        _ = try waitForText("Finger", region: header)
-        try tapText("Finger", region: header)
-        _ = try waitForText("Pencil", region: header)
+        try assertInputMode("Finger")
+        try setInputMode("Pencil")
+        try assertInputMode("Pencil")
     }
 
     func test02EmptySketchFinishReturnsToModelAndRemovesTheEmptySketch() throws {
         try blankSketch()
-        try tapText("Finish Sketch", region: canvas)
+        try nativeButton("Finish Sketch").tap()
+        try showBrowser()
         try waitForTextToDisappear("(editing)", region: browser)
         _ = try nativeButton("Model", region: ribbon)
-        _ = try nativeButton("Create Sketch", region: ribbon)
+        _ = try revealTool("Create Sketch")
+        try showBrowser()
         _ = try waitForText("Origin", region: browser)
         // finish_model_edit removes an empty sketch created through the UI.
         // This is intentionally different from a script-created empty sketch.
@@ -94,8 +96,8 @@ final class SolidCraftUITests: XCTestCase {
 
     func test03FingerDragDrawsAnAxisAlignedRectangleAndHeaderUndoRedoRestoresIt() throws {
         try blankSketch()
-        try tapText("Pencil", region: header)
-        _ = try waitForText("Finger", region: header)
+        try setInputMode("Finger")
+        try assertInputMode("Finger")
         try tapRibbonTool("Rectangle")
         try waitForKeyboard(visible: false)
         let rectangle = drawingRectangle
@@ -105,9 +107,9 @@ final class SolidCraftUITests: XCTestCase {
         XCTAssertFalse(softwareKeyboardVisible(), "Dragging a rectangle must not autofocus temporary dimensions and open the keyboard")
         try waitForRectangle(rectangle, present: true)
         attachScreenshot("Four axis-aligned edges at the finger drag endpoints")
-        try tapHeaderButton(index: 3)
+        try performHistory("Undo")
         try waitForRectangle(rectangle, present: false)
-        try tapHeaderButton(index: 4)
+        try performHistory("Redo")
         try waitForRectangle(rectangle, present: true)
         try assertSketchOpen()
     }
@@ -208,27 +210,29 @@ final class SolidCraftUITests: XCTestCase {
 
         // Pencil mode reserves finger drags for navigation and opens the iPad
         // context menu on a still finger hold. Its Undo remains a real action.
-        try tapText("Finger", region: header)
-        _ = try waitForText("Pencil", region: header)
+        try setInputMode("Pencil")
+        try assertInputMode("Pencil")
         coordinate(empty).press(forDuration: 0.9)
-        // A popup can extend above the canvas into the ribbon on a small iPad.
+        // Full-size touch rows can make this menu taller than 600 points.
+        // Include the remaining safe screen area and scroll the real menu to Undo.
         let menuBounds = screenFrame.insetBy(dx: 0, dy: 32)
         let title = try waitForText("Repeat 2-Point Rectangle", region: menuBounds)
         let popup = CGRect(x: title.frame.minX - 12, y: title.frame.minY - 12,
-                           width: max(280, title.frame.width + 90), height: 600).intersection(menuBounds)
+                           width: max(280, title.frame.width + 90),
+                           height: menuBounds.maxY - title.frame.minY + 12).intersection(menuBounds)
         _ = try waitForText("Sketch Dimension", region: popup)
         attachScreenshot("A long UIKit finger hold opened the shared sketch context menu")
-        try tapText("Undo", region: popup)
+        try revealNativeElement("Undo", scrolling: popup).tap()
         try waitForTextToDisappear("Repeat 2-Point Rectangle", region: popup)
         try waitForRectangle(rect, present: false)
-        try tapHeaderButton(index: 4)
+        try performHistory("Redo")
         try waitForRectangle(rect, present: true)
         try assertSketchOpen()
         attachScreenshot("Context-menu Undo removed all four edges and header Redo restored them")
     }
 
     func test08PreferencesPageAndScrollingRemainOperableAfterRotation() throws {
-        try nativeButton("Preferences").tap()
+        try openPreferences()
         let preferences = try waitForText("Preferences")
         let sidebar = CGRect(x: preferences.frame.minX - 12, y: preferences.frame.maxY + 8,
                              width: 180, height: screenFrame.height - preferences.frame.maxY - 100)
@@ -270,7 +274,9 @@ final class SolidCraftUITests: XCTestCase {
         XCTAssertTrue(imported.isHittable)
         imported.tap()
         _ = try waitForText("Sample Plate", region: header)
+        try showBrowser()
         _ = try waitForText("Plate", region: browser)
+        try showBrowser()
         _ = try waitForText("Boss", region: browser)
         attachScreenshot("Saved native sandbox document reopened after process relaunch")
     }
@@ -283,12 +289,12 @@ final class SolidCraftUITests: XCTestCase {
         XCTAssertTrue(finish.isHittable)
         finish.tap()
         try waitForTextToDisappear("Sketch1", region: browser)
-        _ = try nativeButton("Create Sketch", region: ribbon)
+        _ = try revealTool("Create Sketch")
         attachScreenshot("Native accessible Finish Sketch button completes the workflow")
     }
 
     func test11SharePresentsTheNativeSheetAndCancelLeavesTheModelUsable() throws {
-        try openFileAction("Share")
+        try openFileAction("Share Design Copy")
         // The system extension follows the Simulator's language, independently of
         // SolidCraft's launch locale, and exposes activities as cells on iPadOS.
         let saveToFiles = app.cells.matching(NSPredicate(format: "label IN %@", ["Save to Files", "In Dateien sichern"])).firstMatch
@@ -298,9 +304,10 @@ final class SolidCraftUITests: XCTestCase {
         coordinate(CGPoint(x: screenFrame.width * 0.1, y: screenFrame.height * 0.8)).tap()
         try waitForState("The share sheet closes") { !saveToFiles.exists }
         _ = try waitForText("Sample Plate", region: header)
+        try showBrowser()
         _ = try waitForText("Boss", region: browser)
-        try tapText("Pencil", region: header)
-        _ = try waitForText("Finger", region: header)
+        try setInputMode("Finger")
+        try assertInputMode("Finger")
     }
 
     func test12BackgroundAndForegroundKeepAnUnsavedFingerSketch() throws {
@@ -312,16 +319,17 @@ final class SolidCraftUITests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         try waitForRectangle(rectangle, present: true)
         try assertSketchOpen()
-        try tapHeaderButton(index: 3)
+        try performHistory("Undo")
         try waitForRectangle(rectangle, present: false)
-        try tapHeaderButton(index: 4)
+        try performHistory("Redo")
         try waitForRectangle(rectangle, present: true)
         attachScreenshot("Scene resume preserves the draft and Undo/Redo history")
     }
 
     func test13FingerRectangleExtrudesIntoARealFeatureAndUndoRedoRestoresIt() throws {
         try drawRectangle()
-        try tapText("Finish Sketch", region: canvas)
+        try nativeButton("Finish Sketch").tap()
+        try showBrowser()
         try waitForTextToDisappear("(editing)", region: browser)
         try tapRibbonTool("Extrude")
         _ = try nativeElement("Distance")
@@ -329,23 +337,24 @@ final class SolidCraftUITests: XCTestCase {
         try waitForKeyboard(visible: false)
         try revealExtrusionInBrowser()
         attachScreenshot("Finger-drawn rectangle becomes an extrusion")
-        try tapHeaderButton(index: 3)
+        try performHistory("Undo")
         try waitForTextToDisappear("Extrude1", region: browser)
         try waitForState("Undo removes the extruded body") {
             !self.app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Body1")).firstMatch.exists
         }
-        try tapHeaderButton(index: 4)
+        try performHistory("Redo")
         _ = try nativeElement("Extrude1", region: browser)
         _ = try nativeElement("Body1", region: browser)
     }
 
     func test14NewNativeWindowHasAnIndependentDocumentAndInputMode() throws {
         try drawRectangle()
-        _ = try waitForText("Finger", region: header)
+        try assertInputMode("Finger")
         try openFileAction("New Window")
         _ = try waitForText("Sample Plate", region: header, timeout: 30)
+        try showBrowser()
         _ = try waitForText("Boss", region: browser)
-        _ = try waitForText("Pencil", region: header)
+        try assertInputMode("Pencil")
         try waitForTextToDisappear("(editing)", region: browser)
         attachScreenshot("Second native scene has its own document and Pencil/Finger state")
     }
@@ -368,22 +377,24 @@ final class SolidCraftUITests: XCTestCase {
         let secondNameSheet = try fileDialogRegion()
         try tapExactText("Cancel", region: secondNameSheet)
         try waitForTextToDisappear("Name file", region: secondNameSheet)
-        try tapHeaderButton(index: 3)
+        try performHistory("Undo")
         try waitForRectangle(rectangle, present: false)
-        try tapHeaderButton(index: 4)
+        try performHistory("Redo")
         try waitForRectangle(rectangle, present: true)
         attachScreenshot("Cancelling Files preserves the draft, its history and subsequent Save As")
     }
 
     func test16BackgroundCheckpointRecoversAnUnsavedProfileAfterProcessRelaunch() throws {
         try drawRectangle()
-        try tapText("Finish Sketch", region: canvas)
+        try nativeButton("Finish Sketch").tap()
+        try showBrowser()
         try waitForTextToDisappear("(editing)", region: browser)
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
         app.terminate()
         try launch(sample: false)
         try nativeButton("Recover").tap()
+        try showBrowser()
         _ = try waitForText("Sketch1", region: browser)
         try tapText("Sketch1", region: browser)
         try tapRibbonTool("Extrude")
@@ -409,7 +420,7 @@ final class SolidCraftUITests: XCTestCase {
     }
 
     func test18ApiDisclosureAndConsentCanBeReviewedAndRevokedByTouch() throws {
-        try nativeButton("Preferences").tap()
+        try openPreferences()
         let preferences = try waitForText("Preferences")
         let profile = try nativeButton("None")
         let bounds = screenFrame
@@ -475,6 +486,228 @@ final class SolidCraftUITests: XCTestCase {
         try waitForState("Cancel removes the unsaved endpoint dialog") { !editor.exists }
     }
 
+    func test19TouchToolTabsSectionsAndHideRestoreRemainReachable() throws {
+        XCTAssertFalse(try nativeButton("Browser").isSelected, "A fresh test run starts with Browser closed")
+        XCTAssertFalse(try nativeButton("History").isSelected, "A fresh test run starts with History closed")
+        _ = try nativeButton("Hide tools")
+        try ensureTools()
+        assertTouchTarget(try nativeButton("Model"))
+        try railSelector().tap()
+        _ = try nativeElement("Tool tabs")
+        try nativeButton("Surface").tap()
+        XCTAssertEqual(try railSelector().label, "Surface")
+        try railSelector().tap()
+        try nativeButton("Model").tap()
+        XCTAssertEqual(try railSelector().label, "Model")
+
+        let create = try revealSection("Create")
+        assertTouchTarget(create)
+        create.tap()
+        _ = try nativeButton("‹ Create")
+        let extrude = try revealTool("Extrude")
+        assertTouchTarget(extrude)
+        extrude.tap()
+        _ = try nativeElement("Distance")
+        try waitForState("Starting a real tool automatically tucks the tool rail") {
+            !self.app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists
+        }
+        try nativeButton("Cancel").tap()
+        _ = try nativeButton("Hide tools")
+        try nativeButton("Hide tools").tap()
+        try waitForState("The explicit Hide tools action removes the expanded rail") {
+            !self.app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists
+        }
+        let tucked = try railSelector()
+        assertTouchTarget(tucked)
+        tucked.tap()
+        _ = try nativeButton("Hide tools")
+        attachScreenshot("Model tools can expand a section, start Extrude, hide and restore")
+
+        XCUIDevice.shared.orientation = .portrait
+        try waitForState("The tablet tool shell rotates to portrait") { self.screenFrame.height > self.screenFrame.width }
+        assertTouchTarget(try railSelector())
+        assertTouchTarget(try nativeButton("Hide tools"))
+        assertTouchTarget(try revealTool("Extrude"))
+        attachScreenshot("The complete touch tool rail remains reachable in portrait")
+        for name in ["Browser", "History"] {
+            let toggle = try nativeButton(name)
+            assertTouchTarget(toggle)
+            XCTAssertFalse(toggle.isSelected)
+            toggle.tap()
+            try waitForState(name + " opens through its bottom button") { toggle.isSelected }
+            XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists,
+                           "The tools do not cover the open panel")
+            try railSelector().tap()
+            _ = try nativeButton("Hide tools")
+            try waitForState("Restoring tools closes " + name) { !toggle.isSelected }
+        }
+    }
+
+    func test20DocumentSheetAndCommandSearchUseNativeTouchControls() throws {
+        let document = try documentButton()
+        XCTAssertTrue(document.label.contains("Sample Plate"))
+        assertTouchTarget(document)
+        document.tap()
+        _ = try nativeElement("File")
+        assertTouchTarget(try nativeButton("Close"))
+        try nativeButton("Close").tap()
+        XCTAssertTrue(try documentButton().label.contains("Sample Plate"), "Closing File preserves the document")
+
+        let search = try nativeButton("Search and commands", region: header)
+        assertTouchTarget(search)
+        search.tap()
+        _ = try nativeElement("Search commands")
+        // The shared field receives focus from the real Search action. Its
+        // AccessKit element need not be classified as UIKit's UITextField.
+        try waitForKeyboard(visible: true)
+        app.typeText("Extrude")
+        var typedField: XCUIElement?
+        try waitForState("The typed command query is visible as a native editable value") {
+            typedField = self.app.descendants(matching: .any)
+                .matching(NSPredicate(format: "value == %@", "Extrude"))
+                .allElementsBoundByIndex.first {
+                    $0.isHittable && $0.frame.width > 0 && $0.frame.height > 0
+                        && self.screenFrame.contains($0.frame) && $0.frame.maxY <= self.keyboard.frame.minY
+                }
+            return typedField != nil
+        }
+        guard let field = typedField else { throw TestFailure.visibleState("Native command query") }
+        assertTouchTarget(field)
+        let resultRegion = CGRect(x: field.frame.minX, y: field.frame.maxY,
+                                  width: field.frame.width, height: max(0, keyboard.frame.minY - field.frame.maxY))
+        let result = try nativeButton("Extrude", region: resultRegion)
+        assertTouchTarget(result)
+        result.tap()
+        _ = try nativeElement("Distance")
+        try nativeButton("Cancel").tap()
+        try waitForKeyboard(visible: false)
+        XCTAssertTrue(try documentButton().label.contains("Sample Plate"))
+        attachScreenshot("A real command-search result opens Extrude and Cancel preserves the sample")
+    }
+
+    func test21MenuSideAndAutoHideOptionsChangeTheRealToolRail() throws {
+        try ensureTools()
+        let left = try railSelector().frame
+        XCTAssertLessThan(left.midX, screenFrame.midX)
+        try setMenuCheck("Tools on right", enabled: true)
+        let right = try railSelector().frame
+        XCTAssertGreaterThan(right.midX, screenFrame.midX, "The preference moves the real tool selector to the right")
+        assertTouchTarget(try nativeButton("Hide tools"))
+        try setMenuCheck("Automatically hide tools", enabled: false)
+        try revealTool("Extrude").tap()
+        _ = try nativeElement("Distance")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists,
+                      "Disabling auto-hide retains the expanded rail during a real tool")
+        try nativeButton("Cancel").tap()
+        try setMenuCheck("Automatically hide tools", enabled: true)
+        try revealTool("Extrude").tap()
+        _ = try nativeElement("Distance")
+        try waitForState("Re-enabling auto-hide tucks the rail during a real tool") {
+            !self.app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists
+        }
+        try nativeButton("Cancel").tap()
+        try setMenuCheck("Tools on right", enabled: false)
+        XCTAssertLessThan(try railSelector().frame.midX, screenFrame.midX)
+        attachScreenshot("Menu options change side and automatic tool visibility without changing the model")
+    }
+
+    func test22FloatingHeaderKeepsFullTargetsAndWorkspaceChoiceAcrossRotation() throws {
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            try waitForState("The header follows the native orientation") {
+                (self.screenFrame.width > self.screenFrame.height) == (orientation == .landscapeLeft)
+            }
+            let home = try nativeButton("Start page", region: header)
+            let document = try documentButton()
+            let workspace = try nativeButton("Change workspace", region: header)
+            let search = try nativeButton("Search and commands", region: header)
+            let menu = try nativeButton("Menu", region: header)
+            for control in [home, document, workspace, search, menu] { assertTouchTarget(control) }
+            for pair in [(home, document), (document, workspace), (workspace, search), (search, menu)] {
+                XCTAssertLessThan(pair.0.frame.maxX, pair.1.frame.minX)
+                XCTAssertEqual(pair.0.frame.midY, pair.1.frame.midY, accuracy: 2)
+            }
+            XCTAssertLessThan(home.frame.minY, 40, "The native status bar and the old app-bar band are hidden")
+            _ = try waitForText("Design", region: workspace.frame)
+            let undo = app.buttons.matching(NSPredicate(format: "label == %@", "Undo")).firstMatch
+            let redo = app.buttons.matching(NSPredicate(format: "label == %@", "Redo")).firstMatch
+            XCTAssertTrue(undo.exists && redo.exists)
+            XCTAssertGreaterThan(undo.frame.minX, menu.frame.maxX, "History is in its separate card on the right")
+            XCTAssertGreaterThan(redo.frame.minX, undo.frame.maxX)
+            XCTAssertEqual(undo.frame.midY, home.frame.midY, accuracy: 2)
+            workspace.tap()
+            _ = try nativeButton("Design")
+            _ = try nativeButton("Render")
+            try nativeButton("Close").tap()
+            XCTAssertTrue(try documentButton().label.contains("Sample Plate"))
+            attachScreenshot("Floating document and history cards in \(orientation == .portrait ? "portrait" : "landscape")")
+        }
+    }
+
+    func test23ComponentChoicesKeepIconToolsAndFullSectionsUsableWithoutPinButtons() throws {
+        try openMenu()
+        let icons = try nativeElement("Icons only")
+        assertTouchTarget(icons)
+        icons.tap()
+        try nativeButton("Close").tap()
+        let sketch = try revealTool("Create Sketch")
+        assertTouchTarget(sketch)
+        XCTAssertLessThanOrEqual(sketch.frame.width, 52, "The shared icon column keeps a complete touch target")
+        attachScreenshot("Wireframe icon column with real command actions")
+        try revealSection("Sketch").tap()
+        _ = try nativeButton("‹ Sketch")
+        let expanded = try revealTool("Create Sketch")
+        assertTouchTarget(expanded)
+        XCTAssertGreaterThan(expanded.frame.width, 100, "Expanded sections use full-width action rows")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label IN %@", ["Pin tool", "Unpin tool"])).firstMatch.exists)
+        attachScreenshot("Full command section without the former pin-button column")
+        try nativeButton("‹ Sketch").tap()
+        try openMenu()
+        try nativeElement("Labels").tap()
+        try nativeButton("Close").tap()
+        XCTAssertGreaterThan(try revealTool("Create Sketch").frame.width, 100)
+        try setMenuCheck("Automatically hide tools", enabled: false)
+        try setMenuCheck("Automatically hide tools", enabled: true)
+        attachScreenshot("Labelled tools and shared switches remain operable")
+    }
+
+    private func assertTouchTarget(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(element.isHittable, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(element.frame.width, 48, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(element.frame.height, 48, file: file, line: line)
+        XCTAssertTrue(screenFrame.contains(element.frame), "The complete touch target stays on screen", file: file, line: line)
+    }
+
+    private func setMenuCheck(_ label: String, enabled: Bool) throws {
+        try openMenu()
+        let row = try nativeElement(label)
+        assertTouchTarget(row)
+        let expected = enabled ? "1" : "0"
+        XCTAssertTrue(["0", "1"].contains(row.value as? String ?? ""), "The native menu control exposes its checked state")
+        if row.value as? String != expected {
+            row.tap()
+            try openMenu()
+        }
+        XCTAssertEqual(try nativeElement(label).value as? String, expected)
+        try nativeButton("Close").tap()
+    }
+
+    private func revealSection(_ title: String) throws -> XCUIElement {
+        try ensureTools()
+        let region = try toolRegion()
+        let pattern = "^" + NSRegularExpression.escapedPattern(for: title) + "\\s+·\\s+[0-9]+\\s+›$"
+        for _ in 0..<10 {
+            if let row = app.buttons.matching(NSPredicate(format: "label MATCHES %@", pattern))
+                .allElementsBoundByIndex.first(where: { $0.isHittable && region.contains($0.frame) }) {
+                return row
+            }
+            coordinate(CGPoint(x: region.midX, y: region.maxY - 30)).press(forDuration: 0.1,
+                thenDragTo: coordinate(CGPoint(x: region.midX, y: region.minY + 35)))
+        }
+        XCTFail("The tool rail must expose the complete " + title + " section")
+        throw TestFailure.visibleState("Tool section " + title)
+    }
+
     /// Scroll the actual visible preferences/dialog body until its native control is reachable.
     /// No test state or egui input is injected; every scroll uses a UIKit drag gesture.
     private func revealNativeElement(_ label: String, scrolling region: CGRect, prefix: Bool = false,
@@ -527,24 +760,24 @@ final class SolidCraftUITests: XCTestCase {
 
     private var header: CGRect {
         let bounds = screenFrame
-        return CGRect(x: bounds.minX, y: bounds.minY + 32, width: bounds.width, height: 78)
+        return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 80)
     }
 
+    // The tablet rail can be on either side. Native roles/names identify its
+    // controls; this broad region only excludes the header and bottom strip.
     private var ribbon: CGRect {
         let bounds = screenFrame
-        return CGRect(x: bounds.minX, y: bounds.minY + 105, width: bounds.width, height: 175)
+        return CGRect(x: 0, y: header.maxY - 20, width: bounds.width, height: bounds.height - header.maxY - 50)
     }
 
     private var browser: CGRect {
         let bounds = screenFrame
-        // On the mini, the active sketch row reaches down to the History strip.
-        // Reserve only the bottom controls; a 100-point exclusion clips that row.
-        return CGRect(x: bounds.minX, y: bounds.minY + 280, width: 260, height: bounds.height - 350)
+        return CGRect(x: 0, y: header.maxY, width: 300, height: bounds.height - header.maxY - 70)
     }
 
     private var canvas: CGRect {
         let bounds = screenFrame
-        return CGRect(x: 265, y: 280, width: bounds.width - 265, height: bounds.height - 300)
+        return CGRect(x: 270, y: header.maxY, width: bounds.width - 270, height: bounds.height - header.maxY - 70)
     }
 
     private var keyboard: XCUIElement {
@@ -585,16 +818,85 @@ final class SolidCraftUITests: XCTestCase {
         return CGRect(x: bounds.width * 0.43, y: bounds.height * 0.44, width: bounds.width * 0.18, height: bounds.height * 0.14)
     }
 
-    private func tapHeaderButton(index: Int) throws {
-        // The icon targets have no text. Anchor their fixed 48 pt slots to the
-        // rendered brand, rather than to a Simulator window's desktop position.
-        let brand = try waitForText("SolidCraft", region: header)
-        coordinate(CGPoint(x: brand.frame.maxX + 28 + CGFloat(index) * 52, y: brand.frame.midY)).tap()
+    private func documentButton() throws -> XCUIElement {
+        let home = try nativeButton("Start page", region: header)
+        let workspace = try nativeButton("Change workspace", region: header)
+        var found: XCUIElement?
+        try waitForState("The header exposes one document button between Home and the workspace") {
+            let candidates = self.app.buttons.allElementsBoundByIndex.filter {
+                $0.isHittable && self.header.contains($0.frame)
+                    && $0.frame.minX >= home.frame.maxX && $0.frame.maxX <= workspace.frame.minX
+            }
+            found = candidates.first
+            return candidates.count == 1
+        }
+        guard let found else { throw TestFailure.visibleState("Document button") }
+        return found
+    }
+
+    private func openMenu() throws {
+        try nativeButton("Menu", region: header).tap()
+        _ = try nativeButton("Close")
+    }
+
+    private func openPreferences() throws {
+        try openMenu()
+        try nativeButton("Preferences").tap()
+    }
+
+    private func assertInputMode(_ mode: String) throws {
+        try openMenu()
+        _ = try nativeButton(mode)
+        try nativeButton("Close").tap()
+    }
+
+    private func setInputMode(_ mode: String) throws {
+        try openMenu()
+        let other = mode == "Finger" ? "Pencil" : "Finger"
+        if let button = app.buttons.matching(NSPredicate(format: "label ==[c] %@", other))
+            .allElementsBoundByIndex.first(where: { $0.isHittable }) {
+            button.tap()
+            try assertInputMode(mode)
+        } else {
+            _ = try nativeButton(mode)
+            try nativeButton("Close").tap()
+        }
+    }
+
+    private func performHistory(_ label: String) throws {
+        if let button = app.buttons.matching(NSPredicate(format: "label ==[c] %@", label))
+            .allElementsBoundByIndex.first(where: { $0.isHittable && self.header.contains($0.frame) }) {
+            button.tap()
+        } else {
+            try openMenu()
+            try nativeButton(label).tap()
+        }
+    }
+
+    private func showBrowser() throws {
+        let button = try nativeButton("Browser")
+        if !button.isSelected { button.tap() }
+        try waitForState("The Browser toggle is selected") { button.isSelected }
     }
 
     private func openFileAction(_ title: String) throws {
-        try tapHeaderButton(index: 1)
-        try tapText(title, region: CGRect(x: 0, y: 95, width: screenFrame.width * 0.5, height: screenFrame.height - 95))
+        try documentButton().tap()
+        let close = try nativeButton("Close")
+        let bounds = screenFrame
+        let body = CGRect(x: close.frame.minX, y: header.maxY,
+                          width: close.frame.width, height: close.frame.minY - header.maxY)
+        let escaped = NSRegularExpression.escapedPattern(for: title)
+        let predicate = NSPredicate(format: "label MATCHES[c] %@", "^" + escaped + "(?:…|\\.{3})?$")
+        for _ in 0..<12 {
+            if let row = app.buttons.matching(predicate).allElementsBoundByIndex.first(where: { $0.isHittable && bounds.contains($0.frame) }) {
+                row.tap()
+                return
+            }
+            coordinate(CGPoint(x: body.midX, y: body.maxY - 30)).press(forDuration: 0.1,
+                thenDragTo: coordinate(CGPoint(x: body.midX, y: body.minY + 35)))
+        }
+        XCTFail("The File sheet must offer a reachable " + title)
+        throw TestFailure.visibleState("File action " + title)
     }
 
     private var nativeExportConfirm: XCUIElement {
@@ -672,29 +974,59 @@ final class SolidCraftUITests: XCTestCase {
         try nativeElement(label, region: region, buttonsOnly: true)
     }
 
-    private func tapRibbonTool(_ title: String) throws {
-        // Native accessibility names remain complete when the visible ribbon wraps or
-        // abbreviates labels on a small iPad. These are the real production controls.
-        let labels = ["New Sketch": "Create Sketch", "Rectangle": "2-Point Rectangle", "Dimension": "Sketch Dimension"]
-        if title == "Dimension" {
-            let group = app.descendants(matching: .any)
-                .matching(NSPredicate(format: "label MATCHES[c] %@", "CONSTRAIN \\(\\d+\\)"))
-                .allElementsBoundByIndex.first { $0.isHittable && self.ribbon.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
-            if let group {
-                // Small iPads collapse this group; use the same menu a person opens.
-                group.tap()
-                try nativeButton("Sketch Dimension").tap()
-                return
-            }
+    private func railSelector() throws -> XCUIElement {
+        let tabs = ["Model", "Sketch", "Surface", "Assemble", "Insert", "Inspect", "Manage", "View", "Sheet Metal", "Weldments"]
+        var found: XCUIElement?
+        try waitForState("The current tool tab is exposed as a native button") {
+            found = self.app.buttons.matching(NSPredicate(format: "label IN %@", tabs))
+                .allElementsBoundByIndex.first { $0.isHittable && self.ribbon.contains($0.frame) }
+            return found != nil
         }
-        let button = try nativeButton(labels[title] ?? title, region: ribbon)
-        button.tap()
+        guard let found else { throw TestFailure.visibleState("Tool tab selector") }
+        return found
+    }
+
+    private func ensureTools() throws {
+        if !app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists {
+            try railSelector().tap()
+        }
+        _ = try nativeButton("Hide tools")
+    }
+
+    private func toolRegion() throws -> CGRect {
+        let selector = try railSelector()
+        let hide = try nativeButton("Hide tools")
+        let bottom = try nativeButton("Browser")
+        return CGRect(x: min(selector.frame.minX, hide.frame.minX), y: selector.frame.maxY,
+                      width: max(selector.frame.maxX, hide.frame.maxX) - min(selector.frame.minX, hide.frame.minX),
+                      height: bottom.frame.minY - selector.frame.maxY - 4)
+    }
+
+    private func revealTool(_ label: String) throws -> XCUIElement {
+        try ensureTools()
+        let region = try toolRegion()
+        if let visible = app.buttons.matching(NSPredicate(format: "label ==[c] %@", label))
+            .allElementsBoundByIndex.first(where: { $0.isHittable && region.contains($0.frame) }) {
+            return visible
+        }
+        // A previous command may have left this rail scrolled to its last section.
+        for _ in 0..<3 {
+            coordinate(CGPoint(x: region.midX, y: region.minY + 35)).press(forDuration: 0.1,
+                thenDragTo: coordinate(CGPoint(x: region.midX, y: region.maxY - 30)))
+        }
+        return try revealNativeElement(label, scrolling: region)
+    }
+
+    private func tapRibbonTool(_ title: String) throws {
+        let labels = ["New Sketch": "Create Sketch", "Rectangle": "2-Point Rectangle", "Dimension": "Sketch Dimension"]
+        try revealTool(labels[title] ?? title).tap()
     }
 
     private func blankSketch() throws {
-        try tapHeaderButton(index: 0)
+        try nativeButton("Start page", region: header).tap()
         try tapExactText("New design")
         try tapRibbonTool("New Sketch")
+        try showBrowser()
         let origin = try waitForText("Origin", region: browser)
         coordinate(CGPoint(x: 32, y: origin.frame.midY)).tap()
         // OCR can include the plane icon as a prefix (for example "≥ XY").
@@ -705,14 +1037,15 @@ final class SolidCraftUITests: XCTestCase {
     }
 
     private func assertSketchOpen() throws {
+        try showBrowser()
         _ = try waitForText("Sketch1 (editing)", region: browser)
-        _ = try waitForText("Finish Sketch", region: canvas)
+        _ = try nativeButton("Finish Sketch")
     }
 
     private func drawRectangle() throws {
         try blankSketch()
-        try tapText("Pencil", region: header)
-        _ = try waitForText("Finger", region: header)
+        try setInputMode("Finger")
+        try assertInputMode("Finger")
         try tapRibbonTool("Rectangle")
         try waitForKeyboard(visible: false)
         let rect = drawingRectangle
@@ -722,6 +1055,7 @@ final class SolidCraftUITests: XCTestCase {
     }
 
     private func revealExtrusionInBrowser() throws {
+        try showBrowser()
         // Creating the sketch expanded Origin. Collapse those reference rows so
         // the new body and feature are visible on both small and large iPads.
         if app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "XY")).firstMatch.exists {
@@ -831,12 +1165,12 @@ final class SolidCraftUITests: XCTestCase {
 
     private func waitForDimension(_ value: String) throws -> VisibleText {
         let region = canvas
-        // Vision can include either horizontal leader, especially when ending
+        // Vision can include a horizontal leader or arrowhead, especially when ending
         // the tool changes the annotation color. Keep the number/unit exact;
         // a leader is separated by whitespace, unlike the renderer's attached
         // minus sign in a negative numeric value.
         let measurement = NSRegularExpression.escapedPattern(for: value) + "(?:[.,]0+)?\\s*mm"
-        let pattern = "^(?:[-—–]\\s+)?" + measurement + "(?:\\s+[-—–])?$"
+        let pattern = "^(?:[-—–←→•]\\s+)?" + measurement + "(?:\\s+[-—–←→•])?$"
         var found: VisibleText?
         try waitForState("Dimension annotation: \(value) mm") {
             guard let rows = try? self.recognizeText(in: region) else { return false }
@@ -849,7 +1183,7 @@ final class SolidCraftUITests: XCTestCase {
             // Re-read the complete numeric row at a larger raster size, including
             // ample space on both sides so a real minus sign is never cropped out.
             // Recognition stays independent of the expected value and unit.
-            let numericRow = "^[−+—–\\s-]*[0-9]+[.,]?[0-9]*\\s*[a-z]*\\s*[—–-]?$"
+            let numericRow = "^[−+—–←→•\\s-]*[0-9]+[.,]?[0-9]*\\s*[a-z]*\\s*[—–←→•-]?$"
             for row in rows where self.normalizedText(row.value).range(of: numericRow, options: .regularExpression) != nil {
                 let detail = row.frame.insetBy(dx: -max(24, row.frame.height * 3), dy: -6).intersection(region)
                 guard let refined = try? self.recognizeText(in: detail, magnification: 6, languageCorrection: false) else { continue }
@@ -869,7 +1203,7 @@ final class SolidCraftUITests: XCTestCase {
         }
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
-        _ = try waitForText("SolidCraft", timeout: 30)
+        _ = try nativeButton("Start page", region: header)
         if sample {
             _ = try waitForText("Sample Plate", region: header)
         }

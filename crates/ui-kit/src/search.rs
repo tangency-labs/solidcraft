@@ -100,6 +100,26 @@ impl CommandSearch {
         key: Option<&str>,
         limit: usize,
     ) -> Response {
+        if crate::touch::active(ui.ctx()) && open {
+            let response = crate::touch::field_with_limit(
+                ui,
+                egui::Id::unique("sc_sbox_text"),
+                value,
+                solidcraft_ui_text::tr_label("Search commands"),
+                true,
+                limit,
+            );
+            if focus {
+                response.request_focus();
+            }
+            if invalid {
+                ui.painter().rect_stroke(response.rect, Tokens::get().space_12, Stroke::new(1.0, Tokens::get().form_error), egui::StrokeKind::Inside);
+            }
+            for handle in ["ribbon:search", "shortcut:search", "palette:search"] {
+                solidcraft_ui_registry::publish_target(handle, response.rect);
+            }
+            return response;
+        }
         let t = Tokens::get();
         let SearchFieldGeometry { height, radius, progress } = geometry;
         let spacing = FieldSpacing::at(progress);
@@ -171,6 +191,9 @@ impl CommandSearch {
                 )
             })
             .inner;
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_label(solidcraft_ui_text::tr_label("Search commands"));
+        });
         if focus {
             response.request_focus();
         }
@@ -277,11 +300,12 @@ impl CommandSearch {
 }
 
 impl super::MenuItem<'_> {
-    /// 38 pt search row: shared menu states, 26 pt tile, highlighted match, path and keycap.
+    /// Search row respecting the host's minimum target height (38 pt on desktop).
+    /// Shared menu states, 26 pt tile, highlighted match, path and keycap.
     pub fn search_row(&self, ui: &mut Ui, query: &str, path: &str, badge: Option<SearchBadge>) -> Response {
         let t = Tokens::get();
         let (r, response) = ui.allocate_exact_size(
-            vec2(ui.available_width(), t.control_height + t.space_10),
+            vec2(ui.available_width(), (t.control_height + t.space_10).max(ui.spacing().interact_size.y)),
             if self.enabled { Sense::click() } else { Sense::hover() },
         );
         let hot = self.enabled && (self.highlighted || response.hovered());
@@ -385,6 +409,36 @@ impl super::MenuItem<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_editor_publishes_its_name_separately_from_the_query() {
+        for query in ["", "extrude"] {
+            let ctx = crate::test_support::context();
+            ctx.enable_accesskit();
+            let mut value = query.to_owned();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0))), ..Default::default() };
+            let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+                CommandSearch::field(
+                    ui,
+                    &mut value,
+                    false,
+                    true,
+                    true,
+                    SearchFieldGeometry { height: 40.0, radius: 10.0, progress: 1.0 },
+                    Some("S"),
+                    4096,
+                );
+            });
+            let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let fields: Vec<_> = nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::TextInput).collect();
+            assert_eq!(fields.len(), 1);
+            let field = &fields[0].1;
+            assert_eq!(field.label(), Some(solidcraft_ui_text::tr_label("Search commands")));
+            if !query.is_empty() {
+                assert_eq!(field.value(), Some(query), "the accessible name does not replace the editable query");
+            }
+        }
+    }
 
     #[test]
     fn search_corners_interpolate_and_nested_arcs_are_concentric() {

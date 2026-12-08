@@ -953,6 +953,7 @@ impl AgentChat {
     }
 
     pub(crate) fn disconnect_endpoint(&mut self, session: &mut solidcraft_engine::Session, id: &str) -> bool {
+        self.clear_endpoint_probes(id);
         #[cfg(not(target_arch = "wasm32"))]
         settings::forget_card_listing(&mut self.settings, id);
         if self.running_id == id {
@@ -961,6 +962,21 @@ impl AgentChat {
         } else {
             false
         }
+    }
+
+    fn clear_endpoint_probes(&mut self, id: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_model_probes.retain(|entry| entry.id != id);
+            if self.active_model_probe.as_ref().is_some_and(|probe| probe.agent_id == id)
+                && let Some(mut probe) = self.active_model_probe.take()
+            {
+                probe.backend.cancel();
+                probe.backend.shutdown(false);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
     }
 
     fn clear_model_probes(&mut self, wait: bool) {
@@ -1918,7 +1934,10 @@ pub(crate) fn probe_missing_agents(app: &mut SolveApp) {
         .filter(|e| {
             let needs_models = app.preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
             let needs_configs = !e.kind.is_api() && app.preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
-            e.id != running_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+            e.data_sharing_allowed
+                && e.id != running_id
+                && (needs_models || needs_configs)
+                && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
         })
         .collect();
 }
@@ -1935,7 +1954,10 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
         .filter(|e| {
             let needs_models = preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
             let needs_configs = !e.kind.is_api() && preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
-            e.id != primary_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+            e.data_sharing_allowed
+                && e.id != primary_id
+                && (needs_models || needs_configs)
+                && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
         })
         .cloned()
         .collect()
@@ -1943,6 +1965,9 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
+    if !entry.data_sharing_allowed {
+        return None;
+    }
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
     let wake = ctx.clone();
     let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
@@ -1953,7 +1978,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => {
             let http = services.agent_http.clone()?;
             let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
-            api_client::ApiBackend::start(
+            api_client::ApiBackend::start_with_tools(
                 api_client::ApiConfig {
                     name: entry.name.clone(),
                     protocol,
@@ -1968,6 +1993,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     openai_responses: entry.openai_responses,
                 },
                 start,
+                None,
             )
             .ok()
             .map(|b| Box::new(b) as Box<dyn ChatBackend>)
@@ -2077,6 +2103,7 @@ pub fn disconnect(app: &mut SolveApp) {
 
 /// Revoking an endpoint's HTTP consent also stops its conversations in other document tabs.
 pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
+    app.agent_chat.clear_endpoint_probes(id);
     #[cfg(not(target_arch = "wasm32"))]
     settings::forget_card_listing(&mut app.agent_chat.settings, id);
     if app.agent_chat.running_id == id {

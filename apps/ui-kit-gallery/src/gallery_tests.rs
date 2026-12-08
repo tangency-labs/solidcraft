@@ -66,6 +66,64 @@ fn described_ui_page_presents_the_gallery_snapshot() {
 }
 
 #[test]
+fn touch_gallery_has_live_selected_and_disabled_controls_with_complete_targets() {
+    let ctx = context();
+    ctx.enable_accesskit();
+    let page = PAGES.iter().find(|page| page.id == "touch-controls").unwrap();
+    let mut demo = Demo { checked: false, ..Default::default() };
+    let mut draw = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 720.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| (page.demo)(ui, &mut demo),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let output = draw(vec![]);
+    let preview = ctx.read_response(egui::Id::unique("gallery_touch_preview")).unwrap().rect;
+    let disabled = ctx.read_response(egui::Id::unique("gallery_touch_disabled")).unwrap().rect;
+    assert!(preview.height() >= 48.0 && disabled.height() >= 48.0);
+    assert!(ctx.content_rect().contains_rect(preview) && ctx.content_rect().contains_rect(disabled));
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Extrude") && node.is_disabled() && node.description() == Some("Select a profile first.") })
+    );
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]
+    };
+    draw(pointer(preview.center(), true));
+    draw(pointer(preview.center(), false));
+    let output = draw(vec![]);
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Preview") && node.toggled() == Some(egui::accesskit::Toggled::True) })
+    );
+    draw(pointer(disabled.center(), true));
+    draw(pointer(disabled.center(), false));
+    assert!(demo.checked);
+    assert_eq!(demo.last, "Preview");
+}
+
+#[test]
 fn every_page_draws_in_light_and_dark_with_the_theme_panel_open() {
     let ctx = context();
     let mut gallery = Gallery::new(&ctx);

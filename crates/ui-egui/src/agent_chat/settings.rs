@@ -3308,6 +3308,7 @@ mod card_tests {
             model: String::new(),
             key: false,
             allow_insecure_http: false,
+            data_sharing_allowed: true,
             request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,

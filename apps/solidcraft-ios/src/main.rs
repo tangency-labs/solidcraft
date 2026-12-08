@@ -36,13 +36,19 @@ impl IpadApp {
             services.agent_mcp = Some(std::sync::Arc::new(embedded::transport));
             services.secrets = Some(std::sync::Arc::new(agent::Keychain));
             services.new_window = Some(Box::new(winit::platform::ios::request_new_scene));
+            // The floating tablet header sits directly over the model, like the wireframe.
+            // UIKit still supplies safe areas for window controls and the home indicator.
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::ios::WindowExtIOS as _;
+                window.set_prefers_status_bar_hidden(true);
+            }
         }
         let mut session = Session::default();
         files.configure_session(&mut session);
         let mut app = Box::new(SolveApp::new(session, services));
         let prefs = cc.storage.and_then(|storage| solidcraft_ui_egui::prefs::stored(|key| storage.get_string(key)));
-        if let Some(prefs) = prefs {
-            app.load_prefs(&prefs);
+        if let Some(prefs) = prefs.as_ref() {
+            app.load_prefs(prefs);
         } else {
             app.preferences.tablet_layout = true;
             app.preferences.pencil_mode = true;
@@ -50,6 +56,12 @@ impl IpadApp {
         }
         app.set_ui_host(solidcraft_ui_egui::UiHost::Touch);
         solidcraft_ui_egui::prefs::apply_new_design(&mut app);
+        // Start the tablet workspace with room for the model. The real panels remain
+        // available through their corner buttons and retain their saved contents.
+        if prefs.is_none() {
+            app.ui.show_browser = false;
+            app.ui.show_timeline = false;
+        }
         // Explicit development launch option, matching the desktop's sample model.
         if std::env::args().any(|arg| arg == "--sample") {
             match app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -106,7 +118,7 @@ impl eframe::App for IpadApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // eframe's root Ui covers the whole drawable surface. Keep controls inside UIKit's
-        // safe area so the status bar and home indicator never cover CAD actions.
+        // safe area so window controls and the home indicator never cover CAD actions.
         let content = ui.ctx().content_rect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             ui.set_clip_rect(content);
@@ -177,6 +189,8 @@ fn main() -> eframe::Result {
     if !cfg!(target_os = "ios") {
         return Err(eframe::Error::AppCreation("Run solidcraft-ios in an iPad Simulator or on a signed iPad".into()));
     }
+    solidcraft_engine::kernel::start();
+    solidcraft_engine::kernel::rigor::follow_designs();
     solidcraft_ui_egui::i18n::install();
     solidcraft_look::install_tables();
     solidcraft_ui_egui::workspace::install_tabs();

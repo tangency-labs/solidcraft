@@ -220,6 +220,9 @@ mod ipad {
             let mut h = Harness::new();
             h.app.home.open = false;
             h.app.preferences.tablet_layout = true;
+            h.app.set_ui_host(solidcraft_ui_egui::UiHost::Touch);
+            h.app.ui.show_browser = false;
+            h.app.ui.show_timeline = false;
             h.app.preferences.pencil_mode = true;
             h.app.preferences.touchscreen_navigation = true;
             h.app.preferences.ribbon_tabs_only = false;
@@ -291,6 +294,100 @@ mod ipad {
             self.frames(3);
         }
 
+        fn swipe(&mut self, bounds: Rect, down: bool) {
+            let top = bounds.top() + 80.0;
+            let bottom = bounds.bottom() - 64.0;
+            assert!(bottom - top >= 48.0, "the scroll surface needs a usable finger gesture: {bounds:?}");
+            // Short, deliberate swipes let each 48 pt row become visible between gestures;
+            // a full-height fling can skip an entire section on the larger iPads.
+            let distance = (bottom - top).min(180.0);
+            let (start, end) = if down { (top, top + distance) } else { (bottom, bottom - distance) };
+            for step in 0..=24 {
+                let pos = egui::pos2(bounds.center().x, egui::lerp(start..=end, step as f32 / 24.0));
+                let (phase, native_phase) = match step {
+                    0 => (egui::TouchPhase::Start, Phase::Down),
+                    24 => (egui::TouchPhase::End, Phase::Up),
+                    _ => (egui::TouchPhase::Move, Phase::Move),
+                };
+                let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+                input.push(PointerEvent::new(Source::Touch, 2, native_phase, pos, 0.0));
+                input.note_touch_source(egui::TouchId(2), Source::Touch);
+                let mut events = vec![
+                    egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None },
+                    egui::Event::PointerMoved(pos),
+                ];
+                if matches!(step, 0 | 24) {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: step == 0,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                if step == 24 {
+                    events.push(egui::Event::PointerGone);
+                }
+                self.frame(events, input);
+            }
+            self.frames(24);
+        }
+
+        fn scroll_surface(&self, sheet: bool) -> Rect {
+            rect_of(if sheet { "tablet:sheet:scroll" } else { "tablet:tools:scroll" }).expect("the scroll surface is open")
+        }
+
+        fn reveal(&mut self, handle: &str, sheet: bool) -> Rect {
+            if let Some(rect) = rect_of(handle) {
+                return self.target_in(handle, rect, sheet);
+            }
+            // Walk down the actual list, then back up if a repeated workflow needs an earlier row.
+            for down in [false, true] {
+                for _ in 0..24 {
+                    self.swipe(self.scroll_surface(sheet), down);
+                    if let Some(rect) = rect_of(handle) {
+                        return self.target_in(handle, rect, sheet);
+                    }
+                }
+            }
+            panic!("the real scroll surface never exposed {handle} at {:?}", self.size);
+        }
+
+        fn target_in(&self, handle: &str, rect: Rect, sheet: bool) -> Rect {
+            let target = self.target(handle);
+            assert_eq!(rect, target);
+            assert!(self.scroll_surface(sheet).contains_rect(target), "{handle} escaped its scroll surface");
+            target
+        }
+
+        fn open_tools(&mut self) {
+            if rect_of("tablet:tools:hide").is_none() {
+                self.tap("tablet:tools:tabs");
+            }
+            self.target("tablet:tools:hide");
+        }
+
+        fn section(&mut self, id: &str) {
+            self.open_tools();
+            let handle = format!("tablet:section:{id}");
+            let rect = self.reveal(&handle, false);
+            self.tap_at(rect.center());
+        }
+
+        fn tool(&mut self, id: &str) -> Rect {
+            self.open_tools();
+            self.reveal(&format!("toolbar:{id}"), false)
+        }
+
+        fn sheet_row(&mut self, id: &str) -> Rect {
+            self.reveal(&format!("tablet:sheet:{id}"), true)
+        }
+
+        fn menu_pick(&mut self, id: &str) {
+            self.tap("tablet:header:menu");
+            let row = self.sheet_row(id);
+            self.tap_at(row.center());
+        }
+
         fn rectangle(&mut self) {
             self.h.app.run("sketch.create", json!({"plane":"XY", "name":"S"})).unwrap();
             self.h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[40,30]})).unwrap();
@@ -313,28 +410,82 @@ mod ipad {
             ipad.h.app.session.doc_mut().name = "Montagevorrichtung – verstellbare Anschlagplatte für Präzisionsbohrungen".into();
             ipad.frames(3);
             let header = rect_of("tablet:header").unwrap();
-            let controls = [
-                "tablet:header:home",
-                "tablet:header:file",
-                "tablet:header:save",
-                "tablet:header:undo",
-                "tablet:header:redo",
-                "tablet:header:documents",
-                "tablet:input_mode",
-                "tablet:header:settings",
-            ]
-            .map(|handle| ipad.target(handle));
+            let controls = ["tablet:header:home", "tablet:header:documents", "tablet:header:workspace", "tablet:header:search", "tablet:header:menu"]
+                .map(|handle| ipad.target(handle));
             assert!(controls.iter().all(|rect| header.contains_rect(*rect)));
             disjoint(&controls);
+            let history = [ipad.target("tablet:header:undo"), ipad.target("tablet:header:redo")];
+            disjoint(&controls.into_iter().chain(history).collect::<Vec<_>>());
             let nav = ["fit", "home", "selection_mode", "visual_style", "display"].map(|id| ipad.target(&format!("nav:slot:{id}")));
             disjoint(&nav);
             assert!(header.top() >= 24.0);
-            let ribbon = rect_of("toolbar").unwrap();
-            assert!(ipad.h.ctx.content_rect().contains_rect(ribbon));
-            let capacity = solidcraft_ui_egui::panel_runtime::egui_rect(ipad.h.app.universal_panel_frame().unwrap().layout.capacity);
-            assert!(capacity.top() >= ribbon.bottom(), "panels must not cover the ribbon");
-            ipad.tap("tablet:input_mode");
-            assert!(!ipad.h.app.preferences.pencil_mode, "the visible German mode control accepts a finger tap");
+            let tools = rect_of("tablet:tools").unwrap();
+            assert!(ipad.h.ctx.content_rect().contains_rect(tools));
+            assert!(!header.intersects(tools), "the vertical list leaves the app bar clear");
+            disjoint(&[tools, ipad.target("tablet:view.browser"), ipad.target("tablet:view.timeline")]);
+            let frame = ipad.h.app.universal_panel_frame().unwrap();
+            let render = solidcraft_ui_egui::panel_runtime::egui_rect(frame.layout.render_domain);
+            assert_eq!(render.top(), ipad.h.ctx.content_rect().top(), "the model reaches behind the floating header; no edge bar reserves a band");
+            let history_card = rect_of("tablet:history").unwrap();
+            assert!(history_card.left() > header.right());
+            assert_eq!(history_card.top(), header.top());
+            assert!(header.width() < render.width(), "only the floating card occupies the top edge");
+            ipad.menu_pick("input_mode");
+            assert!(!ipad.h.app.preferences.pencil_mode, "the German mode control in Menu accepts a finger tap");
+        }
+    }
+
+    #[test]
+    fn selection_dots_follow_engine_picks_in_the_rail_and_full_section() {
+        use solidcraft_engine::Sel;
+        for theme in ["light", "dark"] {
+            let mut ipad = Ipad::new(1133.0, 744.0);
+            ipad.h.app.preferences.theme = theme.into();
+            ipad.h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            ipad.h.app.session.selection.clear();
+            ipad.frames(4);
+            let dot = |ipad: &Ipad, rect: Rect| -> Option<Pos2> {
+                let t = solidcraft_theme::Tokens::get();
+                ipad.h.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) if circle.radius == t.space_3 && circle.fill == t.accent && rect.contains(circle.center) => {
+                        Some(circle.center)
+                    }
+                    _ => None,
+                })
+            };
+            ipad.tool("solid.fillet");
+            ipad.frames(240); // Let the real reveal swipe settle before comparing selection layouts.
+            let initial = ipad.tool("solid.fillet");
+            assert!(dot(&ipad, initial).is_none());
+            ipad.h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Default::default() }];
+            ipad.frames(3);
+            let fillet = ipad.tool("solid.fillet");
+            assert_eq!(fillet, initial, "selection does not move the tool");
+            assert!(dot(&ipad, fillet).is_some());
+            let chamfer = ipad.tool("solid.chamfer");
+            assert!(dot(&ipad, chamfer).is_some());
+            let shell = ipad.tool("solid.shell");
+            assert!(dot(&ipad, shell).is_none());
+            ipad.section("catalog/model/modify");
+            let fillet = ipad.tool("solid.fillet");
+            assert!(dot(&ipad, fillet).is_some(), "expanded sections use the same selection hint");
+            ipad.h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 0, point: Default::default() }];
+            ipad.frames(3);
+            let shell = ipad.tool("solid.shell");
+            assert!(dot(&ipad, shell).is_some());
+            ipad.h.app.session.selection.clear();
+            ipad.frames(3);
+            let shell = ipad.tool("solid.shell");
+            assert!(dot(&ipad, shell).is_none());
+            ipad.h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Default::default() }];
+            ipad.frames(3);
+            let fillet = ipad.tool("solid.fillet");
+            ipad.tap_at(dot(&ipad, fillet).unwrap());
+            assert_eq!(
+                ipad.h.call("ui.inspect", json!({}))["result"]["dialog"]["command"],
+                "solid.fillet",
+                "the indicator belongs to the full action target"
+            );
         }
     }
 
@@ -343,21 +494,49 @@ mod ipad {
         for (width, height) in SIZES {
             let mut ipad = Ipad::new(width, height);
             ipad.rectangle();
-            let ribbon = rect_of("toolbar").unwrap();
-            let finish = ipad.target("button:sketch.finish");
-            let cancel = ipad.target("button:sketch.cancel");
-            assert!(ribbon.contains_rect(finish) && ribbon.contains_rect(cancel));
+            ipad.section("catalog/sketch/finish_sketch");
+            ipad.tool("sketch.finish");
+            let cancel = ipad.tool("sketch.cancel");
+            // Re-read after scrolling so the tap never uses a stale row position.
+            let finish = ipad.target("toolbar:sketch.finish");
             disjoint(&[finish, cancel]);
-            ipad.tap("button:sketch.finish");
+            ipad.tap_at(finish.center());
             assert!(ipad.h.app.session.active_sketch.is_none());
             let saved = ipad.h.app.session.doc.to_json();
             ipad.h.app.run("sketch.edit", json!({"sketch":"S"})).unwrap();
             ipad.h.app.run("sketch.line", json!({"points":[[0,50],[30,50]], "infer":false})).unwrap();
             ipad.resize(height, width);
             disjoint(&[ipad.target("view:confirm:ok"), ipad.target("view:confirm:cancel")]);
-            ipad.tap("button:sketch.cancel");
+            ipad.section("catalog/sketch/finish_sketch");
+            let cancel = ipad.tool("sketch.cancel");
+            ipad.tap_at(cancel.center());
             assert!(ipad.h.app.session.active_sketch.is_none());
             assert_eq!(ipad.h.app.session.doc.to_json(), saved, "Cancel restores this sketch edit, at {width} x {height}");
+        }
+    }
+
+    #[test]
+    fn tapping_search_requests_the_keyboard_and_keeps_touch_results_above_it() {
+        for (width, height) in SIZES {
+            let mut ipad = Ipad::new(width, height);
+            ipad.tap("tablet:header:search");
+            ipad.frames(12);
+            assert!(ipad.h.app.ui.palette_open);
+            assert!(
+                ipad.h.output.ime.is_some(),
+                "an explicit Search tap requests native text entry at {width} x {height}, focus={:?}",
+                ipad.h.ctx.memory(|m| m.focused())
+            );
+            ipad.bottom = if width > height { 443.0 } else { 340.0 };
+            ipad.frames(5);
+            ipad.frame(vec![egui::Event::Text("extrude".into())], PointerFrame { native_touch_pointer: true, ..Default::default() });
+            ipad.frames(5);
+            assert_eq!(ipad.h.app.sbox.text, "extrude");
+            ipad.target("palette:search");
+            let results = solidcraft_ui_registry::handles("menu:");
+            assert!(!results.is_empty(), "the live search has command results");
+            let content = ipad.h.ctx.content_rect();
+            assert!(results.iter().any(|(id, _)| rect_of(id).is_some_and(|rect| rect.height() >= 48.0 && content.contains_rect(rect))));
         }
     }
 
@@ -367,49 +546,45 @@ mod ipad {
             let mut ipad = Ipad::new(width, height);
             ipad.h.app.session.doc_mut().name = "Schweißvorrichtung mit austauschbaren Positionieranschlägen und Sicherheitsabdeckung".into();
             ipad.frames(3);
+            let before = ipad.h.app.ui.show_browser;
             ipad.tap("tablet:header:documents");
-            let document = ipad.target("tablet:document:0");
+            let document = ipad.sheet_row("document:0");
+            assert!(ipad.h.ctx.content_rect().contains_rect(document));
+            ipad.resize(height, width);
+            let document = ipad.sheet_row("document:0");
+            ipad.tap_at(document.center());
+            assert_eq!(ipad.h.app.docs.active, 0, "the rotated document row still selects its design");
+            assert_eq!(ipad.h.app.ui.show_browser, before, "selecting a document must not toggle Browser");
             let browser = ipad.target("tablet:view.browser");
             let history = ipad.target("tablet:view.timeline");
-            disjoint(&[document, browser, history]);
-            ipad.resize(height, width);
-            disjoint(&[ipad.target("tablet:document:0"), ipad.target("tablet:view.browser"), ipad.target("tablet:view.timeline")]);
-            let before = ipad.h.app.ui.show_browser;
-            ipad.tap("tablet:view.browser");
-            assert_eq!(ipad.h.app.ui.show_browser, !before, "the menu remains interactive after rotation");
-            assert_eq!(ipad.h.app.docs.active, 0, "the adjacent document row must not receive the tap");
+            disjoint(&[browser, history]);
+            ipad.tap_at(browser.center());
+            assert_eq!(ipad.h.app.ui.show_browser, !before, "the corner action remains interactive after rotation");
+            assert_eq!(ipad.h.app.docs.active, 0, "the Browser action does not change the document");
         }
     }
 
     #[test]
-    fn active_dimension_toggles_identically_from_the_full_ribbon_and_the_collapsed_mini_group() {
-        for (collapsed, ends_tool) in [(false, true), (true, true), (false, false), (true, false)] {
-            let mut ipad = if collapsed { Ipad::new(1133.0, 744.0) } else { Ipad::new(1376.0, 1032.0) };
+    fn active_dimension_toggles_identically_from_the_overview_and_full_section() {
+        for (full_section, ends_tool) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut ipad = if full_section { Ipad::new(1133.0, 744.0) } else { Ipad::new(1376.0, 1032.0) };
             ipad.h.app.preferences.language = "en".into();
             ipad.h.app.preferences.ribbon_click_ends_tool = ends_tool;
             ipad.h.app.preferences.ribbon_menus_skip_pinned = false;
             ipad.rectangle();
             let sketch = ipad.h.app.session.active_sketch;
             let before = ipad.h.app.session.doc.to_json();
+            if full_section {
+                ipad.section("catalog/sketch/constrain");
+            }
             for activation in 0..2 {
-                if collapsed {
-                    assert!(rect_of("button:sketch.dimension").is_none(), "the mini must exercise the collapsed group, not a full command button");
-                    let group =
-                        solidcraft_ui_egui::scenario::handle_at("collapsed:SKETCH:CONSTRAIN").expect("the mini constraint group is collapsed");
-                    ipad.tap_at(group);
-                    let menu = rect_of("toolbar_dropdown").expect("the native finger tap opens the constraint group");
-                    let command = rect_of("dropdown:sketch.dimension").expect("the shared group menu contains Dimension");
-                    assert!(menu.contains_rect(command) && ipad.h.ctx.content_rect().contains_rect(command));
-                    ipad.tap_at(command.center());
-                    assert!(rect_of("toolbar_dropdown").is_none(), "choosing a command closes the menu");
-                } else {
-                    ipad.tap("button:sketch.dimension");
-                }
+                let command = ipad.tool("sketch.dimension");
+                ipad.tap_at(command.center());
                 let expected = if activation == 0 || !ends_tool { Some("sketch.dimension") } else { None };
                 assert_eq!(
                     ipad.h.app.tool.as_ref().map(|tool| tool.cmd),
                     expected,
-                    "collapsed {collapsed}, preference {ends_tool}, activation {activation}"
+                    "full section {full_section}, preference {ends_tool}, activation {activation}"
                 );
                 assert_eq!(ipad.h.app.session.active_sketch, sketch, "ending the dimension tool keeps the sketch open");
                 assert_eq!(ipad.h.app.session.doc.to_json(), before, "starting or ending a tool does not alter its geometry");
@@ -432,7 +607,7 @@ mod ipad {
             // A real finger action makes the value editor use the same number pad as iPad.
             ipad.tap("nav:slot:fit");
             assert!(matches!(ipad.h.app.pointers.latest(), Some((Source::Touch, _))), "the native tap retains its touch source between frames");
-            let ribbon_height = rect_of("toolbar").unwrap().height();
+            let header_height = rect_of("tablet:header").unwrap().height();
             let original = ipad.h.app.session.doc.param(&param).unwrap().expr.clone();
             for commit in [false, true] {
                 solidcraft_ui_egui::dim_view::edit_param(&ipad.h.app, &param);
@@ -463,7 +638,7 @@ mod ipad {
                 ipad.bottom = 20.0;
                 ipad.frames(5);
                 assert!(solidcraft_ui_egui::dim_view::editing(), "hiding the keyboard does not answer the value editor");
-                assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height, "the ribbon restores even while its value editor stays open");
+                assert_eq!(rect_of("tablet:header").unwrap().height(), header_height, "the header restores even while its value editor stays open");
                 ipad.bottom = keyboard_bottom;
                 ipad.frames(5);
                 ipad.frame(vec![egui::Event::Text("45".into())], PointerFrame { native_touch_pointer: true, ..Default::default() });
@@ -476,7 +651,7 @@ mod ipad {
                 assert_eq!(ipad.h.ctx.content_rect().bottom(), height - 20.0, "keyboard dismissal restores the full safe area");
                 assert_eq!(ipad.h.ctx.viewport_rect().size(), vec2(width, height), "the drawable surface was not resized");
                 assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded);
-                assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height, "keyboard dismissal restores the saved ribbon layout");
+                assert_eq!(rect_of("tablet:header").unwrap().height(), header_height, "keyboard dismissal restores the header layout");
             }
         }
     }
@@ -511,7 +686,7 @@ mod ipad {
             ipad.h.app.run("sketch.finish", json!({})).unwrap();
             ipad.frames(5);
             let before = ipad.h.app.session.doc.to_json();
-            let ribbon_height = rect_of("toolbar").unwrap().height();
+            let header_height = rect_of("tablet:header").unwrap().height();
             ipad.h.app.start("solid.extrude");
             ipad.h.settle();
             ipad.frames(5);
@@ -550,25 +725,45 @@ mod ipad {
             ipad.bottom = 20.0;
             ipad.frames(5);
             assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded);
-            assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height);
+            assert_eq!(rect_of("tablet:header").unwrap().height(), header_height);
         }
     }
 
     #[test]
-    fn folded_ribbon_keeps_its_tools_reachable_after_a_portrait_landscape_change() {
+    fn open_panels_leave_the_tucked_tool_handle_and_floating_header_clear() {
+        for (width, height) in SIZES {
+            let mut ipad = Ipad::new(width, height);
+            for panel in ["browser", "timeline"] {
+                ipad.tap(&format!("tablet:view.{panel}"));
+                let bounds = rect_of(if panel == "browser" { "browser:card" } else { "history:card" }).unwrap();
+                let tools = rect_of("tablet:tools").unwrap();
+                assert!(!bounds.intersects(tools), "{panel} overlaps the tucked tool handle at {width} x {height}: {bounds:?} / {tools:?}");
+                assert!(!bounds.intersects(rect_of("tablet:header").unwrap()));
+                assert!(!bounds.intersects(rect_of("tablet:history").unwrap()));
+                assert!(ipad.h.ctx.content_rect().contains_rect(bounds));
+                ipad.tap("tablet:tools:tabs");
+                assert!(rect_of("tablet:tools:hide").is_some(), "the handle restores the tools");
+            }
+        }
+    }
+
+    #[test]
+    fn tucked_tool_list_keeps_its_commands_reachable_after_a_portrait_landscape_change() {
         for (width, height) in SIZES.into_iter().step_by(2) {
             let mut ipad = Ipad::new(width, height);
             ipad.h.app.preferences.ribbon_tabs_only = true;
             ipad.frames(5);
-            ipad.tap("tab:MODEL");
-            assert!(rect_of("ribbon:open").is_some());
+            ipad.tap("tablet:tools:hide");
+            assert!(rect_of("tablet:tools:hide").is_none(), "the list tucks after a finger tap");
+            ipad.tap("tablet:tools:tabs");
+            assert!(rect_of("tablet:tools:hide").is_some());
             ipad.resize(height, width);
-            let open = rect_of("ribbon:open").expect("rotation does not dismiss a ribbon opened by touch");
-            let create = ipad.target("button:sketch.create");
-            assert!(open.contains_rect(create), "Create Sketch is not clipped by the open ribbon");
-            ipad.tap("button:sketch.create");
-            assert!(ipad.h.app.dialog.is_some(), "the tool runs through the resized ribbon");
-            assert!(rect_of("ribbon:open").is_none());
+            assert!(rect_of("tablet:tools:hide").is_some(), "rotation does not tuck a list opened by touch");
+            let create = ipad.tool("sketch.create");
+            ipad.tap_at(create.center());
+            assert!(ipad.h.app.dialog.is_some(), "the real Create Sketch dialog starts after rotation");
+            assert!(rect_of("tablet:tools:hide").is_none(), "starting a command tucks the list");
+            assert!(ipad.h.app.preferences.ribbon_tabs_only, "tablet placement preserves the desktop ribbon preference");
         }
     }
 
@@ -581,7 +776,7 @@ mod ipad {
                     ipad.tap("tablet:header:home");
                     assert!(ipad.h.app.home.open);
                 }
-                ipad.tap("tablet:header:settings");
+                ipad.menu_pick("preferences");
                 assert!(ipad.h.app.prefs_window.shell.open);
                 let preferences = ipad.h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("sc_prefs"))).unwrap();
                 assert!(ipad.h.ctx.content_rect().contains_rect(preferences), "German settings are clipped at {width} x {height}: {preferences:?}");

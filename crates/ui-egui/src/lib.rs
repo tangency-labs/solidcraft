@@ -462,6 +462,7 @@ mod status_bar;
 #[cfg(test)]
 mod sweep_dialog_tests;
 mod tablet;
+mod tablet_workspace;
 pub(crate) mod test_boat;
 pub mod theme;
 pub use solidcraft_ui_kit::theme_accent;
@@ -5943,6 +5944,7 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let _touch_components = ui_kit::touch::host_style(ui.ctx(), tablet::chrome(self));
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);

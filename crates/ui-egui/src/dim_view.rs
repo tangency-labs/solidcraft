@@ -1642,6 +1642,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     DRAFT_TEXT.with(|d| d.set(None));
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
+    // Shell coverage includes the dimension's corner answers, which read EDIT.
+    // Resolve the pointer before borrowing EDIT mutably to update its live draft.
+    let pointer =
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p) && !over_orientation_control(*p) && !crate::shell::covered(app, *p));
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
         if edit.as_ref().and_then(|e| e.draft.as_ref()).is_some_and(|d| !d.valid(app)) {
@@ -1658,9 +1662,6 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The text follows the pointer once it leaves the pick on the open canvas. Hovering
             // a covering panel (such as the Sketch Palette's orientation row) keeps the
             // text where it is rather than snapping it to the stale pick hover (#26398).
-            let pointer = ui
-                .input(|i| i.pointer.hover_pos())
-                .filter(|p| proj.rect.contains(*p) && !over_orientation_control(*p) && !crate::shell::covered(app, *p));
             if !live.moved && pointer.is_some_and(|p| live.origin.is_none_or(|o| o.distance(p) > 4.0)) {
                 live.moved = true;
             }
@@ -3357,6 +3358,39 @@ mod tests {
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("radius"));
         h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    #[test]
+    fn a_live_tablet_dimension_switches_to_the_system_keyboard_with_corner_answers() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        let mut finger = PointerFrame::default();
+        finger.push(PointerEvent::new(Source::Touch, 1, Phase::Up, egui::pos2(4.0, 4.0), 0.0));
+        h.frame_with_input(vec![], finger);
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        h.frames(2);
+        assert!(editing() && pad_shown() && h.output.ime.is_none());
+        assert!(crate::scenario::rect_of("view:confirm:ok").is_some());
+        let keyboard = solidcraft_ui_registry::handles("dialog:button:").into_iter().find(|(id, _)| id.ends_with(":Keyboard")).unwrap().1;
+        h.step(&json!({"click":[keyboard.x,keyboard.y]})).unwrap();
+        h.frames(3);
+        assert!(editing() && !pad_shown() && h.output.ime.is_some(), "switching keyboards preserves the draft and its corner answers");
+        h.step(&json!({"text":"25"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(!editing());
+        let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let param = sketch.constraints.iter().find_map(|constraint| constraint.param.as_deref()).unwrap();
+        assert_eq!(h.app.session.doc.param(param).unwrap().expr, "25");
         cancel();
     }
 

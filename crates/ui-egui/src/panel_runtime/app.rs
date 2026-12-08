@@ -1753,13 +1753,16 @@ impl crate::SolveApp {
         } else {
             None
         };
-        let cards = if !self.embedded {
+        let cards = if !self.embedded && !crate::tablet_workspace::active(self) {
             let cards = crate::toolbar::shell_cards(self, placement);
             placement.min.y = cards.bottom.min(placement.bottom()).max(placement.top());
             vec![cards.workspace, cards.ribbon]
         } else {
             Vec::new()
         };
+        if crate::tablet_workspace::active(self) {
+            placement.min.y = crate::tablet_workspace::panel_top(placement);
+        }
         let gap = crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Panel).gap();
         placement.min.x += gap.min(placement.width() / 2.0);
         placement.max.x -= gap.min(placement.width());
@@ -1869,6 +1872,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::tablet_workspace::prepare(self, ui.ctx(), render_domain);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);

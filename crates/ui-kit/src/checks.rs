@@ -74,6 +74,12 @@ fn check_row(ui: &mut Ui, label: &str, icon: &str, value: &mut bool, mixed: bool
     if super::settings_search::querying(ui) && !super::settings_search::visible(ui, &[label]) {
         return super::settings_search::hidden_response(ui);
     }
+    if crate::touch::active(ui.ctx()) && !mixed && icon.is_empty() {
+        let response = crate::touch::switch(ui, ui.make_persistent_id(("check", label)), label, value);
+        super::settings_search::remember(ui, label, response.rect);
+        super::settings_search::follow(ui, label, response.rect);
+        return response;
+    }
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
     let gap = if label.is_empty() { 0.0 } else { t.space_6 };
@@ -134,13 +140,18 @@ pub fn switch_size() -> egui::Vec2 {
 
 /// A slide switch (a knob in a pill) at an explicit rect, for a settings card's on/off.
 pub fn switch_at(ui: &mut Ui, rect: Rect, label: &str, value: &mut bool) -> Response {
-    let t = Tokens::get();
     let mut response = ui.interact(rect, ui.make_persistent_id(("switch", label)), egui::Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
     }
-    let on = *value;
+    paint_switch(ui, rect, &response, *value);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label));
+    response.backing_on_hover_text(label)
+}
+
+pub(super) fn paint_switch(ui: &Ui, rect: Rect, response: &Response, on: bool) {
+    let t = Tokens::get();
     let fill = if on {
         t.form_primary_fill
     } else if response.hovered() {
@@ -151,7 +162,7 @@ pub fn switch_at(ui: &mut Ui, rect: Rect, label: &str, value: &mut bool) -> Resp
     ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
     let knob = rect.height() / 2.0 - t.space_2;
     let x = if on { rect.right() - t.space_2 - knob } else { rect.left() + t.space_2 + knob };
-    ui.painter().circle_filled(pos2(x, rect.center().y), knob, if on { t.on_accent } else { t.form_ink });
+    ui.painter().circle_filled(pos2(x, rect.center().y), knob, if on || rect.width() >= t.space_24 * 2.0 { t.on_accent } else { t.form_ink });
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(t.space_2),
@@ -160,8 +171,6 @@ pub fn switch_at(ui: &mut Ui, rect: Rect, label: &str, value: &mut bool) -> Resp
             egui::StrokeKind::Outside,
         );
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
-    response.backing_on_hover_text(label)
 }
 
 /// A checkbox at an explicit square, for vertically centred settings-card actions.

@@ -1715,6 +1715,11 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
 }
 
 pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if crate::tablet_workspace::active(app) {
+        crate::workspace::sync_context(app);
+        crate::tablet_workspace::show(app, ui);
+        return;
+    }
     let t = Tokens::get();
     crate::workspace::sync_context(app);
     let layout = app.ui.layout;

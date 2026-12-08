@@ -137,6 +137,10 @@ pub struct Item {
     pub checked: Option<bool>,
     pub radio: bool,
     pub selected: bool,
+    /// Selection-aware actions reserve a trailing indicator slot. `Some(true)` marks an
+    /// enabled action whose inputs match the current selection; it is not a toggle state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_applicable: Option<bool>,
     pub danger: bool,
     pub accent: Option<String>,
     /// Additional complete control-channel handles, independent of translated labels.
@@ -188,6 +192,7 @@ impl Default for Item {
             checked: None,
             radio: false,
             selected: false,
+            selection_applicable: None,
             danger: false,
             accent: None,
             aliases: Vec::new(),
@@ -692,8 +697,21 @@ impl<'a> MenuItem<'a> {
         let indent = t.space_16 * self.indent.min(16) as f32;
         // Explicit touch-sized rows keep the same painter with a larger icon and label gutter.
         let touch = r.height() >= t.space_24 * 2.0;
-        let icon_side = if touch { t.space_24 } else { t.space_16 };
-        let icon_slot = if touch { icon_side + t.space_16 } else { t.control_height };
+        let tablet = crate::touch::active(ui.ctx());
+        let icon_side = if tablet {
+            t.space_16 + t.space_2
+        } else if touch {
+            t.space_24
+        } else {
+            t.space_16
+        };
+        let icon_slot = if tablet {
+            t.space_24 + t.space_8
+        } else if touch {
+            icon_side + t.space_16
+        } else {
+            t.control_height
+        };
         let icon = Rect::from_center_size(pos2(r.left() + indent + icon_slot / 2.0, r.center().y), vec2(icon_side, icon_side));
         if let Some(on) = self.checked.filter(|_| self.icon.is_blank()) {
             if self.radio {

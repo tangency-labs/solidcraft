@@ -52,7 +52,7 @@ fi
 # Native tests execute the production shared UI with typed iOS input frames. The broader
 # host pass also includes the private dimension, history and navigation regression modules.
 ui_filter='package(solidcraft-ios) | test(tablet_) | test(ipad)'
-ui_args=(-p solidcraft-ios -p solidcraft-ui-egui --bins --test workspace --test ui_layout --test scenarios)
+ui_args=(-p solidcraft-ios -p solidcraft-ui-egui --bins --test workspace --test integration)
 if [[ "$mode" == host ]]; then
     ui_args+=(--lib)
     ui_filter+=' | test(input_sources::tests) | test(pencil) | test(trim_drag_ui_tests) | test(dim_view::tests) | test(navigation::tests) | test(view_confirm) | test(extrude_edit_tests::undo_) | test(sketch_shortcut_tests::spline_) | test(save_job::tests) | test(recovery_ui::tests)'
