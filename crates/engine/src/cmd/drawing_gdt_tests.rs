@@ -556,8 +556,8 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
 }
 
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes the datums and frames as AP242 semantic PMI
-/// on the faces they control (the hole's position on its Ø dimension's cylinder), lists what it
-/// can't write yet (a datum on an edge), and the file still imports as the same box.
+/// on the faces and edges they control (the hole's position on its Ø dimension's cylinder, datum D
+/// on an edge's `EDGE_CURVE`), and the file still imports as the same box.
 #[test]
 fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_rest() {
     let mut s = model_fixture();
@@ -590,15 +590,13 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     assert_eq!(
         (reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64(), reply["pmi"]["dimensions"].as_u64()),
-        (Some(3), Some(2), Some(1)),
+        (Some(4), Some(2), Some(1)),
         "{reply}"
     );
-    let not_written = reply["pmi"]["not_written"].as_array().unwrap();
-    assert_eq!(not_written.len(), 1, "{reply}");
-    assert!(not_written[0].as_str().unwrap().contains("on an edge"), "{reply}");
+    assert!(reply["pmi"].get("not_written").is_none(), "nothing is left out: {reply}");
     let text = std::fs::read_to_string(&path).unwrap();
     for (entity, count) in
-        [("DATUM(", 3), ("DATUM_FEATURE(", 3), ("FLATNESS_TOLERANCE(", 1), ("POSITION_TOLERANCE(", 1), ("DATUM_SYSTEM(", 1), ("TOLERANCE_ZONE(", 1)]
+        [("DATUM(", 4), ("DATUM_FEATURE(", 4), ("FLATNESS_TOLERANCE(", 1), ("POSITION_TOLERANCE(", 1), ("DATUM_SYSTEM(", 1), ("TOLERANCE_ZONE(", 1)]
     {
         assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
     }
@@ -612,6 +610,48 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!plain_text.contains("DATUM"));
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
+}
+
+/// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
+/// feature and the straightness frame's toleranced feature each have one usage, of an
+/// `EDGE_CURVE`, the frame's a different one from the datum's.
+#[test]
+fn step_export_with_pmi_writes_datums_and_frames_on_edges_on_their_edge_curves() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 30]}}, "at": [20, 40]}));
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 0]}}, "at": [20, -20], "characteristic": "straightness", "tolerance_mm": 0.02}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-edges-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(1), Some(1)), "{reply}");
+    assert!(reply["pmi"].get("not_written").is_none(), "nothing is left out: {reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let items = |aspect: u64| -> Vec<u64> {
+        named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+            .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+            .collect()
+    };
+    let features = named("DATUM_FEATURE");
+    let [(feature, _)] = features.as_slice() else { panic!("one datum feature\n{text}") };
+    let tolerances = named("STRAIGHTNESS_TOLERANCE");
+    let [(_, tolerance)] = tolerances.as_slice() else { panic!("one straightness tolerance\n{text}") };
+    let (datum_edges, frame_edges) = (items(*feature), items(tolerance.params()[3].as_ref_id().unwrap()));
+    assert_eq!((datum_edges.len(), frame_edges.len()), (1, 1), "{text}");
+    assert_ne!(datum_edges, frame_edges);
+    for id in datum_edges.iter().chain(&frame_edges) {
+        assert_eq!(ex.get(*id).unwrap().name(), "EDGE_CURVE", "{text}");
+    }
 }
 
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
