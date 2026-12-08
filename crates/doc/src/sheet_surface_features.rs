@@ -6851,6 +6851,7 @@ mod tests {
             corner_relief_shape: None,
             corner_relief: None,
             height_from: None,
+            profile: None,
             bend_relief_shape: None,
             corners: Vec::new(),
             offset: None,
