@@ -18,94 +18,9 @@ thread_local! {
 /// edges is a different question with its own, tighter angle (`smooth_edges::ANGLE`, half a degree).
 pub const TANGENT_CHAIN: f64 = 2.0 * std::f64::consts::PI / 180.0;
 
-/// Axis-aligned bounding box.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Aabb3 {
-    pub min: Vec3,
-    pub max: Vec3,
-}
-
-impl Default for Aabb3 {
-    fn default() -> Self {
-        Aabb3::EMPTY
-    }
-}
-
-impl Aabb3 {
-    pub const EMPTY: Aabb3 = Aabb3 {
-        min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-        max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-    };
-    pub fn is_empty(&self) -> bool {
-        !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
-    }
-    pub fn add(&mut self, p: Vec3) {
-        if p.is_finite() {
-            self.min = self.min.min(p);
-            self.max = self.max.max(p);
-        }
-    }
-    pub fn union(&self, o: &Aabb3) -> Aabb3 {
-        if self.is_empty() {
-            return *o;
-        }
-        if o.is_empty() {
-            return *self;
-        }
-        Aabb3 { min: self.min.min(o.min), max: self.max.max(o.max) }
-    }
-    pub fn center(&self) -> Vec3 {
-        if self.is_empty() { Vec3::ZERO } else { (self.min + self.max) * 0.5 }
-    }
-    pub fn size(&self) -> Vec3 {
-        if self.is_empty() { Vec3::ZERO } else { self.max - self.min }
-    }
-    pub fn diagonal(&self) -> f64 {
-        self.size().len()
-    }
-    /// The box grown by `by` on every side; an empty box stays empty.
-    pub fn inflated(&self, by: f64) -> Aabb3 {
-        if self.is_empty() {
-            return *self;
-        }
-        let d = Vec3::new(by, by, by);
-        Aabb3 { min: self.min - d, max: self.max + d }
-    }
-    /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
-    pub fn contains(&self, p: Vec3) -> bool {
-        p.x >= self.min.x && p.y >= self.min.y && p.z >= self.min.z && p.x <= self.max.x && p.y <= self.max.y && p.z <= self.max.z
-    }
-    /// The box both hold: empty when they do not meet.
-    pub fn intersection(&self, o: &Aabb3) -> Aabb3 {
-        Aabb3 { min: self.min.max(o.min), max: self.max.min(o.max) }
-    }
-    /// Whether the two boxes share a point (never when either is empty).
-    pub fn meets(&self, o: &Aabb3) -> bool {
-        self.min.x <= o.max.x
-            && o.min.x <= self.max.x
-            && self.min.y <= o.max.y
-            && o.min.y <= self.max.y
-            && self.min.z <= o.max.z
-            && o.min.z <= self.max.z
-    }
-}
-
-/// The box around the finite points (non-finite ones are skipped, as [`Aabb3::add`] does).
-impl FromIterator<Vec3> for Aabb3 {
-    fn from_iter<I: IntoIterator<Item = Vec3>>(points: I) -> Aabb3 {
-        let mut b = Aabb3::EMPTY;
-        b.extend(points);
-        b
-    }
-}
-
-impl Extend<Vec3> for Aabb3 {
-    fn extend<I: IntoIterator<Item = Vec3>>(&mut self, points: I) {
-        for p in points {
-            self.add(p);
-        }
-    }
-}
+/// Axis-aligned bounding box: the neutral placement maths' (`cad-geom`), so a kernel's interface
+/// names the same type.
+pub use cad_geom::Aabb3;
 
 /// The display mesh is solidcore-tess's: one type from the kernel's tessellation to the viewport,
 /// with nothing converted on the way. Its geometry here is [`MeshGeom`].
@@ -497,7 +412,7 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        let m = solidcraft_kernel_services::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
         Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 
@@ -1039,7 +954,7 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
 }
 
-pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+pub(crate) use cad_geom::ray_frame::RayFrame;
 
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
@@ -1120,5 +1035,5 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
 /// the half-open edge ownership above still decides shared-edge and shared-vertex crossings.
 fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
-    solidcraft_kernel_services::ray_tensor::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
+    cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }

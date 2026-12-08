@@ -24,9 +24,10 @@ pub const STUB_FEATURE: &str = "kernel-stub";
 /// Crates in the solidcore subtree that belong to no kernel, which a stub build keeps.
 /// `cad-values` is the neutral value crate (§3, "The neutral crate"). `solidcore-record` is the
 /// exchange record, kept only until its schema moves to the neutral crate (§3, the neutral
-/// crate's steps 4 and 5); then it leaves this list. `cad-mesh` is the display mesh and `cad-nurbs`
-/// the B-spline basis kernels and apps share.
-pub const NEUTRAL: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "solidcore-record"];
+/// crate's steps 4 and 5); then it leaves this list. `cad-mesh` is the display mesh, `cad-nurbs`
+/// the B-spline basis and `cad-geom` the placement maths kernels and apps share;
+/// `cad-refusals` the typed refusals an application names without a kernel.
+pub const NEUTRAL: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals", "solidcore-record"];
 
 /// SolidCraft crates on solidcore's side of the seam: its adapter and the crates that only wrap
 /// solidcore (§1, "End state: the crates"). The router reaches them behind its solidcore build.

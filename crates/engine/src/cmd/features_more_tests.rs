@@ -635,6 +635,126 @@ fn rib_with_a_depth_and_web() {
     assert!(e.is_err_and(|e| e.to_string().contains("do not face a body")));
 }
 
+/// A rib along a fit spline through five points, drawn 5-9 above a 40 x 20 x 10 box on the
+/// vertical plane through its middle: its side along the spline is one face, named after it,
+/// where the sampled outline made one per sample; with a depth the box does not cut short the
+/// far side is the spline moved down, one face too (two spline faces, two ends, two sides).
+/// `whole_curves: false` keeps the sampled outline, as ribs saved before do, and a design saved
+/// before the field keeps it through a reopening and an Edit Feature.
+#[test]
+fn a_rib_along_a_spline_follows_it_exactly() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Mid"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 16], [12, 19], [20, 15], [28, 18], [35, 16]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let spline_faces = |s: &mut Session| -> usize {
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        names
+            .iter()
+            .map(|body| {
+                let f = run(s, "model.faces", json!({ "body": body }));
+                f["faces"].as_array().into_iter().flatten().filter(|x| x["name"].as_str().is_some_and(|n| n.contains("side:s1"))).count()
+            })
+            .sum()
+    };
+    // To the box: one body, its top one face along the spline.
+    let mut exact = setup();
+    run(&mut exact, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "name": "Rib"}));
+    assert_eq!(measure(&mut exact)["body_count"], 1);
+    assert_eq!(spline_faces(&mut exact), 1, "{:?}", faces(&exact));
+    let mut sampled = setup();
+    run(&mut sampled, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "whole_curves": false}));
+    assert!(faces(&sampled)[0] > faces(&exact)[0] + 20, "{:?} vs {:?}", faces(&sampled), faces(&exact));
+    // The sampled top cuts the spline's chords: a little less wall, the same within 0.1 %.
+    let (v_exact, v_sampled) = (volume(&mut exact), volume(&mut sampled));
+    assert!(v_exact > v_sampled && rel(v_exact, v_sampled) < 1e-3, "{v_exact} vs {v_sampled}");
+    // A depth of 2 stays clear of the box (the spline is 5 or more above it): the wall's both
+    // long sides are the spline, each one face.
+    let mut floating = setup();
+    run(&mut floating, "solid.rib", json!({"sketch": "Mid", "curves": ["s1"], "thickness": 2, "depth": 2}));
+    // The box's 6 faces and the wall's: two spline faces, two ends, two sides (the wall is
+    // kept with the box as a separate piece of the same body).
+    let counts = faces(&floating);
+    assert_eq!(counts.iter().sum::<usize>(), 6 + 6, "{counts:?}");
+    // The wall's outline is the spline and the spline moved 2 down, closed by two vertical
+    // ends 30 apart (the spline runs from x = 5 to 35): its area is 2 x 30 whatever the curve
+    // between (the strip between a curve and its copy moved straight across the chord), times
+    // the thickness 2.
+    let v = volume(&mut floating) - 40.0 * 20.0 * 10.0;
+    assert!(rel(v, 2.0 * 30.0 * 2.0) < 1e-9, "{v}");
+    // A design saved before the field: its rib has none, and keeps the sampled outline.
+    let mut old: Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "rib" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&sampled), "a rib saved before keeps its outline");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Rib", "command": "solid.rib", "params": {"sketch": "Mid", "curves": ["s1"], "thickness": 2}}),
+    );
+    assert_eq!(faces(&reopened), faces(&sampled), "Edit Feature keeps the outline the rib has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&exact.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&exact));
+}
+
+#[test]
+fn a_rib_along_the_sketch_normal_follows_its_spline_exactly() {
+    // A spline on a sketch 5 above a 40 x 20 x 10 box, over its top; the rib runs down to it.
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Over"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let spline_faces = |s: &mut Session| -> usize {
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        names
+            .iter()
+            .map(|body| {
+                let f = run(s, "model.faces", json!({ "body": body }));
+                f["faces"].as_array().into_iter().flatten().filter(|x| x["name"].as_str().is_some_and(|n| n.contains("s1"))).count()
+            })
+            .sum()
+    };
+    let mut exact = setup();
+    run(&mut exact, "solid.rib", json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "name": "Rib"}));
+    assert_eq!(measure(&mut exact)["body_count"], 1);
+    // The box's 6 faces and the wall's 5: its two sides along the spline, one face each, its
+    // two ends and its top.
+    assert_eq!(faces(&exact), vec![6 + 5]);
+    assert_eq!(spline_faces(&mut exact), 2, "{:?}", faces(&exact));
+    let mut sampled = setup();
+    run(&mut sampled, "solid.rib", json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "whole_curves": false}));
+    assert!(faces(&sampled)[0] > faces(&exact)[0] + 20, "{:?} vs {:?}", faces(&sampled), faces(&exact));
+    // Both bands are 2 wide about the spline (the exact one's area is 2 x its length): the same
+    // wall within 0.1 %.
+    let (v_exact, v_sampled) = (volume(&mut exact), volume(&mut sampled));
+    assert!(rel(v_exact, v_sampled) < 1e-3, "{v_exact} vs {v_sampled}");
+    // A design saved before the field keeps the sampled band.
+    let mut old: Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "rib" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&sampled), "a rib saved before keeps its band");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&exact.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&exact));
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
@@ -938,6 +1058,39 @@ fn saved_emboss_face(s: &Session, name: &str) -> cad_values::Vec3 {
     match s.doc.find_feature(name).map(|f| &f.kind) {
         Some(solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. }) => *face.at,
         other => panic!("{name} saved no face: {other:?}"),
+    }
+}
+
+#[test]
+fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
+    // #21423: text that runs past the top of the back half cylinder of a slot-shaped side. With a
+    // flat side picked, the round under the text is the face it would go on, and it refuses the
+    // text; the refusal gives the round's reason, not only that the text is not fitting the flat
+    // side. With the round picked the round's own refusal is kept as it was.
+    for (face, picked_elsewhere) in [([10.0, 0.0, 6.0], true), ([0.0, 25.0, 6.0], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, 15, 0], "operation": "join", "targets": ["b"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 25, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Back"}));
+        run(&mut s, "sketch.text", json!({"text": "D", "at": [-4, 9], "height": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let saved = s.doc.to_json();
+        let before = volume(&mut s);
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "name": "E"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
+        assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
+        // An error of another kind, here a parameter's, is kept as it is.
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "touching": "invalid"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`touching` must be") && !e.contains("not on the picked face"), "{face:?}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{face:?}");
+        assert_eq!(volume(&mut s), before, "{face:?}");
     }
 }
 

@@ -104,6 +104,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
@@ -321,9 +322,27 @@ use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
 
-/// Source commit of the checkout at build time, or `"unknown"` without Git.
-/// Identifies committed source; uncommitted changes are not marked.
-pub const SOURCE_COMMIT: &str = env!("SOLIDCRAFT_SOURCE_COMMIT");
+static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records the commit the running program was built from, for [`source_commit`] and the import
+/// caches' key. Each program stamps it in its own build script and calls this when it starts, so
+/// a new commit rebuilds the program, not this crate and every crate above it. The first call
+/// wins.
+pub fn set_source_commit(commit: &'static str) {
+    let _ = SOURCE_COMMIT.set(commit);
+}
+
+/// The commit the running program was built from ([`set_source_commit`]): `"unknown"` without
+/// Git, or in a program that never set it (a test or an example). Identifies committed source;
+/// uncommitted changes are not marked.
+pub fn source_commit() -> &'static str {
+    source_commit_set().unwrap_or("unknown")
+}
+
+/// The commit [`set_source_commit`] recorded, if the program set one.
+pub(crate) fn source_commit_set() -> Option<&'static str> {
+    SOURCE_COMMIT.get().copied()
+}
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
 pub const DESIGN_EXT: &str = "sc";
