@@ -3103,7 +3103,7 @@ fn setback_growth<'a>(
     // the G2 fill's least certifying setback can be far past the G1's twice
     // convention (the box corner's is about five radii, #13775): its growth
     // is bounded by each edge's room, asked for or not
-    let most: Vec<f64> = base
+    let mut most: Vec<f64> = base
         .iter()
         .zip(&sb.room)
         .zip(&planes.edges)
