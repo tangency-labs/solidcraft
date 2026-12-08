@@ -819,7 +819,15 @@ impl Surface {
                 }
             }
             if dist >= distance_tolerance {
-                for seed in self.saddle_crossing_seeds(k, uv_domain, curve, interval, uv, t)? {
+                for seed in self.saddle_crossing_seeds(
+                    k,
+                    uv_domain,
+                    curve,
+                    interval,
+                    uv,
+                    t,
+                    distance_tolerance,
+                )? {
                     if let Some(again) = cs_intersect_local_solve(
                         k,
                         self,
@@ -875,6 +883,7 @@ impl Surface {
     /// curve using `h'' = (C'' - II_S(u', v')) · n`: a genuine closest approach bends away
     /// (`h · h'' >= 0`, returning empty), while a penetration extremum straddled by two
     /// crossings has `h · h'' < 0` and real roots `Δt = (-h' ± √(h'² - 2 h h'')) / h''`.
+    #[allow(clippy::too_many_arguments)]
     fn saddle_crossing_seeds(
         &self,
         k: &Kernel,
@@ -883,6 +892,7 @@ impl Surface {
         interval: &Extent1d,
         uv: Point2,
         t: f64,
+        distance_tolerance: f64,
     ) -> Result<Vec<[f64; 3]>> {
         let pv = match curve.evaluate(k, t, 2, true, false) {
             Ok(v) => v,
@@ -936,10 +946,21 @@ impl Surface {
         let u_p = (g_vv * b_u - g_uv * b_v) / det;
         let v_p = (-g_uv * b_u + g_uu * b_v) / det;
         let h = (c0 - s0).dot(n);
+        let tang = ((c0 - s0) - n * h).length();
         let h_p = c1.dot(n);
         let surf_acc = suu * (u_p * u_p) + suv * (2.0 * u_p * v_p) + svv * (v_p * v_p);
         let h_pp = (c2 - surf_acc).dot(n);
-        if !(h.is_finite() && h_p.is_finite() && h_pp.is_finite()) || h * h_pp >= 0.0 {
+        let c1_len = c1.length();
+        if !(h.is_finite()
+            && tang.is_finite()
+            && h_p.is_finite()
+            && h_pp.is_finite()
+            && c1_len.is_finite())
+            || tang > distance_tolerance
+            || h * h_pp >= 0.0
+            || h_p.abs() > 1e-3 * c1_len
+            || h_p * h_p >= 0.01 * (-2.0 * h * h_pp)
+        {
             return Ok(Vec::new());
         }
         let disc = h_p * h_p - 2.0 * h * h_pp;
@@ -961,11 +982,13 @@ impl Surface {
                 continue;
             }
             let uv_raw = Point2::new(uv.x + u_p * dt, uv.y + v_p * dt);
-            if !(uv_raw.x.is_finite() && uv_raw.y.is_finite()) {
+            if !(uv_raw.x.is_finite()
+                && uv_raw.y.is_finite()
+                && uv_domain.contains_point(uv_raw, 0.0))
+            {
                 continue;
             }
-            let uv_seed = uv_domain.clamp_point(uv_raw);
-            seeds.push([t_seed, uv_seed.x, uv_seed.y]);
+            seeds.push([t_seed, uv_raw.x, uv_raw.y]);
         }
         Ok(seeds)
     }
