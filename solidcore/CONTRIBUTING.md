@@ -11,7 +11,7 @@ case, replacing the code they supersede. This page is the short version;
 
 - **Fix what has been reported.** solidcore replaced SMLib as SolidCraft's kernel in 0.40, and
   the switch came with bugs: not everything works yet. Take an open reported issue: `urgent`
-  first (a red goldens job on main comes before everything), then `help wanted`. A defect you find yourself in code
+  first (a red SolidCore nightly on main comes before everything), then `help wanted`. A defect you find yourself in code
   no user reaches, an unrequested improvement or a speed trick: file it as an issue with a real
   reproduction and leave it for triage. A pull request names, in its first lines, the issue it
   fixes. [AGENTS.md §0](AGENTS.md) has the details.
@@ -69,13 +69,15 @@ case, replacing the code they supersede. This page is the short version;
 
 ## Goldens
 
-Every unit's cases run on every pull request and CI compares each result with main's own run of
-the same case: nothing is committed or blessed (`crates/goldens/README.md`, "The results gate").
+Pull requests run the kernel's unit tests and the kernel rig. Every unit's cases (the goldens'
+workloads) run nightly on main and are compared with the night before's: nothing is committed
+or blessed (`crates/goldens/README.md`, "The nightly results check"). Any move opens or updates
+one issue with the changed rows and the day's pull requests, so write your PR body for it:
 
 - **A case that breaks** (a harness error or a panic) always fails, and so does a result body
   that is no longer sound (level 2 check clean, a manifold body of positive volume).
-- **Valid input never becomes a refusal.** A case that built on main and is refused now fails,
-  unless your PR body names it on its own line: `New refusal: <unit>/<case>: <why>`.
+- **Valid input never becomes a refusal.** A case that built and is refused now fails, unless
+  your PR body names it on its own line: `New refusal: <unit>/<case>: <why>`.
 - **Moves are declared.** Any other moved, added or removed case fails unless the PR body has
   the line `Results change: yes`, with the cases, their old and new values, why the new ones are
   right, and pictures before and after for geometry. A speed-up or a refactor moves nothing.

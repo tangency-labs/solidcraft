@@ -1,52 +1,53 @@
-# goldens — every unit's cases, against main's results
+# goldens — every unit's cases, checked nightly against the night before
 
 `goldens` runs every case of every unit on solidcore and records each output: the case's
-status and a few measures of what solidcore produced (the line format is below). CI no longer
-compares them with outputs committed to the repository. It compares them with **main's own
-run of the same cases**, in the results gate.
+status and a few measures of what solidcore produced (the line format is below). Nothing is
+committed. Pull requests and the merge queue do not run these workloads: the kernel's unit
+tests and the kernel rig are their gate. SolidCraft's `solidcore-nightly.yml` runs every unit once a night on main,
+with the truth and soundness checks, and compares the results with the night before's.
 
-## The results gate
+## The nightly results check
 
-* A push to main runs every case, records the results (`--bless` into an empty directory)
-  and keeps them as the `solidcore-results` artifact of its run. Nothing is committed and
-  nothing is ever re-blessed by hand.
-* A pull request, merge group or batch fetches the results of the main commit it is tested
-  on, blesses its own run into a copy of them (a case that agrees with main's within the
-  tolerance below keeps main's line byte for byte), and `scripts/ci/results_diff.py`
-  compares the two.
+* Every night (and on Run workflow), `solidcore-nightly.yml` builds the goldens binary, fetches
+  the last run's `solidcore-results` artifact, blesses tonight's run into a copy of it (a case
+  that agrees within the tolerance below keeps the old line byte for byte) and keeps the result
+  as tonight's artifact. `scripts/ci/results_diff.py` compares the two.
 * **Always fails:** a case that breaks (a harness error or a panic).
-* **Always fails, whatever the PR body says:** a result body that is not sound where main's
-  was, or a case that now builds into a body that is not sound. CI runs with `--soundness`:
-  every body the B-rep runners record is measured on a copy, and sound means the kernel's
-  level 2 check is clean and a manifold body has a positive volume (`src/soundness.rs`). The
-  line's `soundness` field holds the count; it is never compared as a result.
-* **Fails on a pull request:** a case that built on main and is refused now (an error, a
-  rejection, a deferral, or a `status` array that was all zero and no longer is): valid input
-  never becomes a refusal. If the change means it, each case gets its own PR body line,
+* **Always fails, whatever any PR says:** a result body that is not sound where it was, or a
+  case that now builds into a body that is not sound. The run uses `--soundness`: every body
+  the B-rep runners record is measured on a copy, and sound means the kernel's level 2 check is
+  clean and a manifold body has a positive volume (`src/soundness.rs`). The line's `soundness`
+  field holds the count; it is never compared as a result.
+* **Fails unless a PR named it:** a case that built and is refused now (an error, a rejection,
+  a deferral, or a `status` array that was all zero and no longer is): valid input never becomes
+  a refusal. A change that means it names each case on its own PR body line,
   `New refusal: <unit>/<case>: <why>`.
-* **Fails on a pull request:** any other moved, added or removed case, unless the PR body has
-  the line `Results change: yes`, with the cases, why the new results are right and, for
-  geometry, pictures. A speed-up or a refactor says nothing and must leave every result as
-  main has it.
-* A case refused on main that builds now never fails: it is listed as fixed.
-* Merge groups and batches report moves and refusals without failing: their pull requests
-  were held to the gate already.
+* **Fails unless a PR declared it:** any other moved, added or removed case. The PRs merged that
+  day that touched `solidcore/` declare together: a body line `Results change: yes`, with the
+  cases, why the new results are right and, for geometry, pictures. A speed-up or a refactor
+  says nothing and must move nothing.
+* A case refused before that builds now never fails: it is listed as fixed.
+* Any move at all opens the issue "SolidCore nightly: results moved", or comments on it while
+  it is open, with the changed rows and the day's pull requests, so a move is traced to the PR
+  that made it the next morning.
 
-The body is read when the job runs, so after editing it, re-run the failed job.
+The goldens crate's own tests (certificates and row checks that run units) run nightly too
+(`goldens-tests`); the pull request test runs exclude the crate.
 
-To compare locally, run the units you touched on main and on your branch:
+To see what a kernel change moves before it merges, run the units it touches on main and on
+the branch:
 
 ```sh
 G="nice -n 10 cargo run --profile goldens -p goldens --"
 git switch main  && $G --unit 'blend.*' --bless --goldens-dir /tmp/base     # main's results
 cp -r /tmp/base /tmp/head
 git switch -      && $G --unit 'blend.*' --bless --goldens-dir /tmp/head     # yours, over main's
-python3 scripts/ci/results_diff.py /tmp/base /tmp/head --body /dev/null      # what CI would say
+python3 scripts/ci/results_diff.py /tmp/base /tmp/head --body /dev/null      # what the nightly would say
 ```
 
 A result is right because closed forms, geometric checks and invariants say so
-(`docs/definitions-and-certificates.md`), never because it matches an earlier run. The gate
-only shows what a change moved, so a reviewer sees every move and every new refusal.
+(`docs/definitions-and-certificates.md`), never because it matches an earlier run. The nightly
+check only shows what moved, so every move and every new refusal is seen and traced.
 
 The cases come from upstream SMLib's tests re-expressed as data (`fixtures/<unit>/`),
 from upstream's `TestFiles` (read from the `upstream/` checkout, see
@@ -100,7 +101,7 @@ blessed), `1` any failure, `2` usage or setup error.
 ## Checking and blessing
 
 `expected/` now holds only `known_failing.json`: no outputs are committed. `--goldens` and
-`--bless` work on any directory given with `--goldens-dir`, which is how the results gate uses
+`--bless` work on any directory given with `--goldens-dir`, which is how the nightly check uses
 them; `certified/` holds the few rows whose values are proved right, for the tests that check a
 computation against them.
 

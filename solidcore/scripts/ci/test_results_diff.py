@@ -100,6 +100,33 @@ class ResultsDiff(unittest.TestCase):
         self.assertEqual((rep.moved, rep.new_unsound), ([], []))
         self.assertFalse(r.run(b, h, "")[0])
 
+    def test_nightly_a_declared_move_is_expected_and_listed(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})
+        prs = [
+            {"number": 1, "title": "speed", "url": "u1", "body": "Faster."},
+            {"number": 2, "title": "fillet", "url": "u2", "body": "Results change: yes\n"},
+        ]
+        failed, text = r.issue_text(b, h, prs)
+        self.assertFalse(failed)
+        self.assertIn("u.x/a: values.volume: [1.0] -> [2.0]", text)
+        self.assertIn("[#2](u2) fillet: declares `Results change: yes`", text)
+        self.assertIn("[#1](u1) speed: declares no results change", text)
+
+    def test_nightly_an_undeclared_move_fails_and_nothing_moved_writes_no_issue(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})
+        failed, text = r.issue_text(b, h, [])
+        self.assertTrue(failed)
+        self.assertIn("every move is unexpected", text)
+        b, h = self.dirs({"a": BUILT}, {"a": BUILT})
+        self.assertEqual(r.issue_text(b, h, []), (False, None))
+
+    def test_nightly_a_new_refusal_needs_its_own_line_in_some_pr(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"error": "nl_error"}})
+        yes = {"number": 3, "title": "t", "url": "u", "body": "Results change: yes"}
+        self.assertTrue(r.issue_text(b, h, [yes])[0])
+        named = {**yes, "body": "Results change: yes\nNew refusal: u.x/a: proved invalid\n"}
+        self.assertFalse(r.issue_text(b, h, [yes, named])[0])
+
     def test_prune_known_drops_only_listed_cases(self):
         b, h = self.dirs({"a": BUILT, "b": BUILT}, {"a": BUILT, "b": BUILT})
         with open(os.path.join(h, "known_failing.json"), "w", encoding="utf-8") as f:

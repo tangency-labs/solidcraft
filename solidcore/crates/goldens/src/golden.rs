@@ -556,8 +556,8 @@ pub fn check_unit(
                         "input_hash".to_string(),
                         json!(input_hash(&ctx.root, &case.inputs)),
                     );
-                    // not compared by `diff`: the results gate reads it (a body that turned
-                    // unsound fails there)
+                    // not compared by `diff`: the nightly results check reads it (a body
+                    // that turned unsound fails there)
                     if let Some(s) = sound {
                         fields.insert("soundness".to_string(), s);
                     }

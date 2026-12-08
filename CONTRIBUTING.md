@@ -471,7 +471,7 @@ and a fresh CI run:
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a
    quick compile (`cargo check`) when you push. Once a maintainer has reviewed it they add the
    `approved-for-ci` label when the PR is ready to merge, which runs the full CI (build, tests,
-   goldens, Clippy); every push after that runs the full set again. Contributors don't queue or
+   kernel rig, Clippy); every push after that runs the full set again. Contributors don't queue or
    merge their own pull requests. A maintainer or steward adds `ready to merge` (and `approved-for-ci`
    for a pull request from a fork), and the merge shepherd then enqueues it once it is green and
    passes the review gates: CodeRabbit's threads are resolved, and a change to CI or workflow files

@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
-"""The results gate: every case's result on this change against main's, with nothing committed.
+"""The nightly results check: every case's result on tonight's main against last night's.
 
     results_diff.py BASE HEAD [--body FILE] [--summary FILE]
+    results_diff.py BASE HEAD --prs FILE --issue FILE [--summary FILE]
     results_diff.py --prune-known DIR
 
+Pull requests and the merge queue do not run the goldens' workloads; SolidCraft's
+`solidcore-nightly.yml` does, once a night, on main, and compares the results with the night
+before's (nothing is committed). This script is that comparison.
+
 `--prune-known DIR` drops from DIR's result files the cases DIR/known_failing.json lists, so a
-change that lists a new known failure can bless over main's results (the goldens binary refuses
-a known-failing case that has a line).
+day that lists a new known failure can bless over last night's results (the goldens binary
+refuses a known-failing case that has a line).
 
 BASE and HEAD are directories of per-unit result files (`<unit>.jsonl`, the goldens binary's
-line format, `crates/goldens/README.md`). BASE is main's run, written by `goldens --all --bless
---goldens-dir BASE` into an empty directory; HEAD is this change's run, blessed into a copy of
-BASE, so a case whose result agrees with main's within the harness's tolerance keeps main's line
-byte for byte and only real moves differ.
+line format, `crates/goldens/README.md`). BASE is last night's run; HEAD is tonight's, blessed
+into a copy of BASE, so a case whose result agrees within the harness's tolerance keeps the old
+line byte for byte and only real moves differ.
 
-What fails, and why:
+What counts, and why:
 
-* A case that built on main and is refused here (an operation error, a rejection, a deferral, or
-  a recorded `status` array that was all zero and no longer is): valid input never becomes a
-  refusal. The change may still make it on purpose, naming each case on its own PR body line
-  `New refusal: <unit>/<case>: <why>`, which the reviewer reads.
-* With `--body` (a pull request): any other moved, added or removed case, unless the body has the
-  line `Results change: yes` (with the why and the pictures the PR template asks for). A change
-  that says nothing about its results must not move any.
-* A case refused on main that builds here is never a failure: it is listed as fixed.
+* A result body that is not sound where it was, or a case that now builds into a body that is
+  not sound: always a failure, whatever any PR says.
+* A case that built and is refused now (an operation error, a rejection, a deferral, or a
+  recorded `status` array that was all zero and no longer is): valid input never becomes a
+  refusal. A PR may make it on purpose, naming each case on its own body line
+  `New refusal: <unit>/<case>: <why>`.
+* Any other moved, added or removed case: expected when a PR declared it with the line
+  `Results change: yes`, otherwise a failure.
+* A case refused before that builds now is never a failure: it is listed as fixed.
 
-Without `--body` (a merge group, a batch, main), moves and refusals are reported, not failed:
-their pull requests were held to this already. Cases that break (a panic or a harness error)
-fail the goldens binary itself before this runs.
+`--body FILE` reads one PR body. `--prs FILE` reads the day's merged pull requests that touched
+solidcore/ (a JSON list of {number, title, url, body}); their bodies declare together, and
+`--issue FILE` writes the issue text (rows and those PRs) when anything moved. Without either,
+moves and refusals are reported, not failed. Cases that break (a panic or a harness error) fail
+the goldens binary itself before this runs.
 
 Exit status: 0 pass, 1 fail, 2 usage error.
 """
@@ -108,6 +115,7 @@ class Report:
     moved: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    detail: dict[str, str] = field(default_factory=dict)
 
 
 def _results(row: dict | None) -> dict | None:
@@ -126,7 +134,7 @@ def _unsound(row: dict | None) -> bool | None:
 
 
 def _became_unsound(b: dict | None, h: dict) -> bool:
-    """A body that was sound on main and is not now, or a case that builds now (where main
+    """A body that was sound before and is not now, or a case that builds now (where the base
     refused it or did not have it) into a body that is not sound: the open, zero-volume
     bodies of #17716 are the second kind."""
     if not _unsound(h) or refused(h):
@@ -134,6 +142,28 @@ def _became_unsound(b: dict | None, h: dict) -> bool:
     if b is None or refused(b):
         return True
     return _unsound(b) is False
+
+
+def _short(v) -> str:
+    t = json.dumps(v, separators=(",", ":"))
+    return t if len(t) <= 60 else t[:57] + "..."
+
+
+def row_diff(b: dict | None, h: dict | None) -> str:
+    """What differs between two rows, field by field (a dict field one level down)."""
+    b, h = b or {}, h or {}
+    out: list[str] = []
+    for k in sorted(set(b) | set(h)):
+        bv, hv = b.get(k), h.get(k)
+        if bv == hv:
+            continue
+        if isinstance(bv, dict) and isinstance(hv, dict):
+            for sk in sorted(set(bv) | set(hv)):
+                if bv.get(sk) != hv.get(sk):
+                    out.append(f"{k}.{sk}: {_short(bv.get(sk))} -> {_short(hv.get(sk))}")
+        else:
+            out.append(f"{k}: {_short(bv)} -> {_short(hv)}")
+    return "; ".join(out[:4]) + (f"; ... {len(out) - 4} more" if len(out) > 4 else "")
 
 
 def compare(base_dir: str, head_dir: str) -> Report:
@@ -152,6 +182,7 @@ def compare(base_dir: str, head_dir: str) -> Report:
             b, h = _results(b), _results(h)
             if b == h:
                 continue
+            rep.detail[name] = row_diff(b, h)
             if b is None:
                 rep.added.append(name)
             elif h is None:
@@ -190,12 +221,12 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
     if rep.new_unsound:
         failed = True
         out.append(
-            "FAIL: a result body is not sound where main's was, or a case now builds into a body "
+            "FAIL: a result body is not sound where it was, or a case now builds into a body "
             "that is not sound. No PR line waives this: fix it, or list the case as known failing "
             "with its issue."
         )
     undeclared = [n for n in rep.new_refusals if n not in named]
-    section("valid input now refused (built on main)", rep.new_refusals)
+    section("valid input now refused (built before)", rep.new_refusals)
     if undeclared and body is not None:
         failed = True
         out.append(
@@ -206,19 +237,53 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
     section("results moved past the tolerance", rep.moved)
     section("cases added", rep.added)
     section("cases removed", rep.removed)
-    section("refused on main, built now", rep.fixed)
+    section("refused before, built now", rep.fixed)
     if moves and body is not None and not yes:
         failed = True
         out.append(
             "FAIL: results moved and the PR body does not say `Results change: yes`. A change that "
             "means to move results says so on that line, with why and the pictures; one that does "
-            "not (a speed-up, a refactor) must leave every result as main has it."
+            "not (a speed-up, a refactor) must leave every result as it was."
         )
     if not (rep.new_refusals or rep.new_unsound or moves or rep.fixed):
-        out.append("every case's result is main's")
+        out.append("every case's result is the base's")
     elif body is None:
         out.append("report only (no pull request body here)")
     return failed, out
+
+
+def issue_text(base_dir: str, head_dir: str, prs: list[dict]) -> tuple[bool, str | None]:
+    """The nightly check: whether it fails, and the issue text (None when nothing moved)."""
+    body = "\n".join(p.get("body") or "" for p in prs)
+    failed, lines = run(base_dir, head_dir, body)
+    rep = compare(base_dir, head_dir)
+    if not (rep.new_refusals or rep.new_unsound or rep.moved or rep.added or rep.removed or rep.fixed):
+        return failed, None
+    out = ["### What moved", "", "```", *lines, "```", ""]
+    rows = [n for n in rep.new_unsound + rep.new_refusals + rep.moved + rep.fixed if n in rep.detail]
+    if rows:
+        out += ["### The rows", "", "```"]
+        out += [f"{n}: {rep.detail[n]}" for n in rows[:MAX_LISTED]]
+        if len(rows) > MAX_LISTED:
+            out.append(f"... {len(rows) - MAX_LISTED} more (the run's artifact has every file)")
+        out += ["```", ""]
+    out += ["### Pull requests merged since the last run that touched solidcore/", ""]
+    if not prs:
+        out.append("None: nothing merged explains a move, so every move is unexpected.")
+    for p in prs:
+        yes, named = declared(p.get("body") or "")
+        says = "declares `Results change: yes`" if yes else "declares no results change"
+        if named:
+            says += ", new refusals: " + ", ".join(sorted(named))
+        out.append(f"- [#{p['number']}]({p['url']}) {p['title']}: {says}")
+    out.append("")
+    out.append(
+        "Declared moves are expected. Anything else is a regression to fix or to explain on the "
+        "PR that caused it."
+        if failed
+        else "Every move was declared by a PR above, so this is expected."
+    )
+    return failed, "\n".join(out) + "\n"
 
 
 def prune_known(d: str) -> int:
@@ -251,11 +316,28 @@ def main(argv: list[str]) -> int:
     ap.add_argument("head")
     ap.add_argument("--body", help="file holding the pull request's body (omit outside a PR)")
     ap.add_argument("--summary", help="also append the report to this file (GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--prs", help="JSON list of the merged PRs (number, title, url, body): nightly")
+    ap.add_argument("--issue", help="with --prs, write the issue text here when anything moved")
     a = ap.parse_args(argv)
+    if bool(a.prs) != bool(a.issue) or (a.prs and a.body):
+        print("results_diff: --prs and --issue go together, without --body", file=sys.stderr)
+        return 2
     for d in (a.base, a.head):
         if not os.path.isdir(d):
             print(f"results_diff: no directory {d}", file=sys.stderr)
             return 2
+    if a.prs:
+        with open(a.prs, encoding="utf-8") as f:
+            prs = json.load(f)
+        failed, text = issue_text(a.base, a.head, prs)
+        with open(a.issue, "w", encoding="utf-8") as f:
+            f.write(text or "")
+        report = text or "every case's result is last night's\n"
+        sys.stdout.write(report)
+        if a.summary:
+            with open(a.summary, "a", encoding="utf-8") as f:
+                f.write("## Results against last night\n\n" + report)
+        return 1 if failed else 0
     body = None
     if a.body:
         with open(a.body, encoding="utf-8") as f:
@@ -265,7 +347,7 @@ def main(argv: list[str]) -> int:
     sys.stdout.write(text)
     if a.summary:
         with open(a.summary, "a", encoding="utf-8") as f:
-            f.write("### Results against main\n\n```\n" + text + "```\n")
+            f.write("### Results against the base\n\n```\n" + text + "```\n")
     return 1 if failed else 0
 
 
