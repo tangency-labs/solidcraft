@@ -108,8 +108,10 @@ impl QuickGear {
             Kind::Worm => {
                 out.push(count("teeth", "wheel_teeth", d.teeth, 3, 2000));
                 out.push(count("starts", "starts", d.starts, 1, 12));
+                // The wheel alone is still planned on its worm's pitch diameter (its hob and
+                // throat); the length only where the worm is built.
+                out.push(length("worm_diameter", "worm_diameter", 0.0));
                 if self.member != 1 {
-                    out.push(length("worm_diameter", "worm_diameter", 0.0));
                     out.push(length("worm_length", "worm_length", 0.0));
                 }
             }

@@ -1449,10 +1449,10 @@ fn ui_edit_folder(app: &mut SolveApp, p: &Value) -> Outcome {
     }) else {
         return err("no such timeline folder");
     };
-    // A gear set's folder opens the Gears dialog on the set.
+    // A gear set's folder opens the Gears dialog on the set (the reply as `ui.start`'s).
     if crate::dialogs_gears::is_set(app, id) {
         return match crate::dialogs_gears::open_set(app, id) {
-            Ok(()) => ok(json!({"dialog": "gear", "editing": id})),
+            Ok(()) => ok(started(app)),
             Err(why) => err(why),
         };
     }

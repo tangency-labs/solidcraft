@@ -4294,7 +4294,11 @@ impl SolveApp {
         let open = self.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(feature, _)| feature == id))
             || self.pending_feature_edit.as_ref().is_some_and(|pending| pending.feature() == Some(id))
             || self.session.active_sketch == Some(id)
-            || forms_prototype::editing_feature(self, id);
+            || forms_prototype::editing_feature(self, id)
+            // The Gears dialog opened on the set the feature belongs to (`edit_feature_at`).
+            || self.dialog.as_ref().is_some_and(|d| {
+                matches!(&d.kind, dialogs::Kind::Gears(g) if g.group.is_some_and(|set| dialogs_gears::set_of_feature(self, id) == Some(set)))
+            });
         if open {
             return;
         }

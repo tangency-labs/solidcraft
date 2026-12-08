@@ -1445,11 +1445,9 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[S
     for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
         looks.insert(name.clone(), colors.selected);
     }
-    // Bodies the command colours itself (`ui.preview_tints`: a gear set's members).
-    let tints = body_tints(cmds);
     let kept = kept_template(cmds);
     let mut b = guard(&|| {
-        let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks, &tints);
+        let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
         if let Some(name) = &kept {
             ghost_kept(&mut b, &p.before, &p.after, name, colors);
         }
@@ -1909,44 +1907,19 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
 pub(crate) fn build_motion(before: &ModelState, after: &ModelState, mut colors: Colors) -> Built {
     colors.tint_new = false;
     colors.cut_tint = false;
-    build_scene(before, after, colors, None, true, &HashMap::new(), &[])
+    build_scene(before, after, colors, None, true, &HashMap::new())
 }
 
 pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
-    build_as(before, after, c, None, &HashMap::new(), &[])
-}
-
-/// The colours a previewed command asks for its bodies, by body name: `ui.preview_tints` of its
-/// parameters, `{"<body>": [r, g, b, a]}` (the Gear Generator gives each member of a set its
-/// own colour, the one its outline and its settings have in the window).
-fn body_tints(cmds: &[(String, Value)]) -> Vec<(String, [u8; 4])> {
-    let mut tints = Vec::new();
-    for (_, params) in cmds {
-        let Some(asked) = params.get("ui").and_then(|ui| ui.get("preview_tints")).and_then(Value::as_object) else { continue };
-        for (body, color) in asked {
-            if let Ok(color) = serde_json::from_value::<[u8; 4]>(color.clone()) {
-                tints.push((body.clone(), color));
-            }
-        }
-    }
-    tints
+    build_as(before, after, c, None, &HashMap::new())
 }
 
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
 /// intersect splits off its target), never tinted, and nothing drawn through the bodies. A join
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
 /// preview standing in for it); an intersect, the tools' material it drops as yellow ghosts.
-/// The bodies named in `tints` (other than a combine's target) are drawn whole in their own
-/// colour instead of the new-body and new-surface colours.
-fn build_as(
-    before: &ModelState,
-    after: &ModelState,
-    c: Colors,
-    combine: Option<&Combine>,
-    looks: &HashMap<String, [u8; 4]>,
-    tints: &[(String, [u8; 4])],
-) -> Built {
-    build_scene(before, after, c, combine, false, looks, tints)
+fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<&Combine>, looks: &HashMap<String, [u8; 4]>) -> Built {
+    build_scene(before, after, c, combine, false, looks)
 }
 
 /// The colour each body the previewed commands make has once they are applied (its look,
@@ -1971,7 +1944,6 @@ fn build_scene(
     combine: Option<&Combine>,
     motion: bool,
     looks: &HashMap<String, [u8; 4]>,
-    tints: &[(String, [u8; 4])],
 ) -> Built {
     let mut sc = GpuScene::default();
     let added_color = sc.color(c.added);
@@ -2068,13 +2040,8 @@ fn build_scene(
         {
             outlines.push((k.target.clone(), am.clone()));
         }
-        // A body the command gave its own colour (`ui.preview_tints`) is drawn whole in it,
-        // unless it is a combine's target.
-        let own = if picked.is_some() { None } else { tints.iter().find(|(name, _)| *name == a.name).map(|(_, color)| sc.color(*color)) };
         let kept = if picked.is_some() {
             selected
-        } else if let Some(own) = own {
-            own
         } else if let Some(look) = looks.get(&a.name) {
             sc.color(*look)
         } else if old.is_some() {
@@ -2088,7 +2055,7 @@ fn build_scene(
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
                 cut_face
-            } else if new && tint_new && own.is_none() {
+            } else if new && tint_new {
                 added_color
             } else {
                 kept
@@ -3902,7 +3869,7 @@ mod tests {
         let green = *looks.get("Plate").expect("the plate has its look");
         assert!(green[1] > green[0] && green[1] > green[2] && green[3] == 255, "{green:?}");
         assert!(!looks.contains_key("Text"), "{looks:?}");
-        let b = build_as(&p.before, &p.after, colors(), None, &looks, &[]);
+        let b = build_as(&p.before, &p.after, colors(), None, &looks);
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, green) > 0, "the plate in its colour");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().new_body) > 0, "the text in the New Body colour");
         let b = compute(&s, &cmds, colors()).unwrap();
