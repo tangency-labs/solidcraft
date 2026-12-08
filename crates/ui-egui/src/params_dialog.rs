@@ -846,6 +846,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
             EXPRESSION if r.read_only => Err(String::new()),
+            // An emptied non-text expression means "not typed": revert to the current expression
+            // instead of sending "" to the expression parser (#28157). Text parameters still accept "".
+            EXPRESSION if !is_text_param(r) && text.trim().is_empty() => Ok(()),
             // Applied as you go, an expression is checked before it is handed back, so a wrong one
             // keeps its box open; held for Apply, it is checked when it is held (#9279).
             EXPRESSION if self.app.preferences.parameters_apply_live => {
@@ -929,7 +932,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         };
         match col {
             EXPRESSION => {
-                let live = (*text != r.expression).then(|| check(self.app, text, &r.unit));
+                let blank_numeric = !is_text_param(&r) && text.trim().is_empty();
+                let live = if blank_numeric { Some(Ok(String::new())) } else { (*text != r.expression).then(|| check(self.app, text, &r.unit)) };
                 let (shown, error) = match (&live, &r.error) {
                     (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
                     (Some(Ok(value)), _) => (value.clone(), false),
@@ -938,8 +942,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error));
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
-                if self.app.preferences.parameters_apply_live && response.has_focus() && matches!(live, Some(Ok(_))) {
-                    self.d.preview = Some((r.name.clone(), text.clone()));
+                if self.app.preferences.parameters_apply_live && response.has_focus() {
+                    if blank_numeric {
+                        if self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name) {
+                            self.d.preview = None;
+                        }
+                    } else if matches!(live, Some(Ok(_))) {
+                        self.d.preview = Some((r.name.clone(), text.clone()));
+                    }
                 }
                 self.d.previewing |= self.d.preview.as_ref().is_some_and(|(name, _)| *name == r.name);
                 ui_kit::CellEditor { response, taken }
@@ -987,6 +997,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 }
 
 const ACTIONS: usize = 6;
+
+/// Whether `r` is a text parameter, where empty text is a valid value rather than "not typed" (#28157).
+fn is_text_param(r: &Row) -> bool {
+    r.unit.eq_ignore_ascii_case("text") || r.text.is_some()
+}
 
 /// The unit a Unit cell's text names: its label ("none" for no unit) or the unit itself.
 fn unit_from(text: &str) -> Result<&'static str, String> {
@@ -1099,7 +1114,7 @@ fn band_at(
     let mut live = std::collections::HashMap::new();
     for r in rows {
         if !r.read_only
-            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression)
+            && let Some(edited) = d.editing.get(&r.name).filter(|e| **e != r.expression && (is_text_param(r) || !e.trim().is_empty()))
         {
             let edited = edited.clone();
             live.insert(r.name.clone(), check(app, &edited, &r.unit));
@@ -1211,6 +1226,12 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                 let Some(r) = find(name) else { continue };
                 match edit.col() {
                     EXPRESSION if r.read_only => {}
+                    EXPRESSION if !is_text_param(r) && text.trim().is_empty() => {
+                        // An emptied non-text expression keeps the parameter's current value
+                        // instead of sending "" to the expression parser (#28157).
+                        d.editing.remove(&r.name);
+                        d.error = None;
+                    }
                     EXPRESSION if !live => {
                         // Kept in `editing` for Apply or OK, checked now (#9279).
                         held_error = held_error.or(check(app, text, &r.unit).err());
@@ -1396,11 +1417,14 @@ fn enter_for(ui: &mut egui::Ui, focused: bool) -> bool {
         })
 }
 
-/// The expression edits waiting for Apply (#9279): each draft that differs from the design.
+/// The expression edits waiting for Apply (#9279): each non-empty draft (or empty text draft)
+/// that differs from the design.
 fn held(d: &ParamsDialog, rows: &[Row]) -> serde_json::Map<String, Value> {
     rows.iter()
         .filter(|r| !r.read_only)
-        .filter_map(|r| d.editing.get(&r.name).filter(|e| **e != r.expression).map(|e| (r.name.clone(), json!(e))))
+        .filter_map(|r| {
+            d.editing.get(&r.name).filter(|e| (is_text_param(r) || !e.trim().is_empty()) && **e != r.expression).map(|e| (r.name.clone(), json!(e)))
+        })
         .collect()
 }
 
@@ -1428,6 +1452,8 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
 /// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
 /// committed in live mode so a subsequent Cancel still puts them back.
 fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
+    let text_params: std::collections::HashSet<&str> = rows.iter().filter(|r| is_text_param(r)).map(|r| r.name.as_str()).collect();
+    d.editing.retain(|name, expr| text_params.contains(name.as_str()) || !expr.trim().is_empty());
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -2440,7 +2466,7 @@ mod tests {
         use solidcraft_engine::sketch::{ConstraintKind, Sketch};
         crate::i18n::install();
         let mut sketch = Sketch::default();
-        sketch.add_circle(solidcore_record::Vec2::new(0.0, 0.0), 2.0, None, Some("Circle2")).unwrap();
+        sketch.add_circle(cad_values::Vec2::new(0.0, 0.0), 2.0, None, Some("Circle2")).unwrap();
         assert_eq!(redesign::measure(&sketch, &ConstraintKind::Radius { c: 0, value: 2.0 }), "Radius, Circle2");
         assert!(redesign::measure(&sketch, &ConstraintKind::Radius { c: usize::MAX, value: 2.0 }).starts_with("Radius"));
     }
@@ -4870,5 +4896,86 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 1, "document edit invalidates completion cache for an active query");
         assert!(suggestions(&h.ctx, "width_n").iter().any(|s| s.text == "width_new"));
+    }
+
+    /// #28157: clearing an existing parameter's Expression cell while typing or committing must
+    /// not error with `expression: empty expression`; it keeps the parameter's current expression.
+    #[test]
+    fn clearing_parameter_expression_does_not_error_and_keeps_current_value() {
+        for live in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.parameters_apply_live = live;
+            h.app.run("parameters.add", json!({"name": "width", "expression": "25 mm"})).unwrap();
+            h.step(&json!({"start": "parameters.change"})).unwrap();
+            h.frames(3);
+
+            // Start editing `width`'s Expression cell, type a previewed value, then clear it.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "50 mm"})).unwrap();
+            h.frames(2);
+            if live {
+                assert_eq!(
+                    h.app.params.as_ref().unwrap().preview.as_ref().map(|(n, e)| (n.as_str(), e.as_str())),
+                    Some(("width", "50 mm")),
+                    "live mode previews typed valid value"
+                );
+            }
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            assert!(
+                h.app.params.as_ref().unwrap().error.is_none(),
+                "live={live}: clearing expression while typing must not set dialog error: {:?}",
+                h.app.params.as_ref().unwrap().error
+            );
+            assert!(h.app.params.as_ref().unwrap().preview.is_none(), "live={live}: clearing expression must discard any stale live preview");
+
+            // Pressing Enter on the emptied cell keeps the current expression without error.
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            let d = h.app.params.as_ref().unwrap();
+            assert!(d.error.is_none(), "live={live}: committing cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: cleared expression must not remain as an empty draft");
+            let current = rows(&mut h.app).into_iter().find(|r| r.name == "width").expect("width row");
+            assert_eq!(current.expression, "25 mm", "live={live}: parameter keeps its prior expression");
+
+            // Text parameters still accept clearing to empty text in both live and held modes.
+            h.app.run("parameters.add", json!({"name": "label", "expression": "hello", "unit": "text"})).unwrap();
+            h.frames(3);
+            let label_cell = crate::scenario::rect_of("param:label").expect("param:label cell rect");
+            h.step(&json!({"click": [label_cell.center().x, label_cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            if !live {
+                let all = rows(&mut h.app);
+                let mut d = h.app.params.take().unwrap();
+                assert!(apply_held(&mut h.app, &mut d, &all), "held mode applies cleared text parameter");
+                h.app.params = Some(d);
+            }
+            let label = rows(&mut h.app).into_iter().find(|r| r.name == "label").expect("label row");
+            assert_eq!(label.text.as_deref(), Some(""), "live={live}: text parameter can still be cleared to empty text");
+
+            // Also verify switching views while a cell is cleared does not error or block switching.
+            let cell = crate::scenario::rect_of("param:width").expect("param:width cell rect");
+            h.step(&json!({"click": [cell.center().x, cell.center().y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"key": "Backspace"})).unwrap();
+            h.frames(2);
+            let all = rows(&mut h.app);
+            let mut d = h.app.params.take().unwrap();
+            let switched = redesign::finish_view_edit(&mut h.app, &h.ctx, &mut d, &all);
+            assert!(switched, "live={live}: switching views with cleared expression must succeed");
+            assert!(d.error.is_none(), "live={live}: switching views with cleared expression must not error: {:?}", d.error);
+            assert!(!d.editing.contains_key("width"), "live={live}: switching views drops empty draft");
+            h.app.params = Some(d);
+        }
     }
 }

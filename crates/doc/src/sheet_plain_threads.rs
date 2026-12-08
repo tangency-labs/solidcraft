@@ -67,7 +67,7 @@ pub(crate) fn plain_threads(mb: &ModelBody) -> Option<(ModelBody, Lineage)> {
     };
     let mut plain = ModelBody::new(mb.name.clone(), body, mb.feature);
     plain.source_name = mb.source_name.clone();
-    plain.source_transform = mb.source_transform;
+    plain.source_transform = mb.source_transform.clone();
     plain.component = mb.component;
     plain.transferred = mb.transferred;
     plain.imported = mb.imported.clone();

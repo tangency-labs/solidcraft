@@ -848,6 +848,9 @@ struct Display {
     /// Only the page's name changed (the keys paused or running again): its environment alone is
     /// sent.
     name_changed: bool,
+    /// The unavailable commands changed: smed gets the new list (an empty one too, so it stops
+    /// greying).
+    unavailable_changed: bool,
     focus_changed: bool,
 }
 
@@ -904,10 +907,16 @@ impl Drivers {
     fn show(&self, page: lcd::Page, focused: bool) {
         let Ok(mut display) = self.display.lock() else { return };
         if display.page.as_ref() != Some(&page) {
-            match &display.page {
-                Some(shown) if shown.tiles == page.tiles => display.name_changed = true,
-                _ => display.page_changed = true,
+            let (same_keys, name, unavailable) = match &display.page {
+                Some(shown) => (shown.tiles == page.tiles && shown.long == page.long, shown.name != page.name, shown.unavailable != page.unavailable),
+                None => (false, true, !page.unavailable.is_empty()),
+            };
+            if same_keys {
+                display.name_changed |= name;
+            } else {
+                display.page_changed = true;
             }
+            display.unavailable_changed |= unavailable;
             display.page = Some(page);
         }
         if display.focused != focused {
@@ -918,7 +927,8 @@ impl Drivers {
 
     /// What to send smed for its display now: what changed since the last call, or with `fresh` (a
     /// new connection, where smed knows nothing yet) everything; a page that only changed its name,
-    /// its environment alone. The focus goes after the page, so smed draws the new page once.
+    /// its environment alone, and one that only changed what is unavailable, that list alone. The
+    /// focus goes after the page, so smed draws the new page once.
     fn take_display(&self, fresh: bool) -> Vec<smed_client::ClientMessage> {
         let Ok(mut display) = self.display.lock() else { return Vec::new() };
         let mut messages = Vec::new();
@@ -928,6 +938,11 @@ impl Drivers {
             } else if display.name_changed {
                 messages.push(lcd::environments(page));
             }
+            // A new connection starts with nothing greyed, so an empty list need not be sent then.
+            let send_unavailable = if fresh { !page.unavailable.is_empty() } else { display.unavailable_changed };
+            if send_unavailable {
+                messages.push(lcd::unavailable(page));
+            }
         }
         if display.page.is_some() && (fresh || display.focus_changed) {
             messages.push(smed_client::ClientMessage::Focus { on: display.focused });
@@ -935,6 +950,7 @@ impl Drivers {
         if display.page.is_some() {
             display.page_changed = false;
             display.name_changed = false;
+            display.unavailable_changed = false;
             display.focus_changed = false;
         }
         messages
@@ -2950,8 +2966,11 @@ mod tests {
             r#"{"type":"state","device":{"vid":9583,"pid":50739,"name":"SpaceMouse Enterprise","firmware":null},"lock":false,"lcd":true}"#,
         );
         reader.reads("smed 256f:c633");
-        let page =
-            lcd::Page { name: "Buttons".into(), tiles: vec![lcd::Tile { key: 1, command: "settings".into(), label: "Settings".into(), icon: None }] };
+        let page = lcd::Page {
+            name: "Buttons".into(),
+            tiles: vec![lcd::Tile { key: 1, command: "settings".into(), label: "Settings".into(), icon: None }],
+            ..Default::default()
+        };
         reader.drivers.show(page, true);
         let sent: Vec<String> = (0..5).map(|_| next()).collect();
         assert!(sent[0].contains(r#""type":"set_icon""#) && sent[0].contains(r#""id":"solidcraft""#), "{sent:?}");
@@ -2967,12 +2986,16 @@ mod tests {
         let page = reader.drivers.display.lock().unwrap().page.clone().unwrap();
         reader.drivers.show(page.clone(), false);
         assert_eq!(next(), r#"{"type":"focus","on":false}"#, "only the focus changed");
-        reader.drivers.show(lcd::Page { name: "Buttons · paused".into(), ..page }, false);
+        reader.drivers.show(lcd::Page { name: "Buttons · paused".into(), ..page.clone() }, false);
         assert_eq!(
             next(),
             r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons · paused","keys":{"1":"settings"}}]}"#,
             "only the name changed"
         );
+        reader.drivers.show(lcd::Page { name: "Buttons · paused".into(), unavailable: vec!["settings".into()], ..page.clone() }, false);
+        assert_eq!(next(), r#"{"type":"set_unavailable","commands":["settings"]}"#, "only what is unavailable changed");
+        reader.drivers.show(lcd::Page { name: "Buttons · paused".into(), ..page }, false);
+        assert_eq!(next(), r#"{"type":"set_unavailable","commands":[]}"#, "an empty list stops the greying");
     }
 
     /// A device read through smed for the first time starts from what was saved for it read directly
@@ -3049,7 +3072,8 @@ mod tests {
         assert_eq!(fresh.last(), Some(&ClientMessage::Focus { on: true }));
         let fresh = kinds(fresh);
         assert_eq!(fresh.first().map(String::as_str), Some("set_icon"), "{fresh:?}");
-        assert!(fresh.ends_with(&["set_commands", "set_environments", "set_environment", "focus"].map(String::from)), "{fresh:?}");
+        // The Enterprise's default sketch tools would not run without a sketch: greyed, so the list comes too.
+        assert!(fresh.ends_with(&["set_commands", "set_environments", "set_environment", "set_unavailable", "focus"].map(String::from)), "{fresh:?}");
         frame(&mut mouse, &mut app, true);
         assert!(drivers.take_display(false).is_empty(), "nothing changed");
 
@@ -3066,13 +3090,14 @@ mod tests {
         assert!(drivers.take_display(false).is_empty(), "nothing changed since");
         let again = kinds(drivers.take_display(true));
         assert!(
-            again.ends_with(&["set_commands", "set_environments", "set_environment", "focus"].map(String::from)),
+            again.ends_with(&["set_commands", "set_environments", "set_environment", "set_unavailable", "focus"].map(String::from)),
             "a new connection gets the whole page again, though nothing changed: {again:?}"
         );
     }
 
     /// While the keys do nothing (here: Preferences is open) the display's header says "paused",
-    /// and the change there and back is the environment alone, not the whole page again.
+    /// and the change there and back is the environment and what is greyed (nothing while paused,
+    /// the default sketch tools without a sketch otherwise), not the whole page again.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_display_says_paused_while_the_keys_do_nothing() {
@@ -3101,7 +3126,8 @@ mod tests {
         frame(&mut mouse, &mut app, true);
         let paused = drivers.take_display(false);
         assert_eq!(names(&paused), ["Buttons · paused"]);
-        assert_eq!(paused.len(), 1, "the environment alone: {paused:?}");
+        assert_eq!(paused.len(), 2, "the environment and the list: {paused:?}");
+        assert_eq!(paused[1], ClientMessage::SetUnavailable { commands: vec![] }, "nothing is greyed while paused");
         frame(&mut mouse, &mut app, false);
         assert_eq!(drivers.take_display(false), vec![ClientMessage::Focus { on: false }], "the name stays without the focus");
 
@@ -3109,7 +3135,70 @@ mod tests {
         frame(&mut mouse, &mut app, true);
         let running = drivers.take_display(false);
         assert_eq!(names(&running), ["Buttons"]);
-        assert_eq!(running.len(), 2, "the environment and the focus: {running:?}");
+        assert_eq!(running.len(), 3, "the environment, the list and the focus: {running:?}");
+        assert!(
+            matches!(&running[1], ClientMessage::SetUnavailable { commands } if commands.contains(&"sketch.line".to_owned())),
+            "the sketch tools are greyed again: {running:?}"
+        );
+    }
+
+    /// A key whose command would not run now is greyed on the display, and a key with a long job of
+    /// its own carries it: the long job's command is in the catalogue and the environment's
+    /// `long_keys`, also when the first page goes out on a connection that is already there (as
+    /// smed's reader sends it) and when only a held job changes. Nothing is greyed while the keys are
+    /// paused; a change of what is unavailable alone sends only the list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_display_greys_what_the_keys_would_not_run_and_marks_long_jobs() {
+        use smed_client::ClientMessage;
+        use solidcraft_ui_egui::space_mouse::ButtonJob;
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        let device = "smed 256f:c633";
+        let key = |printed: &str| smed_client::key_id(printed).expect("a printed key");
+        // No sketch is open in a new session: Line would not run.
+        app.preferences.space_mouse_buttons.insert(device.into(), [(key("1"), ButtonJob::Command("sketch.line".into()))].into());
+        app.preferences.space_mouse_long_buttons.insert(device.into(), [(key("2"), ButtonJob::View("top".into()))].into());
+        let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
+        let ctx = Context::default();
+        let frame = |mouse: &mut SpaceMouse, app: &mut SolveApp| {
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
+            mouse.tick_at(app, &ctx, Instant::now());
+        };
+        let line = |messages: &[ClientMessage], kind: &str| {
+            let lines: Vec<String> = messages.iter().map(smed_client::to_line).collect();
+            lines.iter().find(|line| line.contains(&format!(r#""type":"{kind}""#))).cloned().unwrap_or_else(|| panic!("no {kind}: {lines:?}"))
+        };
+        assert!(drivers.take_display(true).is_empty(), "smed's reader connects before there is a page");
+        frame(&mut mouse, &mut app);
+        // The first page goes out on the connection that is already there, and fresh again on a new one.
+        for first in [drivers.take_display(false), drivers.take_display(true)] {
+            assert!(line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top"}"#), "the long job is in the catalogue: {first:?}");
+            assert!(line(&first, "set_environments").contains(r#""keys":{"1":"sketch.line"},"long_keys":{"2":"view.top"}"#), "{first:?}");
+            assert_eq!(line(&first, "set_unavailable").trim_end(), r#"{"type":"set_unavailable","commands":["sketch.line"]}"#);
+        }
+        assert!(drivers.take_display(false).is_empty(), "nothing changed");
+
+        app.prefs_window.shell.open = true;
+        frame(&mut mouse, &mut app);
+        let paused = drivers.take_display(false);
+        assert!(
+            matches!(&paused[..], [ClientMessage::SetEnvironments { .. }, ClientMessage::SetUnavailable { commands }] if commands.is_empty()),
+            "{paused:?}"
+        );
+        // Only a held job changes, while the header stays "paused".
+        app.preferences.space_mouse_long_buttons.insert(device.into(), [(key("2"), ButtonJob::View("front".into()))].into());
+        frame(&mut mouse, &mut app);
+        let held = drivers.take_display(false);
+        assert!(line(&held, "set_environments").contains(r#""long_keys":{"2":"view.front"}"#), "{held:?}");
+
+        app.prefs_window.shell.open = false;
+        frame(&mut mouse, &mut app);
+        let running = drivers.take_display(false);
+        assert!(
+            matches!(&running[..], [ClientMessage::SetEnvironments { .. }, ClientMessage::SetUnavailable { commands }] if commands == &["sketch.line"]),
+            "{running:?}"
+        );
     }
 
     /// A SpaceMouse whose reader has published `device`, with the display's state to look at.

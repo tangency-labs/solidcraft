@@ -3,8 +3,10 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
+use crate::assembly::Assembly;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -86,6 +88,19 @@ pub enum Primitive {
         /// The radius of the ring's section.
         minor: f64,
     },
+    /// The axis-aligned box `size` from `corner`, its face at y = `size.y` spanning x in `top_x`
+    /// and z in `top_z` (each `[low, high]`, from `corner`). A span past the box flares that face
+    /// outward; a collapsed span makes it an edge; both collapsed is a pyramid, refused.
+    Wedge {
+        /// The box's corner at its lowest x, y and z.
+        corner: Vec3,
+        /// The box's lengths along x, y and z.
+        size: Vec3,
+        /// The x span of the face at y = `size.y`.
+        top_x: [f64; 2],
+        /// The z span of the face at y = `size.y`.
+        top_z: [f64; 2],
+    },
 }
 
 /// The axis a profile turns about, in the profile plane's coordinates.
@@ -131,6 +146,10 @@ pub enum RevolveSides<'a> {
     /// Each run of free-form segments the predicate calls one curve turned as that curve into
     /// one face.
     JoinFreeForm(OneCurve<'a>),
+    /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
+    /// of one circle joined, and each run of free-form segments the predicate calls one curve
+    /// turned as that curve into one face.
+    JoinArcsAndFreeForm(OneCurve<'a>),
 }
 
 impl std::fmt::Debug for RevolveSides<'_> {
@@ -139,6 +158,7 @@ impl std::fmt::Debug for RevolveSides<'_> {
             RevolveSides::AsDrawn => "AsDrawn",
             RevolveSides::JoinArcs => "JoinArcs",
             RevolveSides::JoinFreeForm(_) => "JoinFreeForm",
+            RevolveSides::JoinArcsAndFreeForm(_) => "JoinArcsAndFreeForm",
         })
     }
 }
@@ -385,8 +405,18 @@ pub trait Modelling: Backend {
     fn split_body_by_sheet_where_it_cuts(&self, body: &Self::Form, sheet: &Self::Form, face: usize) -> Result<Option<Vec<Self::Form>>, Self::Error>;
     /// A surface body cut where `tool` meets it, keeping what `keep` says.
     fn trim_keep(&self, body: &Self::Form, tool: &SplitTool<'_, Self::Form>, keep: TrimKeep<'_>) -> Result<Self::Form, Self::Error>;
-    /// A planar region on `plane` swept along `path` (segments end to end), as `options` say.
-    fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions) -> Result<Self::Form, Self::Error>;
+    /// A planar region on `plane` swept along `path` (segments end to end), as `options` say,
+    /// its walls following the profile's segments as `sides` says, as an extrusion's do (a
+    /// profile placed at stations along the path, by a twist, an end scale, rails or a direction,
+    /// may keep its own walls).
+    fn sweep(
+        &self,
+        plane: &Plane,
+        region: &Region2,
+        path: &[PathSpan],
+        options: &SweepOptions,
+        sides: ExtrudeSides<'_>,
+    ) -> Result<Self::Form, Self::Error>;
     /// A planar region swept along a path through 3D sketch curves, as `options` say.
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Self::Form, Self::Error>;
     /// A planar region's outer loop swept along a helix.
@@ -405,4 +435,10 @@ pub trait Modelling: Backend {
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
+    /// with the history over its one operand when `from` gives it and the provenance of each of
+    /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the
+    /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
+    /// where its two faces meet; with none otherwise.
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
 }
