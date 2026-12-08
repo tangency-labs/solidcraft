@@ -1717,6 +1717,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let sk = &ss.sketch;
     if sk.view.hide_dimensions {
         DRAWN.with(|d| d.borrow_mut().clear());
+        // The dimension a name was being asked for is no longer shown: its prompt goes with it,
+        // or it would wait unseen and keep clicks from the view.
+        name_prompt::close_alone();
         if draft.is_none() {
             return;
         }

@@ -40,9 +40,9 @@ impl Naming {
 }
 
 thread_local! {
-    /// The prompt opened from a driven dimension's right-click menu (#28554), with the sketch it
-    /// was opened in. No value is being typed, so the name goes in nowhere.
-    static ALONE: RefCell<Option<(u64, Naming)>> = const { RefCell::new(None) };
+    /// The prompt opened from a driven dimension's right-click menu (#28554), with the design tab
+    /// and the sketch it was opened in. No value is being typed, so the name goes in nowhere.
+    static ALONE: RefCell<Option<((usize, u64), Naming)>> = const { RefCell::new(None) };
 }
 
 /// The prompt opened from a driven dimension's menu is open.
@@ -65,13 +65,19 @@ pub(super) fn open_alone(app: &SolveApp, constraint: &str) {
     let drawable = app.viewport.layout.as_ref().map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive());
     let at = super::text_at(constraint).or(drawable.map(|r| r.center())).unwrap_or(Pos2::ZERO);
     let naming = Naming::new(app, constraint.to_string(), None, at);
-    ALONE.with(|a| *a.borrow_mut() = Some((sketch, naming)));
+    ALONE.with(|a| *a.borrow_mut() = Some(((app.docs.active, sketch), naming)));
 }
 
 /// Show the prompt opened from a driven dimension's menu. Leaving the sketch closes it.
 pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some((sketch, mut naming)) = ALONE.with(|a| a.borrow_mut().take()) else { return };
-    if app.session.active_sketch != Some(sketch) {
+    // Another design painting (its own window) leaves the prompt as it is: it belongs to the
+    // design it was opened in, and goes only when that design leaves the sketch.
+    let Some(tab) = ALONE.with(|a| a.borrow().as_ref().map(|(owner, _)| owner.0)) else { return };
+    if tab != app.docs.active {
+        return;
+    }
+    let Some((owner, mut naming)) = ALONE.with(|a| a.borrow_mut().take()) else { return };
+    if app.session.active_sketch != Some(owner.1) {
         return;
     }
     match draw(app, ctx, &mut naming, None) {
@@ -89,7 +95,7 @@ pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
         Some(false) => return,
         None => {}
     }
-    ALONE.with(|a| *a.borrow_mut() = Some((sketch, naming)));
+    ALONE.with(|a| *a.borrow_mut() = Some((owner, naming)));
 }
 
 /// A readable name for the driven dimension `constraint` of the sketch being edited: the sketch's

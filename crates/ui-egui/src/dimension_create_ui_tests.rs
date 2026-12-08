@@ -233,6 +233,16 @@ fn a_driven_dimension_is_named_from_its_right_click_menu() {
     assert!(h.widget("Name the driven dimension").is_none());
     assert_eq!(name_of(&h), None);
     assert!(h.app.session.active_sketch.is_some(), "Esc closes the prompt, not the sketch");
+    // Hiding the dimensions closes the prompt: it would wait unseen and keep clicks from the view.
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    assert!(h.widget("Name the driven dimension").is_some());
+    h.app.run("sketch.options", json!({"show_dimensions": false})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "hidden with the dimensions");
+    h.app.run("sketch.options", json!({"show_dimensions": true})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "and not back when they show again");
     // Enter takes the suggested name.
     run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
     h.frames(5);
