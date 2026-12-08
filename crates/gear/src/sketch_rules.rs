@@ -575,7 +575,9 @@ fn measure_own(k: Kind, d: &Drawn, picks: &[Option<usize>], dot: Option<V2>) -> 
                 if far.dir().cross(l.dir()).abs() > 1e-3 {
                     return Err("the worm's far-side line must be parallel to its pitch line".into());
                 }
-                let e2 = far.distance(c.c);
+                // Measured from the centre towards the pitch line: a line across the wheel is
+                // as far off, but on the wrong side.
+                let e2 = (far.foot(c.c) - c.c).dot(l.foot(c.c) - c.c) / e;
                 if e2 <= e {
                     return Err("the worm's far-side line must lie beyond the pitch line, away from the wheel".into());
                 }
@@ -978,7 +980,24 @@ pub fn group_shifts(gears: &[Involute], ring: &[bool], meshes: &[GroupMesh]) -> 
         }
     }
     let lin: Vec<(f64, f64)> = lin.into_iter().map(|v| v.unwrap_or((0.0, 0.0))).collect();
-    choose_shifts(gears, ring, &lin)
+    let shifts = choose_shifts(gears, ring, &lin)?;
+    // A mesh closing a loop was passed over above: its drawn distance must hold at the shifts
+    // the tree gave, or it is unreachable.
+    let x = |k: usize| shifts.get(k).copied().unwrap_or(0.0);
+    for m in meshes {
+        let (Some(ga), Some(gb)) = (at0(m.a), at0(m.b)) else {
+            continue;
+        };
+        let miss = if m.internal {
+            crate::plan::ring_shift_for_center(&ga, &gb, m.dist).map(|d| x(m.b) - x(m.a) - d)
+        } else {
+            shift_sum_for_center(&ga, &gb, m.dist).map(|sum| x(m.a) + x(m.b) - sum)
+        };
+        if !miss.is_some_and(|d| d.abs() <= 1e-6) {
+            return Err(ShiftFail::Unreachable(m.a, m.b));
+        }
+    }
+    Ok(shifts)
 }
 
 /// "a", "a and b", "a, b and c".
@@ -1890,8 +1909,26 @@ pub fn size_train(circles: &[TrainCircle], style: Kind, settings: &crate::simple
         }
     }
     // Their places along the shafts: as drawn in 3D (each group at its first gear's), or a
-    // layer on for a group on a shaft shared with another.
+    // layer for a group on a shaft shared with another: the lowest none of the groups it shares
+    // a shaft with is on yet (three gears on one shaft: layers 0, 1 and 2).
     let mut layer: Vec<Option<i32>> = vec![None; n];
+    // The groups group `g` shares a shaft with.
+    let sharing = |g: usize| -> Vec<usize> {
+        links
+            .iter()
+            .filter(|l| l.kind == LinkKind::Compound)
+            .filter_map(|l| {
+                let (ga, gb) = (at(&group, l.a), at(&group, l.b));
+                if ga == g && gb != g {
+                    Some(gb)
+                } else if gb == g && ga != g {
+                    Some(ga)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
     if !three_d {
         for start in 0..n {
             let first = at(&group, start);
@@ -1901,32 +1938,17 @@ pub fn size_train(circles: &[TrainCircle], style: Kind, settings: &crate::simple
             put(&mut layer, first, Some(0));
             let mut queue = vec![first];
             while let Some(g) = queue.pop() {
-                let here = at(&layer, g).unwrap_or(0);
-                for l in links.iter().filter(|l| l.kind == LinkKind::Compound) {
-                    let (ga, gb) = (at(&group, l.a), at(&group, l.b));
-                    let other = if ga == g && gb != g {
-                        gb
-                    } else if gb == g && ga != g {
-                        ga
-                    } else {
+                for other in sharing(g) {
+                    if layer.get(other) != Some(&None) {
                         continue;
-                    };
-                    match layer.get(other).copied() {
-                        Some(None) => {
-                            put(&mut layer, other, Some(here + 1));
-                            queue.push(other);
-                        }
-                        Some(Some(v)) if v == here => {
-                            let e = format!(
-                                "gears {} and {} share a shaft and would sit on the same layer: their groups are tied in a loop of shared shafts",
-                                l.a + 1,
-                                l.b + 1
-                            );
-                            fail(&mut err, l.a, e.clone());
-                            fail(&mut err, l.b, e);
-                        }
-                        _ => {}
                     }
+                    let taken: Vec<i32> = sharing(other).into_iter().filter_map(|o| at(&layer, o)).collect();
+                    let mut v = 0;
+                    while taken.contains(&v) {
+                        v += 1;
+                    }
+                    put(&mut layer, other, Some(v));
+                    queue.push(other);
                 }
             }
         }
@@ -2248,7 +2270,9 @@ pub fn size_train(circles: &[TrainCircle], style: Kind, settings: &crate::simple
     // Layers of a flat drawing far enough apart for any gear's side A below any one's side B.
     let reach = sides.iter().fold((0.0f64, 0.0f64), |m, s| (m.0.max(s.0), m.1.max(s.1)));
     let step = faces.iter().copied().fold(face, f64::max).max(reach.0 + reach.1) * 1.1 + 1.0;
-    let z_of = |i: usize| match tc(at(&group, i)).z {
+    // A gear's own place along the shafts where it has one (its drawn face, not its group's),
+    // else its group's, else its layer's.
+    let z_of = |i: usize| match tc(i).z.or_else(|| tc(at(&group, i)).z) {
         Some(z) => z,
         None => f64::from(layer_of(i)) * step,
     };

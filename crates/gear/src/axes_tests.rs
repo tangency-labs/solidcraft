@@ -327,6 +327,9 @@ fn extras_are_placed_on_their_axes() {
     let pl = s.spec.placement.unwrap();
     assert!(close(pl.origin[2], 30.0 - 6.0, 1e-9), "{pl:?}");
     assert!(close(s.frames[1].origin[2], 30.0, 1e-9) && close(s.frames[1].z[0].abs(), 1.0, 1e-9), "{:?}", s.frames[1]);
+    // The pinion's frame is where its body is built: out along its axis to the teeth's inner end.
+    let built = plan(&s.spec).unwrap().bodies[1].frame;
+    assert!((0..3).all(|k| close(built.origin[k], s.frames[1].origin[k], 1e-6)), "{built:?} vs {:?}", s.frames[1]);
     assert!(solve(&Axis::Z, Some(&axis([0.0, 0.0, 30.0], [0.6, 0.0, 0.8])), Some(Kind::FaceGear), &Spec::default(), &Drive::default()).is_err());
     // A spline is coaxial: one axis.
     assert!(solve(&Axis::Z, Some(&par), Some(Kind::Spline), &Spec::default(), &Drive::default()).is_err());
@@ -386,9 +389,13 @@ fn an_unavoidable_undercut_says_what_to_change() {
 fn a_wide_hypoid_keeps_the_face_width_asked() {
     let base = Spec::defaults_for(Kind::Hypoid);
     let mut cut = None;
-    for k in [1.5, 2.0] {
+    for k in [1.25, 1.5] {
         let s = Spec { face_width: base.face_width * k, ..base.clone() };
         let p = plan(&s).unwrap_or_else(|e| panic!("×{k}: {e}"));
+        // Both widths stay under the cone's 0.45 cap (46.4 mm here), so the gear is built at the
+        // width asked.
+        let built = plan_fact(&p, "gear face width");
+        assert!((built - s.face_width).abs() < 1e-9, "×{k}: built {built}, asked {}", s.face_width);
         if p.warnings.iter().any(|w| w.contains("face width cut")) {
             cut = Some((k, p.warnings.clone()));
             break;
@@ -415,5 +422,37 @@ fn fixed_tooth_counts_past_u32_are_refused_not_overflowed() {
     let base = Spec { teeth: u32::MAX - 1, teeth2: 10, ..Spec::defaults_for(Kind::Pair) };
     assert!(solve(&a1, Some(&a2), Some(Kind::Pair), &base, &Drive::default()).is_err());
     let cyc = Spec { teeth: u32::MAX - 1, teeth2: 10, ..Spec::defaults_for(Kind::Cycloidal) };
+    // The cycloidal solve only has to not overflow: planning owns the tooth limit and refuses it.
     let _ = solve(&a1, Some(&a2), Some(Kind::Cycloidal), &cyc, &Drive::default());
+    let e = plan(&cyc).unwrap_err();
+    assert!(e.contains("teeth must be between"), "{e}");
+}
+
+/// A worm's ratio sets its starts on one axis as on two, and with its wheel fixed the starts
+/// nearest the ratio are taken.
+#[test]
+fn worm_starts_follow_the_ratio_with_the_wheel_fixed() {
+    let base = Spec { teeth: 30, starts: 1, module: 2.0, ..Spec::defaults_for(Kind::Worm) };
+    let only_starts = |r: f64| Drive { ratio: Some(r), starts_free: true, ..Drive::default() };
+    let a1 = axis([0.0; 3], [0.0, 0.0, 1.0]);
+    let one = solve(&a1, None, Some(Kind::Worm), &base, &only_starts(15.0)).unwrap();
+    assert_eq!((one.spec.starts, one.spec.teeth), (2, 30));
+    let a2 = axis([0.0, 40.0, 0.0], [1.0, 0.0, 0.0]);
+    let two = solve(&a1, Some(&a2), Some(Kind::Worm), &base, &only_starts(10.0)).unwrap();
+    assert_eq!((two.spec.starts, two.spec.teeth), (3, 30));
+    // The wheel free too: the fewest starts giving it about 20 teeth, as before.
+    let free = solve(&a1, Some(&a2), Some(Kind::Worm), &base, &Drive { teeth_free: true, ..only_starts(10.0) }).unwrap();
+    assert_eq!((free.spec.starts, free.spec.teeth), (2, 20));
+}
+
+/// A bevel planetary set whose whole teeth put the planets off the shaft picked for them is
+/// refused, naming the angle they would sit at; the 90° default fits.
+#[test]
+fn a_bevel_planetary_set_off_the_planet_shaft_is_refused() {
+    let base = Spec { teeth: 16, teeth2: 10, ..Spec::defaults_for(Kind::BevelPlanetary) };
+    let tilted = |deg: f64| axis([0.0; 3], [deg.to_radians().sin(), 0.0, -deg.to_radians().cos()]);
+    let sun = axis([0.0, 0.0, -30.0], [0.0, 0.0, 1.0]);
+    let e = solve(&sun, Some(&tilted(80.0)), Some(Kind::BevelPlanetary), &base, &Drive::default()).unwrap_err();
+    assert!(e.contains("not the axes' 80°"), "{e}");
+    solve(&sun, Some(&tilted(90.0)), Some(Kind::BevelPlanetary), &base, &Drive::default()).unwrap();
 }

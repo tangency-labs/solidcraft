@@ -92,6 +92,12 @@ fn three_parallel_shafts_make_a_train_on_them() {
         assert!((b.frame.z[1] - 1.0).abs() < 1e-12);
     }
     assert!(p.facts.iter().any(|f| f.label == "train ratio gear 1 → gear 3"));
+    // A tooth count given holds: 20 teeth on the Ø40 make module 2 (30 and 15 on the others).
+    let mut counted = s;
+    counted[0].teeth = Some(20);
+    let out = set_on_shafts(&counted, &Ask::default(), &Spec::default()).unwrap();
+    let t = out.spec.train.as_ref().unwrap();
+    assert_eq!(t.gears.iter().map(|g| g.teeth).collect::<Vec<_>>(), vec![20, 30, 15]);
     // Shafts that aren't parallel.
     let bad = [s[0], s[1], shaft([0.0, 0.0, 80.0], [1.0, 0.0, 0.0], Some(20.0))];
     assert!(set_on_shafts(&bad, &Ask::default(), &Spec::default()).unwrap_err().contains("aren't parallel"));
