@@ -5577,6 +5577,82 @@ fn axis_through_two_points_edit_in_a_moved_component_keeps_its_points() {
     assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
 }
 
+/// #28024: in a moved component, an axis through a cylinder finds its face again. The refill
+/// helpers read a saved point in the frame of the body it lies on and place it themselves, so the
+/// reopened form asks them with the reference already in the world.
+#[test]
+fn axis_through_cylinder_edit_in_a_moved_component_shows_its_face_again() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [60, 20, 0], "radius": 5, "height": 10})).unwrap();
+    let made = h.app.run("construct.axis.through_cylinder", json!({"face": {"face": [65, 20, 5]}, "name": "Spine"})).unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("the axis's form");
+    assert!(d.inputs.iter().all(|i| i.items.len() == 1), "the face is shown: {:?}", d.inputs);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    // The reference is the same face in the component's own frame, not a world point.
+    let definition = h.app.run("timeline.inspect", json!({"feature": "Spine"})).unwrap();
+    let face = &definition["definition"]["def"]["face"];
+    assert_eq!(face["type"], "face", "{face}");
+    assert_eq!(face["at"], json!([15., 0., 5.]), "the picked point stays in the component's frame: {face}");
+    let axes = solidcraft_engine::view::construction_axes(&h.app.session);
+    assert!(axes.iter().any(|(_, name, _, dir)| name == "Spine" && dir.z.abs() > 1. - 1e-6), "the axis still runs along the cylinder: {axes:?}");
+    // Nothing else changes. The command names the face it is given, so this edit writes the
+    // persistent name that making the axis in a moved component left out.
+    let mut after: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    let spine = after["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Spine").unwrap();
+    spine["def"]["face"].as_object_mut().unwrap().remove("name");
+    assert_eq!(after, serde_json::from_str::<serde_json::Value>(&before).unwrap(), "nothing else changes");
+}
+
+/// #28024: an edit starts from the saved axis. A plane selected before Edit Feature does not stand
+/// in for a saved reference the reopened form cannot show.
+#[test]
+fn axis_edit_does_not_take_a_preselection_for_a_saved_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let made = h
+        .app
+        .run(
+            "construct.axis.two_planes",
+            json!({"a": {"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}}, "b": "YZ", "name": "Corner"}),
+        )
+        .unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.run("select.set", json!({"items": [{"type": "plane", "name": "XZ"}]})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("the axis's form");
+    assert!(d.inputs[0].items.is_empty(), "the preselected XZ is not the saved plane: {:?}", d.inputs);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps the saved references");
+}
+
+/// #28024: a saved reference that no selection chip can stand for (a component origin point) is
+/// still the input's value, so an unchanged edit of the axis completes and keeps it.
+#[test]
+fn axis_edit_keeps_a_reference_no_chip_can_show() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let origin = format!("o:{}/origin/O", part["occurrence"].as_u64().unwrap());
+    let made = h.app.run("construct.axis.two_points", json!({"a": origin, "b": {"point": [0, 0, 20]}, "name": "Mast"})).unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("the axis's form");
+    assert!(d.inputs[0].items.is_empty(), "a component origin has no chip: {:?}", d.inputs);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps the saved references");
+}
+
 /// #11228: a plane through an axis and a snapped middle reopens to edit and keeps the snap.
 #[test]
 fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
