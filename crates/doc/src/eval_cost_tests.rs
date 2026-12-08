@@ -14940,3 +14940,149 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     assert!(!model.is_stale());
     all_noted(&model, "after live frames and a Move");
 }
+
+/// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
+/// evaluation) takes each body's component from the features' component table instead of
+/// searching the timeline for every body of every state.
+mod placement_component_table {
+    use super::*;
+    use crate::eval::placement_reuse::{body_component, placement_local_feature};
+
+    /// The features' component table the evaluation passes to the proof.
+    fn table(doc: &Document) -> std::collections::HashMap<u64, u64> {
+        crate::eval::ComponentDigests::of(doc).feature_component
+    }
+
+    /// The proof of a box without attachments or participants before the table, kept as the
+    /// reference: a new body is local; a cut checks every body of its default scope, each owner
+    /// found by searching the timeline.
+    fn searched_box_proof(doc: &Document, st: &ModelState, f: &Feature) -> bool {
+        let FeatureKind::Box { operation, .. } = &f.kind else { panic!("a box") };
+        *operation == Operation::NewBody
+            || st.bodies.iter().filter(|b| b.in_default_scope(f)).all(|b| b.component == f.component && doc.model_body_component(b) == f.component)
+    }
+
+    /// The proof of each feature of `doc` with the table and with the reference, and the timeline
+    /// searches each made.
+    fn proofs(doc: &Document) -> ((Vec<bool>, usize), (Vec<bool>, usize)) {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let components = table(doc);
+        let empty = ModelState::default();
+        let run = |proof: &dyn Fn(&Feature, &ModelState, &ModelState) -> bool| {
+            let mut found = Vec::new();
+            let searches = counted(|| {
+                let mut prev = &empty;
+                for (f, r) in doc.features.iter().zip(&model.results) {
+                    let after: &ModelState = &r.state;
+                    found.push(proof(f, prev, after));
+                    prev = after;
+                }
+            })
+            .feature_searches;
+            (found, searches)
+        };
+        let table_proof = run(&|f, before, after| placement_local_feature(doc, f, before, after, &components));
+        let searched = run(&|f, before, _| searched_box_proof(doc, before, f));
+        assert_eq!(model.placement_local, table_proof.0.iter().all(|&ok| ok));
+        (table_proof, searched)
+    }
+
+    #[test]
+    fn the_proof_holds_as_before_without_searching_the_timeline_for_each_body() {
+        for n in [4, 24] {
+            let mut doc = Document::new("blocks");
+            blocks_with_cuts(&mut doc, 0, n, n);
+            let ((found, searches), (expected, before)) = proofs(&doc);
+            assert_eq!(found, expected, "{n} blocks");
+            assert!(found.iter().all(|&ok| ok), "{n} blocks: every box is local to its part");
+            // Each cut looked up each block's owner in the timeline; the table needs no search.
+            assert_eq!(before, n * n, "{n} blocks");
+            assert_eq!(searches, 0, "{n} blocks");
+        }
+    }
+
+    #[test]
+    fn the_proof_holds_as_before_with_parts_and_a_moved_body() {
+        let mut doc = Document::new("parts");
+        let a = doc.add_component(Some("A"), 0).unwrap();
+        let b = doc.add_component(Some("B"), 0).unwrap();
+        blocks_with_cuts(&mut doc, a, 5, 3);
+        blocks_with_cuts(&mut doc, b, 4, 2);
+        blocks_with_cuts(&mut doc, 0, 3, 2);
+        let ((found, _), (expected, _)) = proofs(&doc);
+        assert_eq!(found, expected);
+        // A block of A that no cut reaches, recorded as B's: its owner comes from the record.
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let moved = model.state().bodies.iter().rev().find(|body| body.component == a).unwrap().name.clone();
+        doc.body_components.insert(moved, b);
+        let ((found, _), (expected, _)) = proofs(&doc);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn the_table_finds_the_owner_the_timeline_search_finds() {
+        let mut doc = Document::new("owners");
+        let a = doc.add_component(Some("A"), 0).unwrap();
+        let b = doc.add_component(Some("B"), 0).unwrap();
+        blocks_with_cuts(&mut doc, a, 3, 1);
+        blocks_with_cuts(&mut doc, b, 2, 1);
+        blocks_with_cuts(&mut doc, 0, 2, 1);
+        // A second feature with the first one's id, in another part: both find the first.
+        let first = doc.features[0].clone();
+        let mut twin = first.clone();
+        twin.component = if first.component == b { a } else { b };
+        doc.features.push(twin);
+        doc.body_components.insert("Moved".into(), b);
+        let components = table(&doc);
+        let mut ids: Vec<u64> = doc.features.iter().map(|f| f.id).collect();
+        // Ids no feature has: the root's.
+        ids.extend([0, 123_456, u64::MAX]);
+        let parts = [0, a, b, 999];
+        let names = ["Moved", "Body1", "Other"];
+        let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let mut x: u64 = 0x2862_0d0c_4a1e_5eed;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let mut body = ModelBody::new(names[next(names.len())].into(), solid.clone(), ids[next(ids.len())]);
+            body.component = parts[next(parts.len())];
+            body.transferred = next(4) == 0;
+            body.source_name = (next(4) == 0).then(|| "Source".to_string());
+            let expected = doc.model_body_component(&body);
+            assert_eq!(
+                body_component(&doc, &components, &body),
+                expected,
+                "{} {} {} {:?}",
+                body.name,
+                body.feature,
+                body.transferred,
+                body.source_name
+            );
+        }
+        let twin_made = ModelBody::new("Other".into(), solid, first.id);
+        assert_eq!(body_component(&doc, &components, &twin_made), first.component, "the first feature of an id");
+    }
+
+    /// The timeline searches of the proof, for the table and before it, on designs of n blocks
+    /// and n cuts in one part.
+    #[test]
+    #[ignore = "bench: prints the proof's timeline searches"]
+    fn bench_28620_placement_proof_searches() {
+        println!("| blocks and cuts | before | after |");
+        println!("|---:|---:|---:|");
+        for n in [8, 32, 96] {
+            let mut doc = Document::new("blocks");
+            blocks_with_cuts(&mut doc, 0, n, n);
+            let ((found, after), (expected, before)) = proofs(&doc);
+            assert_eq!(found, expected);
+            println!("| {n} | {before} | {after} |");
+        }
+    }
+}
