@@ -28,7 +28,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::math::NOW;
-use solidcore::surface::surface::p2::DropCurveFail;
+use solidcore::surface::surface::p2::{DropCurveFail, DropOutcome};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::edgeuse::p2 as eu2;
 use solidcore::topology::{Brep, EdgeuseId, ObjectHandle};
@@ -176,7 +176,7 @@ fn setup(i: &Inputs) -> Result<Result<Setup, Output>, HarnessError> {
 /// The scene a case's op runs on: the B-rep exactly as the Rust side builds it, and the
 /// selected edge use, before the op; `None` when the build fails or selects no edge use.
 /// For certificate tests that must check a premise on the replayed model rather than on a
-/// dump of it (`tests/issue_18325_moved_rows.rs`).
+/// dump of it (`trim_bounds`).
 ///
 /// # Errors
 ///
@@ -185,6 +185,18 @@ pub fn scene(case: &Case) -> Result<Option<(Brep, EdgeuseId)>, HarnessError> {
     Ok(setup(&case.parse::<Inputs>()?)?
         .ok()
         .map(|s| (s.brep, s.eu)))
+}
+
+/// The case's B-rep after its op ran, and the selected edge use: what the case's row
+/// reports (`None` where the setup stops). For the rebuilt-trim certificate (`trim_bounds`).
+#[cfg(test)]
+pub(crate) fn after_op(case: &Case) -> Result<Option<(Brep, EdgeuseId)>, HarnessError> {
+    let i = case.parse::<Inputs>()?;
+    let Ok(mut s) = setup(&i)? else {
+        return Ok(None);
+    };
+    run_rust_op(&i.op, &mut s.brep, s.eu)?.map_err(|e| harness(format!("rust: {e}")))?;
+    Ok(Some((s.brep, s.eu)))
 }
 
 /// A 2D curve as a [`CrvIn`] (`None` for a non-B-spline or one without NURB data).
@@ -372,7 +384,7 @@ pub(super) fn put_eu_state(k: &Kernel, o: &mut Vec<f64>, b: &Brep, eu: Option<Ed
     o.push(crate::own_builder::uv_owner_index(b, eu, None));
     let fail = r.drop_curve_fail.as_deref();
     o.push(flag(fail.is_some()));
-    o.push(fail.map_or(0.0, |f| f64::from(f.fail_status)));
+    o.push(fail.map_or(0.0, |f| f64::from(f.outcome.status())));
     o.push(flag(fail.is_some_and(|f| f.brep.is_some())));
     o.push(match r.vertexuse {
         Some(vu) => flag(b.vertexuse(vu)?.vertex_face_gap.is_init()),
@@ -494,7 +506,7 @@ fn run_rust_op(
             };
             let curve = SmCurve::from(super::topology_edgeuse_p1::bspline_of(&c)?);
             let mut rec = fail.map(|s| DropCurveFail::<ObjectHandle> {
-                fail_status: i32::try_from(s).unwrap_or(0),
+                outcome: DropOutcome::from_status(i32::try_from(s).unwrap_or(0)),
                 ..DropCurveFail::default()
             });
             let mate = eu1::mate(b, eu);
@@ -714,6 +726,10 @@ impl UnitDiff for Runner {
         serde_json::to_value(i).ok()
     }
 }
+
+#[cfg(test)]
+#[path = "topology_edgeuse_p2/trim_bounds.rs"]
+mod trim_bounds;
 
 #[cfg(test)]
 mod tests {

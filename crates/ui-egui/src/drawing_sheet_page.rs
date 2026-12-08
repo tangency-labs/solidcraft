@@ -6,16 +6,16 @@
 //! - **What it draws is the scene**, nothing of its own: the border, images, views, dimensions and
 //!   title block. Strokes are flattened within a fifth of a pixel and stroked at their paper width
 //!   (never under a pixel); fills, and text as its glyphs' outlines, are triangulated, a glyph at a
-//!   time. That work is done once per scene generation and zoom octave ([`Marks`]); a frame only
-//!   moves and scales it, and skips what lies off the canvas. A picture (a shaded view's) shows the
-//!   pixels the provider drew for it, uploaded once each ([`PictureTextures`]); until it has them, its
-//!   frame.
+//!   time. The page keeps each group's marks for a zoom octave ([`Marks`]) and reuses them while
+//!   the group's inputs stay the same. A frame moves and scales the marks and skips what lies off
+//!   the canvas. A picture (a shaded view's) shows the pixels the provider drew for it, uploaded
+//!   once each ([`PictureTextures`]). Until it has them, the page shows its frame.
 //! - **Pan and zoom** are the shared navigation with orbit off, on the page's own camera, so the
 //!   Design camera stays where it was. Zoom stays between 5 % and 3200 %.
 //! - **100 % is true size**: one paper millimetre is (96 / 25.4) × calibration / UI zoom points, so
 //!   the UI scale never changes it ([`true_size`]). The calibration is a preference, set against a
 //!   100 mm bar ([`calibration_bar`]).
-//! - **Sheet colour** (Follows the theme, White, Blueprint, Prussian Blue) is a screen preference
+//! - **Sheet colour** (White unless chosen: Follows the theme, Blueprint, Prussian Blue) is a screen preference
 //!   (D25 of `docs/design/drawing-ui/decisions.md`). The paper keeps its colour on a neutral stage
 //!   that moves away from it to stand off ([`stage_and_paper`]), and has a very slight rounded corner
 //!   (D29). Nothing here
@@ -23,8 +23,8 @@
 //! - **A view's state shows in words and shape**, never colour alone (D26): needs update (dashed),
 //!   nothing to draw (dotted) and can't be drawn (a cross), each with its words beside the view's
 //!   boundary.
-//! - **Hover**: a view's boundary shows only while the pointer is near its edge, so the sheet stays
-//!   clean (D17); any other object shows its box while the pointer is over it.
+//! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
+//!   selected, is drawn in the accent colour, with no box round it.
 
 mod view_tools;
 
@@ -32,12 +32,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::drawing_scene::{self, SheetObject, SheetPicture, Status};
 use solidcraft_engine::geom::paper::text::TextRun;
-use solidcraft_engine::geom::paper::{Clip, Dashes, Item, ObjectKind, Scene};
+use solidcraft_engine::geom::paper::{Clip, Dashes, Group, Item, ObjectKind, Prepared, Scene};
 use solidcraft_engine::geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb2, Region2Geom, Seg2Geom};
@@ -60,7 +60,8 @@ const HOVER_BAND: f64 = 6.0;
 /// The paper's corner radius on screen, in points: very slight (D29).
 const PAPER_CORNER: u8 = 4;
 
-/// The sheet's colour on screen (Preferences › Design › Drawings › Sheet colour).
+/// The sheet's colour on screen (Preferences › Design › Drawings › Sheet colour). White unless
+/// another is chosen: paper is white, whatever the theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetColour {
     /// Follows the theme: White in a light theme, the theme's dark paper in a dark one (a theme
@@ -76,14 +77,19 @@ impl SheetColour {
     /// In the order Preferences lists them.
     pub const ALL: [SheetColour; 4] = [SheetColour::Auto, SheetColour::White, SheetColour::Blueprint, SheetColour::PrussianBlue];
 
+    /// The colour stored as `s`. `auto` was the default's name while the default followed the
+    /// theme: a setting saved then was never chosen, and reads as today's default, White.
     pub fn parse(s: &str) -> Option<SheetColour> {
+        if s == "auto" {
+            return Some(SheetColour::White);
+        }
         SheetColour::ALL.into_iter().find(|c| c.id() == s)
     }
 
     /// Its stored name.
     pub fn id(self) -> &'static str {
         match self {
-            SheetColour::Auto => "auto",
+            SheetColour::Auto => "theme",
             SheetColour::White => "white",
             SheetColour::Blueprint => "blueprint",
             SheetColour::PrussianBlue => "prussian_blue",
@@ -156,7 +162,7 @@ pub fn stage_and_paper(paper: Color32, backdrop: Color32) -> (Color32, Color32) 
 /// The stage, paper and ink the page draws in, now.
 pub fn sheet_colours(app: &SolveApp) -> (Color32, Color32, Color32) {
     let t = Tokens::get();
-    let colour = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::Auto);
+    let colour = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::White);
     let (paper, ink) = colour.paper(&t, solidcraft_theme::is_dark());
     let (stage, paper) = stage_and_paper(paper, t.viewport_top);
     (stage, paper, ink)
@@ -196,6 +202,9 @@ pub struct Page {
     /// The object under the pointer on the last frame, as the selection names it: what a
     /// right-click's menu is about.
     hover: Option<solidcraft_engine::Sel>,
+    /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
+    /// the model line under the pointer with it ([`line_under`]).
+    drawn_at: Option<(u64, OnScreen)>,
     /// What the last frame showed, for `ui.inspect`.
     shown: Option<Value>,
 }
@@ -214,9 +223,122 @@ impl Default for Page {
             pictures: PictureTextures::default(),
             view_tools: Default::default(),
             hover: None,
+            drawn_at: None,
             shown: None,
         }
     }
+}
+
+/// Load one view's camera/cache without copying its authored sheet or selection.
+pub(crate) fn activate_view(app: &mut SolveApp, id: u64) {
+    let open: Vec<_> = crate::view_windows::layout_views(app)
+        .into_iter()
+        .filter(|(_, view)| view.kind == solidcraft_views::ViewKind::Sheet)
+        .map(|(_, view)| view.id)
+        .collect();
+    let mut sheets: Vec<_> = crate::view_windows::layout_views(app)
+        .into_iter()
+        .filter(|(_, view)| view.kind == solidcraft_views::ViewKind::Sheet)
+        .filter_map(|(_, view)| crate::sheet_views::resolve_for_session(&app.session, view.subject.as_deref()))
+        .collect();
+    if app.drawing_workspace.page_view == 0
+        && let Some(((_, drawing), sheet)) = app.drawing_workspace.page.drawing.zip(app.drawing_workspace.page.sheet)
+    {
+        sheets.push((drawing, sheet));
+    }
+    let state = &mut app.drawing_workspace;
+    if state.page_view != id {
+        let outgoing = std::mem::take(&mut state.page);
+        state.pages.insert(state.page_view, outgoing);
+        state.page = state.pages.remove(&id).unwrap_or_default();
+        state.page_view = id;
+    }
+    state.pages.retain(|view, _| *view == 0 || open.contains(view));
+    state.sheet_selection.retain(|key, _| sheets.contains(key));
+    state.sheet_picks.retain(|key, _| sheets.contains(key));
+}
+
+pub(crate) fn retire_closed(app: &mut SolveApp) {
+    let current = app.drawing_workspace.page_view;
+    let survives = current == 0
+        || crate::view_windows::layout_views(app).into_iter().any(|(_, view)| view.id == current && view.kind == solidcraft_views::ViewKind::Sheet);
+    activate_view(app, if survives { current } else { 0 });
+}
+
+/// Scope passive painting to an exact sheet. Focus, history and the command receiver return intact.
+pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool {
+    let descriptor = crate::view_windows::layout_views(app)
+        .into_iter()
+        .find(|(_, view)| view.id == id && view.kind == solidcraft_views::ViewKind::Sheet)
+        .map(|(_, view)| view.clone());
+    let Some(descriptor) = descriptor else {
+        message(ui, ui.max_rect(), tr!(app, "sheet_views.missing"), Tokens::get().error);
+        return true;
+    };
+    // New drawing… closed the drawing this focused Sheet shows: the setup page takes its place.
+    if app.session.view_context.focused() == id && crate::drawing_workspace::left_for_new(app).is_some() {
+        crate::drawing_workspace::show_setup(app, ui);
+        return true;
+    }
+    let subject = descriptor.subject;
+    let (drawing, sheet) = match crate::sheet_views::resolve(app, subject.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => {
+            message(ui, ui.max_rect(), &error, Tokens::get().error);
+            return true;
+        }
+    };
+    let previous = (
+        app.drawing_workspace.page_view,
+        app.session.open_drawing,
+        app.ui.tab.clone(),
+        app.session.model_focus,
+        app.ui.ribbon_context.clone(),
+        app.ui.sketch_return_tab.clone(),
+    );
+    // Navigation is still a command, and its receiver prunes foreign drawing picks.
+    // Only the actual focused view may change the authoritative selection.
+    let focused_selection = (app.session.view_context.focused() != id).then(|| app.session.selection.clone());
+    activate_view(app, id);
+    app.session.open_drawing = Some(drawing);
+    app.session.model_focus = false;
+    select_sheet(app, sheet);
+    if !crate::drawing_workspace::active(app) {
+        app.ui.tab = "DRAWING LAYOUT".into();
+    }
+    if focused_selection.is_none() {
+        // The focused view's selected object shows its options, as on the classic Drawing canvas.
+        crate::drawing_workspace::follow_selection(app);
+    }
+    let shown = show(app, ui);
+    app.session.open_drawing = previous.1;
+    app.session.model_focus = previous.3;
+    app.ui.tab = previous.2;
+    app.ui.ribbon_context = previous.4;
+    app.ui.sketch_return_tab = previous.5;
+    if let Some(selection) = focused_selection {
+        app.session.selection = selection;
+    }
+    activate_view(app, previous.0);
+    shown
+}
+
+pub(crate) fn view_badge(app: &SolveApp, id: u64, ctx: &egui::Context) -> Option<(String, String)> {
+    let view = app.docs.views.get(id).filter(|view| view.kind == solidcraft_views::ViewKind::Sheet)?;
+    let (drawing, sheet) = crate::sheet_views::resolve(app, view.subject.as_deref()).ok()?;
+    let sheet = app.session.doc.drawing(drawing)?.sheets.iter().find(|record| record.id == sheet)?;
+    let paper = match sheet.sheet.size {
+        solidcraft_engine::geom::drawing_sheet::SheetSize::Standard(size) => format!("{size:?}"),
+        solidcraft_engine::geom::drawing_sheet::SheetSize::Custom { sides_mm } => format!("{} × {}", sides_mm[0], sides_mm[1]),
+    };
+    let page = if app.drawing_workspace.page_view == id { Some(&app.drawing_workspace.page) } else { app.drawing_workspace.pages.get(&id) };
+    let state = match page {
+        Some(page) if page.fitted_on.is_none() && page.fitted.is_some() => {
+            tr!("sheet_views.zoom", value = &shown_percent(page.scale / true_size_now(app, ctx)).to_string())
+        }
+        _ => tr!(app, "sheet_views.fit").to_owned(),
+    };
+    Some((paper, state))
 }
 
 /// The canvas sheet, also used by actions that need a default sheet.
@@ -244,6 +366,7 @@ pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
         page.pictures = PictureTextures::default();
         page.view_tools = Default::default();
         page.hover = None;
+        page.drawn_at = None;
         page.shown = None;
     }
 }
@@ -251,6 +374,16 @@ pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
 /// The object of the open drawing under the pointer on the last frame, as the selection names it.
 pub(crate) fn hovered(app: &SolveApp) -> Option<solidcraft_engine::Sel> {
     app.drawing_workspace.page.hover.clone()
+}
+
+/// The model line under screen point `at` on the sheet the last frame drew, within the band the
+/// page's hover uses: the view it is in and the body that drew it. `None` over paper with no line,
+/// off the paper, or before the sheet has been drawn.
+pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraft_engine::drawing_view::Shown)> {
+    let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
+    let point = on_screen.paper(at);
+    let band = HOVER_BAND / on_screen.scale;
+    drawing_scene::line_at(&mut app.session, sheet, point, band).ok().flatten().map(|hit| (hit.view, hit.body))
 }
 
 /// Fit Sheet: the sheet is framed again on the next frame.
@@ -261,6 +394,20 @@ pub fn fit(app: &mut SolveApp) {
 /// Clear the selected view or cancel its drag.
 pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
     view_tools::clear(app)
+}
+
+/// The sheet's selected drawing view, shared by every camera that shows that sheet.
+pub(crate) fn selected_drawing_view(app: &SolveApp) -> Option<u64> {
+    let sheet = active_sheet(app)?;
+    let drawing = app.session.drawing(drawing_scene::CMD).ok()?;
+    match app.session.selection.as_slice() {
+        [solidcraft_engine::Sel::Drawing { drawing: owner, object }]
+            if *owner == drawing.id && drawing.view(*object).is_some_and(|view| view.sheet == sheet) =>
+        {
+            Some(*object)
+        }
+        _ => None,
+    }
 }
 
 /// The sheet at true size, about the canvas's centre.
@@ -290,23 +437,9 @@ pub fn inspect(app: &SolveApp) -> Value {
 /// The paper's camera drives the shared navigation for a frame: the Design camera, its animation
 /// and pending framing are left as they were (as the Render result's camera does).
 fn with_sheet_camera(app: &mut SolveApp, navigate: impl FnOnce(&mut SolveApp)) {
-    let design = std::mem::replace(&mut app.cam, app.drawing_workspace.page.cam);
-    let perspective = std::mem::replace(&mut app.ui.perspective, false);
-    let up = app.ui.up_axis;
-    let animation = app.cam_anim.take();
-    let pending = app.pending_fit.take();
-    let request = app.session.camera.take();
-    let free = app.viewport.orbit_free.take();
-    let spin = std::mem::replace(&mut app.viewport.spin, false);
-    navigate(app);
-    app.drawing_workspace.page.cam = std::mem::replace(&mut app.cam, design);
-    app.ui.perspective = perspective;
-    app.ui.up_axis = up;
-    app.cam_anim = animation;
-    app.pending_fit = pending;
-    app.session.camera = request;
-    app.viewport.orbit_free = free;
-    app.viewport.spin = spin;
+    let mut cam = app.drawing_workspace.page.cam;
+    crate::navigation::with_camera(app, &mut cam, navigate);
+    app.drawing_workspace.page.cam = cam;
 }
 
 /// Where paper millimetres land on the canvas, and back.
@@ -318,6 +451,12 @@ pub(crate) struct OnScreen {
 }
 
 impl OnScreen {
+    /// A sheet shown one point a millimetre round its origin, for a tool's test.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> OnScreen {
+        OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 1.0 }
+    }
+
     fn of(cam: &Camera, canvas: Rect) -> OnScreen {
         let scale = f64::from(canvas.height().max(1.0)) / (2.0 * cam.half_height());
         OnScreen { centre: canvas.center(), target: Vec2::new(cam.target.x, cam.target.y), scale }
@@ -358,12 +497,34 @@ impl OnScreen {
 /// [`ZOOM`] of `true_size`: its target and the scale, in points per millimetre.
 fn framed(canvas: Rect, area: Rect, size: Vec2, true_size: f64) -> (Vec2, f64) {
     let margin = Tokens::get().space_24;
-    let w = f64::from((area.width() - 2.0 * margin).max(1.0));
-    let h = f64::from((area.height() - 2.0 * margin).max(1.0));
-    let scale = (w / size.x.max(1e-3)).min(h / size.y.max(1e-3)).clamp(true_size * ZOOM.start(), true_size * ZOOM.end());
+    let (_, scale) = sheet_fit(area, size, None, true_size, margin).unwrap_or((Vec2::ZERO, true_size.max(1e-9)));
     let x = size.x / 2.0 - f64::from(area.center().x - canvas.center().x) / scale;
     let y = size.y / 2.0 + f64::from(area.center().y - canvas.center().y) / scale;
     (Vec2::new(x, y), scale)
+}
+
+/// Pure cell fit; manual pan/zoom is preserved. Fitted paper may shrink below manual zoom limits.
+pub(crate) fn sheet_fit(cell: Rect, paper: Vec2, manual: Option<(Vec2, f64)>, true_size: f64, padding: f32) -> Option<(Vec2, f64)> {
+    if !cell.is_finite()
+        || !cell.is_positive()
+        || !paper.x.is_finite()
+        || !paper.y.is_finite()
+        || paper.x <= 0.0
+        || paper.y <= 0.0
+        || !true_size.is_finite()
+        || true_size <= 0.0
+        || !padding.is_finite()
+        || padding < 0.0
+    {
+        return None;
+    }
+    if let Some((target, scale)) = manual {
+        return (target.x.is_finite() && target.y.is_finite() && scale.is_finite() && scale > 0.0).then_some((target, scale));
+    }
+    let padding = padding.min(cell.width().min(cell.height()) * 0.25);
+    let scale =
+        (f64::from(cell.width() - 2.0 * padding) / paper.x).min(f64::from(cell.height() - 2.0 * padding) / paper.y).min(true_size * ZOOM.end());
+    (scale.is_finite() && scale > 0.0).then_some((paper * 0.5, scale))
 }
 
 /// The part of the canvas no ribbon, Browser, History or navigation bar covers.
@@ -443,7 +604,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let canvas = ui.max_rect();
     let (stage, paper, ink) = sheet_colours(app);
     ui.painter().rect_filled(canvas, 0.0, stage);
-    let backdrop = SheetBackdrop::parse(&app.preferences.drawing_sheet_backdrop).unwrap_or_default();
     app.viewport.rect = Some(canvas);
     crate::viewport::refresh_layout(app, ui.ctx());
     let response = ui.allocate_rect(canvas, Sense::click_and_drag());
@@ -460,6 +620,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let size = view.scene.size_mm;
     let base = true_size_now(app, ui.ctx());
+    let owns_tools = app.drawing_workspace.page_view == 0 || app.session.view_context.focused() == app.drawing_workspace.page_view;
     let key = (sheet, [size.x.to_bits(), size.y.to_bits()]);
     let page = &mut app.drawing_workspace.page;
     if page.fitted_on.is_some_and(|size| size != canvas.size()) {
@@ -481,7 +642,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !view_tools::owns_drag(app, &response, before_navigation, &view.objects) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &view.objects) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -491,7 +652,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let page = &mut app.drawing_workspace.page;
     let scale = OnScreen::of(&page.cam, canvas).scale;
-    page.scale = if scale.is_finite() && scale > 0.0 { scale.clamp(base * ZOOM.start(), base * ZOOM.end()) } else { base };
+    page.scale = if scale.is_finite() && scale > 0.0 {
+        if page.fitted_on.is_some() {
+            scale.min(base * ZOOM.end())
+        } else {
+            // A tiny cell can fit below the manual zoom floor. Panning must retain that scale.
+            scale.clamp(page.scale.min(base * ZOOM.start()), base * ZOOM.end())
+        }
+    } else {
+        base
+    };
     page.cam.distance = distance_for(page.scale, canvas.height());
     // Moved by the user, not only worked out again from its distance.
     if page.cam.target != framed_as.0 || (page.scale / framed_as.1 - 1.0).abs() > 1e-9 {
@@ -502,45 +672,104 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
     let wanted = (TOLERANCE_PX / (at.scale * ppp)).max(1e-5);
     let tolerance = 2f64.powi(wanted.log2().floor() as i32);
-    if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance) {
-        page.marks = Some(Marks::of(&view.scene, view.generation, tolerance));
+    let detail = canvas.width() >= 160.0;
+    if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance || m.detail != detail) {
+        page.marks = Some(Marks::for_sheet(&view.scene, view.generation, tolerance, detail, page.marks.take()));
     }
     let max_side = ui.ctx().input(|i| i.max_texture_side);
     page.pictures.sync(ui.ctx(), &view.pictures, max_side);
     let painter = ui.painter().with_clip_rect(canvas.intersect(ui.clip_rect()));
     let sheet_rect = at.rect(&Aabb2 { min: Vec2::ZERO, max: size });
-    backdrop.paint(&painter, canvas, sheet_rect.center(), &t);
     // A very slight rounded corner, on screen only (D29): an export stays square.
-    painter.add(t.shell_shadow().as_shape(sheet_rect, PAPER_CORNER));
+    let mut shadow = ui_kit::Container::popup_frame(&ui.ctx().global_style()).shadow;
+    shadow.color = shadow.color.gamma_multiply(0.3);
+    painter.add(shadow.as_shape(sheet_rect, PAPER_CORNER));
     painter.rect_filled(sheet_rect, PAPER_CORNER, paper);
+    painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
     let page = &app.drawing_workspace.page;
     if let Some(marks) = &page.marks {
         marks.paint(&painter, &at, visible, ink, ppp as f32, &page.pictures);
     }
     crate::scenario::publish_rect("sheet:paper", sheet_rect);
+    if app.drawing_workspace.page_view != 0 {
+        crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
+    }
     let hover = response.hover_pos().filter(|p| !crate::shell::covered(app, *p)).map(|p| at.paper(p));
     let on_paper = hover.filter(|p| (0.0..=size.x).contains(&p.x) && (0.0..=size.y).contains(&p.y));
     let placement_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
-    let placing = crate::drawing_workspace::placement::on_sheet(app, &placement_painter, at, &drawing, sheet, on_paper, response.clicked());
-    let placing_note = crate::drawing_workspace::placing_note(app);
+    let placing =
+        owns_tools && crate::drawing_workspace::placement::on_sheet(app, &placement_painter, at, &drawing, sheet, on_paper, response.clicked());
+    if owns_tools && crate::drawing_workspace::placing_detail(app) {
+        crate::drawing_workspace::detail::follow_sheet(app, sheet);
+        if let Some(point) = on_paper {
+            crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        }
+    }
+    let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
     if placing_note && let Some(point) = on_paper {
-        crate::drawing_workspace::note::on_sheet(app, &placement_painter, at.screen(point), point, sheet, response.clicked());
+        crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
-    let placing_dimension = crate::drawing_workspace::placing_dimension(app);
-    if placing_dimension && let Some(point) = on_paper {
-        crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, response.clicked());
+    // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
+    let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
+    let gdt_clicks = gdt_open && crate::drawing_workspace::gdt_takes_clicks(app);
+    if gdt_open {
+        let clicked = gdt_clicks && response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::gdt::on_sheet(app, &placement_painter, at, sheet, on_paper, HOVER_BAND / at.scale, &view.objects, clicked);
     }
-    let placing = placing || placing_note || placing_dimension;
-    view_tools::Canvas { at, painter: &painter, response: &response, drawing: &drawing, sheet, objects: &view.objects, free: free_area(app, canvas) }
-        .show(app, ui, placing);
-    view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, canvas, box_free && !placing);
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale));
+    let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
+    // What is placed on the sheet under the pointer (a dimension's text, a note, a GD&T frame, a
+    // table…) comes before the tool's pick, as a sketch dimension's text does: it lights up and
+    // drags, and nothing under it is picked. Not once the picks are made, when a click anywhere
+    // places the new dimension.
+    let band = HOVER_BAND / at.scale;
+    let annotation = hover
+        .filter(|_| placing_dimension && !crate::drawing_workspace::dimension::has_picks(app))
+        .and_then(|p| drawing_scene::hit(&view.objects, p, band).map(|hit| (p, hit)))
+        .filter(|(_, hit)| view_tools::placed(hit.kind))
+        .filter(|(p, hit)| hit.kind != ObjectKind::Dimension || view_tools::over_text(app, hit.object, *p, band))
+        .map(|(_, hit)| hit);
+    if placing_dimension
+        && annotation.is_none()
+        && !view_tools::dragging_dimension()
+        && let Some(point) = on_paper
+    {
+        // The second click of a double-click is not a click of the tool's: it would place the
+        // dimension where the first click picked its edge, on top of the edge.
+        let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
+        crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
+    }
+    // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
+    // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
+    if response.double_clicked()
+        && let Some(hit) = annotation.filter(|hit| hit.kind == ObjectKind::Dimension)
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
+    }
+    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    view_tools::Canvas {
+        interactive: owns_tools,
+        at,
+        painter: &painter,
+        response: &response,
+        drawing: &drawing,
+        sheet,
+        objects: &view.objects,
+        free: free_area(app, canvas),
+    }
+    .show(app, ui, placing);
+    if owns_tools {
+        view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, canvas, box_free && !placing);
+    }
+    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
     app.drawing_workspace.page.hover =
         hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object: hit.object });
+    app.drawing_workspace.page.drawn_at = Some((sheet, at));
     // A right-click, as in the model and a sketch: it finishes the tool in hand, or else opens the
     // menu on what is under the pointer.
-    if response.secondary_clicked()
+    if owns_tools
+        && response.secondary_clicked()
         && !crate::mouse_gesture::took_press(app)
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {
@@ -551,7 +780,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::context_menu::open(app, point, held);
         }
     }
-    if response.double_clicked()
+    if owns_tools
+        && response.double_clicked()
+        && !placing
         && let Some(hit) = hit
     {
         let kind = match hit.kind {
@@ -559,6 +790,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::Dimension => Some("dimension"),
             ObjectKind::Note => Some("note"),
             ObjectKind::PartsList => Some("parts_list"),
+            ObjectKind::FeatureFrame => Some("feature_frame"),
+            ObjectKind::DatumFeature => Some("datum_feature"),
             _ => None,
         };
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
@@ -570,31 +803,33 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         }
     }
     // A text cell of the title block likewise: what it shows is typed where it is.
-    if response.double_clicked()
+    if owns_tools
+        && response.double_clicked()
         && !placing
         && !hit.is_some_and(|hit| drawing.has_object(hit.object) || hit.kind == ObjectKind::PartsList)
         && let (Some(point), Some(at)) = (on_paper, response.interact_pointer_pos())
     {
         crate::drawing_workspace::edit_title_cell(app, sheet, point, at);
     }
-    crate::dim_view::show_sheet_editor(app, ui.ctx());
-    if let Some(hit) = hit
-        && let Some(object) = view.objects.iter().find(|o| o.object == hit.object)
-    {
-        let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)).expand(t.space_2);
-        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-        painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(t.space_2 * 0.5, t.accent), t.space_4, t.space_2));
+    if owns_tools {
+        crate::dim_view::show_sheet_editor(app, ui.ctx());
     }
-    let chosen = view_tools::selected(app, drawing.id);
-    for object in view.objects.iter().filter(|o| chosen.contains(&o.object)) {
-        let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)).expand(t.space_2);
-        painter.rect_stroke(r, t.radius_sm, Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+    // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
+    // hovered and selected dimensions and curves: no box round it.
+    // Anything that drags lights up under the pointer, a table or revision tag too.
+    let mut lit = view_tools::selected(app, drawing.id);
+    lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    if !lit.is_empty()
+        && let Some(marks) = &app.drawing_workspace.page.marks
+    {
+        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &lit, t.accent);
     }
     let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
+    let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
-        let text = solidcraft_ui_text::format("ui.sheet_page.working", &[("count", &waiting.max(1).to_string())]);
+        let text = tr!("ui.sheet_page.working", count = &waiting.max(1).to_string());
         hint(&painter, free_area(app, canvas), &text);
     }
     let area = free_area(app, canvas);
@@ -623,11 +858,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "ink": hex(ink),
         "generation": view.generation,
         "views": states,
+        "waiting_views": first_lines.iter().copied().map(encode).collect::<Vec<_>>(),
         "pictures": app.drawing_workspace.page.pictures.inspect(),
         "working": working,
-        "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "outlined": true})),
+        "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
         "error": app.drawing_workspace.page.marks.as_ref().and_then(|m| m.error.clone()),
     }));
+    // The shared toasts, as the model and render pages show them: what a command or an export or
+    // print just said, which the sheet would otherwise leave unseen.
+    crate::viewport::transient_messages(app, ui, canvas, None);
     true
 }
 
@@ -649,7 +888,7 @@ fn paint_offscreen_arrow(ui: &mut egui::Ui, painter: &egui::Painter, area: Rect,
     let Some((centre, direction)) = offscreen_arrow(area, sheet, diameter * 0.5 + t.space_8) else { return false };
     let rect = Rect::from_center_size(centre, egui::Vec2::splat(diameter));
     let response = ui.interact(rect, ui.make_persistent_id("sheet:offscreen_arrow"), Sense::click());
-    let label = solidcraft_ui_text::tr("ui.drawing_offscreen.recenter");
+    let label = tr!("ui.drawing_offscreen.recenter");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let clicked = response.clicked();
 
@@ -674,8 +913,11 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::View => "view",
         ObjectKind::Sketch => "sketch",
         ObjectKind::Fill => "fill",
+        ObjectKind::PlacedSymbol => "placed_symbol",
         ObjectKind::Dimension => "dimension",
         ObjectKind::Note => "note",
+        ObjectKind::CentreMark => "centre_mark",
+        ObjectKind::CentreLine => "centre_line",
         ObjectKind::ViewLabel => "view_label",
         ObjectKind::Balloon => "balloon",
         ObjectKind::RevisionTag => "revision_tag",
@@ -685,6 +927,9 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::SheetImage => "sheet_image",
         ObjectKind::SheetBorder => "sheet_border",
         ObjectKind::DrawingBorder => "drawing_border",
+        ObjectKind::FeatureFrame => "feature_frame",
+        ObjectKind::DatumFeature => "datum_feature",
+        ObjectKind::Provenance => "provenance",
     }
 }
 
@@ -736,15 +981,43 @@ fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::V
         }
         // D26's shape for Needs update, ahead of the words.
         let mark = if out_of_date { "⟳ " } else { "" };
-        let text = format!("{mark}{}", words.join(" · "));
-        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-        let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
-        let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
-        painter.rect_filled(chip, chip.height() / 2.0, t.panel);
-        painter.galley(at, galley, colour);
-        crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(state.view)), chip);
+        say(painter, r, format!("{mark}{}", words.join(" · ")), colour, state.view);
     }
     out
+}
+
+/// A view's state in words on a chip above its box `r`, for every state alike.
+fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
+    let t = Tokens::get();
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
+    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
+    painter.rect_filled(chip, chip.height() / 2.0, t.panel);
+    painter.galley(at, galley, colour);
+    crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(view)), chip);
+}
+
+/// The views placed on the sheet whose first lines are still being worked out: each says
+/// "Projecting…" at its place on the sheet, from the frame it is placed, so a view that takes long
+/// is never silence. Their ids, for `ui.inspect`. Where it says so is the view's centre, which the
+/// drawing has without measuring anything: the window never works a view's extents out for it. A
+/// view drawn before keeps its last lines and says Needs update instead ([`view_states`]).
+fn waiting_views(
+    painter: &egui::Painter,
+    at: &OnScreen,
+    drawing: &solidcraft_engine::doc::drawing::Drawing,
+    view: &drawing_scene::SheetView,
+) -> Vec<u64> {
+    let t = Tokens::get();
+    let waiting: Vec<u64> =
+        view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect();
+    for id in &waiting {
+        let Ok(centre) = drawing.view_centre(*id) else { continue };
+        // The words alone, on the chip the other states use: no outline round an empty place.
+        let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
+        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+    }
+    waiting
 }
 
 /// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
@@ -754,11 +1027,11 @@ pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
         Status::Drawn => {}
-        Status::Placeholder(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.placeholder", &[("reason", &why.to_string())])),
-        Status::Failed(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.failed", &[("reason", why)])),
+        Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
     }
     if out_of_date {
-        words.push(solidcraft_ui_text::tr("ui.sheet_page.needs_update").to_owned());
+        words.push(tr!("ui.sheet_page.needs_update").to_owned());
     }
     words
 }
@@ -781,6 +1054,8 @@ pub(crate) fn shown_percent(zoom: f64) -> f32 {
     shown as f32
 }
 
+/// What older versions could draw on the stage round the sheet: nothing is drawn there now, ever
+/// (it didn't zoom with the sheet). The preference is still read, so a saved one still loads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SheetBackdrop {
     DatumCloud,
@@ -799,61 +1074,12 @@ impl SheetBackdrop {
     pub(crate) fn parse(id: &str) -> Option<Self> {
         Self::ALL.iter().find_map(|(pattern, value, _)| (*value == id).then_some(*pattern))
     }
-
-    fn paint(self, painter: &egui::Painter, canvas: Rect, sheet_centre: Pos2, t: &Tokens) {
-        if self == Self::None || !canvas.is_finite() || !canvas.is_positive() {
-            return;
-        }
-
-        // Keep spacing readable while the datum cloud follows the sheet's position.
-        // Bound the number of marks even on very wide or tall displays.
-        let step = t.space_24.max(canvas.width().max(canvas.height()) / 96.0);
-        let columns = (canvas.width() / step).floor() as usize;
-        let rows = (canvas.height() / step).floor() as usize;
-        let origin = canvas.min + egui::vec2((sheet_centre.x - canvas.left()).rem_euclid(step), (sheet_centre.y - canvas.top()).rem_euclid(step));
-        let x = |column| origin.x + column as f32 * step;
-        let y = |row| origin.y + row as f32 * step;
-        match self {
-            Self::DatumCloud => {
-                let ink = t.text.gamma_multiply(0.16);
-                for row in 0..=rows {
-                    for column in 0..=columns {
-                        painter.circle_filled(egui::pos2(x(column), y(row)), t.space_2 * 0.5, ink);
-                    }
-                }
-            }
-            Self::Grid => {
-                let stroke = egui::Stroke::new(t.space_2 * 0.5, t.text.gamma_multiply(0.09));
-                for column in 0..=columns {
-                    painter.vline(x(column), canvas.y_range(), stroke);
-                }
-                for row in 0..=rows {
-                    painter.hline(canvas.x_range(), y(row), stroke);
-                }
-            }
-            Self::None => {}
-        }
-    }
-}
-
-pub(crate) fn backdrop_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let labels = SheetBackdrop::ALL.map(|(_, _, label)| app.tr(label));
-    let current = SheetBackdrop::parse(&app.preferences.drawing_sheet_backdrop).unwrap_or_default();
-    let initial = SheetBackdrop::ALL.iter().position(|(pattern, _, _)| *pattern == current).unwrap_or_default();
-    let mut selected = initial;
-    let response = ui_kit::dropdown(ui, "pref_drawing_sheet_backdrop", &mut selected, &labels);
-    crate::scenario::publish_target("prefs:drawing_sheet_backdrop", response.rect);
-    if selected != initial
-        && let Some((_, id, _)) = SheetBackdrop::ALL.get(selected)
-    {
-        app.preferences.drawing_sheet_backdrop = (*id).into();
-    }
 }
 
 /// Preferences' Sheet colour choice.
 pub(crate) fn colour_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let labels: Vec<&str> = SheetColour::ALL.iter().map(|c| app.tr(c.label())).collect();
-    let current = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::Auto);
+    let labels: Vec<&str> = SheetColour::ALL.iter().map(|c| app.tr_by_id(c.label())).collect();
+    let current = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::White);
     let mut selected = SheetColour::ALL.iter().position(|c| *c == current).unwrap_or(3);
     let response = ui_kit::dropdown(ui, "pref_drawing_sheet_colour", &mut selected, &labels);
     crate::scenario::publish_target("prefs:drawing_sheet_colour", response.rect);
@@ -883,7 +1109,7 @@ pub(crate) fn calibration_bar(app: &SolveApp, ui: &mut egui::Ui) {
     painter.text(
         pos2(left + length, y + t.space_8),
         egui::Align2::RIGHT_TOP,
-        app.tr("ui.sheet_page.calibration_bar"),
+        tr!(app, "ui.sheet_page.calibration_bar"),
         egui::FontId::proportional(t.font_label),
         t.text_dim,
     );
@@ -893,13 +1119,46 @@ pub(crate) fn calibration_bar(app: &SolveApp, ui: &mut egui::Ui) {
 pub(crate) struct Marks {
     generation: u64,
     tolerance: f64,
-    pub(crate) marks: Vec<Mark>,
+    detail: bool,
+    groups: Vec<GroupMarks>,
+    /// The exact source to compare with the next sheet scene. Previews don't need to retain it.
+    source: Option<Arc<Scene>>,
     /// Why the sheet is drawn coarser than asked, or not at all.
     error: Option<String>,
+    /// The marks as the window last painted them all, tessellated, for the frames after that paint
+    /// them the same way ([`InkKey`]): while only the pointer moves, the sheet's lines aren't
+    /// stroked and tessellated again each frame. Only for marks with no pictures, which are painted
+    /// from their textures in their place among the marks.
+    ink: std::sync::Mutex<Option<(InkKey, Vec<egui::Shape>)>>,
+}
+
+/// What a sheet's tessellated marks were painted for: where the sheet is on screen and at what
+/// scale, what of it shows, in which ink, at how many pixels a point, inside which clip, with which
+/// tessellation options.
+#[derive(Clone, Copy, PartialEq)]
+struct InkKey {
+    centre: Pos2,
+    target: [u64; 2],
+    scale: u64,
+    visible: [u64; 4],
+    ink: Color32,
+    ppp: u32,
+    clip: Rect,
+    options: egui::epaint::TessellationOptions,
+}
+
+struct GroupMarks {
+    owner: u64,
+    /// A detail view's callout belongs to its parent and stays put when the detail moves.
+    callout: bool,
+    marks: Vec<Mark>,
+    /// Reused marks still take the same share of the sheet's point budget.
+    points: usize,
 }
 
 /// One mark of a sheet, in paper millimetres.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum Mark {
     Line {
         points: Vec<Vec2>,
@@ -929,53 +1188,156 @@ impl Marks {
     /// `scene`'s marks within `tolerance` millimetres, or coarser when that would be more than
     /// [`MAX_POINTS`]; a scene that can't be checked draws nothing and says why.
     pub(crate) fn of(scene: &Scene, generation: u64, tolerance: f64) -> Marks {
-        let mut tol = tolerance;
-        for _ in 0..8 {
-            match marks(scene, tol) {
-                Ok(marks) => {
-                    let error = (tol != tolerance).then(|| solidcraft_ui_text::tr("ui.sheet_page.coarse").to_owned());
-                    return Marks { generation, tolerance, marks, error };
-                }
-                Err(Fault::TooMany) => tol *= 8.0,
-                Err(Fault::Invalid(why)) => return Marks { generation, tolerance, marks: Vec::new(), error: Some(why) },
-            }
-        }
-        Marks { generation, tolerance, marks: Vec::new(), error: Some(solidcraft_ui_text::tr("ui.sheet_page.coarse").to_owned()) }
+        Self::build(scene, generation, tolerance, true, None)
     }
 
+    fn for_sheet(scene: &Arc<Scene>, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        let mut marks = Self::build(scene, generation, tolerance, detail, previous);
+        marks.source = Some(Arc::clone(scene));
+        marks
+    }
+
+    fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        let mut previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
+        let mut marks = Self { generation, tolerance, detail, groups: Vec::new(), source: None, error: None, ink: Default::default() };
+        let mut tol = tolerance;
+        for _ in 0..8 {
+            match mark_groups(scene, tol, detail, previous.take()) {
+                Ok(groups) => {
+                    marks.groups = groups;
+                    marks.error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
+                    return marks;
+                }
+                Err(Fault::TooMany) => tol *= 8.0,
+                Err(Fault::Invalid(why)) => {
+                    marks.error = Some(why);
+                    return marks;
+                }
+            }
+        }
+        marks.error = Some(tr!("ui.sheet_page.coarse").to_owned());
+        marks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Mark> {
+        self.groups.iter().flat_map(|group| &group.marks)
+    }
+
+    /// Every mark, in `ink`: tessellated once for where the sheet is on screen, then the same
+    /// meshes each frame until it moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
+        let has_pictures = self.groups.iter().flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
+        if has_pictures {
+            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            return;
+        }
+        let key = InkKey {
+            centre: at.centre,
+            target: [at.target.x.to_bits(), at.target.y.to_bits()],
+            scale: at.scale.to_bits(),
+            visible: [visible.min.x.to_bits(), visible.min.y.to_bits(), visible.max.x.to_bits(), visible.max.y.to_bits()],
+            ink,
+            ppp: ppp.to_bits(),
+            clip: painter.clip_rect(),
+            options: painter.ctx().tessellation_options(|options| *options),
+        };
+        let Ok(mut kept) = self.ink.lock() else {
+            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            return;
+        };
+        if let Some((_, meshes)) = kept.as_ref().filter(|(was, _)| *was == key) {
+            painter.extend(meshes.iter().cloned());
+            return;
+        }
+        let shapes = self.ink_shapes(at, visible, ink, ppp, None, false);
+        let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(key.clip, shape)).collect();
+        // Without the font atlas's prepared discs: their texture coordinates are fractions of the
+        // atlas as it is now, which a kept mesh would get wrong once text grows the atlas. The line
+        // ends are tessellated as polygons instead, which use only the atlas's white texel.
+        let meshes: Vec<egui::Shape> = egui::epaint::Tessellator::new(ppp, key.options, [1, 1], Vec::new())
+            .tessellate_shapes(clipped)
+            .into_iter()
+            .filter_map(|primitive| match primitive.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
+                egui::epaint::Primitive::Callback(_) => None,
+            })
+            .collect();
+        painter.extend(meshes.iter().cloned());
+        *kept = Some((key, meshes));
+    }
+
+    /// The shapes of the lines and fills among the marks, or with `only` the marks of those
+    /// objects, in `ink`, as [`Marks::paint_some`] paints them; pictures are left out.
+    fn ink_shapes(&self, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, only: Option<&[u64]>, skip_callouts: bool) -> Vec<egui::Shape> {
         let hair = 1.0 / ppp.max(0.1);
+        let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
-        for mark in &self.marks {
+        let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        for mark in groups.flat_map(|group| &group.marks) {
+            ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair);
+        }
+        flush(&mut shapes, &mut mesh);
+        shapes
+    }
+
+    /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected
+    /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_lit(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        lit: &[u64],
+        accent: Color32,
+    ) {
+        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(lit), false);
+    }
+
+    /// The marks of the objects in `moving` in `accent`, as a drag shows them where they go: a detail
+    /// view's callout on its parent is left out, since it stays where the parent is drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_moving(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        moving: &[u64],
+        accent: Color32,
+    ) {
+        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(moving), true);
+    }
+
+    /// Every mark, or with `only` the marks of those objects, in `ink`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_some(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ink: Color32,
+        ppp: f32,
+        pictures: &PictureTextures,
+        only: Option<&[u64]>,
+        skip_callouts: bool,
+    ) {
+        let hair = 1.0 / ppp.max(0.1);
+        let mut shapes = Vec::new();
+        let mut mesh = egui::Mesh::default();
+        let visible_groups =
+            self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        for mark in visible_groups.flat_map(|group| &group.marks) {
             match mark {
-                Mark::Line { points, closed, width_mm, bounds } => {
-                    if !bounds.inflated(*width_mm).meets(&visible) {
-                        continue;
-                    }
-                    let width = ((width_mm * at.scale) as f32).max(hair);
-                    let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
-                    let stroke = Stroke::new(width, ink);
-                    painter.add(if *closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
-                }
-                Mark::Fill { triangles, outlines, bounds } => {
-                    if !bounds.meets(&visible) {
-                        continue;
-                    }
-                    for tri in triangles {
-                        let base = mesh.vertices.len() as u32;
-                        for p in tri {
-                            mesh.colored_vertex(at.screen(*p), ink);
-                        }
-                        mesh.add_triangle(base, base + 1, base + 2);
-                    }
-                    for outline in outlines {
-                        let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
-                        painter.add(egui::Shape::closed_line(points, Stroke::new(hair * 0.5, ink)));
-                    }
-                }
+                Mark::Line { .. } | Mark::Fill { .. } => ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair),
                 Mark::Picture { source, rect, opacity, clip, within } => {
                     // The fills before it lie under it, as in the scene; those after it, on it.
-                    flush(painter, &mut mesh);
+                    flush(&mut shapes, &mut mesh);
+                    painter.extend(shapes.drain(..));
                     let uploaded = pictures.get(*source);
                     match uploaded.filter(|u| !u.tiles.is_empty()) {
                         Some(u) => {
@@ -1004,7 +1366,7 @@ impl Marks {
                             // Can't be drawn: why, in words beside the frame (D26), not colour alone.
                             if let Some(why) = uploaded.and_then(|u| u.why.as_deref()) {
                                 let t = Tokens::get();
-                                let text = solidcraft_ui_text::format("ui.sheet_page.picture_failed", &[("reason", why)]);
+                                let text = tr!("ui.sheet_page.picture_failed", reason = why);
                                 let at = r.left_top() + vec2(t.space_4, t.space_4);
                                 painter.text(at, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), dim);
                             }
@@ -1013,14 +1375,82 @@ impl Marks {
                 }
             }
         }
-        flush(painter, &mut mesh);
+        flush(&mut shapes, &mut mesh);
+        painter.extend(shapes);
     }
 }
 
-/// Paints the fills gathered so far into `mesh`, and empties it.
-fn flush(painter: &egui::Painter, mesh: &mut egui::Mesh) {
+/// The shapes of `mark`, a line or a fill, in `ink`, added to `shapes`; a fill's triangles go into
+/// `mesh`, which [`flush`] adds in its place. A mark outside `visible` adds nothing.
+fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, at: &OnScreen, visible: Aabb2, ink: Color32, hair: f32) {
+    match mark {
+        Mark::Line { points, closed, width_mm, bounds } => {
+            if !bounds.inflated(*width_mm).meets(&visible) {
+                return;
+            }
+            let width = ((width_mm * at.scale) as f32).max(hair);
+            let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
+            round_line(shapes, &points, *closed, Stroke::new(width, ink));
+        }
+        Mark::Fill { triangles, outlines, bounds } => {
+            if !bounds.meets(&visible) {
+                return;
+            }
+            for tri in triangles {
+                let base = mesh.vertices.len() as u32;
+                for p in tri {
+                    mesh.colored_vertex(at.screen(*p), ink);
+                }
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            for outline in outlines {
+                let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
+                round_line(shapes, &points, true, Stroke::new(hair * 0.5, ink));
+            }
+        }
+        Mark::Picture { .. } => {}
+    }
+}
+
+/// The cosine of the sharpest turn a line is drawn through in one piece: past 30° egui's miter
+/// (which has no limit) would show past the round join the writers draw, by more than 3.5% of the
+/// half width.
+const SMOOTH_TURN_COS: f64 = 0.866;
+
+/// Points of a line closer than this on screen are one point, in pixels.
+const SAME_POINT_PX: f64 = 1e-3;
+
+/// A line through `points` with round caps and round joins, as every writer strokes it
+/// ([`solidcraft_geom::paper`]): egui strokes with butt caps and unlimited miters, so the line is
+/// drawn in the runs the kernel cuts it into at each sharper turn, with a disc one width across at
+/// the ends of every run. A line that closes without a sharp turn is one loop with no ends.
+fn round_line(shapes: &mut Vec<egui::Shape>, points: &[Pos2], closed: bool, stroke: Stroke) {
+    let points: Vec<[f64; 2]> = points.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
+    let runs = solidcraft_feature_drawing::ops::stroke_runs::runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
+    let r = stroke.width / 2.0;
+    let on_screen = |p: &[f64; 2]| pos2(p[0] as f32, p[1] as f32);
+    for run in &runs {
+        let piece: Vec<Pos2> = run.points.iter().map(on_screen).collect();
+        if run.closed {
+            shapes.push(egui::Shape::closed_line(piece, stroke));
+            continue;
+        }
+        if let Some(start) = piece.first() {
+            shapes.push(egui::Shape::circle_filled(*start, r, stroke.color));
+        }
+        if piece.len() > 1 {
+            shapes.push(egui::Shape::line(piece, stroke));
+        }
+    }
+    if let Some(end) = runs.last().filter(|run| !run.closed && run.points.len() > 1).and_then(|run| run.points.last()) {
+        shapes.push(egui::Shape::circle_filled(on_screen(end), r, stroke.color));
+    }
+}
+
+/// Adds the fills gathered so far into `mesh` to `shapes`, and empties it.
+fn flush(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh) {
     if !mesh.is_empty() {
-        painter.add(egui::Shape::mesh(std::mem::take(mesh)));
+        shapes.push(egui::Shape::mesh(std::mem::take(mesh)));
     }
 }
 
@@ -1203,63 +1633,102 @@ fn cut_to(polygon: Vec<Vec2>, b: &Aabb2) -> Vec<Vec2> {
     out
 }
 
+#[derive(Debug)]
 enum Fault {
     TooMany,
     Invalid(String),
 }
 
-/// Every mark of `scene`'s groups, in paint order, cut to their clips as every writer reads them.
-fn marks(scene: &Scene, tol: f64) -> Result<Vec<Mark>, Fault> {
+#[cfg(test)]
+fn marks_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Vec<Mark>, Fault> {
+    mark_groups(scene, tol, detail, None).map(|groups| groups.into_iter().flat_map(|group| group.marks).collect())
+}
+
+/// Reuse an unchanged group's marks when a new scene arrives at the same zoom and detail level.
+fn mark_groups(scene: &Scene, tol: f64, detail: bool, previous: Option<Marks>) -> Result<Vec<GroupMarks>, Fault> {
     let prepared = scene.prepare().map_err(|e| Fault::Invalid(e.to_string()))?;
     let mut budget = MAX_POINTS;
-    let mut out = Vec::new();
+    let mut groups = Vec::with_capacity(prepared.groups().len());
     let sheet = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
-    // `prepare` checked there is one clip an object.
+    // The checked scene keeps the same group order when prepared. Compare the original groups
+    // and their clipping and font inputs, which determine the prepared groups and glyph outlines.
+    let mut previous = previous.and_then(|marks| {
+        let old = marks.source?;
+        (old.size_mm == scene.size_mm && old.clips == scene.clips && old.fonts == scene.fonts).then(|| (old, marks.groups.into_iter()))
+    });
     let clips: HashMap<u64, Clip> = scene.clips.iter().copied().collect();
-    for group in prepared.groups() {
-        // Pixels aren't geometry: `prepare` leaves a picture whole and each writer cuts it to the clip.
-        let clip = clips.get(&group.object).copied();
-        for item in &group.items {
-            match item {
-                Item::Stroke { path, closed, width_mm, pattern } => {
-                    let points = flatten(path, tol, &mut budget)?;
-                    match pattern {
-                        Some(dashes) => {
-                            for points in dashed(&points, *closed, dashes, &mut budget)? {
-                                out.push(line(points, false, *width_mm));
-                            }
+    for (index, (source, group)) in scene.groups.iter().zip(prepared.groups()).enumerate() {
+        let cached = previous.as_mut().and_then(|(old, marks)| marks.next().filter(|_| old.groups.get(index) == Some(source)));
+        if let Some(cached) = cached {
+            budget = budget.checked_sub(cached.points).ok_or(Fault::TooMany)?;
+            groups.push(cached);
+        } else {
+            groups.push(mark_group(group, &prepared, clips.get(&group.object).copied(), sheet, tol, detail, &mut budget)?);
+        }
+    }
+    Ok(groups)
+}
+
+fn mark_group(
+    group: &Group,
+    prepared: &Prepared<'_>,
+    clip: Option<Clip>,
+    sheet: Aabb2,
+    tol: f64,
+    detail: bool,
+    budget: &mut usize,
+) -> Result<GroupMarks, Fault> {
+    let before = *budget;
+    let mut marks = Vec::new();
+    // A detail view's callout on its parent is the one label group that strokes an outline.
+    let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
+    if !detail && group.kind == ObjectKind::Fill {
+        return Ok(GroupMarks { owner: group.object, callout, marks, points: 0 });
+    }
+    for item in &group.items {
+        match item {
+            Item::Stroke { path, closed, width_mm, pattern } => {
+                let points = flatten(path, tol, budget)?;
+                match pattern {
+                    Some(dashes) => {
+                        // Each dash's round caps lie within its length, as the writers draw it.
+                        for points in dashed(&points, *closed, &dashes.under_round_caps(*width_mm), budget)? {
+                            marks.push(line(points, false, *width_mm));
                         }
-                        None => out.push(line(points, *closed, *width_mm)),
                     }
+                    None => marks.push(line(points, *closed, *width_mm)),
                 }
-                Item::Fill { region } => out.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), tol, &mut budget)?),
-                Item::Text(run) => {
-                    let Some(font) = prepared.font(run) else { continue };
-                    // A glyph at a time: one run's slabs across every glyph would be far more triangles.
-                    for glyph in &run.glyphs {
-                        let one = TextRun {
-                            font: run.font,
-                            scale: run.scale,
-                            origin: run.origin,
-                            angle: run.angle,
-                            slant: run.slant,
-                            glyphs: vec![*glyph],
-                            text: String::new(),
-                            clusters: Vec::new(),
-                            rtl: run.rtl,
-                        };
-                        let loops: Vec<Loop2> = one.outlines(font).collect();
-                        out.extend(fill(&loops, tol, &mut budget)?);
-                    }
+            }
+            Item::Fill { region } => marks.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), tol, budget)?),
+            Item::Text(run) => {
+                if !detail {
+                    continue;
                 }
-                Item::Picture(picture) => {
-                    let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
-                    out.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
+                let Some(font) = prepared.font(run) else { continue };
+                // A glyph at a time: one run's slabs across every glyph would be far more triangles.
+                for glyph in &run.glyphs {
+                    let one = TextRun {
+                        font: run.font,
+                        scale: run.scale,
+                        origin: run.origin,
+                        angle: run.angle,
+                        slant: run.slant,
+                        glyphs: vec![*glyph],
+                        text: String::new(),
+                        clusters: Vec::new(),
+                        rtl: run.rtl,
+                    };
+                    let loops: Vec<Loop2> = one.outlines(font).collect();
+                    marks.extend(fill(&loops, tol, budget)?);
                 }
+            }
+            Item::Picture(picture) => {
+                let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
+                marks.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
             }
         }
     }
-    Ok(out)
+    Ok(GroupMarks { owner: group.object, callout, marks, points: before - *budget })
 }
 
 fn bounds_of(points: &[Vec2]) -> Aabb2 {
@@ -1291,20 +1760,22 @@ fn flatten(path: &[Seg2], tol: f64, budget: &mut usize) -> Result<Vec<Vec2>, Fau
 /// The dashes of a line through `points` with pattern `dashes`, along its whole length (round a
 /// closed one), in paper millimetres.
 fn dashed(points: &[Vec2], closed: bool, dashes: &Dashes, budget: &mut usize) -> Result<Vec<Vec<Vec2>>, Fault> {
-    let lengths: Vec<f64> = dashes.lengths_mm.iter().copied().filter(|l| l.is_finite() && *l > 0.0).collect();
-    if lengths.len() < 2 {
+    // A dash may be 0 long: a dot under round caps.
+    let lengths: Vec<f64> = dashes.lengths_mm.iter().copied().filter(|l| l.is_finite() && *l >= 0.0).collect();
+    let period: f64 = lengths.iter().sum();
+    if lengths.len() < 2 || period <= 0.0 {
         return Ok(vec![points.to_vec()]);
     }
     let mut path = points.to_vec();
     if closed && let Some(first) = points.first() {
         path.push(*first);
     }
-    // Where in the pattern the line starts.
-    let period: f64 = lengths.iter().sum();
+    // Where in the pattern the line starts: on a dot when the phase ends exactly at one, as the
+    // writers start.
     let mut into = dashes.phase_mm.rem_euclid(period);
     let mut index = 0usize;
     while let Some(l) = lengths.get(index)
-        && into >= *l
+        && (into > *l || (into == *l && *l > 0.0))
     {
         into -= l;
         index = (index + 1) % lengths.len();
@@ -1342,12 +1813,19 @@ fn dashed(points: &[Vec2], closed: bool, dashes: &Dashes, budget: &mut usize) ->
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILL_TESSELLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A filled region of `loops` (even-odd), triangulated within `tol`; none for no loops.
 fn fill(loops: &[Loop2], tol: f64, budget: &mut usize) -> Result<Option<Mark>, Fault> {
     let mut each = loops.iter().cloned();
     let Some(outer) = each.next() else { return Ok(None) };
     let region = Region2 { outer, holes: each.collect() };
     let outlines = loops.iter().map(|l| flatten(&l.segs, tol, budget)).collect::<Result<Vec<_>, _>>()?;
+    #[cfg(test)]
+    FILL_TESSELLATIONS.update(|count| count + 1);
     let triangles = region.triangulate(tol);
     *budget = budget.checked_sub(triangles.len().saturating_mul(3)).ok_or(Fault::TooMany)?;
     let mut bounds = Aabb2::EMPTY;

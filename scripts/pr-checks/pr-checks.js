@@ -6,15 +6,20 @@
 //   4. test change: a PR that changes kernel source (solidcore/, crates/smlib/) and also changes or
 //      deletes existing lines of a test or golden expectation says why on a `Test change: <reason>`
 //      line. Added tests are fine; a fix that edits the test it is judged by needs a reason.
+//   5. slowdown: a PR that adds a case to tests/kernel-cases/SLOWDOWNS_ACCEPTED (the speed and quality
+//      gate lets that case be dramatically slower or worse than on main) needs the `slowdown-accepted`
+//      label, which only a maintainer can add: the author asks, a maintainer decides (#26304). Once
+//      the PR adds no such line (the slowdown was fixed), the label is taken off again, so an old
+//      approval never lets a later line through (best effort: a fork PR's token is read-only).
 // The parsing is pure and tested in scripts/pr-checks/pr-checks.test.js; the functions that talk to
 // GitHub take the github-script `github` client and `context`, so the tests can pass fakes.
 'use strict';
 
 const SKIP_LABEL = 'not-a-duplicate';
 const DEFAULT_LABEL = 'changes-default';
-// A change with no preference to keep the old behaviour behind is still allowed when the owner
-// approved it: the label says so, and the line names the approval instead of a preference.
-const OWNER_LABEL = 'owner-approved';
+const OWNER_APPROVED_LABEL = 'owner-approved';
+const SLOWDOWN_LABEL = 'slowdown-accepted';
+const SLOWDOWNS_FILE = 'tests/kernel-cases/SLOWDOWNS_ACCEPTED';
 // PRs opened before this predate the template line; they pass the defaults check with a notice.
 const DEFAULTS_ENFORCED_FROM = Date.parse('2026-10-25T00:00:00Z');
 // PRs opened before this predate the picture rule; they pass the picture check with a notice.
@@ -48,33 +53,45 @@ function parseClosing(body, repoFullName) {
   return [...found].sort((a, b) => a - b);
 }
 
-// -> { status: 'missing' | 'malformed' | 'no' | 'yes' | 'owner', preference?, detail? }
-// 'owner' is `yes — <what>, approved by the owner`: valid only on a PR with OWNER_LABEL.
-function parseDefaults(body) {
-  const m = stripNoise(body, { inlineCode: false }).replace(/\*\*/g, '').match(/^[ \t]*(?:[-*][ \t]+)?Changes a default:[ \t]*(.*?)[ \t]*$/im);
+// -> { status: 'missing' | 'malformed' | 'no' | 'yes', preference?, detail? }
+// `ownerApproved`: the PR carries the owner-approved label, which stands for "approved by the owner" on any `yes`.
+function parseDefaults(body, { ownerApproved = false } = {}) {
+  const text = stripNoise(body, { inlineCode: false }).replace(/\*\*/g, '');
+  // The line form `Changes a default: no`, or a heading `## Changes a default` with the value on the
+  // first non-blank line under it.
+  const m = text.match(/^[ \t]*(?:[-*][ \t]+)?Changes a default:[ \t]*(.*?)[ \t]*$/im)
+    || text.match(/^[ \t]*#{1,6}[ \t]*Changes a default[ \t]*:?[ \t]*#*[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:[-*][ \t]+)?(.*?)[ \t]*$/im);
   if (!m) return { status: 'missing' };
-  const value = m[1].replace(/\*\*/g, '').trim();
-  if (/^no\.?$/i.test(value)) return { status: 'no' };
-  const yes = value.match(/^yes\b[ \t]*(?:—|–|->|→|-{1,2}|:)[ \t]*(.+)$/i);
+  const value = m[1].replace(/\*\*/g, '').trim().replace(/^`([^`]*)`$/, '$1').trim();
+  // `no` may end in a full stop or be followed by a note after any punctuation: `no.`, `no, only a fix`,
+  // `no — a new button`, `no. Only a fix.`, `no (only a fix)`, `no) …`. `yes` likewise takes any punctuation
+  // before what changes.
+  if (/^no\b[ \t]*(?:[.!]*|[\p{P}\p{S}]+[ \t]*\S.*)$/iu.test(value)) return { status: 'no' };
+  const yes = value.match(/^yes\b[ \t]*[\p{P}\p{S}]+[ \t]*(.+)$/iu);
   if (yes) {
     const pref = yes[1].match(/^(.*?)[ ,;]*\bold (?:behaviou?r|value) kept behind (?:preference|pref|setting)[ \t]+`?([\w.:/-]+)`?\.?$/i);
     if (pref && pref[1].trim() && !/^<.*>$/.test(pref[2])) {
       return { status: 'yes', detail: pref[1].trim(), preference: pref[2] };
     }
+    // No setting restores the old behaviour, but the owner approved the change; checkDefaults
+    // requires the `owner-approved` label for this form.
     const owner = yes[1].match(/^(.*?)[ ,;]*\bapproved by the owner\.?$/i);
-    if (owner && owner[1].trim() && !/^<.*>$/.test(owner[1].trim())) {
-      return { status: 'owner', detail: owner[1].trim() };
-    }
+    if (owner && owner[1].trim()) return { status: 'yes', detail: owner[1].trim(), approvedByOwner: true };
+  }
+  // The owner-approved label is the owner's approval: any `yes` line passes with it, whatever follows.
+  if (ownerApproved && /^yes\b/i.test(value)) {
+    const detail = value.replace(/^yes\b[ \t]*[\p{P}\p{S}]*[ \t]*/iu, '').replace(/[ \t.]+$/, '');
+    return { status: 'yes', detail, approvedByOwner: true };
   }
   return { status: 'malformed', detail: value };
 }
 
 const DEFAULTS_HELP =
-  'Add one line to the description: `Changes a default: no`, ' +
-  '`Changes a default: yes — <what>, old behaviour kept behind preference <name>`, or, on a PR ' +
-  `labelled ${OWNER_LABEL}, \`Changes a default: yes — <what>, approved by the owner\`. ` +
-  '(UX defaults only: a kernel result change, a bug fix or a new button, command or tool is \'no\'; ' +
-  'see "What counts as a default" in .agents/skills/solidcraft-preferences/SKILL.md.)';
+  'Add one line to the description: `Changes a default: no`, or ' +
+  '`Changes a default: yes — <what>, old behaviour kept behind preference <name>`, or ' +
+  '`Changes a default: yes — <what>, approved by the owner` (needs the owner-approved label). ' +
+  '(UX defaults only: a kernel result change, a bug fix or a new button, command or tool is \'no\', ' +
+  'unless it replaces, moves or rearranges UI people already use.)';
 
 function isBot(user) {
   return !!user && (user.type === 'Bot' || BOT_LOGINS.has(user.login) || /\[bot\]$/.test(user.login || ''));
@@ -253,6 +270,93 @@ async function checkTestChange({ github, context, core }) {
   return { edited };
 }
 
+// The cases a PR adds to SLOWDOWNS_ACCEPTED, as `{ case, reason }`: an added line that is not blank or
+// a comment, for a case no removed line held, or with a higher limit than the removed line had (`3x`
+// to `40x` lets the case get slower, so it needs the label like a new line). A reworded reason, a
+// lower limit or a moved line is not a new acceptance. The gate counts the same lines
+// (`new_acceptances` in xtask/src/kernel_perf.rs). `files` are REST pull-file objects. Without a patch (GitHub leaves it out of very large
+// diffs) any added line could be one, so it counts as one the maintainer must look at.
+function addedSlowdowns(files) {
+  const f = files.find((x) => x.filename === SLOWDOWNS_FILE);
+  if (!f || f.status === 'removed') return [];
+  if (typeof f.patch !== 'string') {
+    return f.additions > 0 || f.status === 'added' ? [{ case: `(${SLOWDOWNS_FILE}: diff too large to show)`, reason: '' }] : [];
+  }
+  const entry = (l) => {
+    const t = l.slice(1).trim();
+    if (!t || t.startsWith('#')) return null;
+    const m = t.match(/^(\S+)\s*(.*)$/);
+    return { case: m[1], reason: m[2].trim() };
+  };
+  const lines = f.patch.split('\n').filter((l) => !l.startsWith('+++') && !l.startsWith('---'));
+  // A limit as the gate reads it (`3x`, `1.5×`); NaN when there is none, which no removed line covers.
+  const factor = (reason) => {
+    const m = /^(\d+(?:\.\d+)?)[xX×](?:\s|$)/.exec(reason);
+    return m ? Number(m[1]) : NaN;
+  };
+  const removed = new Map(lines.filter((l) => l.startsWith('-')).map(entry).filter(Boolean).map((e) => [e.case, factor(e.reason)]));
+  // Not new: a removed line held this case with a limit at least as high (NaN compares false).
+  const held = (e) => removed.has(e.case) && removed.get(e.case) >= factor(e.reason);
+  const seen = new Set();
+  return lines
+    .filter((l) => l.startsWith('+'))
+    .map(entry)
+    .filter((e) => e && !held(e) && !seen.has(e.case) && seen.add(e.case));
+}
+
+const SLOWDOWN_HELP =
+  `A maintainer decides whether main takes a dramatic slowdown or a worse output: they add the ` +
+  `\`${SLOWDOWN_LABEL}\` label when the reason is worth the price, and this check passes. If it is not ` +
+  'meant, find the cause instead: `cargo xtask perf` shows it on your machine, and the speed and quality ' +
+  'gate\'s message names where the time or the calls went (tests/kernel-cases/README.md, "The speed and quality gate"). ' +
+  'This check stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix ' +
+  'that no longer slows the case down and remove the line again: nobody has to unblock it by hand.';
+
+async function checkSlowdown({ github, context, core }) {
+  const pull = context.payload.pull_request;
+  if (isBot(pull.user)) return { skipped: 'bot' };
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    ...context.repo, pull_number: pull.number, per_page: 100,
+  });
+  const added = addedSlowdowns(files);
+  if (!added.length) return { added };
+  const list = added.map((e) => `  ${e.case}${e.reason ? ` — ${e.reason}` : ''}`).join('\n');
+  if (hasLabel(pull, SLOWDOWN_LABEL)) {
+    core.info(`Slowdowns accepted by a maintainer (${SLOWDOWN_LABEL}):\n${list}`);
+    return { added, accepted: true };
+  }
+  core.setFailed(
+    `This PR accepts a dramatic slowdown or a worse output for ${added.length === 1 ? 'a case' : `${added.length} cases`} ` +
+      `(${SLOWDOWNS_FILE}):\n${list}\n${SLOWDOWN_HELP}`,
+  );
+  return { added, accepted: false };
+}
+
+// The `slowdown-accepted` label holds only while the PR adds a line to SLOWDOWNS_ACCEPTED: once it
+// adds none (the author fixed the slowdown instead), it is taken off, so a line a later push adds
+// needs a maintainer's label again. Never added here: that is a maintainer's decision. Removing needs
+// write access, which a fork PR's token never has, so it is best effort, as syncDefaultLabel is.
+async function syncSlowdownLabel({ github, context, core }) {
+  const pull = context.payload.pull_request;
+  if (!hasLabel(pull, SLOWDOWN_LABEL)) return { kept: false };
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    ...context.repo, pull_number: pull.number, per_page: 100,
+  });
+  if (addedSlowdowns(files).length) return { kept: true };
+  try {
+    await github.rest.issues.removeLabel({ ...context.repo, issue_number: pull.number, name: SLOWDOWN_LABEL });
+    core.info(`This PR accepts no slowdown any more: the ${SLOWDOWN_LABEL} label is taken off.`);
+    return { removed: true };
+  } catch (e) {
+    if (e.status !== 403) throw e;
+    core.notice(
+      `This PR accepts no slowdown any more, but the ${SLOWDOWN_LABEL} label could not be taken off (read-only token): ` +
+        'a maintainer can remove it, so that it does not stand for a line a later push adds.',
+    );
+    return { removed: false };
+  }
+}
+
 async function checkDefaults({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
@@ -264,13 +368,13 @@ async function checkDefaults({ github, context, core }) {
     ...context.repo, pull_number: pull.number, per_page: 100,
   })).map((f) => f.filename);
   if (isDocsOnly(files)) return { skipped: 'docs only' };
-  const result = parseDefaults(pull.body);
+  const result = parseDefaults(pull.body, { ownerApproved: hasLabel(pull, OWNER_APPROVED_LABEL) });
   if (result.status === 'missing') {
     core.setFailed(`The description has no "Changes a default:" line. ${DEFAULTS_HELP}`);
   } else if (result.status === 'malformed') {
     core.setFailed(`Could not read "Changes a default: ${result.detail}". ${DEFAULTS_HELP}`);
-  } else if (result.status === 'owner' && !hasLabel(pull, OWNER_LABEL)) {
-    core.setFailed(`"Changes a default: yes — ${result.detail}, approved by the owner" needs the ${OWNER_LABEL} label; without it, name the preference the old behaviour is kept behind. ${DEFAULTS_HELP}`);
+  } else if (result.approvedByOwner && !hasLabel(pull, OWNER_APPROVED_LABEL)) {
+    core.setFailed(`approved by the owner needs the ${OWNER_APPROVED_LABEL} label. ${DEFAULTS_HELP}`);
   }
   return result;
 }
@@ -278,27 +382,27 @@ async function checkDefaults({ github, context, core }) {
 // Separate job (it needs write access, which fork PRs don't get): best effort.
 async function syncDefaultLabel({ github, context, core }) {
   const pull = context.payload.pull_request;
-  const { status } = parseDefaults(pull.body);
+  const { status } = parseDefaults(pull.body, { ownerApproved: hasLabel(pull, OWNER_APPROVED_LABEL) });
   const has = hasLabel(pull, DEFAULT_LABEL);
   const args = { ...context.repo, issue_number: pull.number };
-  const changes = status === 'yes' || status === 'owner';
   try {
-    if (changes && !has) {
+    if (status === 'yes' && !has) {
       await github.rest.issues.addLabels({ ...args, labels: [DEFAULT_LABEL] });
-    } else if (!changes && has) {
+    } else if (status !== 'yes' && has) {
       await github.rest.issues.removeLabel({ ...args, name: DEFAULT_LABEL });
     }
   } catch (e) {
     // A fork PR's token is read-only: say so instead of failing the check.
     if (e.status !== 403) throw e;
-    core.notice(`Could not ${changes ? 'add' : 'remove'} the ${DEFAULT_LABEL} label (read-only token); a maintainer sets it.`);
+    core.notice(`Could not ${status === 'yes' ? 'add' : 'remove'} the ${DEFAULT_LABEL} label (read-only token); a maintainer sets it.`);
   }
   core.info(`Defaults line: ${status}`);
 }
 
 module.exports = {
-  DEFAULTS_ENFORCED_FROM,  SKIP_LABEL, DEFAULT_LABEL, OWNER_LABEL, stripNoise, parseClosing, parseDefaults, isBot, isDocsOnly,
+  DEFAULTS_ENFORCED_FROM,  SKIP_LABEL, DEFAULT_LABEL, stripNoise, parseClosing, parseDefaults, isBot, isDocsOnly,
   findDuplicates, checkDuplicate, checkDefaults, syncDefaultLabel,
   PICTURE_ENFORCED_FROM, hasPicture, needsPicture, checkPicture,
   isTestFile, isKernelSource, testChangeReason, changedTestLines, testEdits, checkTestChange,
+  SLOWDOWN_LABEL, SLOWDOWNS_FILE, addedSlowdowns, checkSlowdown, syncSlowdownLabel,
 };

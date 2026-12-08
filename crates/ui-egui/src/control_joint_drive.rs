@@ -193,7 +193,8 @@ fn show(app: &mut SolveApp, req: &ControlRequest, start: f64, prepared: Prepared
     }
     let movement = app.control_joint_drive.movement.as_mut().ok_or("the joint drive movement ended")?;
     movement.prepared = Some(prepared.command);
-    app.preview.show_joint_drive(req.serial, start, prepared.scene);
+    let revision = app.session.design_revision();
+    app.preview.show_joint_drive(req.serial, start, prepared.scene, METHOD, revision);
     Ok(prepared.reply)
 }
 
@@ -233,7 +234,7 @@ fn reply(req: &ControlRequest, result: Result<Value, String>) {
 pub(crate) fn run(app: &mut SolveApp, ctx: &egui::Context, req: ControlRequest) {
     expire(app);
     ctx.request_repaint();
-    let scope = match crate::control::request_scope(app, &req.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &req) {
         Ok(scope) => scope,
         Err(error) => {
             reply(&req, Err(error));
@@ -242,7 +243,7 @@ pub(crate) fn run(app: &mut SolveApp, ctx: &egui::Context, req: ControlRequest) 
     };
     let mut params = req.params.clone();
     if let Some(params) = params.as_object_mut() {
-        for key in ["allow_paths", "design_folders", "param_check"] {
+        for key in ["allow_paths", "design_folders", "allow_open_design", "param_check"] {
             params.remove(key);
         }
     }

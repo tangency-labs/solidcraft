@@ -13,7 +13,7 @@
 //! need the read B-rep renumbered into that order first. After the read the B-rep
 //! records its geometry owners under arena identities ([`Brep::use_arena_naming`]),
 //! as a kernel-built B-rep does. Runners whose own `key_of` identities name the
-//! geometry (the naming audit, `plan/findings/general--difftest-import-naming-audit.md`)
+//! geometry (the naming audit, finding `general--difftest-import-naming-audit`)
 //! keep their naming.
 //!
 //! This is the file-source counterpart of `own_builder` (the shim-built sources).
@@ -21,7 +21,7 @@
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::ObjectRef;
 use solidcore::kernel::Kernel;
-use solidcore::topology::brep::{p10::TopologyEnv, p7};
+use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::database_io::FileType;
 use solidcore::topology::Brep;
 use solidcore::{EntityRef, Result as SolidResult};
@@ -82,11 +82,17 @@ fn read_bytes(k: &mut Kernel, bytes: Vec<u8>, rebuild: bool) -> SolidResult<Brep
         records: &mut records,
         next_key: 1u64 << 50,
     };
-    p7::read_from_file(k, &mut body, bytes, FileType::Ascii, rebuild, &mut env)?;
+    solidcore::topology::brep::p7::read_from_file(
+        k,
+        &mut body,
+        bytes,
+        FileType::Ascii,
+        rebuild,
+        &mut env,
+    )?;
     // Record the geometry owners under arena identities, as a kernel-built B-rep
     // does, so `GetFace` / `GetEdge` on that geometry resolve to the owning topology.
     body.use_arena_naming()?;
-    crate::tolsub::after_read(&mut body);
     Ok(body)
 }
 

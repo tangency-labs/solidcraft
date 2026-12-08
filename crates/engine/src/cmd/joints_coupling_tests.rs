@@ -3,6 +3,7 @@
 //! advances its pitch per turn.
 
 use super::*;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::{Coupling, Size};
 
 /// A joint's value as `joint.list` gives it (degrees or mm).

@@ -2,6 +2,13 @@
   "order": 250,
   "provenance": "Original mapping of the IBM Color Graphics Adapter palette",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#55ffff",
     "accent_soft": "#ff55ff",
@@ -18,6 +25,9 @@
     "axis_x": "#ff5555",
     "axis_y": "#55ff55",
     "axis_z": "#5555ff",
+    "principal_axis_1": "#ff55ff",
+    "principal_axis_2": "#55ffff",
+    "principal_axis_3": "#ffff55",
     "bend_down": "#ffff55",
     "paper_white": "#ffffff",
     "paper_blueprint": "#0000aa",
@@ -27,6 +37,20 @@
     "paper_dark": "#000000",
     "paper_ink": "#000000",
     "paper_dark_ink": "#ffffff",
+    "paper_lines": [
+      "#0000aa",
+      "#aa5500",
+      "#00aa00",
+      "#aa00aa",
+      "#aa0000"
+    ],
+    "paper_dark_lines": [
+      "#55ffff",
+      "#ffff55",
+      "#55ff55",
+      "#ff55ff",
+      "#ff5555"
+    ],
     "bend_up": "#55ff55",
     "body": "#aa00aa",
     "body_edge": "#55ffff",
@@ -35,6 +59,7 @@
     "border": "#55ffff",
     "box_crossing": "#ff55ff",
     "box_window": "#55ffff",
+    "card_fill": "#000000",
     "chip": "#aa00aa",
     "construction_geom": "#aaaaaa",
     "construction_plane": "#ffff5522",
@@ -97,6 +122,8 @@
     "hover": "#aa00aa",
     "hover_edge": "#ffffff",
     "hover_edge_halo": "#000000",
+    "hover_edge_lit": "#ff55ff",
+    "hover_feature_edge": "#55ff55",
     "hover_profile": "#ffffff40",
     "hover_profile_edge": "#ffffff",
     "icon": "#ffffff",
@@ -167,6 +194,7 @@
     "sheet_soft": "#000000",
     "sketch": "#55ffff",
     "sketch_accent": "#ff55ff",
+    "sketch_group": "#00aaaa",
     "sketch_centerline": "#ffff55",
     "sketch_conflict": "#ff5555",
     "sketch_construction": "#aaaaaa",

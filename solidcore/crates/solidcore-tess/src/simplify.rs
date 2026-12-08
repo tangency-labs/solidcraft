@@ -19,6 +19,7 @@ use std::collections::BinaryHeap;
 
 use crate::vec::VecExt as _;
 use nearest::{Aabb3, Bvh, closest_on_triangle};
+use solidcore::math::det;
 use solidcore_record::Vec3;
 
 mod nearest;
@@ -49,13 +50,41 @@ pub struct Level {
 /// Triangles with an index out of range or a point not finite are left out; an empty or oversized
 /// mesh ([`MAX_TRIANGLES`]) has no levels.
 pub fn levels(positions: &[Vec3], triangles: &[[u32; 3]], targets: &[usize]) -> Vec<Level> {
+    make_levels(positions, triangles, targets, WeldOrder::Positions)
+}
+
+/// Simplify indexed facets as if their positions were stored once per corner in facet order.
+/// Weld each referenced source position once, keeping the facet order's vertex IDs so equally
+/// costly collapses give the same result as on expanded facets.
+pub fn levels_from_indexed_facets(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    targets: &[usize],
+) -> Vec<Level> {
+    make_levels(positions, triangles, targets, WeldOrder::Facets)
+}
+
+#[derive(Clone, Copy)]
+enum WeldOrder {
+    Positions,
+    Facets,
+}
+
+fn make_levels(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    targets: &[usize],
+    order: WeldOrder,
+) -> Vec<Level> {
     if triangles.is_empty() || triangles.len() > MAX_TRIANGLES {
         return Vec::new();
     }
-    let Some(mut m) = Collapser::new(positions, triangles) else {
+    let Some((mut m, source_vertices)) = Collapser::new(positions, triangles, order) else {
         return Vec::new();
     };
-    let original = Surface::new(&m.pos, &m.tris);
+    let Some(original) = Surface::new(positions, source_vertices, &m.tris) else {
+        return Vec::new();
+    };
     let mut out: Vec<Level> = Vec::new();
     let mut previous = m.live_triangles;
     for &target in targets {
@@ -78,44 +107,48 @@ pub fn levels(positions: &[Vec3], triangles: &[[u32; 3]], targets: &[usize]) -> 
 }
 
 /// The original surface, for measuring how far a level strays from it.
-struct Surface {
-    tris: Vec<[Vec3; 3]>,
+struct Surface<'a> {
+    positions: &'a [Vec3],
+    tris: Vec<[u32; 3]>,
     bvh: Bvh,
 }
 
-impl Surface {
-    fn new(pos: &[[f64; 3]], tris: &[[u32; 3]]) -> Surface {
-        let tris: Vec<[Vec3; 3]> = tris
-            .iter()
-            .map(|t| {
-                t.map(|i| {
-                    pos.get(i as usize)
-                        .map_or(Vec3::ZERO, |p| Vec3::new(p[0], p[1], p[2]))
-                })
-            })
-            .collect();
-        let boxes: Vec<Aabb3> = tris
-            .iter()
-            .map(|t| {
-                let mut b = Aabb3::EMPTY;
-                for p in t {
-                    b.add(*p);
-                }
-                b
-            })
-            .collect();
-        Surface {
-            bvh: Bvh::new(&boxes),
-            tris,
+impl<'a> Surface<'a> {
+    fn new(positions: &'a [Vec3], source_vertices: Vec<u32>, welded: &[[u32; 3]]) -> Option<Self> {
+        // Keep the original welded faces in their original order for the BVH and search seeds.
+        // The vertices they used are still in the input, so each face needs only three indices.
+        let mut tris = crate::with_room(welded.len())?;
+        let mut boxes = crate::with_room(welded.len())?;
+        for &[a, b, c] in welded {
+            let tri = [
+                *source_vertices.get(a as usize)?,
+                *source_vertices.get(b as usize)?,
+                *source_vertices.get(c as usize)?,
+            ];
+            let mut bounds = Aabb3::EMPTY;
+            for i in tri {
+                bounds.add(*positions.get(i as usize)?);
+            }
+            tris.push(tri);
+            boxes.push(bounds);
         }
+        drop(source_vertices);
+        Some(Self {
+            bvh: Bvh::new(&boxes),
+            positions,
+            tris,
+        })
     }
 
     fn to_triangle(&self, p: Vec3, t: u32) -> f64 {
-        self.tris
-            .get(t as usize)
-            .map_or(f64::INFINITY, |[a, b, c]| {
-                closest_on_triangle(p, *a, *b, *c).dist(p)
-            })
+        let Some(&[a, b, c]) = self.tris.get(t as usize) else {
+            return f64::INFINITY;
+        };
+        let at = |i: u32| self.positions.get(i as usize).copied();
+        match (at(a), at(b), at(c)) {
+            (Some(a), Some(b), Some(c)) => closest_on_triangle(p, a, b, c).dist(p),
+            _ => f64::INFINITY,
+        }
     }
 
     /// How far `p` lies from the surface, when that is more than `beyond`; otherwise
@@ -217,7 +250,7 @@ impl Quadric {
     fn best(&self) -> Option<[f64; 3]> {
         let [aa, ab, ac, ad, bb, bc, bd, cc, cd, _] = self.0;
         let det = aa * (bb * cc - bc * bc) - ab * (ab * cc - bc * ac) + ac * (ab * bc - bb * ac);
-        let scale = (aa.abs() + bb.abs() + cc.abs()).powi(3);
+        let scale = det::powi(aa.abs() + bb.abs() + cc.abs(), 3);
         if det.abs().partial_cmp(&(1e-12 * scale)) != Some(Ordering::Greater) {
             return None;
         }
@@ -326,32 +359,56 @@ struct Collapser {
 }
 
 impl Collapser {
-    fn new(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<Collapser> {
+    fn new(
+        positions: &[Vec3],
+        triangles: &[[u32; 3]],
+        order: WeldOrder,
+    ) -> Option<(Collapser, Vec<u32>)> {
         // Weld corners at the same position.
-        let mut index: crate::hash::BitsMap<[u64; 3], u32> =
-            crate::hash::BitsMap::with_capacity_and_hasher(
-                // Proven: the divisor is the constant 2, not zero.
-                positions.len() / 2,
-                std::hash::BuildHasherDefault::default(),
-            );
-        // Proven: capacity of allocated `positions`' length, its elements (24 bytes) larger.
-        let mut remap: Vec<Option<u32>> = Vec::with_capacity(positions.len());
-        let mut pos: Vec<[f64; 3]> = Vec::new();
-        for p in positions {
+        let mut index = crate::hash::BitsMap::default();
+        // Estimate unique corners from the faces: a closed triangular surface typically has
+        // about one vertex per two faces, even if the source stores every corner separately.
+        index
+            .try_reserve(positions.len().min(triangles.len().div_ceil(2)))
+            .ok()?;
+        let mut remap = crate::with_room(positions.len())?;
+        let mut source_vertices = Vec::new();
+        let mut weld = |source: u32, p: &Vec3| {
             if !p.is_finite() {
-                remap.push(None);
-                continue;
+                return None;
             }
-            let next = u32::try_from(pos.len()).ok()?;
+            let next = u32::try_from(source_vertices.len()).ok()?;
             let key = [
                 (p.x + 0.0).to_bits(),
                 (p.y + 0.0).to_bits(),
                 (p.z + 0.0).to_bits(),
             ];
-            remap.push(Some(*index.entry(key).or_insert_with(|| {
-                pos.push([p.x, p.y, p.z]);
+            Some(*index.entry(key).or_insert_with(|| {
+                source_vertices.push(source);
                 next
-            })));
+            }))
+        };
+        match order {
+            WeldOrder::Positions => {
+                // The input's indices are u32, so positions after this range are unused.
+                for (source, p) in (0..=u32::MAX).zip(positions) {
+                    remap.push(weld(source, p));
+                }
+            }
+            WeldOrder::Facets => {
+                remap.resize(positions.len(), None);
+                for &[a, b, c] in triangles {
+                    if a.max(b).max(c) as usize >= positions.len() {
+                        continue;
+                    }
+                    for source in [a, b, c] {
+                        let slot = remap.get_mut(source as usize)?;
+                        if slot.is_none() {
+                            *slot = weld(source, positions.get(source as usize)?);
+                        }
+                    }
+                }
+            }
         }
         drop(index);
         // Proven: capacity of allocated `triangles`' length, with the same element type.
@@ -368,7 +425,38 @@ impl Collapser {
         if tris.is_empty() {
             return None;
         }
-        let n = pos.len();
+        // Only surviving faces need collapse state. Reuse the source remap to compact their
+        // welded indices in encounter order, retaining the first representative's coordinates.
+        remap.truncate(source_vertices.len());
+        remap.fill(None);
+        let mut used = 0;
+        for &i in tris.iter().flatten() {
+            let slot = remap.get_mut(i as usize)?;
+            if slot.is_none() {
+                *slot = Some(0);
+                used += 1;
+            }
+        }
+        if used < source_vertices.len() {
+            let mut kept = crate::with_room(used)?;
+            for (source, slot) in source_vertices.into_iter().zip(&mut remap) {
+                if slot.is_some() {
+                    *slot = Some(u32::try_from(kept.len()).ok()?);
+                    kept.push(source);
+                }
+            }
+            for i in tris.iter_mut().flatten() {
+                *i = remap.get(*i as usize).copied().flatten()?;
+            }
+            source_vertices = kept;
+        }
+        drop(remap);
+        let n = source_vertices.len();
+        let mut pos = crate::with_room(n)?;
+        for &i in &source_vertices {
+            let p = positions.get(i as usize)?;
+            pos.push([p.x, p.y, p.z]);
+        }
         let mut quadric = vec![Quadric::default(); n];
         let mut around: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut sides: Vec<(u32, u32, u32)> = crate::with_room(tris.len().checked_mul(3)?)?;
@@ -440,7 +528,7 @@ impl Collapser {
                 last = Some((a, b));
             }
         }
-        Some(m)
+        Some((m, source_vertices))
     }
 
     /// Where `u` and `v` would merge, and its cost.
@@ -665,6 +753,134 @@ impl Collapser {
             out.triangles.push(tri);
         }
         (out, seeds)
+    }
+}
+
+/// Two triangles whose normals turn by more than this (cosine of 35°) meet at a crease, not on a
+/// curved surface: [`Level::smoothed`] keeps that edge sharp. A display mesh's neighbouring
+/// facets turn by 20° at most, so a curved face stays smooth.
+const CREASE_COS: f64 = 0.819_152_044_288_991_8;
+
+/// The representative of `x`'s set in the union-find `parent` (halving the path as it goes).
+fn root(parent: &mut [usize], mut x: usize) -> usize {
+    while let Some(&p) = parent.get(x) {
+        if p == x {
+            break;
+        }
+        let up = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(x) {
+            *slot = up;
+        }
+        x = up;
+    }
+    x
+}
+
+impl Level {
+    /// This level as a mesh with a normal at each corner, for a level of a smooth mesh. At each
+    /// vertex the triangles are split into smoothing fans: triangles that share an edge there
+    /// and turn from each other by less than 35° belong to one fan. Every corner of a fan gets
+    /// the one normal summed over the fan, so lighting is continuous across an edge that is not
+    /// a crease, and a sharp edge stays sharp. A triangle with an index out of range, a point
+    /// not finite or no area is left out; a small triangle with an area is kept.
+    #[must_use]
+    pub fn smoothed(&self) -> crate::Mesh {
+        // A vector's direction, however short (the general `normalized` cuts off at 1e-9).
+        let unit = |v: Vec3| {
+            let length = v.dot(v).sqrt();
+            (length.is_finite() && length > 0.0)
+                .then(|| Vec3::new(v.x / length, v.y / length, v.z / length))
+        };
+        // Each triangle's corners, its area-weighted normal (twice its area long) and direction.
+        let tris: Vec<Option<([Vec3; 3], Vec3, Vec3)>> = self
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = [
+                    *self.positions.get(t[0] as usize)?,
+                    *self.positions.get(t[1] as usize)?,
+                    *self.positions.get(t[2] as usize)?,
+                ];
+                let n = (b - a).cross(c - a);
+                Some(([a, b, c], n, unit(n)?))
+            })
+            .collect();
+        // The corner of triangle `i` at vertex `v` (corner `3 * i + k`) and its fan, by union-find.
+        let corner = |i: usize, v: u32| {
+            let t = self.triangles.get(i)?;
+            Some(3 * i + t.iter().position(|x| *x == v)?)
+        };
+        let mut parent: Vec<usize> = (0..3 * self.triangles.len()).collect();
+        let mut sides: Vec<(u32, u32, usize)> = Vec::new();
+        for (i, t) in self.triangles.iter().enumerate() {
+            if tris.get(i).is_some_and(Option::is_some) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    sides.push((a.min(b), a.max(b), i));
+                }
+            }
+        }
+        sides.sort_unstable();
+        for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            // An edge more than a few triangles meet at is not a surface's: left unsmoothed.
+            if side.len() > 16 {
+                continue;
+            }
+            for (x, &(a, b, i)) in side.iter().enumerate() {
+                for &(_, _, j) in side.iter().skip(x + 1) {
+                    let (Some(Some((_, _, ui))), Some(Some((_, _, uj)))) =
+                        (tris.get(i), tris.get(j))
+                    else {
+                        continue;
+                    };
+                    if ui.dot(*uj) < CREASE_COS {
+                        continue;
+                    }
+                    for end in [a, b] {
+                        if let (Some(p), Some(q)) = (corner(i, end), corner(j, end)) {
+                            let (rp, rq) = (root(&mut parent, p), root(&mut parent, q));
+                            if let Some(slot) = parent.get_mut(rp.max(rq)) {
+                                *slot = rp.min(rq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // One normal per fan: the sum of its triangles' area-weighted normals.
+        let mut sums = vec![Vec3::new(0.0, 0.0, 0.0); parent.len()];
+        for (i, tri) in tris.iter().enumerate() {
+            let Some((_, n, _)) = tri else { continue };
+            for k in 0..3 {
+                let r = root(&mut parent, 3 * i + k);
+                if let Some(sum) = sums.get_mut(r) {
+                    *sum += *n;
+                }
+            }
+        }
+        // A normal along an axis is exactly along it: the viewport's studio lighting reads a
+        // compass direction from what is left over, so rounding noise would shade each triangle
+        // of a flat top differently.
+        let clean = |n: Vec3| {
+            // The cutoff: on a 10 mm cylinder's flat top the leftover was up to 3e-13, so 1e-9
+            // clears it with room to spare. A real tilt that small (1e-9 radians) cannot be seen.
+            let zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
+            Vec3::new(zero(n.x), zero(n.y), zero(n.z))
+        };
+        let mut out = crate::Mesh::default();
+        for (i, tri) in tris.iter().enumerate() {
+            let Some((points, _, own)) = tri else {
+                continue;
+            };
+            let base = u32::try_from(out.positions.len()).unwrap_or(u32::MAX);
+            for (k, point) in points.iter().enumerate() {
+                let r = root(&mut parent, 3 * i + k);
+                out.positions.push(*point);
+                let normal = sums.get(r).and_then(|s| unit(*s)).unwrap_or(*own);
+                out.normals.push(clean(normal));
+            }
+            out.triangles.push([base, base + 1, base + 2]);
+        }
+        out
     }
 }
 

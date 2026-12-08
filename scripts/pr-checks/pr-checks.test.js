@@ -36,6 +36,83 @@ test('parseDefaults', () => {
   assert.equal(pc.parseDefaults('Changes a default: yes - faster zoom').status, 'malformed');
 });
 
+test('parseDefaults reads a "Changes a default" heading with the value on the next line', () => {
+  assert.equal(pc.parseDefaults('## Changes a default\nno — fixes a refused batch\n\n## Validation').status, 'no');
+  assert.equal(pc.parseDefaults('### Changes a default:\r\n\r\nNo.').status, 'no');
+  const r = pc.parseDefaults('## Changes a default\nyes — M opens Sketch Move, old behaviour kept behind preference shortcuts');
+  assert.equal(r.status, 'yes');
+  assert.equal(r.preference, 'shortcuts');
+  assert.equal(pc.parseDefaults('## Changes a default\nyes — fixes three behaviours:\n1. more').status, 'malformed');
+  assert.equal(pc.parseDefaults('## Changes a default\n').status, 'malformed');
+  assert.equal(pc.parseDefaults('## Changes a default in the sketch\nno').status, 'missing');
+});
+
+test('parseDefaults takes a note after the separator', () => {
+  for (const sep of [',', '—', '–', '-', ':', ';']) {
+    assert.equal(pc.parseDefaults(`Changes a default: no${sep} only a corrected label`).status, 'no', sep);
+    assert.equal(pc.parseDefaults(`Changes a default: no ${sep} only a corrected label`).status, 'no', sep);
+    const r = pc.parseDefaults(`Changes a default: yes${sep} M opens Sketch Move, old behaviour kept behind preference shortcuts`);
+    assert.equal(r.status, 'yes', sep);
+    assert.equal(r.preference, 'shortcuts', sep);
+  }
+  assert.equal(pc.parseDefaults('Changes a default: yes, x, approved by the owner').approvedByOwner, true);
+  // A note alone still has to say how the old behaviour is kept, and "nothing" after "no," is not a note.
+  assert.equal(pc.parseDefaults('Changes a default: yes, faster zoom').status, 'malformed');
+  assert.equal(pc.parseDefaults('Changes a default: no,').status, 'malformed');
+  assert.equal(pc.parseDefaults('Changes a default: nope').status, 'malformed');
+});
+
+test('parseDefaults takes a full stop, spaces and backticks', () => {
+  for (const v of ['no.', 'no. ', 'No.  ', '`no`', 'no .', 'no. Only a fix.', 'no!']) {
+    assert.equal(pc.parseDefaults(`Changes a default: ${v}`).status, 'no', v);
+  }
+  assert.equal(pc.parseDefaults('Changes a default: yes — x, old behaviour kept behind preference p.  ').status, 'yes');
+  assert.equal(pc.parseDefaults('Changes a default: no..x').status, 'no');
+  assert.equal(pc.parseDefaults('Changes a default: `nope`').status, 'malformed');
+});
+
+test('parseDefaults takes any punctuation and text after no or yes (#16444)', () => {
+  // The exact line from #16444, carriage return included.
+  const body = 'Changes a default: no. The Latin script is used only when chosen in Preferences. Every Serbian system language, `sr-Latn-RS` included, keeps the Cyrillic catalog it showed before (covered by a test in `i18n.rs`). Users with Serbian selected see the newly translated messages in Serbian instead of English; nothing else about their setup changes.\r\nmore';
+  assert.equal(pc.parseDefaults(body).status, 'no');
+  for (const v of ['no (only a fix)', 'no) only a fix', 'no / only a fix', 'no... only a fix', 'no? only a fix', 'no. "Quoted" note', 'No! Only a fix.']) {
+    assert.equal(pc.parseDefaults(`Changes a default: ${v}`).status, 'no', v);
+  }
+  for (const sep of ['.', '(', '/', '...', '=>']) {
+    const r = pc.parseDefaults(`Changes a default: yes${sep} M opens Sketch Move, old behaviour kept behind preference shortcuts`);
+    assert.equal(r.status, 'yes', sep);
+    assert.equal(r.preference, 'shortcuts', sep);
+  }
+  assert.equal(pc.parseDefaults('Changes a default: yes. A4 starts landscape, approved by the owner').approvedByOwner, true);
+  assert.equal(pc.parseDefaults('Changes a default: yes. A4 starts landscape', { ownerApproved: true }).detail, 'A4 starts landscape');
+  // Still refused: a yes that says neither how the old behaviour is kept nor that the owner approved it.
+  assert.equal(pc.parseDefaults('Changes a default: yes. A4 starts landscape').status, 'malformed');
+  assert.equal(pc.parseDefaults('Changes a default: notably yes').status, 'malformed');
+});
+
+test('parseDefaults: the owner-approved label stands for the owner\'s approval on any yes', () => {
+  for (const v of ['yes', 'yes.', 'yes — endpoints share a vertex', 'yes, endpoints share a vertex.', 'yes — approved by the owner']) {
+    assert.equal(pc.parseDefaults(`Changes a default: ${v}`).status, 'malformed', v);
+    const r = pc.parseDefaults(`Changes a default: ${v}`, { ownerApproved: true });
+    assert.equal(r.status, 'yes', v);
+    assert.equal(r.approvedByOwner, true, v);
+  }
+  assert.equal(pc.parseDefaults('Changes a default: yes — endpoints share a vertex', { ownerApproved: true }).detail, 'endpoints share a vertex');
+  assert.equal(pc.parseDefaults('Changes a default: maybe', { ownerApproved: true }).status, 'malformed');
+  assert.equal(pc.parseDefaults('Changes a default: no', { ownerApproved: true }).status, 'no');
+});
+
+test('checkDefaults: a yes without a preference passes with the owner-approved label', async () => {
+  const me = mk(21, 'alice', 'Changes a default: yes — endpoints share a vertex', { created_at: '2026-10-25T00:00:00Z' });
+  const files = [{ filename: 'crates/a.rs' }];
+  let f = fakes(me, { files });
+  await pc.checkDefaults(f);
+  assert.equal(f.failures.length, 1);
+  f = fakes({ ...me, labels: [{ name: 'owner-approved' }] }, { files });
+  await pc.checkDefaults(f);
+  assert.equal(f.failures.length, 0);
+});
+
 test('parseDefaults yes forms', () => {
   for (const sep of ['—', '–', '-', '->', '→', ':']) {
     const r = pc.parseDefaults(`Changes a default: yes ${sep} zoom speed doubled, old behaviour kept behind preference viewport.zoom_speed`);
@@ -45,6 +122,36 @@ test('parseDefaults yes forms', () => {
   }
   assert.equal(pc.parseDefaults('Changes a default: yes — x, old value kept behind preference `p`').status, 'yes');
   assert.equal(pc.parseDefaults('Changes a default: yes — x, old behaviour kept behind preference <name>').status, 'malformed');
+});
+
+test('parseDefaults approved by the owner', () => {
+  for (const sep of ['—', '–', '-']) {
+    const r = pc.parseDefaults(`Changes a default: yes ${sep} links ask once, Approved By The Owner`);
+    assert.equal(r.status, 'yes', sep);
+    assert.equal(r.approvedByOwner, true);
+    assert.equal(r.detail, 'links ask once');
+  }
+  assert.equal(pc.parseDefaults('Changes a default: yes — x, approved by the owner.').status, 'yes');
+  assert.equal(pc.parseDefaults('Changes a default: yes — approved by the owner').status, 'malformed');
+  assert.equal(pc.parseDefaults('Changes a default: yes — x, old behaviour kept behind preference p').approvedByOwner, undefined);
+});
+
+test('checkDefaults: approved by the owner needs the owner-approved label', async () => {
+  const body = 'Changes a default: yes — links ask once, approved by the owner';
+  const me = mk(20, 'alice', body, { created_at: '2026-10-25T00:00:00Z' });
+  const files = [{ filename: 'crates/a.rs' }];
+  let f = fakes(me, { files });
+  await pc.checkDefaults(f);
+  assert.equal(f.failures.length, 1);
+  assert.match(f.failures[0], /approved by the owner needs the owner-approved label/);
+
+  f = fakes({ ...me, labels: [{ name: 'owner-approved' }] }, { files });
+  await pc.checkDefaults(f);
+  assert.equal(f.failures.length, 0);
+
+  f = fakes({ ...me, body: 'Changes a default: yes — a, old behaviour kept behind preference p' }, { files });
+  await pc.checkDefaults(f);
+  assert.equal(f.failures.length, 0);
 });
 
 test('isBot and isDocsOnly', () => {
@@ -124,36 +231,6 @@ test('checkDefaults fails when missing, passes docs-only and bots', async () => 
   f = fakes({ ...me, body: 'Changes a default: no' }, { files: [{ filename: 'crates/a.rs' }] });
   await pc.checkDefaults(f);
   assert.equal(f.failures.length, 0);
-});
-
-test('parseDefaults owner-approved form', () => {
-  const r = pc.parseDefaults('Changes a default: yes — links are no longer re-read on open, approved by the owner');
-  assert.equal(r.status, 'owner');
-  assert.equal(r.detail, 'links are no longer re-read on open');
-  assert.equal(pc.parseDefaults('Changes a default: yes - x; approved by the owner.').status, 'owner');
-  assert.equal(pc.parseDefaults('Changes a default: yes — approved by the owner').status, 'malformed');
-  assert.equal(pc.parseDefaults('Changes a default: yes — <what>, approved by the owner').status, 'malformed');
-  assert.equal(pc.parseDefaults('Changes a default: yes. x, approved by the owner').status, 'malformed');
-});
-
-test('checkDefaults takes the owner-approved form only with the owner-approved label', async () => {
-  const files = [{ filename: 'crates/a.rs' }];
-  const body = 'Changes a default: yes — a, approved by the owner';
-  const me = mk(20, 'alice', body, { created_at: '2026-11-19T00:00:00Z' });
-  let f = fakes(me, { files });
-  await pc.checkDefaults(f);
-  assert.equal(f.failures.length, 1);
-  assert.match(f.failures[0], /owner-approved/);
-
-  f = fakes({ ...me, labels: [{ name: 'owner-approved' }] }, { files });
-  assert.equal((await pc.checkDefaults(f)).status, 'owner');
-  assert.equal(f.failures.length, 0);
-});
-
-test('syncDefaultLabel counts the owner-approved form as a default change', async () => {
-  const f = fakes(mk(1, 'a', 'Changes a default: yes — a, approved by the owner'));
-  await pc.syncDefaultLabel(f);
-  assert.deepEqual(f.calls, [['add', ['changes-default']]]);
 });
 
 test('syncDefaultLabel adds and removes', async () => {
@@ -288,6 +365,99 @@ test('checkTestChange flags a kernel fix that edits an existing test (#14640)', 
   f = fakes({ ...pr, body: `${pr.body}\nTest change: the old pipe radius reached past the bend centre` }, { files: PR_14640 });
   assert.equal((await pc.checkTestChange(f)).reason, 'the old pipe radius reached past the bend centre');
   assert.equal(f.failures.length, 0);
+});
+
+// A pull-file object for SLOWDOWNS_ACCEPTED with the given patch lines.
+const slowdowns = (patch, extra = {}) => ({
+  filename: pc.SLOWDOWNS_FILE, status: 'modified', additions: 1, deletions: 0,
+  patch: ['@@ -1,3 +1,4 @@', ...patch].join('\n'), ...extra,
+});
+
+test('addedSlowdowns reads only the cases a PR newly accepts', () => {
+  // A new line, with tabs and spaces between case and reason; context lines and comments do not count.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\t3x the exact fit, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
+    { case: 'ladder/04-x/012-loft', reason: '3x the exact fit, fixes #25995' },
+  ]);
+  // A reworded reason, a lower limit or a moved line accepts nothing new; a removed line is the list shrinking.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 2x old words', '+areas/a 2x new words', '-areas/b 3x gone'])]), []);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 2x why'])]), []);
+  // A raised limit lets the case get slower: it needs the label like a new line (as the gate counts it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 40x why'])]), [{ case: 'areas/a', reason: '40x why' }]);
+  // A line whose limit can't be read is never covered by the old one: a maintainer looks at it.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a lots why'])]), [{ case: 'areas/a', reason: 'lots why' }]);
+  // The same case twice is one acceptance; a case with no reason is still shown (the gate refuses it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['+areas/c why', '+areas/c why again', '+areas/d'])]), [
+    { case: 'areas/c', reason: 'why' }, { case: 'areas/d', reason: '' },
+  ]);
+  // A new file counts its lines; the file's own +++/--- header never does.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['--- /dev/null', '+++ b/x', '+areas/e why'], { status: 'added' })]), [{ case: 'areas/e', reason: 'why' }]);
+  // No patch (a diff too large): any addition is for a maintainer to look at.
+  assert.equal(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 3 })]).length, 1);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 0 })]), []);
+  // Deleting the list, or another file that only looks like it, accepts nothing.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a x'], { status: 'removed' })]), []);
+  assert.deepEqual(pc.addedSlowdowns([{ ...slowdowns(['+areas/a x']), filename: 'docs/SLOWDOWNS_ACCEPTED' }]), []);
+  assert.deepEqual(pc.addedSlowdowns([]), []);
+});
+
+test('checkSlowdown: the author asks, a maintainer decides with the label', async () => {
+  const pr = mk(26304, 'alice', 'Fix.\n\nChanges a default: no');
+  const files = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }, slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  let f = fakes(pr, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [{ case: 'ladder/04-x/012-loft', reason: '3x exact fit' }], accepted: false });
+  assert.equal(f.failures.length, 1);
+  assert.match(f.failures[0], /ladder\/04-x\/012-loft — 3x exact fit/);
+  assert.match(f.failures[0], /`slowdown-accepted` label/);
+  assert.match(f.failures[0], /cargo xtask perf/);
+  // The author learns the block lifts on its own: the label, or a fix that drops the line.
+  assert.match(f.failures[0], /stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix/);
+  // The label, added by a maintainer, is the decision: the check re-runs on `labeled` and passes.
+  f = fakes({ ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] }, { files });
+  assert.equal((await pc.checkSlowdown(f)).accepted, true);
+  assert.equal(f.failures.length, 0);
+  // Another label, even the owner's, is not this decision.
+  f = fakes({ ...pr, labels: [{ name: 'owner-approved' }, { name: 'ready to merge' }] }, { files });
+  await pc.checkSlowdown(f);
+  assert.equal(f.failures.length, 1);
+  // Nothing accepted: nothing to decide. A bot's PR is not checked.
+  f = fakes(pr, { files: [files[0], slowdowns(['-areas/a fixed now'])] });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [] });
+  assert.equal(f.failures.length, 0);
+  f = fakes({ ...pr, user: { login: 'dependabot[bot]', type: 'Bot' } }, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { skipped: 'bot' });
+});
+
+test('syncSlowdownLabel takes an approval off once the PR accepts no slowdown, and never adds one', async () => {
+  const pr = mk(26304, 'alice', 'Fix.');
+  const labelled = { ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] };
+  const accepting = [slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  const fixed = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }];
+  // Still accepting: the maintainer's label stays.
+  let f = fakes(labelled, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: true });
+  assert.deepEqual(f.calls, []);
+  // The author fixed it instead: the label comes off, so a later line needs a new decision.
+  f = fakes(labelled, { files: fixed });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  assert.deepEqual(f.calls, [['remove', pc.SLOWDOWN_LABEL]]);
+  // A line the PR removes is not one it accepts: the label comes off too.
+  f = fakes(labelled, { files: [slowdowns(['-areas/a 2x fixed now'])] });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  // No label: nothing to do, and the label is never added here.
+  f = fakes(pr, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: false });
+  assert.deepEqual(f.calls, []);
+  // A fork PR's read-only token: a notice, not a failure.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('forbidden'); e.status = 403; throw e; };
+  const notices = [];
+  f.core.notice = (m) => notices.push(m);
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: false });
+  assert.match(notices[0], /could not be taken off/);
+  // Any other error is a real one.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('boom'); e.status = 500; throw e; };
+  await assert.rejects(pc.syncSlowdownLabel(f), /boom/);
 });
 
 test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', async () => {

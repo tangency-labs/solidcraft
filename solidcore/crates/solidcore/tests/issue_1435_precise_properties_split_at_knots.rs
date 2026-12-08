@@ -113,6 +113,7 @@ mod box_w_slot {
     use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::extent3d::Extent3d;
     use solidcore::mass::integrator::properties::{brep_mass_properties_default, face_properties};
+    use solidcore::math::det;
     use solidcore::math::{Point2, Vec3};
     use solidcore::query::brep::calculate_tight_bounding_box;
     use solidcore::surface::surface::SurfaceKind;
@@ -128,9 +129,8 @@ mod box_w_slot {
     const NAME: &str = "Fillet/box_w_slot.smb";
 
     /// `Fillet/box_w_slot.smb` read with healing on, as `SmBrep::ReadFromFile`, its eight
-    /// sphere corners (radius 0.06) keeping the file's NURB and UV trims
-    /// (`found_torus_sphere_keep_tested_nurb`): their trims cross the NURB's interior v
-    /// knot lines.
+    /// sphere corners (radius 0.06) keeping the file's NURB and UV trims (the sphere test
+    /// keeps the NURB it tested): their trims cross the NURB's interior v knot lines.
     fn read(k: &mut Kernel) -> Brep {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../upstream/TestFiles/pt_TestFiles")
@@ -165,7 +165,7 @@ mod box_w_slot {
         (1..=n)
             .map(|i| {
                 let nf = n as f64;
-                let mut x = (std::f64::consts::PI * (i as f64 - 0.25) / (nf + 0.5)).cos();
+                let mut x = det::cos(std::f64::consts::PI * (i as f64 - 0.25) / (nf + 0.5));
                 let mut dp = 1.0;
                 for _ in 0..100 {
                     let (mut p0, mut p1) = (1.0, x);
@@ -479,7 +479,6 @@ mod box_w_slot {
     #[test]
     fn box_w_slot_corner_moments_end_their_trim_pieces_on_knot_lines() {
         let mut k = Kernel::default();
-        k.fixes.found_torus_sphere_keep_tested_nurb = true;
         let b = read(&mut k);
         let spheres: Vec<FaceId> = bl::faces(&b, None)
             .unwrap()
@@ -607,22 +606,28 @@ mod box_w_slot {
         // The row, pinned. With the gap-closure strips also split at the knot crossings,
         // the volume and second moments are within 1.5e-14 relative of the same call at
         // 1e-12 (MEASURED); with the strips across the crossings they were up to 3.8e-12
-        // relative off it.
+        // relative off it. With the WR-450 retirement (#18923) the faces whose recognised
+        // analytic is not their B-spline's parameterisation keep an exact copy: area, cy,
+        // Ix, Pyz, Pzx and Pxy moved by 1 to 6 ulps (at most 7.1e-16 relative), within the
+        // 1e-11 reference check above, which holds them as it held main's. With the planar
+        // faces' straight trims integrated by one exact 3-point Gauss piece a level
+        // (tangency-labs/solidcore#3325) in place of adaptive rules that were exact on them
+        // too, Pyz moved by 1 ulp, the rounding of another sum of the same integral.
         assert_eq!(
             row,
             [
-                5.914390008549578,
+                5.9143900085495815,
                 0.6807481066067114,
                 0.6807481066067114,
                 1.9999999999999853,
-                -0.21949084150622125,
+                -0.21949084150622133,
                 0.19830878452084488,
-                0.31582474680321304,
+                0.315824746803213,
                 2.796768143646739,
                 3.0415735197486984,
-                -0.029630896962770808,
-                0.26999665917208526,
-                -0.298835949545732,
+                -0.029630896962770825,
+                0.2699966591720852,
+                -0.2988359495457321,
             ]
         );
     }

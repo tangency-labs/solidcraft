@@ -2,20 +2,34 @@
 //! gives way to it. Native only, as the shared control client is: the browser build drives the
 //! app through the page instead.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solidcraft_control::client::{CallError, Connection, Request, outcome};
+use solidcraft_control::client::{CallError, Connection, Request, WaitProgress, outcome};
 use solidcraft_engine::control_pending;
 use solidcraft_engine::panels::ActionSink;
 use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
+use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, Headless, step_command};
+use super::{Backend, BatchCallError, DesignState, Headless, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the app may take to answer `document.revision` when observing design changes.
+const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default `assistant.wait` duration when `timeout_ms` is omitted.
+const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
+/// Maximum `assistant.wait` duration accepted by the app.
+const MAX_ASSISTANT_WAIT_MS: u64 = 120_000;
+/// Extra socket read margin above `assistant.wait`'s `timeout_ms` so the app's timeout reply
+/// arrives before the TCP client gives up.
+const ASSISTANT_WAIT_MARGIN_MS: u64 = 5_000;
 
 /// How long to wait for a request still running (tests shorten them).
 #[cfg(test)]
@@ -31,6 +45,9 @@ fn echoed(v: &Value) -> Option<ParamCheck> {
 /// folders on every request and the calls checked against their commands' contracts.
 pub struct Remote {
     conn: Connection,
+    /// When created as a side-channel for an active [`Remote`], carries the primary connection's
+    /// owner token so `control.cancel` can cancel that connection's active request.
+    cancel_target_owner: Option<String>,
     /// How calls are checked (`--param-check`): by the app, when it checks a request's own
     /// level, else here before they are sent.
     param_check: ParamCheck,
@@ -41,6 +58,24 @@ pub struct Remote {
     plugin_tools: Option<(u64, bool)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
+}
+
+/// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
+/// the same connection without waiting behind an earlier pending request. Matches
+/// `SolidCraft::is_read_only` on the control server; design-content inspections (`document.inspect`,
+/// `inspect.measure`, etc.) still wait for an earlier request on the same connection and only run
+/// concurrently when dispatched over a separate `server::side_call` connection.
+pub(crate) fn is_read_only_query(method: &str, params: &Value) -> bool {
+    match method {
+        "document.revision" | "document.selection" | "mcp.options" => true,
+        "engine.execute" | "command" => params
+            .get("command")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
+        "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        _ => false,
+    }
 }
 
 /// A long wait for a request still running, on stderr.
@@ -62,11 +97,17 @@ impl Remote {
         Ok(r)
     }
 
+    /// The port this bridge calls.
+    pub(crate) fn port(&self) -> u16 {
+        self.conn.port()
+    }
+
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
     /// before the app keeps its tools, and they reach the app once it runs.
     pub fn new(addr: &str, token: Option<&str>) -> Self {
         Self {
             conn: Connection::new(solidcraft_engine::control_auth::APP, addr, token).with_progress(note),
+            cancel_target_owner: None,
             param_check: ParamCheck::Off,
             app_checks: None,
             plugin_tools: None,
@@ -87,6 +128,23 @@ impl Remote {
         self.conn.set_waits(waits);
     }
 
+    /// Shorter progress interval for tests verifying `control.pending` progress notifications.
+    #[cfg(test)]
+    pub(crate) fn set_progress_interval(&mut self, interval: Duration) {
+        self.conn.set_progress_interval(interval);
+    }
+
+    /// Send `control.cancel` immediately on a fresh side-channel connection (out-of-band MCP
+    /// `notifications/cancelled`). Unlike [`Backend::call`] for `control.cancel`, this connects
+    /// first because a side channel starts unconnected.
+    pub(crate) fn cancel_side_channel(&mut self) -> Result<Value, String> {
+        let mut params = json!({});
+        if let Some(owner) = &self.cancel_target_owner {
+            params["owner"] = json!(owner);
+        }
+        self.conn.quick("control.cancel", Self::scoped(params), OPTIONS_TIMEOUT).map_err(Into::into)
+    }
+
     /// See whether the app is there now (`new` does not); the error says why not. The connection
     /// doesn't stay open: the app closes one that shows no token within a few seconds, and the
     /// first call may be long away. That call connects again.
@@ -104,6 +162,9 @@ impl Remote {
             if !scope.design_roots().is_empty() {
                 o.insert("design_folders".into(), json!(scope.design_roots().iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
             }
+            if scope.follows_open_design() {
+                o.insert("allow_open_design".into(), json!(true));
+            }
         }
         params
     }
@@ -112,27 +173,46 @@ impl Remote {
     /// for messages, `engine.batch` never sent twice (#743), and the level the app checked the
     /// reply at kept.
     fn call_once(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, String> {
+        self.call_once_raw(method, params, retry_busy).map_err(Into::into)
+    }
+
+    fn call_once_raw(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, CallError> {
         self.echoed = None;
+        let read_timeout = (method == "assistant.wait").then(|| {
+            let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
+            Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
+        });
+        let read_only = is_read_only_query(method, &params);
         let request = Request {
             method: method.to_string(),
             what: control_pending::describe(method, &params),
             effect: control_pending::effect(method, &params),
-            once: method == "engine.batch",
+            // A lost close/new reply must not close another tab or open a second one; a lost
+            // `assistant.send` reply must not send the same prompt to the Assistant twice, a lost
+            // `assistant.stop` reply must not cancel a later turn, and a lost `assistant.reset`
+            // reply must not wipe a later conversation.
+            once: method == "engine.batch"
+                || method == "app.quit"
+                || method == "assistant.send"
+                || method == "assistant.stop"
+                || method == "assistant.reset"
+                || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
+            read_only,
             params: Self::scoped(params),
         };
-        let reply = self.conn.exchange(request, retry_busy)?;
+        let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
-            return Err(format!(
+            return Err(CallError::Refused(format!(
                 "the SolidCraft app at {} {}: it is serving as many connections as it takes (each \
                  MCP server, CLI run or script connected to it holds one). Close one of them, or send the call again once one has ended",
                 self.conn.addr(),
                 super::REFUSED_UNRUN
-            ));
+            )));
         }
         self.echoed = echoed(&reply);
-        Ok(self.conn.outcome(&reply)?)
+        self.conn.outcome(&reply)
     }
 }
 
@@ -178,17 +258,17 @@ impl Remote {
     /// The reply to a call sent with this bridge's level: at `strict`, one that doesn't say the
     /// app checked it at that level is an error, since the call may have run unchecked; and the
     /// next calls are checked here.
-    fn confirmed(&mut self, reply: Result<Value, String>) -> Result<Value, String> {
+    fn confirmed(&mut self, reply: Result<Value, CallError>) -> Result<Value, CallError> {
         let unconfirmed = reply.is_ok() && self.echoed != Some(self.param_check);
         if unconfirmed {
             self.app_checks = Some((self.conn.serial(), false));
         }
         match reply {
-            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => {
-                Err("the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
-                 before sending it again (the next calls are checked here before they are sent)"
-                    .into())
-            }
+            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => Err(CallError::Lost(
+                "the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
+                     before sending it again (the next calls are checked here before they are sent)"
+                    .into(),
+            )),
             other => other,
         }
     }
@@ -214,8 +294,8 @@ impl Remote {
         }
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.execute", params, true);
-            return self.confirmed(reply);
+            let reply = self.call_once_raw("engine.execute", params, true);
+            return self.confirmed(reply).map_err(Into::into);
         }
         let id = params.get("command").and_then(Value::as_str).unwrap_or_default();
         let issues = contract_issues(id, params.get("params").unwrap_or(&Value::Null));
@@ -234,9 +314,13 @@ impl Remote {
     /// that breaks its command's contract before anything is sent, as the app would refuse it
     /// unrun, and `warn` adds each step's issues to its result.
     fn batch_checked(&mut self, params: Value) -> Result<Value, String> {
+        self.batch_checked_raw(params).map_err(Into::into)
+    }
+
+    fn batch_checked_raw(&mut self, params: Value) -> Result<Value, CallError> {
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.batch", params, true);
+            let reply = self.call_once_raw("engine.batch", params, true);
             return self.confirmed(reply);
         }
         let steps = params.get("commands").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -244,7 +328,7 @@ impl Remote {
             if let Some(refusal) = solidcraft_engine::batch_preflight::contracts(steps) {
                 return Ok(refusal.reply(steps.len(), params.get("rollback").and_then(Value::as_bool).unwrap_or(true)));
             }
-            return self.call_once("engine.batch", params, true);
+            return self.call_once_raw("engine.batch", params, true);
         }
         let issues: Vec<Vec<String>> = steps
             .iter()
@@ -253,7 +337,7 @@ impl Remote {
                 contract_issues(id, step.get("params").unwrap_or(&Value::Null))
             })
             .collect();
-        let mut reply = self.call_once("engine.batch", params, true)?;
+        let mut reply = self.call_once_raw("engine.batch", params, true)?;
         if let Some(results) = reply.get_mut("results").and_then(Value::as_array_mut) {
             for (result, issues) in results.iter_mut().zip(issues) {
                 add_param_warnings(result, issues);
@@ -291,6 +375,13 @@ impl Backend for Remote {
             _ => self.call_once(method, params, true),
         }
     }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        let out = if self.param_check != ParamCheck::Off { self.batch_checked_raw(params) } else { self.call_once_raw("engine.batch", params, true) };
+        out.map_err(|e| match e {
+            CallError::Refused(m) | CallError::NotRunning(m) | CallError::StillRunning(m) => BatchCallError::AppRefused(m),
+            CallError::Lost(m) | CallError::BadReply(m) => BatchCallError::Transport(m),
+        })
+    }
     fn param_check(&self) -> ParamCheck {
         self.param_check
     }
@@ -299,7 +390,24 @@ impl Backend for Remote {
     }
     /// The same app with this bridge's token, not yet connected: it connects when asked.
     fn side_channel(&self) -> Option<Remote> {
-        Some(Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check))
+        let mut r = Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check);
+        r.cancel_target_owner = Some(self.conn.owner().to_string());
+        Some(r)
+    }
+    fn set_progress(&mut self, progress: Option<ProgressReporter>) {
+        let sink = progress.map(|reporter| {
+            Arc::new(move |update: &WaitProgress| {
+                reporter.report(update.progress as f64, update.total.map(|t| t as f64), Some(&update.message));
+            }) as Arc<dyn Fn(&WaitProgress) + Send + Sync>
+        });
+        self.conn.set_progress_sink(sink);
+    }
+    fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.conn.set_cancel_flag(cancel);
+    }
+    fn design_state(&mut self) -> Option<DesignState> {
+        let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
+        DesignState::from_revision_reply(&reply)
     }
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         // This runs on the serve loop before a tool call, so it never waits: not behind a request
@@ -334,35 +442,102 @@ impl Backend for Remote {
 pub struct Auto {
     headless: Option<Headless>,
     remote: Option<Remote>,
+    /// True once the headless session has created or started its own design/layout work, even if a
+    /// subsequent `file.new` clears `doc.features` again (#21377).
+    had_work: bool,
     /// The port of the running app, when there is one.
     discover: Box<dyn FnMut() -> Option<u16>>,
     token: Option<String>,
+    progress: Option<ProgressReporter>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    render_gpu: bool,
 }
 
 impl Auto {
     pub fn new(headless: Headless, discover: Box<dyn FnMut() -> Option<u16>>, token: Option<&str>) -> Self {
-        Auto { headless: Some(headless), remote: None, discover, token: token.map(str::to_owned) }
+        let had_work = Self::headless_has_work(&headless);
+        Auto {
+            headless: Some(headless),
+            remote: None,
+            had_work,
+            discover,
+            token: token.map(str::to_owned),
+            progress: None,
+            cancel_flag: None,
+            render_gpu: false,
+        }
+    }
+
+    pub fn with_render_gpu(mut self, render_gpu: bool) -> Self {
+        self.render_gpu = render_gpu;
+        self
+    }
+
+    fn headless_has_work(h: &Headless) -> bool {
+        !h.session.doc.features.is_empty()
+            || !h.session.doc.params.is_empty()
+            || !h.session.doc.components.is_empty()
+            || h.session.path.is_some()
+            || !h.panels.as_ref().is_ok_and(|panels| panels.service.inspect().revision == 0 && panels.catalogue.state().user_count() == 0)
     }
 
     /// Switch to the app when the session is still empty and one is running.
     fn look_for_app(&mut self) {
-        let empty = self.headless.as_ref().is_some_and(|h| {
-            h.session.doc.features.is_empty()
-                && h.panels.as_ref().is_ok_and(|panels| panels.service.inspect().revision == 0 && panels.catalogue.state().user_count() == 0)
-        });
-        if !empty {
+        if self.had_work {
+            return;
+        }
+        if self.headless.as_ref().is_some_and(Self::headless_has_work) {
+            self.had_work = true;
+            return;
+        }
+        if self.headless.is_none() {
             return;
         }
         if let Some(port) = (self.discover)() {
             solidcraft_engine::note!("solidcraft mcp: the SolidCraft app is running now; bridged to 127.0.0.1:{port}");
-            let level = self.param_check();
-            self.remote = Some(Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level));
+            if self.render_gpu {
+                solidcraft_engine::note!("solidcraft mcp: --render-gpu is ignored while bridged to the running app");
+            }
+            self.bridge(port);
             self.headless = None;
+        }
+    }
+
+    /// Bridge to the app at `port`, with this server's token, progress and cancel flag.
+    fn bridge(&mut self, port: u16) {
+        let level = self.param_check();
+        let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
+        remote.set_progress(self.progress.clone());
+        remote.set_cancel_flag(self.cancel_flag.clone());
+        self.remote = Some(remote);
+    }
+
+    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
+    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    fn follow_app(&mut self) -> bool {
+        let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
+        match (self.discover)() {
+            Some(port) if port != old => {
+                solidcraft_engine::note!("solidcraft mcp: the SolidCraft app moved from port {old} to {port}; bridged there");
+                self.bridge(port);
+                true
+            }
+            _ => false,
         }
     }
 }
 
 impl Backend for Auto {
+    fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(remote), _) => Some(remote),
+            (None, Some(headless)) => Some(headless),
+            (None, None) => None,
+        }
+    }
     fn supports_plugin_tools(&mut self) -> bool {
         if self.remote.is_none() {
             self.look_for_app();
@@ -378,9 +553,55 @@ impl Backend for Auto {
             self.look_for_app();
         }
         match (&mut self.remote, &mut self.headless) {
-            (Some(r), _) => r.call(method, params),
-            (None, Some(h)) => h.call(method, params),
+            (Some(r), _) => {
+                // A refused connection sent nothing, so the call can go to the app's new port.
+                let out = r.call(method, params.clone());
+                match out {
+                    Err(e) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => match &mut self.remote {
+                        Some(r) => r.call(method, params),
+                        None => Err(e),
+                    },
+                    out => out,
+                }
+            }
+            (None, Some(h)) => {
+                let before_token = h.session.design_token();
+                let out = h.call(method, params);
+                if Self::headless_has_work(h) || h.session.design_token() != before_token {
+                    self.had_work = true;
+                }
+                out
+            }
             (None, None) => Err("no session".into()),
+        }
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => {
+                let out = r.call_batch(params.clone());
+                match out {
+                    Err(BatchCallError::AppRefused(ref e)) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => {
+                        let e = e.clone();
+                        match &mut self.remote {
+                            Some(r) => r.call_batch(params),
+                            None => Err(BatchCallError::AppRefused(e)),
+                        }
+                    }
+                    other => other,
+                }
+            }
+            (None, Some(h)) => {
+                let before_token = h.session.design_token();
+                let out = h.call_batch(params);
+                if Self::headless_has_work(h) || h.session.design_token() != before_token {
+                    self.had_work = true;
+                }
+                out
+            }
+            (None, None) => Err(BatchCallError::AppRefused("no session".into())),
         }
     }
     fn has_ui(&self) -> bool {
@@ -423,6 +644,25 @@ impl Backend for Auto {
     }
     fn side_channel(&self) -> Option<Remote> {
         self.remote.as_ref().and_then(Remote::side_channel)
+    }
+    fn set_progress(&mut self, progress: Option<ProgressReporter>) {
+        self.progress = progress.clone();
+        if let Some(r) = &mut self.remote {
+            r.set_progress(progress);
+        }
+    }
+    fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = cancel.clone();
+        if let Some(r) = &mut self.remote {
+            r.set_cancel_flag(cancel);
+        }
+    }
+    fn design_state(&mut self) -> Option<DesignState> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.design_state(),
+            (None, Some(h)) => h.design_state(),
+            (None, None) => None,
+        }
     }
     fn notice(&self) -> Option<String> {
         self.headless.as_ref().map(|_| {

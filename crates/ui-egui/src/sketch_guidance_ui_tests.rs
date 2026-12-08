@@ -2,8 +2,8 @@
 use crate::scenario::Harness;
 use crate::sketch_modify_ui::{Mod, candidate};
 use crate::viewport::Hit;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -124,8 +124,12 @@ fn sketch_dialog_mirror_refuses_external_and_curved_references() {
     h.app.start("sketch.mirror");
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 1;
-    assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO }).is_none());
-    assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: false, point: Vec3::ZERO }).is_none());
+    assert!(
+        candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None }).is_none()
+    );
+    assert!(
+        candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: false, point: Vec3::ZERO, ink_frame: None }).is_none()
+    );
 }
 
 #[test]
@@ -164,8 +168,11 @@ fn sketch_modify_inputs_refuse_other_sketches_without_changing_hole_points() {
     for command in ["sketch.mirror", "sketch.pattern.rectangular", "sketch.pattern.circular", "sketch.offset", "sketch.move", "sketch.scale"] {
         h.app.start(command);
         let d = h.app.dialog.as_ref().unwrap();
-        assert!(candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO }).is_none());
-        assert!(candidate(d, &h.app.session, &Hit::SketchPoint { sketch: 2, id: "p1".into(), at: solidcore_record::Vec2::ZERO }).is_none());
+        assert!(
+            candidate(d, &h.app.session, &Hit::SketchCurve { sketch: 2, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None })
+                .is_none()
+        );
+        assert!(candidate(d, &h.app.session, &Hit::SketchPoint { sketch: 2, id: "p1".into(), at: cad_values::Vec2::ZERO }).is_none());
         if command != "sketch.offset" {
             assert!(d.inputs[0].accept & crate::selection::SKETCH_POINTS != 0);
             assert_eq!(d.inputs[0].accept & crate::selection::POINTS, 0);
@@ -173,7 +180,7 @@ fn sketch_modify_inputs_refuse_other_sketches_without_changing_hole_points() {
     }
     let input = crate::selection::SelInput::new("Hole points", crate::selection::POINTS, true);
     assert_eq!(
-        input.accepts(&Hit::SketchPoint { sketch: 2, id: "p1".into(), at: solidcore_record::Vec2::ZERO }, None, |_, _| false),
+        input.accepts(&Hit::SketchPoint { sketch: 2, id: "p1".into(), at: cad_values::Vec2::ZERO }, None, |_, _| false),
         Some(Sel::SketchPoint { id: "2:p1".into() })
     );
     h.app.start("sketch.pattern.circular");
@@ -193,7 +200,7 @@ fn sketch_preselected_points_toggle_once_and_empty_shift_box_keeps_reference() {
     let d = h.app.dialog.as_mut().unwrap();
     assert_eq!(d.inputs[0].items, vec![Sel::SketchPoint { id: point.clone() }]);
     d.active = 0;
-    let selected = candidate(d, &h.app.session, &Hit::SketchPoint { sketch: 1, id: point, at: solidcore_record::Vec2::ZERO }).unwrap();
+    let selected = candidate(d, &h.app.session, &Hit::SketchPoint { sketch: 1, id: point, at: cad_values::Vec2::ZERO }).unwrap();
     d.pick(&h.app.session, selected);
     assert!(d.inputs[0].items.is_empty(), "clicking a preselection removes it instead of duplicating it");
     d.active = 1;
@@ -286,7 +293,7 @@ fn tracking_fixture() -> Harness {
 
 #[test]
 fn centre_and_midpoint_tracking_is_visual_in_idle_and_drawing_modes() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = tracking_fixture();
     let before = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
@@ -313,7 +320,7 @@ fn centre_and_midpoint_tracking_is_visual_in_idle_and_drawing_modes() {
 /// midpoint does; idle hovering and the preference turned off keep the old centre/MID-only guides.
 #[test]
 fn a_corner_starts_a_guide_while_drawing_unless_turned_off() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = tracking_fixture();
     assert!(h.app.preferences.sketch_tracking_points, "on by default");
     let before = h.app.session.doc.to_json();
@@ -342,7 +349,7 @@ fn a_corner_starts_a_guide_while_drawing_unless_turned_off() {
 
 #[test]
 fn a_rectangle_snaps_to_an_infinite_line_crossing() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = Harness::new();
     h.app.preferences.look_at_anim = false;
     for (command, params) in [
@@ -367,7 +374,7 @@ fn a_rectangle_snaps_to_an_infinite_line_crossing() {
 
 #[test]
 fn two_recent_midpoints_snap_where_their_guides_meet() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = tracking_fixture();
     // Grid snap at this zoom already rounds a nearby cursor onto the origin. Snap off leaves
     // the cursor where it is, so only the remembered crossing can pull it to (0, 0).
@@ -412,6 +419,43 @@ fn two_recent_midpoints_snap_where_their_guides_meet() {
     h.frames(2);
     let (at, _) = crate::viewport::sketch_point_at(&h.app, &proj, pos).unwrap();
     assert!(at.dist(cross) > 0.2, "the preference keeps the old cursor: {at:?}");
+}
+
+#[test]
+fn a_single_guide_pulls_the_cursor_onto_its_axis_25163() {
+    let mut h = tracking_fixture();
+    // An end off the grid, so only the guide can place a point exactly in line with it.
+    let end = Vec2::new(6.52, -5.37);
+    h.app.run("sketch.line", json!({"points":[[6.52,-5.37],[14,-5.37]]})).unwrap();
+    h.app.start("sketch.line");
+    let point_held = |h: &mut Harness, at: [f64; 2], shift: bool| {
+        let [x, y] = h.at(&json!({ "sketch": at })).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("viewport"));
+        crate::tool_modifiers::set_target_midpoint(shift);
+        let point = crate::viewport::sketch_point_at(&h.app, &proj, egui::pos2(x as f32, y as f32));
+        crate::tool_modifiers::set_target_midpoint(false);
+        point.unwrap().0
+    };
+    let point_at = |h: &mut Harness, at: [f64; 2]| point_held(h, at, false);
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    let (from, _) = h.app.viewport.tracking.guide.expect("the vertical guide shows");
+    assert!(from.dist(end) < 1e-12);
+    assert_eq!(point_at(&mut h, [6.6, 10.0]).x, end.x, "on the vertical guide");
+    step(&mut h, json!({"move":{"sketch":[-2,-5.3]}}));
+    assert_eq!(point_at(&mut h, [-2.0, -5.3]).y, end.y, "on the horizontal guide");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    assert_ne!(point_held(&mut h, [6.6, 10.0], true).x, end.x, "Shift midpoint mode skips the guide");
+    h.app.run("sketch.options", json!({"snap": false})).unwrap();
+    assert_ne!(point_at(&mut h, [6.6, 10.0]).x, end.x, "Snap off leaves the cursor where it is");
+    h.app.run("sketch.options", json!({"snap": true})).unwrap();
+    // A changed document lets the references go: the end is hovered again.
+    step(&mut h, json!({"move":{"sketch":[6.52,-5.37]}}));
+    step(&mut h, json!({"move":{"sketch":[20,20]}}));
+    assert_ne!(point_at(&mut h, [20.0, 20.0]).x, end.x, "no guide, no pull");
+    step(&mut h, json!({"move":{"sketch":[6.6,10]}}));
+    step(&mut h, json!({"click":{"sketch":[6.6,10]}}));
+    assert_eq!(h.app.tool.as_ref().unwrap().pts[0].0.x, end.x, "the click lands on the guide");
 }
 
 #[test]
@@ -488,7 +532,7 @@ fn point_and_alignments(h: &Harness, at: [f64; 2]) -> Option<(String, Vec<(&'sta
     use solidcraft_engine::sketch::ConstraintKind::{HorizontalPoints, VerticalPoints};
     let st = crate::open_meshing::session_world(&h.app.session);
     let sk = &st.sketch(h.app.session.active_sketch?)?.sketch;
-    let at = solidcore_record::Vec2::new(at[0], at[1]);
+    let at = cad_values::Vec2::new(at[0], at[1]);
     let i = sk.points.iter().position(|p| p.pos.dist(at) < 1e-9)?;
     let id = |k: usize| sk.points.get(k).map(|p| p.id.clone()).unwrap_or_default();
     let tied = sk
@@ -506,7 +550,7 @@ fn point_and_alignments(h: &Harness, at: [f64; 2]) -> Option<(String, Vec<(&'sta
 #[test]
 fn line_up_takes_the_nearest_point_on_each_axis_on_its_own() {
     use crate::sketch_tools::{Lined, line_up};
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let points = [(Some("a".to_string()), Vec2::new(0.0, 10.4)), (Some("b".to_string()), Vec2::new(50.3, -30.0)), (None, Vec2::new(5.0, 10.2))];
     let (level, plumb) = line_up(&points, Vec2::new(50.0, 10.0), 0.5);
     assert_eq!(level, Some(Lined { id: None, at: Vec2::new(5.0, 10.2), horizontal: true }), "the nearer of the two level points");
@@ -590,6 +634,56 @@ fn a_point_on_a_midpoint_guide_stays_lined_up_with_the_midpoint() {
     }
 }
 
+/// #20859: a point placed where the guides from two edges' midpoints cross, at a rectangle's
+/// centre, stays plumb with the top edge's midpoint and level with the right edge's, also when
+/// "Snap to where two guides cross" takes the point there first, and not with a free point
+/// that happens to be level or plumb with it. With lining up off, the crossing snap only places
+/// the point, as before.
+#[test]
+fn a_point_where_two_midpoint_guides_cross_stays_lined_up_with_both() {
+    use solidcraft_engine::sketch::ConstraintKind::Midpoint;
+    for (aligning, crossing) in [(true, true), (true, false), (false, true)] {
+        let mut h = lining_up_fixture(&[
+            ("sketch.rectangle.two_point", json!({"p0":[20,10],"p1":[100,50]})),
+            ("sketch.point", json!({"point":[130,30]})),
+            ("sketch.point", json!({"point":[60,75]})),
+        ]);
+        h.app.preferences.sketch_align_points = aligning;
+        h.app.preferences.sketch_recent_snap = crossing;
+        h.app.preferences.sketch_tracking_guides = true;
+        h.call("ui.camera", json!({"target":[60,30,0],"distance":180}));
+        h.frames(2);
+        let undo = h.app.session.undo.len();
+        step(&mut h, json!({"start":"sketch.point"}));
+        step(&mut h, json!({"move":{"sketch":[60,50]}}));
+        step(&mut h, json!({"move":{"sketch":[100,30]}}));
+        step(&mut h, json!({"move":{"sketch":[60.3,30.2]}}));
+        step(&mut h, json!({"click":{"sketch":[60.3,30.2]}}));
+        let case = format!("aligning {aligning}, crossing {crossing}");
+        let Some((_, tied)) = point_and_alignments(&h, [60.0, 30.0]) else {
+            assert!(!aligning && !crossing, "{case}: the point lands on the centre");
+            continue;
+        };
+        if !aligning {
+            assert!(tied.is_empty(), "{case}: no constraint, {tied:?}");
+            continue;
+        }
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let at = |id: &str| sk.points.iter().position(|p| p.id == id).map(|i| (i, sk.points[i].pos));
+        let midpoint = |i: usize| sk.constraints.iter().any(|c| matches!(c.kind, Midpoint { p, .. } if p == i));
+        assert_eq!(tied.len(), 2, "{case}: {tied:?}");
+        for (kind, other) in &tied {
+            let (i, pos) = at(other).expect("the tied point is in the sketch");
+            assert!(midpoint(i), "{case}: {kind} ties to an edge's midpoint");
+            let expected = if *kind == "Vertical" { [60.0, 50.0] } else { [100.0, 30.0] };
+            assert!(pos.dist(cad_values::Vec2::new(expected[0], expected[1])) < 1e-6, "{case}: {kind} to {pos:?}");
+        }
+        drop(st);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{case}: the constraints are in the point's undo step");
+    }
+}
+
 /// #7828: a line kept horizontal from its start also lines up under a point above, and the
 /// click keeps both: the line's Horizontal and the end's alignment with that point.
 #[test]
@@ -617,7 +711,7 @@ fn a_horizontal_line_ends_plumb_with_a_point_above_and_keeps_both() {
 /// the user can see, so a point placed on an intersection landed beside it.
 #[test]
 fn a_point_near_a_visible_grid_intersection_snaps_to_it_7114() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.settle();
@@ -650,7 +744,7 @@ fn holed_box_sketch() -> Harness {
     h
 }
 
-fn sketch_points(h: &Harness) -> Vec<solidcore_record::Vec2> {
+fn sketch_points(h: &Harness) -> Vec<cad_values::Vec2> {
     let st = h.app.session.world_state().unwrap();
     st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.points.iter().map(|p| p.pos).collect()
 }
@@ -660,7 +754,7 @@ fn sketch_points(h: &Harness) -> Vec<solidcore_record::Vec2> {
 /// off the click stays where it is.
 #[test]
 fn sketch_point_snaps_to_a_model_holes_woken_centre() {
-    let centre = solidcore_record::Vec2::new(15.0, 20.0);
+    let centre = cad_values::Vec2::new(15.0, 20.0);
     for on in [true, false] {
         let mut h = holed_box_sketch();
         h.call("ui.prefs", json!({"snap_points": on}));
@@ -763,4 +857,27 @@ fn shift_makes_a_centre_rectangle_a_square() {
     let ((w, h), equal) = drawn_rectangle("sketch.rectangle.center", [30.0, -30.0], [40.0, -25.0], true, true);
     assert!((w - 20.0).abs() < 1e-6 && (h - 20.0).abs() < 1e-6, "{w} x {h}");
     assert!(equal);
+}
+
+/// Finishing the sketch, by the command or either Finish button, closes an Offset dialog that
+/// was open in it: Offset needs the sketch, so its OK could only be refused (#7424).
+#[test]
+fn finishing_the_sketch_closes_its_offset_dialog() {
+    for finish in [None, Some("sketch_palette:finish"), Some("button:sketch.finish")] {
+        let mut h = fixture();
+        step(&mut h, json!({"call":"ui.camera","params":{"target":[-40,0,0],"distance":150}}));
+        step(&mut h, json!({"start":"sketch.offset"}));
+        step(&mut h, json!({"drag":[{"sketch":[-32,8]},{"sketch":[-13,27]}]}));
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2);
+        match finish {
+            None => {
+                h.app.run("sketch.finish", json!({})).unwrap();
+            }
+            Some(handle) => step(&mut h, json!({"click":{"handle":handle}})),
+        }
+        h.settle();
+        assert!(h.app.session.active_sketch.is_none(), "{finish:?}: the sketch is finished");
+        assert!(h.app.dialog.is_none(), "{finish:?}: the Offset dialog closed with the sketch");
+    }
 }

@@ -177,7 +177,7 @@ fn case(name: &str) -> Case {
         }
         // A 20 mm cube with a hole of radius 5 along z whose wall touches the face y = 0 along
         // x = 10 (#1390): a 3 mm chamfer of the hole's top rim runs out of that face where the
-        // rim meets it tangentially, a vertex no blend corner handles. The tangent chain the app
+        // rim meets it tangentially: the top face narrows to a point at (10, 0, 20). The tangent chain the app
         // blends is picked: the rim at 135° and 315° round the hole (away from the cylinder's
         // seam at 0° and the face at 270°), and the two pieces of the top's front edge, which the
         // rim runs on tangentially into at (10, 0, 20).
@@ -190,7 +190,7 @@ fn case(name: &str) -> Case {
                     vec![[10.0 - d, 5.0 + d, 20.0], [10.0 + d, 5.0 - d, 20.0], [5.0, 0.0, 20.0], [15.0, 0.0, 20.0]],
                     3.0,
                 ),
-                Expect::Fails(Error::CornerUnsupported),
+                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]) }),
             )
         }
         // √3 from all three edges at the corner (0, 0, 10).
@@ -257,7 +257,11 @@ type Got = std::result::Result<Measured, Error>;
 /// `e` without the size solidcore names for a blend too large ([`Error::TooLarge`]): the C++
 /// kernel's [`Error::NoRoom`], which the capi here does not size.
 fn without_size(e: Error) -> Error {
-    if matches!(e, Error::TooLarge { .. }) { Error::NoRoom } else { e }
+    match e {
+        Error::TooLarge { .. } => Error::NoRoom,
+        Error::CornerUnsupported { .. } => Error::CornerUnsupported { why: None, at: None },
+        e => e,
+    }
 }
 
 /// Checks a kernel's result against the case's closed form; what it measured, or its error.
@@ -316,18 +320,18 @@ cases!(
     pick_ambiguous,
 );
 
-/// What solidcore does not have yet is refused as not supported, after the capi's own checks.
+/// A cornered radius law builds, and a chamfer pick that misses still reports no match.
 #[test]
-fn fork_only_blends_are_not_supported_yet() {
-    let r = timed("unsupported", || {
+fn cornered_variable_fillet_builds_and_chamfer_pick_reports_no_match() {
+    let r = timed("cornered_fillet_and_missing_chamfer_edge", || {
         let b = BLOCK.core();
         // 1 to 2 and back to 1: a corner at the middle.
-        let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).err();
+        let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).map(|_| ());
         // A pick that fails still says so first.
         let far = chamfer_sides(&b, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), [0.0, 0.0, 1.0]).err();
         (bent, far)
     });
-    assert_eq!(r.0, Some(Error::Unsupported));
+    assert_eq!(r.0, Ok(()));
     assert_eq!(r.1, Some(Error::NoMatch { point: 0 }));
 }
 
@@ -341,16 +345,47 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
     let bar = Shape::Box([14.0, 0.0, 0.0], [14.0, 6.0, 10.0]);
     let uprights = [[14.0, 0.0, 5.0], [28.0, 0.0, 5.0], [14.0, 6.0, 5.0], [28.0, 6.0, 5.0]];
     for r in [3.001, 3.5] {
+        let start = std::time::Instant::now();
         let e = timed("fit_199", move || blend(&bar.core(), Blend::Round, &uprights, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+        eprintln!("bar uprights r {r} refused in {:?}", start.elapsed());
         let Error::TooLarge { size, kind, at: Some(at), .. } = e else { panic!("{r}: {e:?}") };
         assert!((size - 3.0).abs() < 1e-9 && kind == crate::FitKind::Radius, "{r}: {size} {kind:?}");
         assert!(uprights.iter().any(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 1e-9)), "{r}: {at:?}");
     }
     let rib = Shape::Box([0.0; 3], [40.0, 4.0, 20.0]);
     let top = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
+    let start = std::time::Instant::now();
     let e = timed("fit_1080", move || blend(&rib.core(), Blend::Chamfer, &top, &[3.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+    eprintln!("rib chamfer d 3 refused in {:?}", start.elapsed());
     let Error::TooLarge { size, kind, at: Some(_), .. } = e else { panic!("{e:?}") };
     assert!((size - 2.0).abs() < 1e-12 && kind == crate::FitKind::Distance, "{size} {kind:?}");
+}
+
+/// A round refused as too large names a size it was built at, and that size builds: issue1557's
+/// block (25 x 25 x 10, its bottom edges rounded 2) with an upright edge rounded 85.355339. The
+/// kernel's estimate, 24.99 (the 25 mm face less its fit margin), builds here, so it is the size
+/// named, now as one solidcore built. The time of the refusal with the sizes tried is printed
+/// beside the time of the kernel's estimate alone.
+#[test]
+fn a_refused_round_names_a_size_that_builds() {
+    let block = Shape::Box([0.0; 3], [25.0, 25.0, 10.0]).core();
+    let bottom = [[12.5, 0.0, 0.0], [25.0, 12.5, 0.0], [12.5, 25.0, 0.0], [0.0, 12.5, 0.0]];
+    let rounded = blend(&block, Blend::Round, &bottom, &[2.0], TOL, &[], &[], Corners::Filled).unwrap();
+    let edge = [[25.0, 0.0, 6.0]];
+    let refuse = |r: f64| blend(&rounded, Blend::Round, &edge, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
+    let start = std::time::Instant::now();
+    let estimated = solidcore_ops::with_estimated_sizes(|| refuse(85.355339));
+    let alone = start.elapsed();
+    let start = std::time::Instant::now();
+    let e = refuse(85.355339);
+    let sized = start.elapsed();
+    eprintln!("issue1557 refusal: estimate alone {alone:?} ({estimated}); sizes tried {sized:?} ({e})");
+    let Error::TooLarge { size: estimate, builds: false, .. } = estimated else { panic!("{estimated:?}") };
+    let Error::TooLarge { size, kind: crate::FitKind::Radius, builds: true, .. } = e else { panic!("{e:?}") };
+    assert!(size == estimate && (size - 24.99).abs() < 1e-9, "{size} {estimate}");
+    let start = std::time::Instant::now();
+    blend(&rounded, Blend::Round, &edge, &[size], TOL, &[], &[], Corners::Filled).unwrap();
+    eprintln!("issue1557: the named size alone builds in {:?}", start.elapsed());
 }
 
 /// A blend too large reaches SolidCraft's error with ops' reason as ops gives it
@@ -370,13 +405,15 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().cos(), r * 100f64.to_radians().sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
-        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top
+        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
+        // reaches 0.14° past it (within the 0.5° angle tolerance), so it does not roll onto the
+        // wall's top edge (r 9 builds by edge contact per wr696_fit_sizes) and still refuses
         (
             "l_wall",
             union(Shape::Box([0.0; 3], [20.0, 20.0, 2.0]), Shape::Box([0.0; 3], [2.0, 20.0, 10.0])),
             Blend::Round,
             vec![[2.0, 10.0, 2.0]],
-            9.0,
+            8.0001,
             R::RailLeavesFace,
             K::Radius,
             [7.98, 8.0],
@@ -460,17 +497,18 @@ fn a_distance_angle_chamfer_with_equal_setbacks_too_large_names_its_distance() {
 /// A setback shorter than where the rails of its corner's rounds cross: the 60 x 40 x 20 box's
 /// corner (60, 40, 20) with its three edges rounded 5, set back 1. The kernel refuses it naming
 /// 5, the farthest the rails cross an edge from the vertex (solidcore's
-/// `a_setback_asked_that_does_not_fit_or_stops_short_is_refused`); a setback of 5 passes that
-/// test only, so it is not named as building (`builds: false`). The kernel's 8 builds. (Before
-/// the refusals were ops', this refusal was not sized.)
+/// `a_setback_asked_that_does_not_fit_or_stops_short_is_refused`), as `rails_cross` and as
+/// `least`; a setback of 5 passes that test only, so it is not named as building
+/// (`builds: false`). The kernel's 8 builds.
 #[test]
 fn a_setback_short_of_where_the_rails_cross_names_the_least() {
     const BOX: Shape = Shape::Box([0.0; 3], [60.0, 40.0, 20.0]);
     const EDGES: [[f64; 3]; 3] = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
     let set_back = |s: f64| blend(&BOX.core(), Blend::Round, &EDGES, &[5.0], TOL, &[[60.0, 40.0, 20.0]], &[s], Corners::Filled);
     let e = timed("rails_cross", move || set_back(1.0).map(|_| ()).unwrap_err());
-    let Error::SetbackTooShort { least, at: Some(at), builds: false } = e else { panic!("{e:?}") };
-    assert!((least - 5.0).abs() < 1e-9, "{least}");
+    let Error::SetbackTooShort { least, at: Some(at), builds: false, rails_cross: Some(cross) } = e else { panic!("{e:?}") };
+    assert!((cross - 5.0).abs() < 1e-9, "{cross}");
+    assert_eq!(least.to_bits(), cross.to_bits());
     assert_eq!(at, [60.0, 40.0, 20.0]);
     timed("rails_cross_builds", move || set_back(8.0).unwrap());
 }
@@ -907,10 +945,9 @@ fn a_setback_corner_left_open_returns_its_hole() {
 /// does, r² (cot(α/2) - (π - α)/2) per unit length on a wedge α (solidcore#2261): on a 40 x 30 x 20
 /// box with its top back edge chamfered 5, r 2 along the chamfer's top edge (α 135°) takes
 /// 0.0860579227 per mm, along the bottom front edge (α 90°) 0.8584073464. Both in one call are
-/// refused: every edge takes the first one's thumbweight, so the other would take 17% too little
-/// or 21% too much (solidcore#2250's comment 6563419897), whichever order they come in.
+/// built, each with its own in either order and G2 to its faces (#13930); this corner is refused.
 #[test]
-fn a_curvature_round_takes_its_wedges_equal_area_and_mixed_wedges_are_refused() {
+fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     let r = 2.0;
     let cut = |alpha: f64| r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0);
     let chamfered =
@@ -926,11 +963,28 @@ fn a_curvature_round_takes_its_wedges_equal_area_and_mixed_wedges_are_refused() 
         let removed = v0 - volume(&round, 1e-8).unwrap();
         assert!(rel(removed, 40.0 * cut(alpha)) < 1e-6, "{removed} vs {}", 40.0 * cut(alpha));
     }
+    let want = 40.0 * cut(0.75 * PI) + 40.0 * cut(0.5 * PI);
     for both in [[a, b], [b, a]] {
-        let refused = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).err();
-        assert_eq!(refused, Some(Error::Unported(super::blend::CURVATURE_MIXED_WEDGES)));
-        assert!(refused.is_some_and(|e| e.to_string().contains("issuecomment-6563419897")));
+        let round = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).unwrap();
+        let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
+        solidcore_ops::record_check::validate(&rec).unwrap();
+        let removed = v0 - volume(&round, 1e-8).unwrap();
+        assert!(rel(removed, want) < 1e-6, "{both:?}: {removed} vs {want}");
+        let (_, order) = round.to_record().unwrap();
+        let tol = solidcore_ops::continuity::ContinuityTolerances {
+            gap_mm: 1e-3,
+            angle_rad: PI / 180.0,
+            curvature_per_mm: 1e-2,
+            curvature_change_per_mm2: 1e-3,
+            curvature_change_rate_per_mm3: 1e-4,
+        };
+        let report = round.continuity_report(&order, &[], 9, tol).unwrap();
+        let rails: Vec<_> = report.seams.iter().filter(|s| s.order_at_stations >= Some(1)).map(|s| s.order_at_stations).collect();
+        assert_eq!(rails.len(), 4, "{both:?}: {rails:?}");
+        assert!(rails.iter().all(|o| *o >= Some(2)), "{both:?}: every rail G2: {rails:?}");
     }
+    let corner = [a, [40.0, 27.5, 17.5]];
+    assert!(blend(&chamfered, Blend::Curvature, &corner, &[r], TOL, &[], &[], Corners::Filled).is_err());
     // Edges of one wedge go together.
     let two = blend(&chamfered, Blend::Curvature, &[b, [20.0, 0.0, 20.0]], &[r], TOL, &[], &[], Corners::Filled).unwrap();
     assert!(rel(v0 - volume(&two, 1e-8).unwrap(), 80.0 * cut(0.5 * PI)) < 1e-6);
@@ -1219,4 +1273,63 @@ mod history {
     fn tags_cross_a_chamfer() {
         check(Blend::Chamfer, 2.0);
     }
+}
+
+/// A ledge between two parabolas that thins to nothing at (−10, −10); its straight rim chamfered 1 mm
+/// runs off the ledge before the corner, where solidcore's Nx1 corner has no topology to make.
+#[test]
+fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
+    use super::sweep::extrude;
+    use crate::sweeps::{Curve, DraftCorner};
+    let para = |a: [f64; 2], c: [f64; 2], b: [f64; 2], t: f64| -> [f64; 2] {
+        let w = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+        [a[0] * w[0] + c[0] * w[1] + b[0] * w[2], a[1] * w[0] + c[1] * w[1] + b[1] * w[2]]
+    };
+    let (a3, c3, b3) = ([-12.5, -12.5], [12.5, -12.5], [12.5, 12.5]);
+    // Where the outer parabola crosses y = -10 (t0) and, by symmetry, x = 10 (1 - t0).
+    let (mut lo, mut hi) = (0.0, 0.5);
+    for _ in 0..80 {
+        let m = 0.5 * (lo + hi);
+        if para(a3, c3, b3, m)[1] < -10.0 { lo = m } else { hi = m }
+    }
+    let (t0, t1) = (0.5 * (lo + hi), 1.0 - 0.5 * (lo + hi));
+    // The piece t0..t1 of the parabola as a quadratic Bezier: its end tangents meet at the control point.
+    let d = |t: f64| [2.0 * ((1.0 - t) * (c3[0] - a3[0]) + t * (b3[0] - c3[0])), 2.0 * ((1.0 - t) * (c3[1] - a3[1]) + t * (b3[1] - c3[1]))];
+    let (p0, p1, d0, d1) = (para(a3, c3, b3, t0), para(a3, c3, b3, t1), d(t0), d(t1));
+    let s = ((p1[0] - p0[0]) * d1[1] - (p1[1] - p0[1]) * d1[0]) / (d0[0] * d1[1] - d0[1] * d1[0]);
+    let ctrl = [p0[0] + d0[0] * s, p0[1] + d0[1] * s];
+    let z = 0.0;
+    let nurbs = |pts: [[f64; 2]; 3], z: f64| Curve::Nurbs {
+        degree: 2,
+        points: vec![[pts[0][0], pts[0][1], z, 1.0], [pts[1][0], pts[1][1], z, 1.0], [pts[2][0], pts[2][1], z, 1.0]],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let line = |a: [f64; 2], b: [f64; 2], z: f64| Curve::Line { start: [a[0], a[1], z], end: [b[0], b[1], z] };
+    let lower = vec![
+        line([-10.0, -10.0], p0, z),
+        nurbs([p0, ctrl, p1], z),
+        line(p1, [10.0, 10.0], z),
+        line([10.0, 10.0], [-10.0, 10.0], z),
+        line([-10.0, 10.0], [-10.0, -10.0], z),
+    ];
+    let upper = vec![
+        nurbs([[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0]], 10.0),
+        line([10.0, 10.0], [-10.0, 10.0], 10.0),
+        line([-10.0, 10.0], [-10.0, -10.0], 10.0),
+    ];
+    let base = extrude(&lower, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).unwrap();
+    let top = extrude(&upper, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).unwrap();
+    let body = boolean(&base, &top, BooleanOp::Union).unwrap().unwrap();
+    // The ledge's straight rim: the side y = -10 from the corner to the outer parabola, at z = 10.
+    let side = [0.5 * (-10.0 + p0[0]), -10.0, 10.0];
+    let e = blend(&body, Blend::Chamfer, &[side], &[1.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
+    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling ball.
+    assert_eq!(e, Error::NoRoom);
+    assert!(!e.to_string().contains("ball"), "{e}");
+    // The wide part of the ledge takes the chamfer: one face more, 0.5 mm² along ~14 mm of parabola.
+    let mid = para(a3, c3, b3, 0.5);
+    let chamfered = blend(&body, Blend::Chamfer, &[[mid[0], mid[1], 10.0]], &[1.0], TOL, &[], &[], Corners::Filled).unwrap();
+    assert_eq!(counts(&chamfered).unwrap()[0], counts(&body).unwrap()[0] + 1);
+    let removed = volume(&body, 1e-7).unwrap() - volume(&chamfered, 1e-7).unwrap();
+    assert!(removed > 5.0 && removed < 9.0, "removed {removed}");
 }

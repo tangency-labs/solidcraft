@@ -1,5 +1,7 @@
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use cad_values::Vec2;
+use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -114,6 +116,11 @@ pub struct SPoint {
     /// come to (`Document::apply_point_values` works them out before each solve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exprs: Option<Box<PointExprs>>,
+    /// A point that only helps place or dimension other geometry, as a construction line does:
+    /// features that read a sketch's points (a Hole from the whole sketch) leave it out (#18448).
+    /// Not saved when false, so a design without one is written as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub construction: bool,
 }
 
 /// The expressions of a point placed by parameters, over the design's parameters; a coordinate
@@ -273,9 +280,63 @@ pub struct Curve {
     /// a profile (it is construction too).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub infinite: bool,
-    /// The spline id owning a construction line used as one of its tangent handles.
+    /// The fit spline owning this tangent guide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_handle_of: Option<String>,
+    /// The control spline owning this polygon side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_control_polygon_of: Option<String>,
+}
+
+impl Curve {
+    /// The spline that owns this tangent guide or control polygon side.
+    pub fn spline_guide_owner(&self) -> Option<&str> {
+        self.spline_handle_of.as_deref().or(self.spline_control_polygon_of.as_deref())
+    }
+}
+
+fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<SharedVec<Curve>, D::Error> {
+    let mut curves = Vec::<Curve>::deserialize(deserializer)?;
+    // Early builds of the control polygon used the tangent guide field for both kinds of guide.
+    let control_splines: std::collections::BTreeSet<String> =
+        curves.iter().filter(|curve| matches!(curve.kind, CurveKind::Spline { control: true, .. })).map(|curve| curve.id.clone()).collect();
+    for curve in &mut curves {
+        if curve.spline_control_polygon_of.is_none() && curve.spline_handle_of.as_ref().is_some_and(|parent| control_splines.contains(parent)) {
+            curve.spline_control_polygon_of = curve.spline_handle_of.take();
+        }
+    }
+    Ok(curves.into())
+}
+
+fn control_polygon_sides(points: &[usize], periodic: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let closing = points.last().copied().zip(points.first().copied()).filter(|(last, first)| periodic && last != first);
+    points.iter().copied().zip(points.iter().copied().skip(1)).chain(closing)
+}
+
+/// The extension of a counter-clockwise arc (`start`, `sweep` in radians) out to a virtual corner
+/// at `p` on its circle, as short pieces from the corner round to the arc's nearer end. None when
+/// the corner is on the arc itself or at one of its ends.
+fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::TAU;
+    if !(radius.is_finite() && radius > 0.0 && start.is_finite() && sweep.is_finite()) {
+        return Vec::new();
+    }
+    // Angular tolerance matching the 1e-9 mm the line case allows at an end.
+    let tol = 1e-9 / radius;
+    let along = ((p - center).angle() - start).rem_euclid(TAU);
+    let past_end = along - sweep;
+    let before_start = TAU - along;
+    if past_end <= tol || before_start <= tol {
+        return Vec::new();
+    }
+    // Round from the corner to the end it is nearer along the circle.
+    let (from, span) = if past_end <= before_start { (start + along, -past_end) } else { (start + along, before_start) };
+    let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
+    let at = |k: usize| {
+        let a = from + span * k as f64 / pieces as f64;
+        center + Vec2::new(a.cos(), a.sin()) * radius
+    };
+    (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }
 
 /// How two circles lie, for a [`ConstraintKind::CircleCircleDistance`]: which gap between their
@@ -414,6 +475,12 @@ pub enum ConstraintKind {
         q: usize,
         l: usize,
     },
+    /// The supporting lines of `a` and `b` mirror about `l`; their endpoints can slide.
+    SymmetricLines {
+        a: usize,
+        b: usize,
+        l: usize,
+    },
     Fix {
         p: usize,
     },
@@ -550,6 +617,14 @@ pub enum ConstraintKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// The spacing of rectangular pattern `pattern`'s first direction, or with `second` its
+    /// second. Driving, it sets the pattern's spacing; driven, the solve finds it.
+    PatternSpacing {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        second: bool,
+        value: f64,
+    },
 }
 
 impl ConstraintKind {
@@ -575,6 +650,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => Some(value),
             _ => None,
         }
@@ -598,6 +674,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => *value = v,
             _ => {}
         }
@@ -621,7 +698,7 @@ impl ConstraintKind {
             Equal { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
-            Symmetric { .. } => "Symmetry",
+            Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
             Fix { .. } => "Fix",
             Pierce { .. } => "Pierce",
             Distance { .. }
@@ -631,7 +708,8 @@ impl ConstraintKind {
             | LineCircleDistance { .. }
             | PointCircleDistance { .. }
             | CircleCircleDistance { .. }
-            | Length { .. } => "LinearDimension",
+            | Length { .. }
+            | PatternSpacing { .. } => "LinearDimension",
             Radius { .. } => "RadialDimension",
             Diameter { .. } => "DiameterDimension",
             Angle { .. } | LineAngle { .. } | ArcSweep { .. } => "AngularDimension",
@@ -668,13 +746,14 @@ impl ConstraintKind {
             PointCircleDistance { p, c, .. } => (vec![p], vec![c]),
             CircleCircleDistance { a, b, .. } => (vec![], vec![a, b]),
             Symmetric { p, q, l } => (vec![p, q], vec![l]),
+            SymmetricLines { a, b, l } => (vec![], vec![a, b, l]),
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
             Smooth { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
-            OffsetDistance { .. } => (vec![], vec![]),
+            OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
         }
     }
     /// Renumber the points and curves the constraint refers to; false when one has no new
@@ -749,6 +828,11 @@ impl ConstraintKind {
                 fp(q);
                 fc(l);
             }
+            SymmetricLines { a, b, l } => {
+                fc(a);
+                fc(b);
+                fc(l);
+            }
             Fix { p } => fp(p),
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
@@ -762,7 +846,7 @@ impl ConstraintKind {
                 fp(p);
                 fc(l);
             }
-            OffsetDistance { .. } => {}
+            OffsetDistance { .. } | PatternSpacing { .. } => {}
         }
         ok && ok2
     }
@@ -779,10 +863,24 @@ pub struct Constraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_param: Option<String>,
     /// For dimensions: where the value text was placed, relative to the dimension's frame
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+    /// For dimensions: its tolerance (RFC 0025, §4.3), in internal units (mm, or radians for an
+    /// angle), the same record a drawing dimension keeps. Drawings that bring the dimension in
+    /// show it from RFC 0025's S2 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<crate::DimensionTolerance>,
+    /// For dimensions: normal, auxiliary (in parentheses) or exact (basic, in a box).
+    #[serde(default, skip_serializing_if = "crate::DimensionRole::is_normal")]
+    pub role: crate::DimensionRole,
+    /// For dimensions: how many like features it measures (`4×`); none for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -805,6 +903,9 @@ pub struct SketchView {
     /// geometry belongs to `hide_projected`, the way its colour already says it does.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_construction: bool,
+    /// Hide the construction sides of spline control polygons.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_control_polygons: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_grid: bool,
     /// Clicks don't snap to the grid.
@@ -816,17 +917,116 @@ pub struct SketchView {
     /// 3D sketch: drawing may leave the sketch plane.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub three_d: bool,
+    /// The sketch's own colour, as red, green and blue (#18115). While the sketch is not being
+    /// edited, its finished curves take it in the view and its icon is drawn in it; projected,
+    /// lost, construction, centreline and locked curves keep their theme colours. None: the
+    /// theme's colours. Only display reads it: evaluation leaves it out of the sketch's
+    /// fingerprint, so a new colour rebuilds nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+}
+
+/// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
+/// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SketchFrame(pub Option<cad_values::Plane>);
+
+impl PartialEq for SketchFrame {
+    fn eq(&self, _: &SketchFrame) -> bool {
+        true
+    }
+}
+
+/// A sketch array shared by unchanged document and undo snapshots.
+/// Mutable access detaches the array, preserving independent sketch edits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
+    fn eq(&self, other: &SharedVec<T>) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<[T]> for SharedVec<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(Vec::new().into())
+    }
+}
+
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self(values.into())
+    }
+}
+
+impl<T> FromIterator<T> for SharedVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Self(values.into_iter().collect::<Vec<_>>().into())
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: Clone> IntoIterator for SharedVec<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut SharedVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
 }
 
 /// A 2D sketch. Point 0 is always the fixed sketch origin (id `origin`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sketch {
-    pub points: Vec<SPoint>,
-    pub curves: Vec<Curve>,
+    pub points: SharedVec<SPoint>,
+    #[serde(deserialize_with = "deserialize_sketch_curves")]
+    pub curves: SharedVec<Curve>,
     pub constraints: Vec<Constraint>,
     /// Editable sketch patterns; their relations are ordinary solver constraints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<crate::pattern::SketchPattern>,
+    /// Sets of curves that keep their shape; their rows are solved with the curves' own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::group::SketchGroup>,
     /// Links to geometry outside the sketch (projections, intersections, includes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::link::Link>,
@@ -850,8 +1050,13 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
+    /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
+    /// Not saved; set when the sketch's links are refreshed.
+    #[serde(skip)]
+    pub frame: SketchFrame,
     /// Curves drawn from formulas (#8352): the fit point splines they place, with their formulas.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::equation::saved_equations")]
     pub equations: Vec<crate::equation::EquationCurve>,
     /// Next number per id prefix (`l` → l1, l2…).
     #[serde(default)]
@@ -859,6 +1064,36 @@ pub struct Sketch {
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
+}
+
+impl Sketch {
+    /// Everything of the sketch a numerical solve's residuals can read besides its constraints
+    /// (which a solve reads through its residual blocks, with the values it is solving for), as
+    /// text that tells any two such states apart: for remembering the solver's runs
+    /// (`solver::lm_memo`). Every field is named, so a new one has to be decided on here.
+    pub(crate) fn solve_fingerprint(&self) -> String {
+        let Sketch {
+            points,
+            curves,
+            constraints: _,
+            patterns,
+            groups,
+            links,
+            offsets,
+            freeform_offsets,
+            freeform_chain_offsets,
+            wires,
+            wire_constraints,
+            wires_joined,
+            equations,
+            counters: _,
+            view: _,
+            frame,
+        } = self;
+        format!(
+            "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
+        )
+    }
 }
 
 fn is_default_view(v: &SketchView) -> bool {
@@ -872,12 +1107,22 @@ impl Default for Sketch {
 }
 
 impl Sketch {
+    /// Bodies read by projected geometry and by 3D constraints held to model faces.
+    pub fn linked_bodies(&self) -> Vec<&str> {
+        self.links
+            .iter()
+            .flat_map(|link| link.source.bodies())
+            .chain(self.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).flat_map(|plane| plane.source.bodies()))
+            .collect()
+    }
+
     pub fn new() -> Self {
         Sketch {
-            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None }],
-            curves: Vec::new(),
+            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }].into(),
+            curves: SharedVec::default(),
             constraints: Vec::new(),
             patterns: Vec::new(),
+            groups: Vec::new(),
             links: Vec::new(),
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
@@ -885,6 +1130,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
             view: SketchView::default(),
@@ -904,6 +1150,23 @@ impl Sketch {
         self.next_id(prefix, None)
     }
 
+    /// Reserve many identities with the same counters as `fresh`, indexing taken ids once.
+    pub fn fresh_ids_on_load(&mut self, prefix: &str, count: usize) -> Result<Vec<String>> {
+        let mut taken: HashSet<String> = self.all_ids().map(str::to_owned).collect();
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let id = self.next_id(prefix, Some(&taken))?;
+            taken.insert(id.clone());
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Remove damaged guides in one pass, preserving constraints on surviving curves.
+    pub fn drop_guides_on_load(&mut self, which: &[usize]) {
+        self.drop_curves(which);
+    }
+
     /// [`Sketch::fresh`], asking `taken` (every id the sketch holds, kept by a [`SketchBatch`])
     /// instead of searching the sketch when given: the same id either way.
     fn next_id(&mut self, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
@@ -920,6 +1183,7 @@ impl Sketch {
             .saturating_add(self.curves.len())
             .saturating_add(self.constraints.len())
             .saturating_add(self.patterns.len())
+            .saturating_add(self.groups.len())
             .saturating_add(self.links.len())
             .saturating_add(self.wires.len())
             .saturating_add(self.wire_constraints.len())
@@ -959,6 +1223,7 @@ impl Sketch {
             .chain(self.curves.iter().map(|c| c.id.as_str()))
             .chain(self.constraints.iter().map(|c| c.id.as_str()))
             .chain(self.patterns.iter().map(|p| p.id.as_str()))
+            .chain(self.groups.iter().map(|b| b.id.as_str()))
             .chain(self.links.iter().map(|l| l.id.as_str()))
             .chain(self.wires.iter().map(|w| w.id.as_str()))
             .chain(self.wire_constraints.iter().map(|c| c.id.as_str()))
@@ -983,6 +1248,7 @@ impl Sketch {
             || self.curves.iter().any(|c| c.id == id)
             || self.constraints.iter().any(|c| c.id == id)
             || self.patterns.iter().any(|p| p.id == id)
+            || self.groups.iter().any(|b| b.id == id)
             || self.links.iter().any(|l| l.id == id)
             || self.wires.iter().any(|w| w.id == id)
             || self.wire_constraints.iter().any(|c| c.id == id)
@@ -1019,12 +1285,23 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.new_id(id, "p", taken)?;
-        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None });
+        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false });
         Ok(self.points.len() - 1)
     }
 
+    /// The id of a curve about to be added, refused once the sketch holds the most curves it
+    /// may ([`crate::limits::max_curves`]; past the ceiling a design file is not opened).
     pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str) -> Result<String> {
+        self.curve_room()?;
         self.new_id(id, prefix, None)
+    }
+
+    /// Room for one more curve under the limit in force.
+    fn curve_room(&self) -> Result<()> {
+        if self.curves.len() >= crate::limits::max_curves() {
+            return Err(SketchError::TooLarge);
+        }
+        Ok(())
     }
 
     /// The id a new entity gets: `id` if it is free, else a fresh one with `prefix`. `taken`, when
@@ -1063,6 +1340,7 @@ impl Sketch {
             fixed: false,
             infinite: false,
             spline_handle_of: None,
+            spline_control_polygon_of: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1102,6 +1380,7 @@ impl Sketch {
             fixed: false,
             infinite: false,
             spline_handle_of: None,
+            spline_control_polygon_of: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1138,6 +1417,7 @@ impl Sketch {
             fixed: false,
             infinite: false,
             spline_handle_of: None,
+            spline_control_polygon_of: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1151,7 +1431,17 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, text: None });
+        self.constraints.push(Constraint {
+            id: id.clone(),
+            kind,
+            param,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        });
         Ok(id)
     }
 
@@ -1187,11 +1477,51 @@ impl Sketch {
                 Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
                 Fix { p } => (14, p, 0, 0),
                 Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
+                SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
                 _ => return None,
             })
         };
         let want = key(kind)?;
         self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
+    }
+
+    /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a
+    /// [`ConstraintKind::Smooth`] constraint: the same point index, two end points linked by a
+    /// `Coincident` constraint (e.g. a spline end tied to a projected curve's end), or two end
+    /// points already at the same position within 1e-6 mm.
+    pub fn smooth_ends(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        if a == b {
+            return None;
+        }
+        let (a0, a1) = self.curves.get(a)?.kind.ends()?;
+        let (b0, b1) = self.curves.get(b)?.kind.ends()?;
+        for pa in [a0, a1] {
+            for pb in [b0, b1] {
+                if pa == pb {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        for pa in [a0, a1] {
+            for pb in [b0, b1] {
+                let linked = self
+                    .constraints
+                    .iter()
+                    .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)));
+                if linked {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        for pa in [a0, a1] {
+            let Some(qa) = self.point(pa) else { continue };
+            for pb in [b0, b1] {
+                if self.point(pb).is_some_and(|qb| qa.dist(qb) < 1e-6) {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        None
     }
 
     /// Check indices and entity kinds of a constraint.
@@ -1243,20 +1573,31 @@ impl Sketch {
             | Vertical { l }
             | Length { l, .. }
             | LineAngle { l, .. }
-            | Midpoint { l, .. }
             | Symmetric { l, .. }
             | PointLineDistance { l, .. }
             | LinearDiameter { l, .. } => need_line(l)?,
+            // The middle of a line is its ends' mean; the middle of an arc is halfway along it.
+            Midpoint { l, .. } if !matches!(self.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Arc { .. })) => {
+                return Err(SketchError::WrongKind(name(l), "needs a line or an arc".into()));
+            }
+            SymmetricLines { a, b, l } => {
+                if a == b || a == l || b == l {
+                    return Err(SketchError::Invalid("line symmetry needs three distinct lines".into()));
+                }
+                for i in [a, b, l] {
+                    need_line(i)?;
+                    let ends = self.curves.get(i).and_then(|c| c.kind.ends());
+                    let direction = ends.and_then(|(p, q)| (self.point(q)? - self.point(p)?).normalized());
+                    if direction.is_none() {
+                        return Err(SketchError::Invalid(format!("line symmetry needs a nonzero length for `{}`", name(i))));
+                    }
+                }
+            }
             ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
             Smooth { a, b } => {
-                let ends = |i: usize| self.curves.get(i).and_then(|c| c.kind.ends());
-                let shared = match (ends(a), ends(b)) {
-                    (Some((a0, a1)), Some((b0, b1))) => a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1,
-                    _ => false,
-                };
-                if !shared || a == b {
+                if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
@@ -1334,14 +1675,19 @@ impl Sketch {
             _ => {}
         }
         if let Some(v) = k.value()
-            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle()))
+            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle() && !matches!(k, OffsetDistance { .. } | PatternSpacing { .. })))
         {
             return Err(SketchError::Invalid(format!("dimension value {v}")));
         }
         if let OffsetDistance { output, value, .. } = k
-            && (*value <= 1e-9 || output.len() > 512 || self.offset_distance(output).is_none())
+            && (value.abs() <= 1e-9 || output.len() > 512 || self.offset_distance(output).is_none())
         {
             return Err(SketchError::Invalid("offset dimension needs a nonzero distance and an existing association".into()));
+        }
+        if let PatternSpacing { pattern, .. } = k
+            && !self.patterns.iter().any(|p| p.id == *pattern && matches!(p.kind, crate::SketchPatternKind::Rectangular { .. }))
+        {
+            return Err(SketchError::Invalid("a pattern spacing dimension needs its rectangular pattern".into()));
         }
         if let ArcSweep { value, .. } = *k
             && !(value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9)
@@ -1465,6 +1811,21 @@ impl Sketch {
                 } else {
                     false
                 }
+            }
+            ConstraintKind::OffsetDistance { ref output, .. } => {
+                if !mag.is_finite() || mag <= 1e-9 || mag > MAX_COORD {
+                    return false;
+                }
+                let Some(constraint) =
+                    self.constraints.iter_mut().find(|c| matches!(&c.kind, ConstraintKind::OffsetDistance { output: id, .. } if id == output))
+                else {
+                    return false;
+                };
+                if let ConstraintKind::OffsetDistance { value, reverse, .. } = &mut constraint.kind {
+                    *reverse = !*reverse;
+                    *value = mag;
+                }
+                true
             }
             _ => false,
         }
@@ -1632,7 +1993,7 @@ impl Sketch {
     }
 
     /// Does something already fix a size of the sketch: a driving length dimension, a fix,
-    /// pattern or pierce constraint, a pattern, an offset or a 3D curve? Fixed and projected
+    /// pattern or pierce constraint, a pattern, a group of fixed scale, an offset or a 3D curve? Fixed and projected
     /// geometry is left to the callers, since a linked sketch axis gives no size.
     fn has_size(&self) -> bool {
         let sizes = self.constraints.iter().any(|c| match c.kind {
@@ -1644,6 +2005,7 @@ impl Sketch {
         });
         sizes
             || !self.patterns.is_empty()
+            || self.groups.iter().any(|b| b.scale == crate::group::GroupScale::Fixed)
             || !self.offsets.is_empty()
             || !self.freeform_offsets.is_empty()
             || !self.freeform_chain_offsets.is_empty()
@@ -1659,8 +2021,22 @@ impl Sketch {
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
 
-    /// [`Sketch::point_locked`] for every point at once: the points every solve keeps as they are.
+    /// The points every solve keeps as they are: [`Sketch::fixed_points`], and while a group is
+    /// open for editing its contents, every point outside it.
     pub fn locked_points(&self) -> Vec<bool> {
+        let mut out = self.fixed_points();
+        // While a group is open, everything outside its contents stays where it is.
+        if let Some((free, _)) = self.open_contents() {
+            for (o, f) in out.iter_mut().zip(free) {
+                *o |= !f;
+            }
+        }
+        out
+    }
+
+    /// [`Sketch::point_locked`] for every point at once: fixed, fixed by a constraint, a point of
+    /// a fixed curve, or linked.
+    pub fn fixed_points(&self) -> Vec<bool> {
         let mut out: Vec<bool> = self.points.iter().map(|p| p.fixed || p.link.is_some()).collect();
         let mut set = |i: usize| {
             if let Some(x) = out.get_mut(i) {
@@ -1873,6 +2249,14 @@ impl Sketch {
             let Some(p) = self.point(i) else { continue };
             let mut ext = Vec::new();
             for c in on {
+                // An arc's extension runs on round along its circle, and only when the corner is
+                // beyond its ends: a corner on the arc itself needs none.
+                if self.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. })) {
+                    if let Some(Seg2::Arc { center, radius, start, sweep }) = self.line_or_arc_seg(c) {
+                        ext.extend(arc_extension(p, center, radius, start, sweep));
+                    }
+                    continue;
+                }
                 let Some((a, b)) = self.curves.get(c).and_then(|c| c.kind.ends()) else { continue };
                 let (Some(pa), Some(pb)) = (self.point(a), self.point(b)) else { continue };
                 let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
@@ -1915,16 +2299,20 @@ impl Sketch {
             }
         }
         let locked = self.locked_points();
+        let open = self.open_contents().map(|(_, curves)| curves);
         let free = |v: usize| {
             if seed.get(v).copied().unwrap_or(true) {
                 return false;
             }
             match v.checked_sub(n) {
                 None => !locked.get(v).copied().unwrap_or(true),
-                Some(c) => self
-                    .curves
-                    .get(c)
-                    .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed),
+                Some(c) => {
+                    open.as_ref().is_none_or(|inside| inside.get(c).copied().unwrap_or(false))
+                        && self
+                            .curves
+                            .get(c)
+                            .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed)
+                }
             }
         };
         let curve_nodes = |c: usize| {
@@ -1937,13 +2325,20 @@ impl Sketch {
         // curve alone joins nothing (a circle's radius and centre move independently).
         let own = self.curves.iter().filter_map(|x| match &x.kind {
             CurveKind::Arc { c, a, b } => Some(vec![*c, *a, *b]),
-            CurveKind::Spline { pts, periodic: true, .. } => match (pts.first(), pts.last()) {
+            CurveKind::Spline { pts, periodic: true, control: false, .. } => match (pts.first(), pts.last()) {
                 (Some(a), Some(b)) if a != b => Some(vec![*a, *b]),
                 _ => None,
             },
             _ => None,
         });
-        let edges = own.chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
+        // A group joins its axis ends, its member points and its member radii.
+        let groups = self.frame_rows().into_iter().map(|f| {
+            let mut v = vec![f.o, f.x];
+            v.extend(f.points.iter().map(|(p, _)| *p));
+            v.extend(f.radii.iter().map(|(c, _)| n + c));
+            v
+        });
+        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
             let (mut v, curves) = c.kind.indices();
             v.extend(curves.into_iter().flat_map(curve_nodes));
             v
@@ -1964,7 +2359,7 @@ impl Sketch {
 
     /// Is curve `c` held in place: fixed or projected (linked).
     pub fn curve_locked(&self, c: usize) -> bool {
-        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.freeform_offsets.iter().any(|offset| offset.output == c.id))
+        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.is_freeform_offset_output(&c.id))
     }
 
     /// Radius of a circle or arc.
@@ -1990,33 +2385,37 @@ impl Sketch {
             return poly.windows(2).filter(|w| w[0].dist(w[1]) > 1e-12).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
         }
         match cu.kind {
-            CurveKind::Line { a, b } => match (self.point(a), self.point(b)) {
-                (Some(a), Some(b)) => vec![Seg2::Line { a, b }],
-                _ => Vec::new(),
-            },
             CurveKind::Circle { c, r } => match self.point(c) {
-                Some(c) => solidcore_record::Loop2::circle(c, r).segs,
+                Some(c) => cad_values::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
-            CurveKind::Arc { c, a, b } => match (self.point(c), self.point(a), self.point(b)) {
-                (Some(c), Some(pa), Some(pb)) => {
-                    let start = (pa - c).angle();
-                    let mut sweep = (pb - c).angle() - start;
-                    while sweep <= 1e-12 {
-                        sweep += std::f64::consts::TAU;
-                    }
-                    vec![Seg2::Arc { center: c, radius: c.dist(pa), start, sweep }]
+            _ => self.line_or_arc_seg(ci).into_iter().collect(),
+        }
+    }
+
+    /// The one segment of a line or an arc, without building a list ([`Sketch::segs`] for any
+    /// curve).
+    pub fn line_or_arc_seg(&self, ci: usize) -> Option<Seg2> {
+        match self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => Some(Seg2::Line { a: self.point(a)?, b: self.point(b)? }),
+            CurveKind::Arc { c, a, b } => {
+                let (c, pa, pb) = (self.point(c)?, self.point(a)?, self.point(b)?);
+                let start = (pa - c).angle();
+                let mut sweep = (pb - c).angle() - start;
+                while sweep <= 1e-12 {
+                    sweep += std::f64::consts::TAU;
                 }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
+                Some(Seg2::Arc { center: c, radius: c.dist(pa), start, sweep })
+            }
+            _ => None,
         }
     }
 
     /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
     /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
-    /// spline with its own knots, conics for a rational quadratic one). None for other curves
-    /// (and for higher-degree or other rational splines, which stay polylines).
+    /// spline with its own knots, conics for a rational one whose spans are conics, raised in
+    /// degree or not). None for other curves (and for higher-degree or other rational splines,
+    /// which stay polylines).
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);
@@ -2048,11 +2447,16 @@ impl Sketch {
                         .collect(),
                 )
             }
+            CurveKind::Spline { pts, control: true, degree, periodic: true, .. } => {
+                let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
+                let pieces = crate::nurbs::closed_control_beziers(&p, *degree)?;
+                pieces.iter().map(|piece| solidcraft_geom::bezier(piece)).collect()
+            }
             CurveKind::Spline { pts, control: true, degree, nurbs: Some(nurbs), .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 nurbs.segs(&p, *degree)
             }
-            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= solidcore_record::MAX_BEZIER_DEGREE => {
+            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= cad_values::MAX_BEZIER_DEGREE => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 let k = (*degree as usize).min(p.len().saturating_sub(1)).max(1);
                 Some(crate::curves::bspline_beziers(&p, k).iter().filter_map(|c| solidcraft_geom::bezier(c)).collect())
@@ -2064,7 +2468,7 @@ impl Sketch {
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:
     /// lines, circles and arcs from their analytic form, free-form curves through
     /// [`Sketch::exact_segs`]. Empty for a curve with no exact pieces (a spline above
-    /// `solidcore_record::MAX_BEZIER_DEGREE`).
+    /// `cad_values::MAX_BEZIER_DEGREE`).
     pub fn exact_pieces(&self, ci: usize) -> Vec<Seg2> {
         match self.exact_segs(ci) {
             Some(segs) => segs,
@@ -2122,7 +2526,13 @@ impl Sketch {
         }
         let prefix = match &kind {
             CurveKind::Line { .. } => "l",
-            CurveKind::Circle { .. } => "c",
+            // As `add_circle`: a radius that is not a number would save and not open again.
+            CurveKind::Circle { r, .. } => {
+                if !radius_in_range(*r) {
+                    return Err(SketchError::Invalid(format!("radius {r}")));
+                }
+                "c"
+            }
             CurveKind::Arc { .. } => "a",
             CurveKind::Ellipse { m, c, r } => {
                 if m == c || !radius_in_range(*r) {
@@ -2137,15 +2547,13 @@ impl Sketch {
                     }
                     nurbs.check(pts.len(), *degree)?;
                 }
-                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(degree)
-                {
-                    return Err(SketchError::Invalid(format!(
-                        "a spline needs 2 to 500 points and degree 1 to {}",
-                        solidcore_record::MAX_BEZIER_DEGREE
-                    )));
+                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(degree) {
+                    return Err(SketchError::Invalid(format!("a spline needs 2 to 500 points and degree 1 to {}", cad_values::MAX_BEZIER_DEGREE)));
                 }
-                if *periodic {
-                    if *control || *degree != 3 {
+                if *periodic && *control {
+                    crate::periodic::validate_closed_control(pts.len(), *degree)?;
+                } else if *periodic {
+                    if *degree != 3 {
                         return Err(SketchError::Invalid("periodic mode requires a cubic fit spline".into()));
                     }
                     let p = pts
@@ -2183,6 +2591,7 @@ impl Sketch {
                 "n"
             }
         };
+        self.curve_room()?;
         let id = self.new_id(id, prefix, taken)?;
         self.curves.push(Curve {
             id,
@@ -2194,6 +2603,7 @@ impl Sketch {
             fixed: false,
             infinite: false,
             spline_handle_of: None,
+            spline_control_polygon_of: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -2206,6 +2616,41 @@ impl Sketch {
         candidate.validate_spline_handles()?;
         *self = candidate;
         Ok(())
+    }
+
+    /// Whether this curve is an owned side of a control spline.
+    pub fn is_control_polygon_segment(&self, index: usize) -> bool {
+        self.curves.get(index).is_some_and(|curve| curve.spline_control_polygon_of.is_some())
+    }
+
+    /// Add selectable construction segments that share the spline's actual control points.
+    pub fn add_spline_control_polygon(&mut self, index: usize) -> Result<Vec<usize>> {
+        let Some(Curve { id, link: None, kind: CurveKind::Spline { pts, control: true, periodic, .. }, .. }) = self.curves.get(index) else {
+            return Err(SketchError::Invalid("a control polygon requires an editable control point spline".into()));
+        };
+        let sides: Vec<_> = control_polygon_sides(pts, *periodic).collect();
+        let id = id.clone();
+        self.spline_handles_allowed(&id)?;
+        if self.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(id.as_str())) {
+            return Err(SketchError::Invalid("the spline already has a control polygon".into()));
+        }
+        if self.curves.len().saturating_add(sides.len()) > crate::limits::max_curves() {
+            return Err(SketchError::TooLarge);
+        }
+        let mut candidate = self.clone();
+        let mut created = Vec::with_capacity(sides.len());
+        for (a, b) in sides {
+            let name = candidate.fresh("h")?;
+            let line = candidate.add_line_pts(a, b, Some(&name))?;
+            if let Some(segment) = candidate.curves.get_mut(line) {
+                segment.construction = true;
+                segment.spline_control_polygon_of = Some(id.clone());
+            }
+            created.push(line);
+        }
+        candidate.validate_spline_handles()?;
+        *self = candidate;
+        Ok(created)
     }
 
     /// The fit splines whose tangent handles all still lie where a fresh spline through their fit
@@ -2260,7 +2705,7 @@ impl Sketch {
                 CurveKind::Spline { control: false, ref handles, .. }
                     if handles.is_empty()
                         && curve.link.is_none()
-                        && !self.freeform_offsets.iter().any(|offset| offset.output == curve.id)
+                        && !self.is_freeform_offset_output(&curve.id)
                         && !self.offsets.iter().any(|offset| offset.owns_output(&curve.id)) =>
                 {
                     Some(index)
@@ -2294,7 +2739,7 @@ impl Sketch {
         {
             return Err(SketchError::Invalid("a patterned spline has no tangent handles".into()));
         }
-        if self.freeform_offsets.iter().any(|offset| offset.output == spline_id) || self.offsets.iter().any(|offset| offset.owns_output(spline_id)) {
+        if self.is_freeform_offset_output(spline_id) || self.offsets.iter().any(|offset| offset.owns_output(spline_id)) {
             return Err(SketchError::Invalid("an offset's spline follows its source; it has no tangent handles".into()));
         }
         Ok(())
@@ -2358,22 +2803,57 @@ impl Sketch {
         Ok(())
     }
 
-    /// Refuse malformed persisted tangent handles before they reach sketch evaluation.
+    /// Discard damaged tangent data on load while keeping points and remapping constraints.
+    pub fn discard_spline_handles_on_load(&mut self, id: &str) {
+        let removed: Vec<_> =
+            self.curves.iter().enumerate().filter(|(_, curve)| curve.spline_handle_of.as_deref() == Some(id)).map(|(index, _)| index).collect();
+        self.drop_curves(&removed);
+        for curve in &mut self.curves {
+            if curve.id == id
+                && let CurveKind::Spline { handles, .. } = &mut curve.kind
+            {
+                handles.clear();
+            }
+        }
+    }
+
+    /// Refuse malformed persisted spline guides before they reach sketch evaluation.
     pub fn validate_spline_handles(&self) -> Result<()> {
         let mut work = 0usize;
         let mut helper_lines_by_parent = std::collections::BTreeMap::<&str, Vec<&Curve>>::new();
-        let mut spline_ids = std::collections::BTreeSet::<&str>::new();
+        let mut spline_types = std::collections::BTreeMap::<&str, bool>::new();
         for curve in &self.curves {
-            if let Some(parent) = curve.spline_handle_of.as_deref() {
+            if let Some(parent) = curve.spline_guide_owner() {
                 helper_lines_by_parent.entry(parent).or_default().push(curve);
             }
-            if matches!(curve.kind, CurveKind::Spline { .. }) {
-                spline_ids.insert(curve.id.as_str());
+            if let CurveKind::Spline { control, .. } = curve.kind {
+                spline_types.insert(curve.id.as_str(), control);
             }
         }
         for spline in &self.curves {
             let CurveKind::Spline { pts, control, periodic, handles, .. } = &spline.kind else { continue };
             let helper_lines = helper_lines_by_parent.get(spline.id.as_str()).map_or(&[][..], Vec::as_slice);
+            if *control && !helper_lines.is_empty() {
+                work = work.saturating_add(pts.len()).saturating_add(helper_lines.len());
+                if work > 1_000_000 || !handles.is_empty() {
+                    return Err(SketchError::Invalid("invalid spline control polygon".into()));
+                }
+                let undirected = |(a, b): (usize, usize)| (a.min(b), a.max(b));
+                let mut expected: Vec<_> = control_polygon_sides(pts, *periodic).map(undirected).collect();
+                let mut actual: Vec<_> = helper_lines
+                    .iter()
+                    .filter_map(|line| match line.kind {
+                        CurveKind::Line { a, b } if line.construction && !line.centerline && !line.infinite && a != b => Some(undirected((a, b))),
+                        _ => None,
+                    })
+                    .collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                if actual != expected || actual.len() != helper_lines.len() {
+                    return Err(SketchError::Invalid("invalid spline control polygon segments".into()));
+                }
+                continue;
+            }
             if handles.is_empty() {
                 if !helper_lines.is_empty() {
                     return Err(SketchError::Invalid("spline has tangent lines without handle points".into()));
@@ -2393,8 +2873,9 @@ impl Sketch {
                     _ => None,
                 })
                 .collect();
+            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
             let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
-            if unique.len() != handles.len() || handles.iter().any(|handle| pts.contains(handle)) {
+            if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
                 return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
             }
             let fit: Vec<Vec2> = pts
@@ -2413,10 +2894,13 @@ impl Sketch {
             }
         }
         for curve in &self.curves {
-            if let Some(parent) = &curve.spline_handle_of
-                && (!spline_ids.contains(parent.as_str()) || !matches!(curve.kind, CurveKind::Line { .. }) || !curve.construction)
+            if let Some(parent) = curve.spline_guide_owner()
+                && (spline_types.get(parent) != Some(&curve.spline_control_polygon_of.is_some())
+                    || (curve.spline_handle_of.is_some() && curve.spline_control_polygon_of.is_some())
+                    || !matches!(curve.kind, CurveKind::Line { .. })
+                    || !curve.construction)
             {
-                return Err(SketchError::Invalid("invalid spline tangent construction line".into()));
+                return Err(SketchError::Invalid("invalid spline construction guide".into()));
             }
         }
         Ok(())
@@ -2434,12 +2918,12 @@ impl Sketch {
             .map(|curve| curve.id.clone())
             .collect();
         for (index, curve) in self.curves.iter().enumerate() {
-            if curve.spline_handle_of.as_ref().is_some_and(|parent| removed_ids.contains(parent)) {
+            if curve.spline_guide_owner().is_some_and(|parent| removed_ids.contains(parent)) {
                 which.push(index);
             }
         }
         let removed_handles: std::collections::BTreeSet<String> =
-            which.iter().filter_map(|index| self.curves.get(*index)).filter_map(|curve| curve.spline_handle_of.clone()).collect();
+            which.iter().filter_map(|index| self.curves.get(*index)).filter_map(|curve| curve.spline_guide_owner().map(str::to_owned)).collect();
         if !removed_handles.is_empty() {
             for curve in &mut self.curves {
                 if removed_handles.contains(&curve.id)
@@ -2449,7 +2933,7 @@ impl Sketch {
                 }
             }
             for (index, curve) in self.curves.iter().enumerate() {
-                if curve.spline_handle_of.as_ref().is_some_and(|parent| removed_handles.contains(parent)) {
+                if curve.spline_guide_owner().is_some_and(|parent| removed_handles.contains(parent)) {
                     which.push(index);
                 }
             }
@@ -2486,6 +2970,8 @@ impl Sketch {
         self.remove_points(&orphans);
         self.prune_links();
         self.prune_patterns();
+        let axes = self.prune_groups();
+        self.remove_group_axes(axes);
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -2567,6 +3053,7 @@ impl Sketch {
         self.prune_offsets_for_removed_curves(which);
         let removed: std::collections::BTreeSet<String> = which.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect();
         self.prune_equations(&removed);
+        let which: std::collections::BTreeSet<_> = which.iter().copied().collect();
         let mut cmap = vec![None; self.curves.len()];
         let mut n = 0;
         for (i, slot) in cmap.iter_mut().enumerate() {
@@ -2598,11 +3085,11 @@ impl Sketch {
         let dead_splines: std::collections::BTreeSet<String> = dead_curves
             .iter()
             .filter_map(|i| self.curves.get(*i))
-            .filter(|c| matches!(&c.kind, CurveKind::Spline { handles, .. } if !handles.is_empty()))
+            .filter(|c| matches!(&c.kind, CurveKind::Spline { .. }))
             .map(|c| c.id.clone())
             .collect();
         for (i, c) in self.curves.iter().enumerate() {
-            if c.spline_handle_of.as_ref().is_some_and(|parent| dead_splines.contains(parent)) && !dead_curves.contains(&i) {
+            if c.spline_guide_owner().is_some_and(|parent| dead_splines.contains(parent)) && !dead_curves.contains(&i) {
                 dead_curves.push(i);
             }
         }
@@ -2613,7 +3100,7 @@ impl Sketch {
             .iter()
             .filter_map(|i| self.curves.get(*i))
             .flat_map(|c| match &c.kind {
-                _ if self.freeform_offsets.iter().any(|r| r.output == c.id) => c.kind.point_ids(),
+                _ if self.is_freeform_offset_output(&c.id) => c.kind.point_ids(),
                 CurveKind::Spline { handles, .. } => handles.clone(),
                 _ => Vec::new(),
             })
@@ -2662,6 +3149,8 @@ impl Sketch {
         });
         self.prune_links();
         self.prune_patterns();
+        let axes = self.prune_groups();
+        self.remove_group_axes(axes);
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.
@@ -2670,7 +3159,19 @@ impl Sketch {
             return Some(i);
         }
         let (cid, role) = r.rsplit_once('.')?;
-        let c = self.curves.get(self.curve_index(cid)?)?;
+        Self::curve_point(self.curves.get(self.curve_index(cid)?)?, role)
+    }
+
+    /// The point a reference names, read as [`Sketch::resolve_point`] reads it. A point that a
+    /// coincident constraint merged into another keeps its id through its curve (`c1.center`), so
+    /// features naming sketch points find it as the sketch commands do (#24862).
+    pub fn point_by_ref(&self, r: &str) -> Option<&SPoint> {
+        self.points.get(self.resolve_point(r)?)
+    }
+
+    /// The point a role (`start`, `end`, `center`, `major` or `apex`) names on a curve. A reversed
+    /// curve swaps its start and end, so they keep their as-drawn meaning.
+    pub(crate) fn curve_point(c: &Curve, role: &str) -> Option<usize> {
         let role = match (role, c.reversed) {
             ("start", true) => "end",
             ("end", true) => "start",

@@ -6,7 +6,7 @@ Start with what this is, in plain words someone new to the project would underst
 
 Changes a default: no
 
-<!-- Required line, replace "no" if this changes what a user gets out of the box (a default value, key binding, setting, tool behaviour; a UX default only, a kernel result change is 'no'; a new button, command or tool is not a default change; see "What counts as a default" in .agents/skills/solidcraft-preferences/SKILL.md):
+<!-- Required line. Fixing janky or unintended behaviour is a bug fix, so it stays "no" (example: a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. Use "yes" only for a deliberate change to established, intentional behaviour users rely on: a default value, key binding, setting or tool behaviour (example: sketch endpoints now merge instead of getting a coincident constraint). UX only; a kernel result change is 'no', and so is a new button, command or tool unless it replaces, moves or rearranges UI people already use.
 Changes a default: yes — <what>, old behaviour kept behind preference <name>
 A change the owner approved with no preference to keep the old behaviour (the PR has the owner-approved label):
 Changes a default: yes — <what>, approved by the owner
@@ -31,4 +31,4 @@ Flowcharts and Mermaid diagrams cannot substitute for evidence of visible behavi
 
 ## Integration status
 
-Record the upstream commit and PR status checked before handoff, any conflicts resolved, and validation after integration. Keep up with upstream merges and monitor this PR while the task is active; when you push, bring your branch up to date with the latest `main` by rebasing (preferred; push your own branch with `--force-with-lease`) or by merging `main` in. Never force-push `main` or a branch someone else works on.
+Record the upstream commit and PR status checked before handoff, any conflicts resolved, and validation after integration. Keep up with upstream merges and monitor this PR while the task is active; when you push, bring your branch up to date with the latest `main` by merging `main` in (cheaper: CI carries a passing run when the merge leaves your change as it was) or by rebasing (push your own branch with `--force-with-lease`; the full suite runs again). Never force-push `main` or a branch someone else works on.
