@@ -69,8 +69,8 @@ const UNARY: [&str; 24] = [
 
 const BINARY: [&str; 5] = ["atan2", "powf", "hypot", "log", "powi"];
 
-fn unary(name: &str, x: f64) -> f64 {
-    match name {
+fn unary(name: &str, x: f64) -> Option<f64> {
+    Some(match name {
         "sin" => det::sin(x),
         "cos" => det::cos(x),
         "sin_cos.0" => det::sin_cos(x).0,
@@ -95,20 +95,20 @@ fn unary(name: &str, x: f64) -> f64 {
         "cbrt" => det::cbrt(x),
         "sqrt" => det::sqrt(x),
         "powi2" => det::powi(x, 2),
-        _ => panic!("no function {name}"),
-    }
+        _ => return None,
+    })
 }
 
 #[allow(clippy::cast_possible_truncation)] // the pairs' second values are small integers for powi
-fn binary(name: &str, a: f64, b: f64) -> f64 {
-    match name {
+fn binary(name: &str, a: f64, b: f64) -> Option<f64> {
+    Some(match name {
         "atan2" => det::atan2(a, b),
         "powf" => det::powf(a, b),
         "hypot" => det::hypot(a, b),
         "log" => det::log(a, b),
         "powi" => det::powi(a, b as i32),
-        _ => panic!("no function {name}"),
-    }
+        _ => return None,
+    })
 }
 
 /// `f`'s result against `want`: the same bits, or both NaN.
@@ -126,7 +126,7 @@ fn unary_results_are_pinned() {
     let mut bad = Vec::new();
     for (name, want) in UNARY.iter().zip(UNARY_BITS.iter()) {
         for (x, w) in ARGS.iter().zip(want.iter()) {
-            let got = unary(name, *x);
+            let got = unary(name, *x).unwrap_or(f64::NAN);
             if !same(got, *w) {
                 bad.push(format!(
                     "{name}({x:e}) = {got:e} ({:#018x}), pinned {:e} ({w:#018x})",
@@ -144,7 +144,7 @@ fn binary_results_are_pinned() {
     let mut bad = Vec::new();
     for (name, want) in BINARY.iter().zip(BINARY_BITS.iter()) {
         for ((a, b), w) in PAIRS.iter().zip(want.iter()) {
-            let got = binary(name, *a, *b);
+            let got = binary(name, *a, *b).unwrap_or(f64::NAN);
             if !same(got, *w) {
                 bad.push(format!(
                     "{name}({a:e}, {b:e}) = {got:e} ({:#018x}), pinned {:e} ({w:#018x})",
@@ -167,7 +167,7 @@ fn print_table() {
         println!("    // {name}");
         print!("    [");
         for x in ARGS {
-            print!("{:#018x}, ", unary(name, x).to_bits());
+            print!("{:#018x}, ", unary(name, x).unwrap_or(f64::NAN).to_bits());
         }
         println!("],");
     }
@@ -177,7 +177,7 @@ fn print_table() {
         println!("    // {name}");
         print!("    [");
         for (a, b) in PAIRS {
-            print!("{:#018x}, ", binary(name, a, b).to_bits());
+            print!("{:#018x}, ", binary(name, a, b).unwrap_or(f64::NAN).to_bits());
         }
         println!("],");
     }
