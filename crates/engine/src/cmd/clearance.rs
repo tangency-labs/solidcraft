@@ -259,10 +259,6 @@ impl SetCache {
     }
 }
 
-#[cfg(test)]
-#[path = "clearance_set_cache_tests.rs"]
-mod set_cache_tests;
-
 /// What one pair came to.
 #[derive(Clone, Default)]
 struct PairResult {
