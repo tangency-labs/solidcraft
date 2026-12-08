@@ -24,7 +24,6 @@ mod panels;
 pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
-pub(crate) mod tool_card;
 mod view_bodies;
 
 use panels::Tool;

@@ -42,7 +42,7 @@ pub(super) enum Tool {
 }
 
 impl Tool {
-    /// Drawn as its own tool card ([`super::tool_card`]), not in the drawing's docked panel. Each
+    /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
     pub(super) fn carded(self) -> bool {
         false

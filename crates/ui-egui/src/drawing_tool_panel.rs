@@ -1,9 +1,11 @@
 //! A drawing tool as its own card: the tool's icon and name at the top, its fields through the
 //! shared form renderer, its actions at the bottom (D08: an editor's Cancel, Apply and OK, a placing
-//! tool's Finish). It floats on the side the drawing's panel
-//! docks to and can be dragged, as Redefine Sketch Plane's card does
-//! (`sketch_attachment_ui::panel`). Escape and the close button are Cancel. A carded tool
-//! ([`super::panels::Tool::carded`]) is not shown in the drawing's docked panel as well.
+//! tool's Finish). It floats on the side the drawing's panel docks to and can be dragged, as
+//! Redefine Sketch Plane's card does (`sketch_attachment_ui::panel`). Escape and the close button
+//! are Cancel. A carded drawing tool is not shown in the drawing's docked panel as well.
+//!
+//! The card and each tool's fields live in `*_tool_panel` sources, outside the drawing workspace's
+//! window bodies, which never build tool forms themselves (`new_tool_panel_bodies_use_the_shared_renderer`).
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{DesktopToolBody, desktop_fields};

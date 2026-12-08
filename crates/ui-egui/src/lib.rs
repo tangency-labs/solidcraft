@@ -292,6 +292,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 pub mod drawing_jobs;
 pub mod drawing_sheet_page;
+mod drawing_tool_panel;
 pub mod drawing_workspace;
 pub(crate) mod edge_detail;
 #[cfg(test)]
