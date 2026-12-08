@@ -13,10 +13,11 @@ pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
 }
 
 /// Three of `points` spread as far apart as they go, as indices: the first, the one farthest from
-/// it, and the one farthest from the line through those two (of points as far, the last listed). A circle through them is the best
-/// placed of the circles through three of the points. `None` when there are no points, when the
+/// it, and the one farthest from the line through those two (of points as far, the last listed).
+/// A circle through them is the best placed of the circles through three of the points. `None` when there are no points, when the
 /// first two coincide (or aren't finite), or when every point lies within `tol` of one line.
 #[must_use]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(off <= tol)`: a NaN never passes as within
 pub fn spread_three(points: &[Vec2], tol: f64) -> Option<[usize; 3]> {
     let a = *points.first()?;
     let farthest = |key: &dyn Fn(Vec2) -> f64| {
@@ -37,6 +38,7 @@ pub fn spread_three(points: &[Vec2], tol: f64) -> Option<[usize; 3]> {
 /// off it is. A point, centre, radius or `tol` that isn't finite counts as off, so nothing hostile
 /// passes as on the circle.
 #[must_use]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(off <= tol)`: a NaN never passes as on
 pub fn first_off_circle(
     points: &[Vec2],
     centre: Vec2,
@@ -204,7 +206,7 @@ mod tests {
             a.dist(Vec2::new(8.5, 3.0)) < 1e-12 && b.dist(Vec2::new(5.5, -1.0)) < 1e-12,
             "{a:?} {b:?}"
         );
-        assert!((angle - (-4.0_f64).atan2(-3.0)).abs() < 1e-12);
+        assert!((angle - crate::det::atan2(-4.0, -3.0)).abs() < 1e-12);
         assert_eq!(radial_through(centre, centre, 1.0), None);
         for bad in [f64::NAN, f64::INFINITY] {
             assert_eq!(radial_through(centre, Vec2::new(bad, 0.0), 1.0), None);
