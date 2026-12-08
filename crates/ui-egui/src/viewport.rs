@@ -8107,13 +8107,14 @@ fn list_hover(app: &mut SolveApp) {
 // ponytail: only the preview's plates and members are tried, so one behind another body still
 // lights; test the model's faces in front of it if that is ever confusing.
 fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
-    // Only the bodies whose box the ray meets are tried, on their own meshes: preview meshes are
-    // small and change with every result, so they stay out of the model's pick indexes.
+    // Only the bodies whose box the ray meets are tried, through the view's own raycast
+    // (`pick_index::raycast`) with no index: preview meshes are small and change with every
+    // result, so they stay out of the model's pick indexes and start no index thread.
     let under = ray.and_then(|(o, d)| {
         app.preview
             .row_bodies_boxed()
             .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
-            .filter_map(|(name, mesh, _)| Some((mesh.raycast(o, d)?.0, name)))
+            .filter_map(|(name, mesh, _)| Some((crate::pick_index::raycast(None, mesh, o, d)?.0, name)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, name)| name.to_string())
     });
