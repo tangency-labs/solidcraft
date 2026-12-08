@@ -364,6 +364,8 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcore-offset]
 opt-level = 3
+[profile.web-release.package.solidcore-develop]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
