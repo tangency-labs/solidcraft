@@ -495,7 +495,7 @@ pub enum TrimCacheSlot {
 }
 
 /// What a [`CacheSlot`] holds.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SlotState {
     trim: TrimCacheSlot,
     /// The face was modified while the trimmed cache was in use.
@@ -540,8 +540,32 @@ impl core::fmt::Debug for PendingCopy {
 /// itself ([`TrimCacheSlot`]). `Clone` (the copy constructor, which leaves `m_pCacheObj` null)
 /// starts an empty slot. Single-threaded use only orders the accesses, so the result
 /// is deterministic.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CacheSlot(Arc<Mutex<SlotState>>);
+
+/// The fields a slot printed before deferred copies existed, in the same form: a
+/// surface's `Debug` text (which some tests hash) does not change with them.
+/// (`pending` and `dependents` are left out on purpose, and `finish_non_exhaustive`
+/// would change the text.)
+#[allow(clippy::missing_fields_in_debug)]
+impl core::fmt::Debug for SlotState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotState")
+            .field("trim", &self.trim)
+            .field("face_modified_while_out", &self.face_modified_while_out)
+            .field("cleared_for", &self.cleared_for)
+            .finish()
+    }
+}
+
+/// The slot as it reads ([`CacheSlot::with`]): the copies it owes or is owed are
+/// made first, so it prints what it would hold had they been made when deferred.
+impl core::fmt::Debug for CacheSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.settle();
+        f.debug_tuple("CacheSlot").field(&self.0).finish()
+    }
+}
 
 impl CacheSlot {
     /// The same slot (an evaluation copy stands for the same surface object).
