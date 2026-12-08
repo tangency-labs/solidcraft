@@ -208,8 +208,12 @@ pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
 /// lines the round of `radius` has (zero curvature at the contacts on planar faces), not a
 /// circle. A configuration SMLib cannot blend so is refused, never given a circular round. The
 /// G2 round of a single concave edge whose contact line runs off the flat face it rolls on is
-/// built by carrying that face on ([`or_carried_on`]); a boolean of that build fails on the G2
-/// face at some radii, and the refusal stays there.
+/// built by carrying that face on ([`or_carried_on`]). Where joining the material that build
+/// adds to the body fails along the round's contact line on the other face, which the G2 face
+/// leaves only at third order, the blended body is cut back to the face's outline instead
+/// ([`solidcore_ops::carry_on`], #15417), a body without face history. A failure of an earlier
+/// step of that build (cutting the carried-on body from the blended one, which also meets the
+/// contact line) is still a refusal.
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2");
     let checked = || crate::checks::fillet_g2(edges, radius);
@@ -2968,7 +2972,8 @@ mod tests {
     /// build gives its volume. Past the face (chord 8 and 10, G2 7, 8 and 8.5) SMLib refuses them
     /// and they are built: one shell, inside the body's box, growing with the size, and each G2
     /// round a valid solid. (G2 8 was refused while a boolean of the build failed on its face,
-    /// #15417; it builds since the curved-strip drop reads a curve's end on the edge it leaves.)
+    /// #15417; it builds since the curved-strip drop reads a curve's end on the edge it leaves.
+    /// The join's failure at G2 6, 7.5 and 9 on Linux is the next test's.)
     #[test]
     fn concave_chord_and_g2_rounds_run_on_past_where_their_face_turns_into_a_round() {
         let body = boss_on_rounded_plate();
@@ -2993,8 +2998,9 @@ mod tests {
         let smlib = added(&fillet_g2(&body, &[BOSS_EDGE], 5.0).unwrap());
         let carried = concave_overflow_round(&body, BOSS_EDGE, 5.0, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "G2: carried on {}, SMLib {smlib}", added(&carried));
-        // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 builds on Windows only: a
-        // boolean of the build on the G2 face goes either way there)
+        // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 too, since a failed join of
+        // the added material takes the recipe's second route: the join of the build on the G2
+        // face goes either way there, #15417)
         let mut last = smlib;
         for r in [7.0, 8.0, 8.5] {
             assert!(matches!(crate::blend_smlib::fillet_g2(&body, &[BOSS_EDGE], r), Err(KernelError::TooLarge(_))), "SMLib refuses G2 {r}");
@@ -3003,6 +3009,129 @@ mod tests {
             let valid = crate::validity(&round);
             assert!(valid.ok(), "G2 {r}: {valid:?}");
             last = added(&round);
+        }
+    }
+
+    /// #15417: the G2 round of the boss's base edge, whose contact line on the plate's front face
+    /// runs past x 32.5 where the face's top edge turns into the r16 corner's arc, builds at each
+    /// half millimetre from 5 to 9: one shell, the body's 13 faces and the round's, inside the
+    /// body's box, a valid solid, its material growing with the radius. On Linux x64 joining the
+    /// material the carried-on build adds to the body fails at G2 6, 7.5 and 9 (the union keeps a
+    /// sliver of the round's face and the boss's cylinder along the contact line, which the G2
+    /// face leaves only at third order: edges of three faces), and those radii were refused; they
+    /// now take the recipe's second route.
+    ///
+    /// That route builds the same body: where a round keeps its history (SMLib built it on the
+    /// face as it is, at 5, or the join built it, at 7, 8 and 8.5 on Linux x64), the second route
+    /// forced on the same steps adds the same volume to 1e-6, with no history and 14 faces. And G2
+    /// 6 lies on the curve through those radii: the cubic through 5, 7, 8 and 8.5 misses a smooth
+    /// curve at 6 by 5/24 of its fourth derivative, the volumes' fourth differences at half a
+    /// millimetre give at most 0.23 mm³/mm⁴ (0.014 / 0.5⁴), so 0.1 mm³ allows twice that.
+    #[test]
+    fn a_g2_round_at_the_boss_foot_builds_at_each_half_millimetre_from_5_to_9() {
+        let body = boss_on_rounded_plate();
+        let before = crate::measure(&body).unwrap();
+        let mut added = Vec::new();
+        let mut compared = Vec::new();
+        for r in [5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0] {
+            let round = fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("G2 {r}: {e}"));
+            let m = crate::measure(&round).unwrap();
+            assert_eq!((m.shells, m.faces), (1, before.faces + 1), "G2 {r}");
+            assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "G2 {r}: {:?}", m.bbox);
+            let valid = crate::validity(&round);
+            assert!(valid.ok(), "G2 {r}: {valid:?}");
+            added.push((r, m.volume - before.volume));
+            if round.history().is_some() {
+                let second = g2_by_the_second_route(&body, r).unwrap_or_else(|e| panic!("G2 {r} by the second route: {e}"));
+                assert!(!second.history, "G2 {r}");
+                let s = crate::measure(&second.body).unwrap();
+                assert_eq!(s.faces, m.faces, "G2 {r}");
+                assert!((s.volume - m.volume).abs() < 1e-6, "G2 {r}: second route {}, built {}", s.volume, m.volume);
+                compared.push(r);
+            }
+        }
+        assert!(compared.contains(&5.0), "{compared:?}");
+        assert!(added.windows(2).all(|w| matches!(w, [(_, a), (_, b)] if b > a)), "{added:?}");
+        let at = |r: f64| added.iter().find(|(s, _)| *s == r).map(|&(_, v)| v).unwrap_or_else(|| panic!("G2 {r} is in the list"));
+        // Lagrange's cubic through 5, 7, 8 and 8.5, read at 6
+        let nodes = [5.0, 7.0, 8.0, 8.5];
+        let cubic: f64 = nodes.iter().map(|&n| at(n) * nodes.iter().filter(|&&k| k != n).map(|&k| (6.0 - k) / (n - k)).product::<f64>()).sum();
+        assert!((at(6.0) - cubic).abs() < 0.1, "G2 6 adds {}, the cubic {cubic}", at(6.0));
+    }
+
+    /// [`CarryOn`]'s steps with the join of the added material to the body (the union on the
+    /// asked body right after the cut at the outline) failed, so the recipe takes its second route.
+    struct SecondRoute<'a> {
+        steps: CarryOn<'a>,
+        after_outline: std::cell::Cell<bool>,
+    }
+
+    impl solidcore_ops::CarryOnOps for SecondRoute<'_> {
+        type Body = Body;
+        type Error = KernelError;
+
+        fn extrude(&self, plane: &Plane, regions: &[Region2], from: f64, to: f64) -> Result<Vec<Body>> {
+            self.steps.extrude(plane, regions, from, to)
+        }
+
+        fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
+            self.steps.cylinder(base, axis, radius, height)
+        }
+
+        fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Body> {
+            self.steps.box_solid(min, max)
+        }
+
+        fn boolean(&self, a: &Body, b: &Body, op: solidcore_ops::CarryOnBool) -> Result<Option<Body>> {
+            let join = op == solidcore_ops::CarryOnBool::Union && std::ptr::eq(a, self.steps.body) && self.after_outline.get();
+            self.after_outline.set(op == solidcore_ops::CarryOnBool::Intersect);
+            if join { Err(KernelError::Failed("the join, failed by the test".into())) } else { self.steps.boolean(a, b, op) }
+        }
+
+        fn face_sheet(&self, face: usize) -> Result<Body> {
+            self.steps.face_sheet(face)
+        }
+
+        fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {
+            self.steps.thicken_both_sides(sheet, thickness)
+        }
+
+        fn exact_bounds(&self, b: &Body) -> Result<solidcraft_geom::Aabb3> {
+            self.steps.exact_bounds(b)
+        }
+
+        fn volume(&self, b: &Body) -> Result<f64> {
+            self.steps.volume(b)
+        }
+
+        fn closed(&self, b: Body) -> Result<Body> {
+            self.steps.closed(b)
+        }
+
+        fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Body, rounded: &Body) -> Result<bool> {
+            self.steps.rolled_off_other_face(c, carried, rounded)
+        }
+
+        fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
+            self.steps.carried_face_survives(c, joined, history)
+        }
+    }
+
+    /// The G2 round of radius `r` of the boss's base edge by the carried-on recipe as
+    /// [`carried_on_round`] runs it, on [`SecondRoute`] steps: the recipe's second route.
+    fn g2_by_the_second_route(body: &Body, r: f64) -> std::result::Result<solidcore_ops::Carried<Body>, String> {
+        let (picked, _) = crate::blend_smlib::picked_edges(body, &[BOSS_EDGE]).unwrap();
+        let [e] = picked.as_slice() else { return Err(format!("picked {picked:?}")) };
+        let form = body.ops_body().unwrap();
+        let (ops, order) = &*form;
+        let found = solidcore_ops::carried_faces_ordered(ops, order, *e, r).unwrap();
+        let rec = Faces::of(body).unwrap();
+        let steps = SecondRoute { steps: CarryOn { body, faces: Some((&rec, *e)) }, after_outline: std::cell::Cell::new(false) };
+        let blend = |c: &Body| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], r);
+        match crate::validation::validating(crate::Validation::EachStep, || solidcore_ops::carry_on(&steps, body, &found, body.size(), blend)).0 {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => Err("no face to carry on".to_owned()),
+            Err(f) => Err(format!("{}: {:?}", f.what, f.cause)),
         }
     }
 
