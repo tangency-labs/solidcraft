@@ -181,7 +181,8 @@ fn groove_sketch_shows_depth_cap_root_and_sides() {
     assert_ne!(plain, check(&WeldPanelState { face: Face::Concave, ..panel(WeldType::Butt) }));
     assert_ne!(plain, check(&WeldPanelState { side: 1, ..panel(WeldType::Butt) }), "the other side is the plates' other face");
     assert_ne!(plain, check(&WeldPanelState { both_sides: true, ..panel(WeldType::Butt) }), "both sides: a run from each face");
-    for root in 1..5 {
+    // melt-through and backing run (no backing strip is offered: 8a)
+    for root in 1..3 {
         assert_ne!(plain, check(&WeldPanelState { root, ..panel(WeldType::Butt) }), "root {root}");
     }
 }

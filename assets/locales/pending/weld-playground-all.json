@@ -9,8 +9,6 @@
     "ui.weld.builds_as.none": "This process does not build a bead yet",
     "ui.weld.passes_layout": "Passes per layer",
     "ui.weld.passes_layout.hint": "Root first, e.g. 1, 2, 3",
-    "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3",
-    "ui.weld.root.backing_permanent": "On a backing strip, left in place",
-    "ui.weld.root.backing_removable": "On a backing strip, taken off"
+    "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3"
   }
 }

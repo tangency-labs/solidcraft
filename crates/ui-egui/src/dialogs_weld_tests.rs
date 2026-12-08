@@ -56,6 +56,13 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(state.panel.size.d, "7");
     assert_eq!(state.panel.number, "W1");
     assert_eq!(request(d).unwrap()["replace"], id);
+    // a weld saved on a backing strip (no longer offered, 8a) opens as welded
+    app.run("weld.create", json!({"weld_type":"butt","size":{"h":"8 mm"},"root":"backing_permanent"})).unwrap();
+    let id = app.session.doc.welds[1].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.root, 0);
 }
 
 #[test]
@@ -78,14 +85,12 @@ fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     assert_eq!(p["ring"].as_array().map(Vec::len), Some(1));
     assert_eq!(p["ring"][0]["edge"], json!([1.0, 0.0, 0.0]));
     assert_eq!(p["area"][0]["face"], json!([2.0, 0.0, 0.0]));
-    // a butt weld on a backing strip: the two plates, then the strip
-    let p = picks(WeldType::Butt, 3, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
-    assert_eq!(p["groove"].as_array().map(Vec::len), Some(2));
-    assert_eq!(p["backing"][0]["body"], "Strip");
-    // without a backing root a third part stays in the groove
-    let p = picks(WeldType::Butt, 0, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
-    assert_eq!(p["groove"].as_array().map(Vec::len), Some(3));
-    assert!(p.get("backing").is_none());
+    // a butt weld: a third part stays in the groove (no backing strip is offered, 8a)
+    for root in [0, 3] {
+        let p = picks(WeldType::Butt, root, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
+        assert_eq!(p["groove"].as_array().map(Vec::len), Some(3));
+        assert!(p.get("backing").is_none());
+    }
     // a vertex is a fixed point; a spot's face pick is its place
     let vertex = Sel::Vertex { body: String::new(), point: at(4.0) };
     let p = picks(WeldType::Tack, 0, vec![face("A", 1.0), face("B", 2.0), vertex]);

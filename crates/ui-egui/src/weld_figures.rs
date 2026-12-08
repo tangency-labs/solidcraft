@@ -464,12 +464,6 @@ impl Drawing<'_> {
             // the root of a joint welded through from one face
             let (from, to) = (GROOVE_CENTRE - left.half(1.0), GROOVE_CENTRE + right.half(1.0));
             match self.state.root {
-                3 => self.part(pos2(GROOVE_CENTRE - 24.0, GROOVE_BOTTOM), pos2(GROOVE_CENTRE + 24.0, GROOVE_BOTTOM + 7.0)),
-                4 => {
-                    // a backing that is taken away again: its outline only
-                    let (a, b) = (pos2(GROOVE_CENTRE - 24.0, GROOVE_BOTTOM), pos2(GROOVE_CENTRE + 24.0, GROOVE_BOTTOM + 7.0));
-                    self.polyline(&[a, pos2(a.x, b.y), b, pos2(b.x, a.y)], DIMENSION, t.text_dim);
-                }
                 2 => self.root_bead(from, to, 7.0, 5.0),
                 // both sides of a joint prepared from one face: a backing run on the far face
                 _ if both => self.root_bead(from, to, 7.0, 5.0),

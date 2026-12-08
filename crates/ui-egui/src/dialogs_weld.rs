@@ -589,14 +589,9 @@ fn pick_of(sel: &Sel) -> Option<Value> {
 }
 
 /// The picks in the view, each in the group the weld's builder reads it from: a vertex is a fixed
-/// point; a stud's first pick is its stud (`ring`), later picks the face it stands on (`area`);
-/// a butt weld on a backing strip takes a third part's pick as the strip (`backing`).
+/// point; a stud's first pick is its stud (`ring`), later picks the face it stands on (`area`).
 fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> {
     use crate::weld_panel::WeldType;
-    let backing = solidcraft_engine::doc::weld::ROOTS
-        .get(state.panel.root)
-        .is_some_and(|root| solidcraft_engine::doc::weld::BACKING_ROOTS.contains(root));
-    let mut plates: Vec<&str> = Vec::new();
     let mut out = serde_json::Map::new();
     let mut ring_taken = false;
     for sel in items {
@@ -612,13 +607,7 @@ fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> 
                 ring_taken = true;
                 "ring"
             }
-            (WeldType::Butt, Some(b)) if backing && !plates.contains(&b) && plates.len() == 2 => "backing",
-            (WeldType::Butt, Some(b)) => {
-                if !plates.contains(&b) {
-                    plates.push(b);
-                }
-                "groove"
-            }
+            (WeldType::Butt, Some(_)) => "groove",
             _ => group_of(state),
         };
         if let Some(list) = out.entry(group).or_insert_with(|| json!([])).as_array_mut() {
@@ -752,7 +741,12 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
         p.overlap = overlap.to_string();
     }
     p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
-    p.root = solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root);
+    // a backing strip is no longer offered (8a): a weld saved on one opens as welded
+    p.root = if solidcraft_engine::doc::weld::BACKING_ROOTS.contains(&s.root.as_str()) {
+        0
+    } else {
+        solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root)
+    };
     p.partial_penetration = s.penetration == "partial";
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;

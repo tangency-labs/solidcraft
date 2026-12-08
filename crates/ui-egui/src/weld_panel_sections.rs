@@ -417,8 +417,7 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if state.blend_toes {
             render(sink, [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")]);
         }
-        // the root's shape under a full-penetration weld; a backing strip is a part of its
-        // own, clicked as a third part (found by itself where it lies against both plates). A
+        // the root's shape under a full-penetration weld (a backing strip is not offered: 8a). A
         // groove welded from both sides has its root inside the weld: no root to choose
         if state.weld_type == WeldType::Butt && state.both_sides {
             state.root = 0;
@@ -430,18 +429,9 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                         "root",
                         tr!("ui.weld.root"),
                         &mut state.root,
-                        &[
-                            tr!("ui.weld.root.as_welded"),
-                            tr!("ui.weld.root.melt_through"),
-                            tr!("ui.weld.root.backing_run"),
-                            tr!("ui.weld.root.backing_permanent"),
-                            tr!("ui.weld.root.backing_removable"),
-                        ],
+                        &[tr!("ui.weld.root.as_welded"), tr!("ui.weld.root.melt_through"), tr!("ui.weld.root.backing_run")],
                     ),
-                    Field::hint(
-                        "root_hint",
-                        "Melt-through and backing run add a root bead under the plates. Backing strip: the part lying under both plates, or click it.",
-                    ),
+                    Field::hint("root_hint", "Melt-through and backing run add a root bead under the plates."),
                 ],
             );
         }
