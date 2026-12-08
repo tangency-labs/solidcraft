@@ -1661,11 +1661,48 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
     }
 }
 
-/// `solidcraft-cli` next to this program, else on the search path.
+/// Set once by a program that runs the CLI itself when started with `--cli` (the SolidCraft app:
+/// one executable is the window and the CLI on every platform).
+#[cfg(not(target_arch = "wasm32"))]
+static RUNS_CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// This program runs the CLI when started with `--cli`, so the agent chat starts it, not a
+/// `solidcraft-cli` file, as the agent's MCP server. Call before the window opens.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_runs_cli() {
+    let _ = RUNS_CLI.set(());
+}
+
+/// The program and its leading arguments that run the CLI for the agent chat's MCP bridge:
+/// `SOLIDCRAFT_CLI` when set, else this app's own executable with `--cli` (it is the CLI; no file
+/// beside it to find or lose), else a `solidcraft-cli` found by [`find_cli`] (a host that is not
+/// the app, such as tests).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bridge_cli() -> Option<(std::path::PathBuf, Vec<String>)> {
+    if let Some(p) = cli_override() {
+        return Some((p, Vec::new()));
+    }
+    if RUNS_CLI.get().is_some()
+        && let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file())
+    {
+        return Some((exe, vec!["--cli".to_string()]));
+    }
+    find_cli().map(|p| (p, Vec::new()))
+}
+
+/// `SOLIDCRAFT_CLI`, when it names a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_override() -> Option<std::path::PathBuf> {
+    solidcraft_engine::geom::env::var("CLI").map(std::path::PathBuf::from).filter(|p| p.is_file())
+}
+
+/// `solidcraft-cli` next to this program, else on the search path: the command an assistant
+/// outside SolidCraft is given (Help > Connect, the AI connect switch), which must outlive this
+/// window.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
     let name = if cfg!(windows) { "solidcraft-cli.exe" } else { "solidcraft-cli" };
-    if let Some(p) = solidcraft_engine::geom::env::var("CLI").map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(p) = cli_override() {
         return Some(p);
     }
     std::env::current_exe()
@@ -1742,7 +1779,7 @@ pub(crate) fn connect_on(
             chat.tools_tx = Some(tx);
         }
     }
-    let cli = find_cli();
+    let cli = bridge_cli();
     if chat.tools_port.is_none() {
         chat.notice(tr!("ui.agent_chat_no_control"), true);
     } else if cli.is_none() {
@@ -1754,7 +1791,7 @@ pub(crate) fn connect_on(
         chat.notice(hint, true);
     }
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
-    let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
+    let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
     let wake = ctx.clone();

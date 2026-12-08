@@ -5,8 +5,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
