@@ -1428,12 +1428,17 @@ fn enclose(
     }
     // a piece reaches past the window's sweep range
     let reaches_past = |[s0, s1]: [f64; 2]| sweep.is_some_and(|[w0, w1]| s0 < w0 || w1 < s1);
-    // (the partition's pieces in the order the bisection always took them, the last first,
-    // each with every half cut from it before the next; the answer is the largest bound of
-    // all, so it is the largest of each piece's own)
+    // (the answer is the largest bound of all, so it is the largest of each piece's own, in
+    // any order. The pieces inside the window come first, the last first, each with every
+    // half cut from it before the next, and the window's two end pieces after them: an end
+    // piece is halved toward the window's edge only while its halves' caps are over the
+    // largest bound found so far, so with the inside's bounds found first an end piece whose
+    // cap falls under them takes one bound, not one for each halving)
+    let (inside, ends): (Vec<_>, Vec<_>) =
+        partition.into_iter().rev().partition(|p| !reaches_past(*p));
     let mut worst = 0.0_f64;
-    let mut pieces = partition.len();
-    for piece in partition.into_iter().rev() {
+    let mut pieces = inside.len() + ends.len();
+    for piece in inside.into_iter().chain(ends) {
         if k.check_cancelled(OP).is_err() {
             *cancelled = true;
             return None;
