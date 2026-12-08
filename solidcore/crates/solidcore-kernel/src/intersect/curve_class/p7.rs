@@ -4090,6 +4090,7 @@ fn analytic_cone_meridian_frame(
     if !(across_len.lo > 0.0 && across_len.hi.is_finite()) {
         return Ok(None);
     }
+    let mut seam_off = 0.0_f64;
     for p in [p0, p2] {
         let [px, py, pz] = interval_point(p);
         let [ox, oy, oz] = origin;
@@ -4098,7 +4099,11 @@ fn analytic_cone_meridian_frame(
         if dist.mig() > MARGIN * (1.0 + (p - r_o).length()) {
             return Ok(None);
         }
+        seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
     }
+    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
+    // to seam_off from it: widen the origin so the proof covers the seam, not only the plane.
+    let origin = origin.map(|c| Ivl::new(c.lo - seam_off, c.hi + seam_off));
     Ok(Some((origin, across)))
 }
 
@@ -5276,6 +5281,7 @@ mod tests {
             origin, x_axis, y_axis, radius, 0.0, 360.0, height, false, false, false,
         );
         cyl.make_nurb(&k).unwrap();
+        let cone_copy = cyl.clone();
         let surface = Surface::from(cyl);
         let seam = surface
             .create_seam_curve(&k, SurfParamType::U, true)
@@ -5322,6 +5328,32 @@ mod tests {
             ),
             Some(false),
             "line 5e-9 across the seam must still disprove coincidence"
+        );
+
+        // Seam whose far end sits ~2.5e-8 off the analytic meridian plane (still inside
+        // MARGIN * (1 + |p2 - O|) ≈ 3.04e-8 at this scale): analytic_cone_meridian_frame
+        // must carry that seam offset into the returned origin so a line on the analytic
+        // plane no longer proves coincident within 1e-9.
+        let (shifted_origin, shifted_across) = analytic_cone_meridian_frame(
+            &k,
+            &cone_copy,
+            &uv,
+            domain,
+            seam_start,
+            seam_end + y_axis * 2.5e-8,
+        )
+        .unwrap()
+        .expect("shifted seam still within MARGIN * (1 + |p - O|) of analytic meridian");
+        assert_ne!(
+            native_curve_in_strip(
+                &exact_line,
+                exact_line.natural_interval(),
+                shifted_origin,
+                shifted_across,
+                threshold,
+            ),
+            Some(true),
+            "seam shifted 2.5e-8 off the meridian plane must not prove analytic-plane line coincident"
         );
     }
 
