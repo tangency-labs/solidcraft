@@ -1644,7 +1644,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     ctl: &crate::SweepControl,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    sweep_sheet_whole_curves(plane, chains, &path.segs()?, ctl, one_curve)
+    sweep_sheet_whole_curves(plane, chains, &crate::point_path::path_segs(path)?, ctl, one_curve)
 }
 
 fn swept_sheet(
@@ -1714,7 +1714,7 @@ pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3
 /// lines between its points, as the solid sweep follows them ([`crate::sweep_point_path_with`]).
 /// A smooth spline is one smooth run, so each chain sweeps to one wall along it (#17828).
 pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepControl) -> Result<Body> {
-    sweep_sheet_with(plane, chains, &path.segs()?, ctl)
+    sweep_sheet_with(plane, chains, &crate::point_path::path_segs(path)?, ctl)
 }
 
 /// A surface lofted through two or more sections, each a chain of sketch segments on its plane,
@@ -2416,7 +2416,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 raw.push(Raw { plane: Some(*plane), items, joined });
             }
             SpaceLoftSection::Space(path) => {
-                let segs = path.segs_by_piece()?;
+                let segs = crate::point_path::path_segs_by_piece(path)?;
                 if segs.is_empty() || segs.len() > 4096 {
                     return Err(invalid("a loft section has no curves, or too many"));
                 }

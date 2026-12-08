@@ -11,7 +11,7 @@ use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCor
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
-use crate::{PathSeg, RegionWithHistory, Result, SweepControl};
+use crate::{PathPiece, PathSeg, PointPath, RegionWithHistory, Result, SweepControl};
 
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
@@ -1599,4 +1599,60 @@ pub fn sweep_sheet_whole_curves(
 /// Always, in the stub build.
 pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
     refused("sweep sheet with")
+}
+
+/// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
+/// polylines as lines.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_point_path_with(_plane: &Plane, _region: &Region2, _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+    refused("sweep point path with")
+}
+
+/// `sweep_sheet_whole_curves` along a path through 3D sketch curves.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_point_path_whole_curves(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _path: &PointPath,
+    _ctl: &SweepControl,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    refused("sweep sheet point path whole curves")
+}
+
+/// A surface swept from chains of sketch segments on `plane` along a path through 3D sketch
+/// curves: each spline exactly, each polyline as its lines.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+    refused("sweep sheet point path with")
+}
+
+/// The piece's points in its direction of travel: the polyline, or the spline's samples.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn piece_points(_piece: &PathPiece) -> Vec<Vec3> {
+    unanswered("piece_points", Vec::new())
+}
+
+/// The piece's exact segments in the direction of travel; `None` for a polyline.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn piece_spans(_piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+    refused("piece spans")
+}
+
+/// The path as one polyline: the first piece's points, then each next piece's after its first.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
+    unanswered("point_path_points", Vec::new())
 }

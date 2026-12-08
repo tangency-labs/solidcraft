@@ -57,11 +57,34 @@ pub enum PointPiece {
     Spans(Vec<PathSpan>),
 }
 
+impl PointPiece {
+    /// The piece the other way round.
+    #[must_use]
+    pub fn reversed(self) -> PointPiece {
+        match self {
+            PointPiece::Polyline(mut pts) => {
+                pts.reverse();
+                PointPiece::Polyline(pts)
+            }
+            PointPiece::Spline { fit, reversed } => PointPiece::Spline { fit, reversed: !reversed },
+            PointPiece::Spans(spans) => PointPiece::Spans(spans.iter().rev().map(PathSpan::reversed).collect()),
+        }
+    }
+}
+
 /// A sweep path through 3D sketch curves: its pieces end to end.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointPath {
     /// The pieces, each starting where the one before ends.
     pub pieces: Vec<PointPiece>,
+}
+
+impl PointPath {
+    /// A path of one polyline.
+    #[must_use]
+    pub fn polyline(pts: Vec<Vec3>) -> PointPath {
+        PointPath { pieces: vec![PointPiece::Polyline(pts)] }
+    }
 }
 
 /// Sweep options beyond following the path: the profile's turn, a twist about the path over its

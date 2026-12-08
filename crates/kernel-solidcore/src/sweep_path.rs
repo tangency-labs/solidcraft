@@ -362,7 +362,7 @@ pub fn sweep_path_with(plane: &Plane, region: &Region2, path: &[Vec3], ctl: &Swe
 /// the corners. A polyline is the path its points make, however smooth they run: a curve that
 /// reaches the kernel only as points is followed as those points.
 pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::PointPath, ctl: &SweepControl) -> Result<Body> {
-    let segs = path.segs()?;
+    let segs = crate::point_path::path_segs(path)?;
     if segs.is_empty() || segs.len() > 1000 {
         return Err(KernelError::Invalid("the path needs 1…1000 segments".into()));
     }

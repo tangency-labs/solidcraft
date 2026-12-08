@@ -66,7 +66,7 @@ pub enum CurveSource<'a> {
     /// a side of the face, the curve the side is proved against is the lines between the points.
     Points(Vec<Vec3>),
     /// A 3D sketch curve as its path: followed smoothly through the path's points
-    /// ([`PointPath::points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
+    /// ([`crate::point_path_points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
     /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
     /// line), one proof a curve, not against each line between two of those points.
     Path(&'a PointPath),
@@ -344,7 +344,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     OpsCurve::Sketch(pieces)
                 }
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
-                CurveSource::Path(path) => OpsCurve::Points(path.points().iter().map(|p| [p.x, p.y, p.z]).collect()),
+                CurveSource::Path(path) => OpsCurve::Points(crate::point_path_points(path).iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -437,14 +437,14 @@ fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidc
 
 /// The curves the 3D sketch path `path` is made of, each on its interval, in the path's order: a
 /// drawn spline's spans (cubics), an arc as its circle, any other exact curve as itself, and a
-/// polyline's lines. A span is one curve however many points [`PointPath::points`] gives it
+/// polyline's lines. A span is one curve however many points [`crate::point_path_points`] gives it
 /// ([`solidcraft_geom::catmull_rom::SPAN_SAMPLES`] for a drawn spline's): the proof of a side
 /// runs once a curve ([`input_gap`]), and a proof costs the same for a short line as for a whole
 /// span (#26358). A curve of no length is left out: it bounds nothing, as a line between two
 /// equal points bounds nothing.
 fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
     let mut out = Vec::new();
-    for seg in path.segs()? {
+    for seg in crate::point_path::path_segs(path)? {
         if seg.length().is_some_and(|l| l <= 0.0) {
             continue;
         }
@@ -1697,7 +1697,7 @@ mod tests {
     /// The points of `path` alone: the curve as the surface is fitted to it, and as a side was
     /// proved before #26358.
     fn on_points(label: &str, path: &PointPath) -> BoundaryCurve<'static> {
-        BoundaryCurve { label: label.into(), source: CurveSource::Points(path.points()), continuity: Continuity::G0, strength: 1.0 }
+        BoundaryCurve { label: label.into(), source: CurveSource::Points(crate::point_path_points(path)), continuity: Continuity::G0, strength: 1.0 }
     }
 
     /// The widest tolerance of the edges of `b`.
@@ -1756,7 +1756,7 @@ mod tests {
             let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
             PointPath {
                 pieces: vec![
-                    crate::PathPiece::Segs(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PathPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
                     crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
                     crate::PathPiece::Spline {
                         fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
@@ -1783,7 +1783,7 @@ mod tests {
         // an arc that turns nothing has no length: it is no curve to prove
         let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
         let mut with_still = low.clone();
-        with_still.pieces.insert(0, crate::PathPiece::Segs(vec![still]));
+        with_still.pieces.insert(0, crate::PathPiece::Spans(vec![still]));
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));
@@ -1814,7 +1814,7 @@ mod tests {
             )
         };
         let (near, far) = (side(0.0), side(60.0));
-        let points = near.points();
+        let points = crate::point_path_points(&near);
         assert!(points.windows(2).all(|w| w[0].dist(w[1]) < CROSS_TOLERANCE), "the lines are shorter than the tolerance");
         // the lines alone: no end is told from a joint
         let lines = input_curves(&on_points("U1", &near)).unwrap().unwrap();
