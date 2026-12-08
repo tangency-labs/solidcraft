@@ -608,7 +608,10 @@ impl CacheSlot {
     /// [`Surface::copy_cache_slot_of`] makes with an identity map), with no two slot
     /// locks held at once.
     fn make_owed_copies(&self) {
-        let owed_here = lock_slot(&self.0).pending.as_ref().map(|p| Arc::clone(&p.source));
+        let owed_here = lock_slot(&self.0)
+            .pending
+            .as_ref()
+            .map(|p| Arc::clone(&p.source));
         if let Some(source) = owed_here {
             // (not reached: a slot owed a copy is settled before it is copied from)
             Self(source).make_owed_copies();
