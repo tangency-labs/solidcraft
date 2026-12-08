@@ -4,7 +4,7 @@ use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
 use crate::union_find::{find, union};
@@ -65,14 +65,17 @@ pub enum SketchError {
 
 pub(crate) type Result<T> = std::result::Result<T, SketchError>;
 
-/// Adds many points and curves to a sketch at once ([`Sketch::batch`]), for an import of a dense
-/// drawing. It keeps every id the sketch holds in a set, so a new id costs one lookup instead of a
-/// search of the whole sketch, and makes the same ids and checks as [`Sketch::add_point`] and
-/// [`Sketch::add_curve`]. It borrows the sketch for its whole life, so nothing else can change
-/// the ids it keeps.
+/// Adds many points, curves and constraints to a sketch at once ([`Sketch::batch`]), for an import
+/// of a dense drawing. It keeps every id the sketch holds in a set, so a new id costs one lookup
+/// instead of a search of the whole sketch, and makes the same ids and checks as
+/// [`Sketch::add_point`], [`Sketch::add_curve`] and [`Sketch::add_constraint`]. It borrows the
+/// sketch for its whole life, so nothing else can change the ids it keeps.
 pub struct SketchBatch<'a> {
     sketch: &'a mut Sketch,
     taken: HashSet<String>,
+    /// The id of the first constraint of each `same_key`, what [`Sketch::same_constraint`]
+    /// finds: made on the first [`SketchBatch::add_constraint`].
+    same: Option<HashMap<SameKey, String>>,
 }
 
 impl SketchBatch<'_> {
@@ -95,11 +98,76 @@ impl SketchBatch<'_> {
         self.sketch
     }
 
+    /// [`Sketch::add_constraint`]: the same checks, id, and constraint returned when the sketch
+    /// already says it, which a table finds instead of a search of every constraint.
+    pub fn add_constraint(&mut self, kind: ConstraintKind, param: Option<String>) -> Result<String> {
+        self.sketch.validate(&kind)?;
+        let key = same_key(&kind);
+        let same = match key {
+            // A pierce, or a dimension (never the same as another): as `same_constraint` does.
+            None => self.sketch.same_constraint(&kind).map(str::to_owned),
+            Some(key) => {
+                let sketch = &*self.sketch;
+                self.same.get_or_insert_with(|| first_of_each_key(sketch)).get(&key).cloned()
+            }
+        };
+        if let Some(same) = same {
+            return Ok(same);
+        }
+        let id = self.sketch.push_constraint(kind, param, Some(&self.taken))?;
+        self.taken.insert(id.clone());
+        if let (Some(key), Some(same)) = (key, self.same.as_mut()) {
+            same.entry(key).or_insert_with(|| id.clone());
+        }
+        Ok(id)
+    }
+
     fn keep(&mut self, id: impl FnOnce(&Sketch) -> Option<String>) {
         if let Some(id) = id(self.sketch) {
             self.taken.insert(id);
         }
     }
+}
+
+/// What makes two geometric constraints the same for [`Sketch::same_constraint`]: the kind and
+/// its entities, in either order where the order doesn't matter. None for a pierce (it names a
+/// curve of another sketch by id) and a dimension.
+type SameKey = (u8, usize, usize, usize);
+
+fn same_key(k: &ConstraintKind) -> Option<SameKey> {
+    use ConstraintKind::*;
+    let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
+    Some(match *k {
+        Coincident { p, q } => (0, pair(p, q).0, pair(p, q).1, 0),
+        PointOnCurve { p, c } => (1, p, c, 0),
+        Horizontal { l } => (2, l, 0, 0),
+        Vertical { l } => (3, l, 0, 0),
+        HorizontalPoints { p, q } => (4, pair(p, q).0, pair(p, q).1, 0),
+        VerticalPoints { p, q } => (5, pair(p, q).0, pair(p, q).1, 0),
+        Parallel { a, b } => (6, pair(a, b).0, pair(a, b).1, 0),
+        Perpendicular { a, b } => (7, pair(a, b).0, pair(a, b).1, 0),
+        Collinear { a, b } => (8, pair(a, b).0, pair(a, b).1, 0),
+        Tangent { a, b } => (9, pair(a, b).0, pair(a, b).1, 0),
+        Equal { a, b } => (10, pair(a, b).0, pair(a, b).1, 0),
+        Concentric { a, b } => (11, pair(a, b).0, pair(a, b).1, 0),
+        Midpoint { p, l } => (12, p, l, 0),
+        Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
+        Fix { p } => (14, p, 0, 0),
+        Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
+        SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        _ => return None,
+    })
+}
+
+/// The id of the first constraint of each key, the one [`Sketch::same_constraint`] finds.
+fn first_of_each_key(sk: &Sketch) -> HashMap<SameKey, String> {
+    let mut first = HashMap::new();
+    for c in &sk.constraints {
+        if let Some(key) = same_key(&c.kind) {
+            first.entry(key).or_insert_with(|| c.id.clone());
+        }
+    }
+    first
 }
 
 /// A sketch point. `fixed` points are constants for the solver.
@@ -1239,7 +1307,7 @@ impl Sketch {
     /// [`SketchBatch`].
     pub fn batch(&mut self) -> SketchBatch<'_> {
         let taken = self.all_ids().map(str::to_owned).collect();
-        SketchBatch { sketch: self, taken }
+        SketchBatch { sketch: self, taken, same: None }
     }
     pub(crate) fn id_taken(&self, id: &str) -> bool {
         #[cfg(test)]
@@ -1427,10 +1495,16 @@ impl Sketch {
         if let Some(same) = self.same_constraint(&kind) {
             return Ok(same.to_string());
         }
+        self.push_constraint(kind, param, None)
+    }
+
+    /// The rest of [`Sketch::add_constraint`] once `kind` is valid and new: the limit, then the
+    /// id, asking `taken` when a [`SketchBatch`] gives it.
+    fn push_constraint(&mut self, kind: ConstraintKind, param: Option<String>, taken: Option<&HashSet<String>>) -> Result<String> {
         if self.constraints.len() >= crate::limits::max_constraints() {
             return Err(SketchError::TooLarge);
         }
-        let id = self.fresh("k")?;
+        let id = self.next_id("k", taken)?;
         self.constraints.push(Constraint {
             id: id.clone(),
             kind,
@@ -1449,6 +1523,8 @@ impl Sketch {
     /// same kind on the same entities, in either order where the order doesn't matter.
     pub fn same_constraint(&self, kind: &ConstraintKind) -> Option<&str> {
         use ConstraintKind::*;
+        #[cfg(test)]
+        crate::tests::count_constraint_scan();
         // A pierce names a curve of another sketch by id, so its identity is not a pair of
         // indices: the same point pierced by the same curve of the same sketch.
         if let Pierce { p, sketch, curve, .. } = kind {
@@ -1458,31 +1534,8 @@ impl Sketch {
                 .find(|c| matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve))
                 .map(|c| c.id.as_str());
         }
-        let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
-        let key = |k: &ConstraintKind| -> Option<(u8, usize, usize, usize)> {
-            Some(match *k {
-                Coincident { p, q } => (0, pair(p, q).0, pair(p, q).1, 0),
-                PointOnCurve { p, c } => (1, p, c, 0),
-                Horizontal { l } => (2, l, 0, 0),
-                Vertical { l } => (3, l, 0, 0),
-                HorizontalPoints { p, q } => (4, pair(p, q).0, pair(p, q).1, 0),
-                VerticalPoints { p, q } => (5, pair(p, q).0, pair(p, q).1, 0),
-                Parallel { a, b } => (6, pair(a, b).0, pair(a, b).1, 0),
-                Perpendicular { a, b } => (7, pair(a, b).0, pair(a, b).1, 0),
-                Collinear { a, b } => (8, pair(a, b).0, pair(a, b).1, 0),
-                Tangent { a, b } => (9, pair(a, b).0, pair(a, b).1, 0),
-                Equal { a, b } => (10, pair(a, b).0, pair(a, b).1, 0),
-                Concentric { a, b } => (11, pair(a, b).0, pair(a, b).1, 0),
-                Midpoint { p, l } => (12, p, l, 0),
-                Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
-                Fix { p } => (14, p, 0, 0),
-                Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
-                SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
-                _ => return None,
-            })
-        };
-        let want = key(kind)?;
-        self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
+        let want = same_key(kind)?;
+        self.constraints.iter().find(|c| same_key(&c.kind) == Some(want)).map(|c| c.id.as_str())
     }
 
     /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a

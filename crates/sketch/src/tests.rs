@@ -45,6 +45,15 @@ pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
 }
 
+thread_local! {
+    static CONSTRAINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A search of every constraint in a sketch (`same_constraint`) on this thread.
+pub(crate) fn count_constraint_scan() {
+    CONSTRAINT_SCANS.with(|c| c.set(c.get() + 1));
+}
+
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
 /// tests that measure the difference).
 pub(crate) fn seeded<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -5454,4 +5463,89 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
     assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
     assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
+}
+
+/// Adding many constraints searched every constraint (is it already said?) and every id for each
+/// one (#28858). A batch gives the same results one at a time does: the same checks and errors,
+/// the same ids in the same order, the first same constraint returned, the same refusal at the
+/// limit, with no search of the sketch for a constraint a table answers.
+#[test]
+fn a_batch_adds_constraints_as_one_at_a_time_does() {
+    use ConstraintKind::*;
+    let mut base = Sketch::new();
+    let lines = rect(&mut base, [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)]);
+    base.add_arc(v(10.0, 0.0), v(12.0, 0.0), v(10.0, 2.0), [None; 3], None).unwrap();
+    // An id the `k` counter comes to next is taken, so the next constraint skips it.
+    base.add_point(v(7.0, 7.0), Some("k3")).unwrap();
+    base.add_constraint(Fix { p: 1 }, None).unwrap();
+    base.add_constraint(Horizontal { l: lines[0] }, None).unwrap();
+    let (np, nc) = (base.points.len(), base.curves.len());
+    // Indices up to one past the last, which is refused.
+    let mut rng = Lcg(28858);
+    let mut pick = |n: usize| (rng.next() * (n + 1) as f64) as usize;
+    let world = vec![Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0)];
+    let kinds: Vec<ConstraintKind> = (0..3000)
+        .map(|_| {
+            let (p, q, a, b, l) = (pick(np), pick(np), pick(nc), pick(nc), pick(nc));
+            match pick(8) {
+                0 => Fix { p },
+                1 => Coincident { p, q },
+                2 => Horizontal { l },
+                3 => Vertical { l },
+                4 => Parallel { a, b },
+                5 => Symmetric { p, q, l },
+                6 => Distance { p, q, value: 1.0 },
+                7 => Pierce { p, sketch: 7, curve: format!("l{a}"), plane: Plane::XY, world: world.clone() },
+                _ => Equal { a, b },
+            }
+        })
+        .collect();
+    let mut one_by_one = base.clone();
+    let mut batched = base.clone();
+    let want: Vec<_> = kinds.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = kinds.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert!(want.iter().any(Result::is_err) && want.iter().filter(|r| r.as_deref() == Ok("k1")).count() > 1, "refusals and repeats");
+    assert_eq!(batched, one_by_one, "the same constraints, ids and order");
+    assert_eq!(batched.fresh("k").unwrap(), one_by_one.fresh("k").unwrap(), "the counters carry on alike");
+
+    // At the limit, what the sketch already says is still returned and anything new refused.
+    for sk in [&mut one_by_one, &mut batched] {
+        let mut extra = sk.constraints[0].clone();
+        extra.kind = Distance { p: 0, q: 1, value: 2.0 };
+        sk.constraints.resize(limits::max_constraints(), extra);
+    }
+    let at_limit = [Fix { p: 1 }, Length { l: lines[1], value: 3.0 }];
+    let want: Vec<_> = at_limit.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = at_limit.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert_eq!(want, [Ok("k1".to_string()), Err(SketchError::TooLarge)]);
+
+    // A Fix on each of many points: no search of every constraint or id for any of them.
+    let mut one_by_one = Sketch::new();
+    for i in 0..2000 {
+        one_by_one.add_point(v(f64::from(i), 0.0), None).unwrap();
+    }
+    let mut batched = one_by_one.clone();
+    let counts = |f: &mut dyn FnMut()| {
+        CONSTRAINT_SCANS.with(|c| c.set(0));
+        ID_SCANS.with(|c| c.set(0));
+        f();
+        (CONSTRAINT_SCANS.with(std::cell::Cell::get), ID_SCANS.with(std::cell::Cell::get))
+    };
+    let before = counts(&mut || {
+        for p in 0..2000 {
+            one_by_one.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    let mut batch = batched.batch();
+    let after = counts(&mut || {
+        for p in 0..2000 {
+            batch.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    assert_eq!((before, after), ((2000, 2000), (0, 0)), "searches of every constraint and of every id");
+    assert_eq!(batched, one_by_one);
 }
