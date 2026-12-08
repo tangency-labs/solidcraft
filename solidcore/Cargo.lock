@@ -450,6 +450,7 @@ dependencies = [
  "serde_json",
  "solidcore-blend",
  "solidcore-deform",
+ "solidcore-forms",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -498,6 +499,14 @@ dependencies = [
 [[package]]
 name = "solidcore-failure"
 version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+]
 
 [[package]]
 name = "solidcore-kernel"
