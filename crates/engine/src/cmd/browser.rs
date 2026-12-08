@@ -389,6 +389,30 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
     }
 }
 
+/// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
+/// the command reports success (#28547). A key the folder's lists already hold stays movable.
+fn known_items(s: &Session, component: u64, folder: &str, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    let mut known: std::collections::HashSet<String> = match folder {
+        "bodies" => s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect(),
+        _ => s
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.component == component)
+            .filter(|f| if folder == "sketches" { matches!(f.kind, FeatureKind::Sketch { .. }) } else { f.kind.is_construction() })
+            .map(|f| f.id.to_string())
+            .collect(),
+    };
+    let grouped = s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder).flat_map(|g| g.item_keys());
+    known.extend(grouped.map(str::to_string));
+    let ordered = s.doc.browser_order.get(&format!("{component}/{folder}")).into_iter().flatten().filter_map(BrowserEntry::as_item);
+    known.extend(ordered.map(str::to_string));
+    match items.iter().filter_map(BrowserEntry::as_item).find(|k| !known.contains(*k)) {
+        None => Ok(()),
+        Some(k) => Err(bad(cmd, format!("component {component} has no `{k}` in its {folder} (pass `component` for an item of another component)"))),
+    }
+}
+
 fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.group";
     let parent = optional_group(s, p, "parent", cmd)?;
@@ -418,6 +442,8 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(items) => items,
         None => return Err(bad(cmd, "`items` are item keys: move groups with browser.move")),
     };
+    let gone: Vec<BrowserEntry> = items.iter().map(|k| BrowserEntry::item(k)).collect();
+    known_items(s, component, &folder, &gone, cmd)?;
     let d = s.doc_mut();
     let id = d.allocate_id()?;
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
@@ -425,7 +451,6 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` is too long")),
         None => format!("Group{}", d.browser_groups.iter().filter(|g| g.folder == folder).count() + 1),
     };
-    let gone: Vec<BrowserEntry> = items.iter().map(|k| BrowserEntry::item(k)).collect();
     take_out(d, component, &folder, &gone);
     let items = gone;
     d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name: name.clone(), component, folder, parent, items });
@@ -506,6 +531,7 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
             Some(BrowserEntry::Group(id))
         }
     };
+    known_items(s, component, &folder, &items, cmd)?;
     let d = s.doc_mut();
     // Where a group list is silent about its child groups, the ones it names come first: name
     // them all, so `before` can be one of them.
@@ -2047,7 +2073,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The full orbit camera of a named view, including its saved roll and up direction.
-pub(crate) fn camera_of(v: &solidcraft_doc::NamedView) -> solidcraft_viewport::Camera {
+pub fn camera_of(v: &solidcraft_doc::NamedView) -> solidcraft_viewport::Camera {
     solidcraft_viewport::Camera {
         target: v.target,
         yaw: v.yaw,
@@ -2225,6 +2251,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
+        seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -2259,7 +2286,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(list) = p.get("bodies").filter(|v| !v.is_null()) else {
         let given = str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?;
-        let renamed = rename_one(s, cmd, given, new_name(cmd, p)?)?;
+        let renamed = rename_one(s, cmd, given, new_name(cmd, p)?, true)?;
         return reply(cmd, renamed);
     };
     // Several bodies with one name (#12341): each in turn takes the first of `name`,
@@ -2283,6 +2310,11 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = new_name(cmd, p)?;
+    // A name a Remove feature keeps for the body it removed is free once that body moves aside
+    // (#28147); one it can't move stays taken, and the first body takes `name (2)`.
+    let moved = !olds.iter().any(|old| old == name)
+        && s.model.state().body(name).is_none()
+        && matches!(move_removed_body_aside(s, cmd, name, &olds, true)?, Aside::Moved);
     let targets = numbered_names(s, &olds, name);
     if let Some(target) = targets.iter().find(|t| t.chars().count() > MAX_BODY_NAME) {
         return Err(bad(cmd, format!("`{target}` is longer than {MAX_BODY_NAME} characters; choose a shorter name")));
@@ -2290,13 +2322,14 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     // Each rename reads the model (a feature's other bodies, the bodies named after this one),
     // so the model follows each one before the next, as it follows a `body.rename` of one body;
     // so do the selection and the hidden and locked bodies (#9737). With one body that changes
-    // its name the session follows it after the command, as for `body`.
+    // its name the session follows it after the command, as for `body`, unless a removed body
+    // moved aside first: that is a second change the session can't tell from this one.
     let changes = olds.iter().zip(&targets).filter(|(old, target)| old != target).count();
     let selection = s.selection.clone();
     let mut renamed = Vec::new();
     for (old, target) in olds.iter().zip(&targets) {
         let before = s.doc.clone();
-        let one = match rename_one(s, cmd, old, target) {
+        let one = match rename_one(s, cmd, old, target, true) {
             Ok(one) => one,
             Err(e) => {
                 // The session puts the design and the visibility back; the selection is this
@@ -2305,7 +2338,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(e);
             }
         };
-        if changes > 1 && !std::sync::Arc::ptr_eq(&before, &s.doc) {
+        if (changes > 1 || moved) && !std::sync::Arc::ptr_eq(&before, &s.doc) {
             s.refresh_from(&before, false);
         }
         renamed.push(RenamedBody { body: one.body, name: one.name });
@@ -2343,8 +2376,140 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     out
 }
 
-/// Rename the body `given` (or the body a placed copy's name shows) to `name`.
-pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) -> Result<BodyRenamed> {
+/// What [`move_removed_body_aside`] did with a name a Remove feature may keep.
+enum Aside {
+    /// No Remove feature keeps the name.
+    Free,
+    /// The removed body took another name; the name is free now.
+    Moved,
+    /// Nothing changed: the Remove feature (named here) keeps the name, and no single body can be
+    /// moved without changing what the design builds.
+    Kept(String),
+}
+
+/// The history marker at `marker`, and the model built to it.
+fn set_marker(s: &mut Session, marker: Option<usize>) {
+    if s.doc.marker != marker {
+        let before = s.doc.clone();
+        s.doc_mut().marker = marker;
+        s.refresh_from(&before, false);
+    }
+}
+
+/// The name the body Remove feature `at` removes under `name` can take instead, with every
+/// feature built: the first of `name (2)`, `name (3)`… that no body has anywhere in the history,
+/// no feature stores and no Remove keeps. `None` when it can't move without changing what the
+/// design builds: a feature is suppressed or fails (it could make or use a body by either name
+/// that no result shows), a body names template names the body, or another body has had the name
+/// or one of the `sources` (the names the rename then gives `name`) at some point: a rename finds
+/// references by name, so it would move that body's too.
+fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String]) -> Option<String> {
+    if s.doc.features.iter().any(|f| s.model.result(f.id).is_none_or(|r| r.skipped || r.error.is_some())) {
+        return None;
+    }
+    let before = s.model.result(s.doc.features.get(at.checked_sub(1)?)?.id)?;
+    let producer = before.state.body(name)?.feature;
+    let templated = s.doc.features.iter().any(|f| f.id == producer && matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. }));
+    let one_owner = |n: &str| {
+        let mut owners = s.model.results.iter().flat_map(|r| r.state.bodies.iter()).filter(|b| b.name == n).map(|b| b.feature);
+        let first = owners.next();
+        owners.all(|f| Some(f) == first)
+    };
+    if templated
+        || s.model.results.iter().any(|r| r.state.bodies.iter().any(|b| b.name == name && b.feature != producer))
+        || !sources.iter().all(|n| one_owner(n))
+    {
+        return None;
+    }
+    let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
+    for f in &s.doc.features {
+        taken.extend(f.body_names.iter().map(String::as_str));
+        if let FeatureKind::Remove { bodies } = &f.kind {
+            taken.extend(bodies.iter().map(|b| b.0.as_str()));
+        }
+    }
+    // Every name taken can rule out one candidate at most.
+    (2..=taken.len() + 2).map(|k| format!("{name} ({k})")).find(|c| !taken.contains(c.as_str())).filter(|c| c.chars().count() <= MAX_BODY_NAME)
+}
+
+/// Free `name` for a body that stays when a Remove feature keeps it for the body it removed
+/// (#28147). Remove finds its bodies by name when it builds, so a body renamed to that name would
+/// be removed in its place (#6042). The removed body takes a free numbered name
+/// ([`removed_body_new_name`]), renamed as by hand with the history marker just before its Remove,
+/// so every feature that names it follows, the Remove too. The marker, the selection and what is
+/// hidden or locked go back as they were; the removed body keeps its display state (hidden,
+/// locked, opacity, Isolate) under its new name. `sources` are the bodies the rename then gives
+/// `name`. Nothing changes when `may_move` is false (a rename the user did not ask for, such as
+/// Relink's name sync), two Remove features keep the name or the body can't move.
+fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[String], may_move: bool) -> Result<Aside> {
+    let holders: Vec<usize> = s
+        .doc
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .map(|(at, _)| at)
+        .collect();
+    let Some(&at) = holders.first() else { return Ok(Aside::Free) };
+    let remove = s.doc.features.get(at).map(|f| f.name.clone()).unwrap_or_default();
+    if holders.len() > 1 || !may_move {
+        return Ok(Aside::Kept(remove));
+    }
+    let (marker, selection, visibility) = (s.doc.marker, s.selection.clone(), s.visibility.clone());
+    // Every feature built, those past the marker too, to see every body that ever has the name;
+    // and checked: a background check still running may yet fail a feature.
+    set_marker(s, None);
+    s.settle_feature_checks(true);
+    let moved = match removed_body_new_name(s, name, at, sources) {
+        Some(free) => {
+            set_marker(s, Some(at));
+            let before = s.doc.clone();
+            rename_one(s, cmd, name, &free, false).map(|_| {
+                s.refresh_from(&before, false);
+                Some(free)
+            })
+        }
+        None => Ok(None),
+    };
+    set_marker(s, marker);
+    s.selection = selection;
+    s.visibility = visibility;
+    Ok(match moved? {
+        Some(free) => {
+            follow_moved_body(s, name, &free);
+            Aside::Moved
+        }
+        None => Aside::Kept(remove),
+    })
+}
+
+/// The display state a removed body has under `old` (hidden, locked, opacity, what an Isolate
+/// put back) follows it to `new`, as a rename's refresh does for a body in the model.
+fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
+    let rename = |b: &mut String| {
+        if b == old {
+            *b = new.to_string();
+        }
+    };
+    let v = &mut s.visibility;
+    v.hidden_bodies.iter_mut().chain(v.locked_bodies.iter_mut()).for_each(rename);
+    if let Some(before) = v.before_isolate.as_mut() {
+        before.hidden_bodies.iter_mut().for_each(rename);
+        if before.shown_bodies.remove(old) {
+            before.shown_bodies.insert(new.to_string());
+        }
+    }
+    let mut opacity = (*v.opacity).clone();
+    opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
+    if opacity != *v.opacity {
+        v.opacity = opacity.into();
+    }
+}
+
+/// Rename the body `given` (or the body a placed copy's name shows) to `name`. With
+/// `move_removed`, a body a Remove feature removed under `name` moves aside first
+/// ([`move_removed_body_aside`]); without it, such a name is refused.
+pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
     // in every placement of its component (#10017).
@@ -2352,19 +2517,26 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
     if name == old {
         return Ok(BodyRenamed { body: old, name: name.to_string(), renamed: Vec::new(), param_warnings: Vec::new() });
     }
+    {
+        let st = s.model.state();
+        if st.body(&old).is_none() {
+            return Err(bad(cmd, format!("no body `{old}`")));
+        }
+        if st.body(name).is_some() {
+            return Err(bad(cmd, format!("another body is called `{name}`")));
+        }
+    }
+    let moved = match move_removed_body_aside(s, cmd, name, std::slice::from_ref(&old), move_removed)? {
+        Aside::Free => false,
+        Aside::Moved => true,
+        Aside::Kept(remove) => {
+            return Err(bad(cmd, format!("`{name}` is still used by Remove feature `{remove}`; choose a different body name")));
+        }
+    };
     let previous = s.doc.clone();
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
     let b = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?;
-    if st.body(name).is_some() {
-        return Err(bad(cmd, format!("another body is called `{name}`")));
-    }
-    // Remove keeps a name even after its body leaves the current state. Reusing it would
-    // redirect that feature to this body on rebuild (#6042). Inactive removals must keep
-    // their targets too, for when the history marker advances or they are unsuppressed.
-    if let Some(f) = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name))) {
-        return Err(bad(cmd, format!("`{name}` is still used by Remove feature `{}`; choose a different body name", f.name)));
-    }
     // The body is the k-th new body of its feature; its siblings keep the names they have now
     // (unpinned pattern copies would otherwise be renumbered into the freed name, #265). That
     // includes the siblings whose stored name is shared: the solids of a STEP file with one label
@@ -2549,6 +2721,11 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(d, &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);
+    if moved {
+        // The command changed two names, so the refresh after it can't follow this rename on its
+        // own: the selection and the hidden and locked bodies follow it here.
+        s.refresh_from(&previous, false);
+    }
     Ok(BodyRenamed { body: old, name: name.to_string(), renamed: Vec::new(), param_warnings: Vec::new() })
 }
 
@@ -3705,8 +3882,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The bodies Remove feature `remove` removes.
+    fn removed_by(s: &Session, remove: &str) -> Vec<String> {
+        match &s.doc.find_feature(remove).unwrap().kind {
+            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            other => panic!("{remove} is not a Remove feature: {other:?}"),
+        }
+    }
+
+    /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves
+    /// to a free numbered name and the Remove follows it, so it still removes that body and not
+    /// the renamed one (#6042), now and after a rebuild from the saved design.
     #[test]
-    fn renaming_a_body_to_a_removed_name_preserves_the_design() {
+    fn renaming_a_body_to_a_removed_name_moves_the_removed_body_aside() {
         for removed_name in ["Base", "Body1"] {
             for remove_first in [false, true] {
                 let mut s = Session::default();
@@ -3725,34 +3913,63 @@ mod tests {
                 }
                 assert_eq!(names(&s), ["Plate"]);
                 let before = serde_json::to_value(&*s.doc).unwrap();
-                let undo = s.undo.len();
-                let revision = s.revision;
-                let result = s.execute("body.rename", &json!({"body": "Plate", "name": removed_name}));
-                assert!(result.is_err(), "rename must not steal {removed_name} from RemoveCube: {result:?}; bodies: {:?}", names(&s));
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains(removed_name) && error.contains("RemoveCube"), "{error}");
-                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-                assert_eq!(s.undo.len(), undo, "a refused rename adds no undo entry");
-                assert_eq!(s.revision, revision);
-                assert_eq!(names(&s), ["Plate"]);
-                let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-                assert!((volume - 12000.0).abs() < 1e-6);
 
-                // A fresh name still works, including after a full rebuild from saved data.
-                run(&mut s, "body.rename", json!({"body": "Plate", "name": "Lid"}));
+                let renamed = run(&mut s, "body.rename", json!({"body": "Plate", "name": removed_name}));
+                assert_eq!(renamed["name"], removed_name, "{renamed}");
+                assert_eq!(names(&s), [removed_name]);
+                assert_eq!(removed_by(&s, "RemoveCube"), [format!("{removed_name} (2)")]);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()));
+                let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((volume - 12000.0).abs() < 1e-6, "the plate stays and the cube is still removed: {volume}");
+
+                // One undo step puts both names back.
                 run(&mut s, "edit.undo", json!({}));
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
                 assert_eq!(names(&s), ["Plate"]);
                 run(&mut s, "edit.redo", json!({}));
+                assert_eq!(names(&s), [removed_name]);
+
                 let mut fresh = Session::new(serde_json::from_value(serde_json::to_value(&*s.doc).unwrap()).unwrap());
                 fresh.refresh();
-                assert_eq!(names(&fresh), ["Lid"]);
+                assert_eq!(names(&fresh), [removed_name]);
                 assert!(fresh.model.results.iter().all(|r| r.error.is_none()));
+                let volume = run(&mut fresh, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((volume - 12000.0).abs() < 1e-6, "after a rebuild too: {volume}");
             }
         }
     }
 
+    /// #28147 as users meet it: a body is split, one piece removed, and the kept piece takes the
+    /// removed piece's name, the body's own.
     #[test]
-    fn renaming_a_body_cannot_take_an_inactive_removals_name() {
+    fn the_kept_piece_of_a_split_takes_the_removed_pieces_name() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [0, 0, -5], "body_name": "Shaft"}));
+        run(&mut s, "solid.split_body", json!({"body": "Shaft", "plane": "XY"}));
+        assert_eq!(names(&s), ["Shaft", "Shaft (1)"]);
+        let kept = run(&mut s, "inspect.measure", json!({"bodies": ["Shaft (1)"]}))["total"]["volume_mm3"].as_f64().unwrap();
+        run(&mut s, "solid.remove", json!({"bodies": ["Shaft"], "name": "RemoveShaft"}));
+
+        run(&mut s, "body.rename", json!({"body": "Shaft (1)", "name": "Shaft"}));
+        assert_eq!(names(&s), ["Shaft"]);
+        assert_eq!(removed_by(&s, "RemoveShaft"), ["Shaft (2)"]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - kept).abs() < 1e-6, "the kept piece stays: {volume} against {kept}");
+
+        let mut fresh = Session::new(serde_json::from_value(serde_json::to_value(&*s.doc).unwrap()).unwrap());
+        fresh.refresh();
+        assert_eq!(names(&fresh), ["Shaft"]);
+        assert!(fresh.model.results.iter().all(|r| r.error.is_none()));
+        let volume = run(&mut fresh, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - kept).abs() < 1e-6, "after a rebuild too: {volume} against {kept}");
+    }
+
+    /// A Remove past the history marker keeps its body as well: the body moves aside and the
+    /// marker stays where it was. A suppressed body can't be renamed where it is not built, so
+    /// its name stays refused.
+    #[test]
+    fn renaming_a_body_to_an_inactive_removals_name() {
         for rollback in [false, true] {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
@@ -3769,17 +3986,180 @@ mod tests {
             }
             assert_eq!(names(&s), ["Plate"]);
             let before = serde_json::to_value(&*s.doc).unwrap();
-            let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
-            assert!(error.contains("RemoveCube"), "{error}");
-            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            let result = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"}));
             if rollback {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(s.doc.marker, Some(1), "the marker stays where it was");
+                assert_eq!(names(&s), ["Base"]);
+                assert_eq!(removed_by(&s, "RemoveCube"), ["Base (2)"]);
                 run(&mut s, "timeline.rollback", json!({"position": "end"}));
+                assert_eq!(names(&s), ["Base"]);
             } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("RemoveCube"), "{error}");
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
                 run(&mut s, "timeline.suppress", json!({"features": ["Cube", "RemoveCube"], "suppressed": false}));
+                assert_eq!(names(&s), ["Plate"]);
             }
-            assert_eq!(names(&s), ["Plate"]);
             assert!(s.model.results.iter().all(|r| r.error.is_none()));
         }
+    }
+
+    /// The Rename in the browser sends a list of one (`bodies`): it takes the removed body's name
+    /// too, not `name (2)`. The renamed body stays selected, hidden and locked.
+    #[test]
+    fn a_renamed_body_keeps_its_selection_and_visibility_when_a_removed_body_moves_aside() {
+        for list in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "Base"}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+            run(&mut s, "browser.visibility", json!({"items": ["Plate"], "visible": false}));
+            s.visibility.locked_bodies.push("Plate".into());
+            run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Plate"}]}));
+            let params = if list { json!({"bodies": ["Plate"], "name": "Base"}) } else { json!({"body": "Plate", "name": "Base"}) };
+            run(&mut s, "body.rename", params);
+            assert_eq!(names(&s), ["Base"]);
+            assert_eq!(removed_by(&s, "RemoveCube"), ["Base (2)"]);
+            assert_eq!(s.selection, vec![crate::Sel::Body { name: "Base".into() }]);
+            assert_eq!(s.visibility.hidden_bodies, ["Base"]);
+            assert_eq!(s.visibility.locked_bodies, ["Base"]);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        }
+    }
+
+    /// An earlier body had the name too and a Join used it up, also while the two are suppressed.
+    /// A rename finds references by name, so moving the removed body aside would move the Join's
+    /// tool as well: the name stays refused and the design is unchanged.
+    #[test]
+    fn renaming_a_body_to_a_removed_name_an_earlier_body_had_is_refused() {
+        for suppress in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Keep"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Base", "name": "First"}),
+            );
+            run(&mut s, "solid.combine", json!({"target": "Keep", "tools": ["Base"], "operation": "join", "name": "JoinFirst"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "operation": "new", "body_name": "Plate"}),
+            );
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [60, 60, 0], "operation": "new", "body_name": "Base"}),
+            );
+            run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+            if suppress {
+                run(&mut s, "timeline.suppress", json!({"features": ["First", "JoinFirst"], "suppressed": true}));
+            }
+            assert_eq!(names(&s), ["Keep", "Plate"]);
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            for params in [json!({"body": "Plate", "name": "Base"}), json!({"bodies": ["Plate"], "name": "Base"})] {
+                let result = s.execute("body.rename", &params);
+                if params.get("body").is_some() {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("RemoveCube"), "{error}");
+                    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                    assert_eq!(names(&s), ["Keep", "Base (2)"], "a list of one takes the next free number, as before");
+                    assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+                }
+                assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            }
+            if suppress {
+                run(&mut s, "timeline.suppress", json!({"features": ["First", "JoinFirst"], "suppressed": false}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "the Join still finds its tool");
+            }
+        }
+    }
+
+    /// The body being renamed shares its name with an earlier body a Join used up. The rename
+    /// moves every reference to its old name, the Join's tool too, so with the removed body moved
+    /// aside the Join would look for a body that is not there yet: the name stays refused and the
+    /// design is unchanged.
+    #[test]
+    fn renaming_a_body_whose_name_an_earlier_body_had_to_a_removed_name_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Keep"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Plate", "name": "First"}),
+        );
+        run(&mut s, "solid.combine", json!({"target": "Keep", "tools": ["Plate"], "operation": "join", "name": "JoinFirst"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 60, 0], "operation": "new", "body_name": "Base"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "operation": "new", "body_name": "Plate"}));
+        assert_eq!(names(&s), ["Keep", "Plate"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
+        assert!(error.contains("RemoveCube"), "{error}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "the Join still finds its tool");
+        // A list of one keeps the removed body where it is.
+        run(&mut s, "body.rename", json!({"bodies": ["Plate"], "name": "Base"}));
+        assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+    }
+
+    /// A rename the user did not ask for, such as Relink's name sync, doesn't move a removed body
+    /// aside: the name stays refused and the design is unchanged.
+    #[test]
+    fn a_rename_without_moving_removed_bodies_refuses_a_removed_name() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "Base"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let error = super::rename_one(&mut s, "component.relink", "Plate", "Base", false).unwrap_err().to_string();
+        assert!(error.contains("RemoveCube"), "{error}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+    }
+
+    /// The removed body's opacity and what an Isolate will put back follow it to its new name, so
+    /// they still apply to it when the history is rolled back before its Remove.
+    #[test]
+    fn a_removed_body_keeps_its_opacity_and_isolate_state_when_it_moves_aside() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "Base"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Base"]}));
+        s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+        run(&mut s, "browser.isolate", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Base"]);
+        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+        assert_eq!(removed_by(&s, "RemoveCube"), ["Base (2)"]);
+        assert_eq!(s.visibility.opacity.bodies(), &std::collections::BTreeMap::from([("Base (2)".to_string(), 30)]));
+        assert_eq!(s.visibility.hidden_bodies, ["Base (2)"]);
+        let shown: Vec<&str> = s.visibility.before_isolate.as_ref().unwrap().shown_bodies.iter().map(String::as_str).collect();
+        assert_eq!(shown, ["Base", "Base (2)"]);
+    }
+
+    /// Two Remove features keep one name, for two bodies made at different times: which one to
+    /// move is not clear, so the name stays refused and the design is unchanged.
+    #[test]
+    fn renaming_a_body_to_a_name_two_removals_keep_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        for (x, remove) in [(60, "RemoveFirst"), (80, "RemoveSecond")] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Base"}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": remove}));
+        }
+        assert_eq!(names(&s), ["Plate"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let undo = s.undo.len();
+        let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
+        assert!(error.contains("RemoveFirst"), "{error}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert_eq!(s.undo.len(), undo, "a refused rename adds no undo entry");
+        assert_eq!(names(&s), ["Plate"]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
     #[test]

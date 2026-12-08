@@ -980,7 +980,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
-        "Measure" if command == "sheet.jog" => Role::ComboBox,
+        "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -1899,7 +1899,7 @@ form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
 form_case!(tab, "sheet.tab", []);
 form_case!(hem, "sheet.hem", ["Type", "Length", "ui.sheet_gap"]);
 form_case!(fold, "sheet.fold", ["Bend Line Position", "Angle", "Bend Radius"]);
-form_case!(jog, "sheet.jog", ["Offset", "Measure", "Bend Line Position", "Angle", "Bend Radius"]);
+form_case!(jog, "sheet.jog", ["Offset", "ui.sheet_jog.measure", "Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(unfold, "sheet.unfold", []);
 form_case!(refold, "sheet.refold", []);
 form_case!(sheet_convert, "sheet.convert", ["Rule"]);
@@ -4872,7 +4872,7 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
 
 /// #27872: a pattern started with a component selected in the Browser opens with Object Type
 /// Components and that component, not with its bodies. Bodies still holds the bodies, a selection
-/// that also holds a body opens as Bodies, and Mirror (which takes no components) is unchanged.
+/// that also holds a body opens as Bodies, and Mirror takes the component too (#8400).
 #[test]
 fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     let mut h = Harness::new();
@@ -4916,12 +4916,29 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].items, bodies);
     h.app.dialog = None;
 
-    h.app.session.selection = component;
+    h.app.session.selection = component.clone();
     h.app.start("solid.mirror");
     h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
+    assert_eq!(d.inputs[0].items, component);
+    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    // What Join was set to for bodies is not sent with components.
+    d.extra.insert("combine".into(), json!(true));
+    d.extra.insert("name".into(), json!("Twin"));
+    d.extra.insert("feature_edit_name".into(), json!("Twin"));
+    d.extra.insert("as".into(), json!("opposite_hand"));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1, json!({"plane": "YZ", "components": [first.to_string()], "as": "opposite_hand"}));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+
+    mirror_object_type(&mut h, "Bodies");
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
     assert_eq!(d.inputs[0].items, bodies);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens

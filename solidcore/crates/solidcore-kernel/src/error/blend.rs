@@ -1209,7 +1209,8 @@ pub enum BlendFailure {
     },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
-    /// (#15256): the worst distance measured was `reached` (infinite where a span's section
+    /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
+    /// worst distance measured was `reached` (infinite where a span's section
     /// could not be placed on the skin to be measured), with `stations` stations after
     /// `rounds` rounds. Not within the tolerance ([`ErrorKind::NotWithinTolerance`]): no
     /// tolerance is loosened and the skin is not kept.
@@ -4688,6 +4689,7 @@ mod tests {
     #[test]
     fn the_stage_error_is_the_source_and_the_classes_follow_the_cause_chain() {
         use crate::error::blend::NoRoomReason as R;
+        use crate::error::Remedy;
         use std::error::Error as _;
         let refusal = SolidError::blend("blend::stage", BlendFailure::NoRoom(R::BandsOverlap));
         let collapsed = Failure::new("blend::op", BlendFailure::Failed("the stage failed"))
@@ -4713,6 +4715,14 @@ mod tests {
             .caused_by(defect)
             .into_error();
         assert!(over.is_defect() && !over.is_refusal() && !over.sized());
+        // the remedy follows the same chain: a resize where the refusal decides, a report
+        // where the defect does, and the failure's own where no cause is classed
+        let remedy = |e: &SolidError| e.failure().and_then(Failure::remedy);
+        let resize = Some(Remedy::Resize { fit: None });
+        assert_eq!(remedy(&collapsed), resize);
+        assert_eq!(remedy(&stage), resize);
+        assert_eq!(remedy(&refusal), resize);
+        assert_eq!(remedy(&over), Some(Remedy::Report));
         // the message still shows the chain, as before
         assert_eq!(
             collapsed.to_string(),

@@ -9,6 +9,13 @@ use solidcraft_engine::doc::FeatureKind;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String], at: Pos2) -> bool {
     match item.id.as_str() {
+        "component.update_links" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::network_prompt::update_links_for(app, Some(vec![component]));
+            } else {
+                crate::network_prompt::update_links(app);
+            }
+        }
         "parts.resize" => {
             if let Some(component) = id_of(p, "component") {
                 crate::dialogs_part_size::open(app, component);

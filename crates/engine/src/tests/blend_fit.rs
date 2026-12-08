@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use solidcraft_derive::json;
+use solidcraft_kernel::api::DisplayPlan as _;
 
 use super::{run, volume};
 use crate::Session;
@@ -834,6 +835,49 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
         let meshed = plan.faces_with_triangles(body.face_count());
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812) certified: the rim's round along the first
+/// round, where the sliver runs down to its lowest, was refused as cutting the part in pieces.
+/// At one of its 32 sections the plane solve had found a ball touching the faces' extensions
+/// about 32 mm from the edge (the band's own section there lies about 6 mm out, as at its
+/// neighbours), and that ball's section lies wholly outside the part. The part is not cut
+/// there: the round with Certify geometry off builds one valid body through the same place.
+/// Certified, the rim is no longer refused as cutting the part.
+#[test]
+fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let cuts: Vec<String> = s
+        .model
+        .results
+        .iter()
+        .filter_map(|r| r.error.as_ref().filter(|e| e.contains("cut the part in pieces")).map(|e| format!("{}: {e}", r.name)))
+        .collect();
+    assert!(cuts.is_empty(), "{cuts:?}");
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
+/// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
+/// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
+/// and the rim's crossing station sits there; the definition's enclosure over a box across that
+/// line was refused at the order the certificate needs, at every budget, so both rounds failed
+/// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
+/// builds and every body passes the check.
+#[test]
+fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let names: Vec<&str> = s.model.results.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"Fillet3") && names.contains(&"Fillet4"), "{names:?}");
+    let state = s.model.state();
+    for b in &state.bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+    }
 }
 
 /// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
