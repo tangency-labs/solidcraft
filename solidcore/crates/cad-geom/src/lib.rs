@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine;
+pub mod chain;
 pub mod constraint;
 pub mod det;
 pub mod eigen;
