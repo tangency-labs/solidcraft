@@ -6,6 +6,8 @@
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
+# Git for Windows reports a Windows path; the Unix tools below need its POSIX form.
+if command -v cygpath >/dev/null 2>&1; then root=$(cygpath -u "$root"); fi
 tmp=$(mktemp -d)
 # Cleanup never changes the result of the check. A background git process (auto gc, maintenance) can
 # still be writing into .git when this runs ("rm: cannot remove .git: Directory not empty"), so retry
