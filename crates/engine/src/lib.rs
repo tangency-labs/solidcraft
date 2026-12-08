@@ -1655,6 +1655,8 @@ pub(crate) struct Checkpoint {
     sketch_entry: Option<SketchEntry>,
     /// Annotate mode then, with its history.
     annotating: Option<cmd::annotation_mode::AnnotateEntry>,
+    /// Assemble mode then: the document it was entered in.
+    assembling: Option<String>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
@@ -5315,6 +5317,7 @@ impl Session {
             sketching_view: self.sketching_view,
             sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
             annotating: self.annotating.clone(),
+            assembling: self.assembling.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
@@ -5388,6 +5391,7 @@ impl Session {
         }
         self.sketch_entry = c.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
         self.annotating = c.annotating;
+        self.assembling = c.assembling;
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;

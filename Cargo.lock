@@ -7182,6 +7182,7 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "image",
