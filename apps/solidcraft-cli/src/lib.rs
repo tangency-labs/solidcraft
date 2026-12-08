@@ -2042,10 +2042,14 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `mcp setup`: add the server to each installed AI client, with this program's own path.
+/// `mcp setup`: add the server to each installed AI client, with the path that runs this CLI
+/// again ([`program`]): under a package's launcher (`solidcraft --cli`) that is the launcher, not
+/// the app's executable, which would open the window (#29089).
 fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
     use solidcraft_engine::agent_setup as setup;
-    let exe = setup::lasting_cli(&setup::current_exe()?).ok_or(setup::NO_LASTING_CLI)?;
+    let program = program()?;
+    let cli = setup::plain_path(&program.canonicalize().unwrap_or(program));
+    let exe = setup::lasting_cli(&cli).ok_or(setup::NO_LASTING_CLI)?;
     let (lines, ok) = setup::setup(args, &setup::Env::from_process(), &exe)?;
     for l in lines {
         println!("{l}");
