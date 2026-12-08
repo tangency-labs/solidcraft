@@ -4,11 +4,13 @@
 //! transcendental methods of `std`. `std` calls the platform's C math library: Apple's libm, glibc
 //! (whose `x86_64` build picks an FMA variant by CPU), the MSVC CRT and wasm's libm round some
 //! arguments differently, by one to a few ulps, so the same design built on two machines could
-//! differ. These call the `libm` crate instead (#13866): a pure-Rust port of musl's libm (most of it
-//! from FreeBSD's msun; `cbrt` from CORE-MATH, correctly rounded). It is plain IEEE 754 `f64`
-//! arithmetic, which Rust never contracts into FMA or evaluates at a wider precision on `x86_64`,
-//! `aarch64` or `wasm32`. Its only per-architecture code is `sqrt`, `fma`, `rint`, `floor`, `ceil`,
-//! `trunc` and `fabs`, which are exact on every one of them, so every platform gets the same bits.
+//! differ. These call the `libm` crate instead (#13866): a pure-Rust port of musl's libm (most
+//! of it from FreeBSD's msun; `cbrt` from CORE-MATH, correctly rounded). `atan2` is this
+//! crate's own (`det/atan2.rs`), within one ulp where the libm crate's is off by up to 1.44.
+//! Both are plain IEEE 754 `f64` arithmetic, which Rust never contracts into FMA or evaluates at
+//! a wider precision on `x86_64`, `aarch64` or `wasm32`. The libm crate's only per-architecture
+//! code is `sqrt`, `fma`, `rint`, `floor`, `ceil`, `trunc` and `fabs`, which are exact on every
+//! one of them, so every platform gets the same bits.
 //! `tests/det_bits.rs` pins a table of results, bit for bit, and CI runs it on Linux, macOS,
 //! Windows and wasm32. NaN results compare as NaN, not by payload: wasm does not fix a NaN's bits.
 //!
@@ -18,6 +20,8 @@
 //! `0.0`; a value that must not depend on the sign of a zero compares instead.)
 //!
 //! Not upstream (SMLib calls the platform's C library). Deviations: none. No recursion.
+
+mod atan2;
 
 /// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
 #[inline]
@@ -75,11 +79,13 @@ pub fn atan(x: f64) -> f64 {
     libm::atan(x)
 }
 
-/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first).
+/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first), within one ulp
+/// (the libm crate's own is off by up to 1.44 ulp; `det/atan2.rs` carries the quotient in two
+/// doubles and rounds once).
 #[inline]
 #[must_use]
 pub fn atan2(y: f64, x: f64) -> f64 {
-    libm::atan2(y, x)
+    atan2::atan2(y, x)
 }
 
 /// `sinh x`.

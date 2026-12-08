@@ -450,9 +450,9 @@ const BINARY_BITS: [[u64; 18]; 5] = [
     [
         0x3fe921fb54442d18, 0xc002d97c7f3321d2, 0x400921fb54442d18, 0xc00921fb54442d18,
         0x3fe4978fa3269ee1, 0x0000000000000000, 0x3ff5368c951e9cfd, 0x40046dc09ec29433,
-        0xbfe2d0ead6066395, 0xbff5368c951e9cfd, 0x3fa09e170c5ddc6e, 0x3f40624dbc099a55,
+        0xbfe2d0ead6066395, 0xbff5368c951e9cfd, 0x3fa09e170c5ddc6f, 0x3f40624dbc099a55,
         0x3ee4f93ef93fa94f, 0x3fe921fb54442d18, 0x3fe6d33a19bdb315, 0x3f8686ef76e2510c,
-        0xbfd9e9bf3d20dc70, 0x400883034db83ada,
+        0xbfd9e9bf3d20dc71, 0x400883034db83ada,
     ],
     // powf
     [
