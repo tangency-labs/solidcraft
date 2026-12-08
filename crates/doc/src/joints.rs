@@ -1633,6 +1633,16 @@ fn component_bodies<'a>(doc: &Document, st: &'a ModelState, component: u64) -> V
     st.bodies.iter().filter(|b| doc.model_body_component(b) == component).collect()
 }
 
+/// [`component_bodies`] of every component at once, in model order: the timeline is looked up
+/// once, not once per body for each side that needs a component's bodies.
+fn bodies_by_component<'a>(doc: &Document, st: &'a ModelState) -> HashMap<u64, Vec<&'a crate::ModelBody>> {
+    let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+    for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+        groups.entry(owner).or_default().push(body);
+    }
+    groups
+}
+
 /// The component an occurrence places (0 for the root).
 fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     if occ == 0 {
@@ -1775,6 +1785,28 @@ fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     bodies_for: &impl Fn(u64) -> B,
 ) -> Result<Mat> {
     origin_frame(doc, st, o, false, bodies_for, &Params::new(doc))
+}
+
+/// [`resolve_origin`] for many origins of one model state, as the solver resolves them: the
+/// bodies grouped by component once (when an origin first needs them) and the parameter values
+/// worked out once, rather than the whole model searched again for every origin.
+pub struct OriginResolver<'a> {
+    doc: &'a Document,
+    st: &'a ModelState,
+    by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    params: Params<'a>,
+}
+
+impl<'a> OriginResolver<'a> {
+    pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
+        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+    }
+
+    /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
+    pub fn resolve(&self, o: &JointOrigin) -> Result<Mat> {
+        let bodies_for = |comp| self.by_component.get_or_init(|| bodies_by_component(self.doc, self.st)).get(&comp).into_iter().flatten().copied();
+        origin_frame(self.doc, self.st, o, false, &bodies_for, &self.params)
+    }
 }
 
 /// What `resolve_origin`, `resolve_origin_as_designed` and `resolve_origin_with` share: the
@@ -4077,13 +4109,7 @@ fn build<'a>(
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
     // Only geometry snaps need body identities. Group bodies once per solve, in model order,
     // so checking one joint side does not search the timeline for every unrelated body.
-    let by_component = LazyCell::new(|| {
-        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
-        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
-            groups.entry(owner).or_default().push(body);
-        }
-        groups
-    });
+    let by_component = LazyCell::new(|| bodies_by_component(doc, st));
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {

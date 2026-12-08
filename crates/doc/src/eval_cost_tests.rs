@@ -435,6 +435,69 @@ fn joint_face_measurements_never_follow_a_replaced_body_or_stale_offset() {
     assert_eq!(work.joint_faces, 0, "offsets are applied after the shared face measurements");
 }
 
+/// A parameter sweep resolves every joint origin of the design at each value (#28891): one
+/// resolver groups the bodies by component once, where `resolve_origin` searches every body of
+/// the model, and the timeline for each, for every origin. Same frames to the bit, same errors.
+#[test]
+fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_origin() {
+    use crate::joints::{JointOrigin, OriginResolver, Snap};
+    let mut doc = Document::new("many parts");
+    let mut parts = Vec::new();
+    for k in 0..6 {
+        let part = doc.add_component(Some(&format!("Part {k}")), 0).unwrap();
+        blocks_with_cuts(&mut doc, part, 3, 1);
+        parts.push((part, doc.occurrences.iter().find(|o| o.component == part).unwrap().id));
+    }
+    blocks_with_cuts(&mut doc, 0, 20, 0);
+    parts.push((0, 0));
+    // Faces and edges picked on, beside and far from each part's blocks (one not finite), a
+    // point, a face name that is gone and an occurrence that is gone.
+    let mut origins = Vec::new();
+    for &(part, occ) in &parts {
+        let y = 100.0 * part as f64;
+        for pick in [Vec3::new(5.0, y + 5.0, 4.0), Vec3::new(25.0, y + 5.0, 0.0), Vec3::new(1e6, y, 0.0), Vec3::new(f64::NAN, y, 0.0)] {
+            origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None }));
+            origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
+        }
+        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
+        origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None }));
+    }
+    origins.push(JointOrigin::new(9999, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None }));
+    let same = |a: &Result<Mat>, b: &Result<Mat>| match (a, b) {
+        (Ok(a), Ok(b)) => a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()),
+        (Err(a), Err(b)) => a.to_string() == b.to_string(),
+        _ => false,
+    };
+    // Each way on its own evaluation, so that neither reads frames the other kept.
+    let (mut old_model, mut new_model) = (Model::new(), Model::new());
+    old_model.evaluate(&doc);
+    new_model.evaluate(&doc);
+    let (old_st, new_st) = (old_model.state(), new_model.state());
+    let old: Vec<_> = origins.iter().map(|o| joints::resolve_origin(&doc, &old_st, o)).collect();
+    let resolver = OriginResolver::new(&doc, &new_st);
+    let new: Vec<_> = origins.iter().map(|o| resolver.resolve(o)).collect();
+    for ((o, a), b) in origins.iter().zip(&old).zip(&new) {
+        assert!(same(a, b), "{o:?}: {a:?} against {b:?}");
+    }
+    assert!(old.iter().filter(|r| r.is_ok()).count() > 20 && old.iter().filter(|r| r.is_err()).count() > 5, "{old:?}");
+    // Once the frames are kept, the old way still searches the timeline for every body of the
+    // model for each origin on a body; the resolver not once.
+    let found: Vec<_> = origins.iter().zip(&old).filter(|(o, r)| r.is_ok() && !matches!(o.snap, Snap::Point { .. })).map(|(o, _)| o).collect();
+    let before = counted(|| {
+        for o in &found {
+            let _ = joints::resolve_origin(&doc, &old_st, o);
+        }
+    });
+    let resolver = OriginResolver::new(&doc, &old_st);
+    let after = counted(|| {
+        for o in &found {
+            let _ = resolver.resolve(o);
+        }
+    });
+    assert!(before.feature_searches >= found.len() * old_st.bodies.len(), "{before:?}");
+    assert_eq!(after.feature_searches, 0, "{after:?}");
+}
+
 /// Every solve of a drag resolves its edge origins again: they share the joint faces' one
 /// measurement, as a face origin does, instead of tessellating the whole body each time.
 #[test]
