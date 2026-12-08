@@ -769,6 +769,12 @@ impl HeldBody for Loopback {
         Some(self.body.is_surface())
     }
 
+    fn geometry_bytes(&self) -> Option<usize> {
+        // Its geometry is its record, charged as solidcore charges its own body's
+        // ([`Body::retained_bytes`]): a placed copy by its part's record, unmoved.
+        Some(self.body.record.topology().heap_bytes().saturating_add(std::mem::size_of::<solidcore_record::brep::Brep>()))
+    }
+
     fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
         let made = self.body.mesh(&crate::MeshTolerance { chord, angle });
         Some(made.map(held_mesh).map_err(BackendError::from))
@@ -1073,17 +1079,24 @@ mod tests {
         }
     }
 
-    /// The evaluation cache weighs a held body by the topology its kernel gives, with no record
-    /// made. solidcore's own body is charged that same topology plus what its record holds
-    /// (#19629), so the two differ by exactly the record's heap and the `Brep` itself.
+    /// The evaluation cache weighs a held body by the topology its kernel gives and the bytes its
+    /// kernel keeps for its geometry, with no record made. The loopback keeps solidcore's body,
+    /// so the held body costs what solidcore's own body costs (#19629), splines included.
     #[test]
-    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+    fn a_held_body_is_weighed_by_its_topology_and_geometry_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
-        let held = hold(drilled.clone());
-        let record = drilled.record().heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>();
-        assert_eq!(held.retained_bytes() + record, drilled.retained_bytes());
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        // A variable round's face is a spline: charged its knots and control points, held or not.
+        let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
+        assert!(round.record().faces.iter().any(|f| matches!(
+            f.nurbs.as_ref().unwrap_or(&f.surface),
+            solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+        )));
+        for (what, solid) in [("drilled box", drilled), ("variable round", round)] {
+            let held = hold(solid.clone());
+            assert_eq!(held.retained_bytes(), solid.retained_bytes(), "{what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

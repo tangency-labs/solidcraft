@@ -98,6 +98,12 @@ pub enum Proof {
     /// `cone_net_residual_within`): the residual every trim-image gap on the face adds, asked
     /// again for each trim a face move carries, kept or not (#21609).
     ConeNetResidual = 5,
+    /// A face's offset by a distance proved neither to collapse nor to fold over the face (the
+    /// shell's fold test, `refuse_singular_or_folding_offset` in solidcore-offset, keyed by
+    /// `query::face::key_of_face`): only a pass
+    /// is kept. A shell the body check refuses is built again certified, and that build asked
+    /// the same faces the same test.
+    OffsetFold = 6,
 }
 
 /// The kernel's store of answers (see the module documentation).

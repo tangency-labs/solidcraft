@@ -9,15 +9,19 @@
 #![forbid(unsafe_code)]
 
 pub mod affine;
+pub mod chain;
 pub mod constraint;
+pub mod cylinder;
 pub mod det;
 pub mod eigen;
 pub mod exact;
+pub mod forms;
 pub mod frame;
 pub mod interval;
 pub mod mass;
 pub mod planar;
 pub mod ray_frame;
+pub mod run;
 pub mod values;
 pub mod vector;
 
