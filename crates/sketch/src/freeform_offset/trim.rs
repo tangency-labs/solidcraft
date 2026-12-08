@@ -755,7 +755,21 @@ fn arc_pieces(raw: &Raw, arc: &Arc) -> Result<Vec<(usize, f64, f64)>> {
 /// and halves only the spans whose certificate fails, refitting until every span passes:
 /// sharp bends (a fold's neighbourhood, a set-aside tail) get dense nodes, the rest stays
 /// sparse. `first` and `last` are its exact end nodes.
-fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, periodic: bool, divisions: u32, work: &mut usize) -> Result<Out> {
+///
+/// `fewer_than`: a fit that would hold that many nodes or more is of no use to the caller (it
+/// keeps another fit unless this one holds fewer), so the refinement stops there with an error
+/// instead of certifying on. Spans are only ever halved, so the count never comes back down.
+#[allow(clippy::too_many_arguments)]
+fn fit_run(
+    raw: &Raw,
+    run: &[(usize, f64, f64)],
+    first: Vec2,
+    last: Vec2,
+    periodic: bool,
+    divisions: u32,
+    fewer_than: Option<usize>,
+    work: &mut usize,
+) -> Result<Out> {
     let segs = run
         .iter()
         .map(|(i, _, _)| match raw.piece(*i)? {
@@ -778,6 +792,9 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, period
         .collect();
     let mut failure = bad("offset arc could not be fitted");
     for _ in 0..32 {
+        if fewer_than.is_some_and(|cap| spans.len() + 1 >= cap) {
+            return Err(bad("the offset fit through nodes holds no fewer points than the other fit"));
+        }
         if spans.len() + 1 >= crate::MAX_SPLINE_POINTS {
             return Err(bad(&format!("the offset needs too many spline nodes to stay within {OFFSET_TOLERANCE} mm: {failure}")));
         }
@@ -916,7 +933,7 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
                 // first: the other is fitted only when it fails, as the rebuild keeps the form.
                 let out = match held.get(outs.len()) {
                     Some(CurveKind::Spline { control: true, .. }) => hermite_run(raw, run, node, next, work).ok(),
-                    Some(CurveKind::Spline { control: false, .. }) => fit_run(raw, run, node, next, false, 1, work).ok(),
+                    Some(CurveKind::Spline { control: false, .. }) => fit_run(raw, run, node, next, false, 1, None, work).ok(),
                     _ => None,
                 };
                 if let Some(out) = out {
@@ -925,8 +942,10 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
                     start = end;
                     continue;
                 }
+                // The fit through nodes is kept only when it holds fewer points than the Hermite
+                // one, so it stops refining once it cannot.
                 let hermite = hermite_run(raw, run, node, next, work);
-                let through = fit_run(raw, run, node, next, false, 1, work);
+                let through = fit_run(raw, run, node, next, false, 1, hermite.as_ref().ok().map(size), work);
                 let out = match (hermite, through) {
                     (Ok(a), Ok(b)) => {
                         if size(&b) < size(&a) {
@@ -937,11 +956,11 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
                     }
                     (Ok(a), Err(_)) => a,
                     (Err(_), Ok(b)) => b,
-                    (Err(_), Err(_)) => fit_run(raw, run, node, next, false, 2, work)?,
+                    (Err(_), Err(_)) => fit_run(raw, run, node, next, false, 2, None, work)?,
                 };
                 outs.push(out);
             } else {
-                outs.push(fit_run(raw, run, node, next, periodic, 2, work)?);
+                outs.push(fit_run(raw, run, node, next, periodic, 2, None, work)?);
             }
         }
         node = next;
@@ -1035,17 +1054,19 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
                 continue;
             }
             // Either certificate proves a span: the Hermite one where the fit is close over a
-            // long span, the chord one ([`certify`]) where the curves bend a lot but little.
-            let proven = certify_hermite(&range, &cubic, raw.d, FIT_TOLERANCE, work).is_ok()
-                || [false, true].into_iter().any(|align_midpoints| {
-                    match certify(&range, &cubic, raw.d, Certificate { tolerance: FIT_TOLERANCE, align_midpoints }, 0, work) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            failure = error;
-                            false
-                        }
+            // long span, the chord one ([`certify`]) where the curves bend a lot but little. The
+            // chord one goes first: it is the cheaper of the two, and the Hermite one fails on
+            // most spans only after all its levels. A span is proven when either passes, so the
+            // order changes only the time.
+            let proven = [false, true].into_iter().any(|align_midpoints| {
+                match certify(&range, &cubic, raw.d, Certificate { tolerance: FIT_TOLERANCE, align_midpoints }, 0, work) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure = error;
+                        false
                     }
-                });
+                }
+            }) || certify_hermite(&range, &cubic, raw.d, FIT_TOLERANCE, work).is_ok();
             if proven {
                 proven_spans.push((key, cubic));
             } else {
@@ -1491,6 +1512,18 @@ fn verify_trimmed(fitted: &[Fitted]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the plain offset folds at one of a few points of each piece (32 per piece, evenly):
+/// the distance at least the radius of the bend there on the offset's side. A point found is a
+/// fold; a fold between the points is not looked for (the caller then goes on as if none).
+fn folds_at_a_sample(raw: &Raw) -> bool {
+    const PER: usize = 32;
+    let n = raw.pieces.len();
+    (0..=n * PER).any(|j| {
+        let u = (j as f64 / PER as f64).min(raw.span());
+        matches!(raw.local(u), Ok(Some((_, k))) if raw.d * k >= 1.0)
+    })
+}
+
 /// The tightest bend on the offset side (radius and the source point there), if the
 /// distance is larger than it.
 fn tightest_fold(raw: &Raw, us: &[f64]) -> Option<(f64, Vec2)> {
@@ -1572,8 +1605,12 @@ impl Sketch {
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         // A fold stops the compact fit's certificate and a crossing its proof that it is simple:
         // either leaves it to the offsets below.
+        // A plain offset that folds runs backwards there, which no compact fit certifies: it
+        // refined until it ran out of nodes (40-50 ms) before the offsets below made the result.
+        // Checked at a few points of each piece; a fold between them is left to the fit as before.
+        let folds = Raw::chain(self, &[(source, forward)], distance).is_ok_and(|raw| folds_at_a_sample(&raw));
         let mut compact = self.clone();
-        if let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
+        if !folds && let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
             *self = compact;
             return Ok(FreeformOffsetOutput::Unlinked(curves));
         }

@@ -418,6 +418,11 @@ pub(crate) struct ProfileRoles<'a> {
 pub(crate) struct ThinWallRoles {
     pub curves: Vec<String>,
     pub distances: [f64; 2],
+    /// The free-form pieces of the wall's outline with the curve (index in `curves`) each is an
+    /// offset of and its side, true for the left (`solidcraft_sketch::offset_owners`): named
+    /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
+    /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
+    pub owners: Vec<(cad_values::Seg2, usize, bool)>,
 }
 
 impl<'a> ProfileRoles<'a> {
@@ -441,7 +446,16 @@ impl<'a> ProfileRoles<'a> {
             }
             match self.thin {
                 // A thin wall's side beside its curve (the other side may lie on it).
-                Some(thin) if drawn.is_empty() => curves.find_offset(segment, &thin.curves, thin.distances),
+                Some(thin) if drawn.is_empty() => {
+                    let mut found = curves.find_offset(segment, &thin.curves, thin.distances);
+                    if found.is_empty()
+                        && let Some((_, k, left)) = thin.owners.iter().find(|(s, _, _)| s == *segment)
+                        && let Some(id) = thin.curves.get(*k)
+                    {
+                        found.push(format!("wall:{id}:{}", if *left { "left" } else { "right" }));
+                    }
+                    found
+                }
                 _ => drawn,
             }
         };

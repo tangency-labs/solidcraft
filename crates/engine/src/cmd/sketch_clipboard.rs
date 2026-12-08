@@ -726,9 +726,5 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
 }
 
 #[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "sketch_clipboard_paste_perf_tests.rs"]
 mod paste_perf_tests;

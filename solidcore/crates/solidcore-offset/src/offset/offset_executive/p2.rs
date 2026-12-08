@@ -329,7 +329,41 @@ fn make_shell_edges_exact(
 /// works. Both rest on one search for the face's least radius on the displaced side
 /// ([`crate::offset::construction::sheets::least_wall`]), made once. A base that is no NURB
 /// has nothing to prove.
+///
+/// A pass is proved once per face content, base, distance and resolution (check-once): it is
+/// kept in the kernel's certificates ([`crate::geom::certificates::Proof::OffsetFold`]), so the
+/// certified build of a shell the body check refused reads it instead of searching the face
+/// again. A refusal is not kept: it is proved again, with its report.
 fn refuse_singular_or_folding_offset(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::geom::certificates::{proved_once, Proof, Rigor};
+    use crate::query::face::key_of_face;
+    let distance = offset.offset_distance();
+    let resolution = original.tolerance();
+    let key = key_of_face(
+        kernel,
+        Proof::OffsetFold,
+        original,
+        face,
+        offset.base_surface(),
+        &[distance, resolution],
+    );
+    // the test reads the face, its base and the two numbers, and no setting of the kernel's but
+    // its tolerances and fixes (in the key), so a pass is proved whatever "Certify geometry" says
+    proved_once(kernel, key, Rigor::Proved, || {
+        prove_offset_neither_collapses_nor_folds(kernel, original, face, offset, operation)
+            .map(|()| 1.0)
+    })
+    .map(|_| ())
+}
+
+/// [`refuse_singular_or_folding_offset`]'s proof, run where no pass is kept.
+fn prove_offset_neither_collapses_nor_folds(
     kernel: &Kernel,
     original: &Brep,
     face: FaceId,
@@ -5071,6 +5105,65 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
+
+    /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
+    /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass
+    /// (one more hit, no new proof); another distance is proved anew. A kernel that keeps no
+    /// memo proves every time and gives the same answer.
+    #[test]
+    fn a_faces_fold_test_is_proved_once_for_its_content() {
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::surface::p2::SurfaceKind;
+        let mut k = Kernel::default();
+        let brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let side = bp1::faces(&brep, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                !matches!(
+                    face::surface(&brep, f).unwrap().unwrap().kind(),
+                    SurfaceKind::Plane(_)
+                )
+            })
+            .expect("a cylinder has a curved side");
+        let base = face::surface(&brep, side).unwrap().unwrap().clone();
+        let offset = |d: f64| OffsetSurface::new(&k, d, base.clone(), true, 0).unwrap();
+        let counts = |k: &Kernel| {
+            k.certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counts()
+        };
+        let (hits, proofs) = counts(&k);
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(counts(&k), (hits, proofs + 1), "the first ask proves");
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 1),
+            "the same ask reads the pass"
+        );
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.75), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 2),
+            "another distance proves anew"
+        );
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        for _ in 0..2 {
+            refuse_singular_or_folding_offset(&off, &brep, side, &offset(0.5), "test").unwrap();
+        }
+        assert_eq!(counts(&off), (0, 0), "no memo: nothing kept or read");
+    }
 
     /// `faceuse_offset` offsets a box face's plane: a plane parallel to it, `distance` away.
     #[test]
