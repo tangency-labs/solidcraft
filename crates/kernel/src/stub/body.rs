@@ -976,6 +976,87 @@ impl Body {
     pub fn face_plane_band(&self, _face: usize, _zone: f64) -> Result<Option<f64>> {
         refused("a face's band about its plane")
     }
+
+    /// The mesh of `plan`, a plan [`Body::mesh_plan_shared`] made of this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no plan.
+    pub fn mesh_of(&self, _plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        refused("a mesh of a plan")
+    }
+
+    /// The body's tessellation plan at `t`, shared.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_shared(&self, _t: &MeshTolerance) -> Result<Arc<solidcraft_kernel_api::TessPlan>> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_shared`] and its mesh.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// The display plan a GPU viewport evaluates at `t`: none in the stub build, whose faces are
+    /// numbered canonically rather than as the holding kernel's plan numbers them, so the viewport
+    /// draws the body's mesh, as the solidcore build does for such a body.
+    #[must_use]
+    pub fn display_plan(&self, _t: &MeshTolerance) -> Option<Arc<dyn solidcraft_kernel_api::DisplayPlan>> {
+        None
+    }
+
+    /// The fan diagonals of a mesh body: none, as the stub build has no mesh bodies.
+    #[must_use]
+    pub fn fan_diagonals(&self) -> Option<&[[u32; 2]]> {
+        None
+    }
+
+    /// Each edge's two ends, in record order.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no edge's curve.
+    pub fn edge_ends(&self, _tol: f64) -> Result<Vec<[Vec3; 2]>> {
+        refused("edge ends")
+    }
+
+    /// How far `q` lies from `p` measured across a surface whose nearest point to `p` is `foot`:
+    /// unanswered (NaN) in the stub build.
+    #[must_use]
+    pub fn distance_across_surface(_p: Vec3, _foot: Vec3, _q: Vec3) -> f64 {
+        unanswered("distance_across_surface", f64::NAN)
+    }
+
+    /// A flat mesh body from packed coordinates, with its shared-vertex source.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no body.
+    pub fn from_packed_flat_mesh_indexed(_positions: Arc<[f64]>, _triangles: Arc<[u32]>) -> Result<(Body, Vec<f64>, Vec<u32>)> {
+        refused("a mesh body")
+    }
+
+    /// A mesh body from the packed coordinates, corner normals and fan diagonals a design stores.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no body.
+    pub fn from_packed_mesh_with_fan_diagonals(
+        _positions: &[[f64; 3]],
+        _triangles: &[[u32; 3]],
+        _normals: &[[f64; 9]],
+        _fan_diagonals: &[u32],
+    ) -> Result<Body> {
+        refused("a mesh body")
+    }
+}
+
+/// `plan` moved by the rotation and translation `m`. The stub build makes no plan
+/// ([`Body::mesh_plan_shared`] refuses), so none reaches this; it gives `plan` back unmoved.
+#[must_use]
+pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, _m: &[[f64; 4]; 4]) -> solidcraft_kernel_api::TessPlan {
+    unanswered("transformed_plan", plan.clone())
 }
 
 /// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
