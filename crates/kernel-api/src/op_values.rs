@@ -506,3 +506,11 @@ pub struct Taper {
     pub start: Vec3,
     pub spline: RadiusSpline,
 }
+
+/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
+/// or a chain of 3D sketch curves ([`crate::PointPath`]).
+#[derive(Clone, Debug)]
+pub enum SpaceLoftSection {
+    Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
+    Space(crate::PointPath),
+}

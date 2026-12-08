@@ -5,7 +5,7 @@
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, Taper};
+use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -1655,4 +1655,46 @@ pub fn piece_spans(_piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// `loft_sheet_space_with_rails` where the pieces of one drawn curve are one curve for the loft:
+/// `joins[s]` says which pieces of a planar section `s` come from the sketch curve of the piece
+/// before them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+    refused("loft sheet space with rails joined")
+}
+
+/// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_space_with_rails_legacy_sides(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+) -> Result<Body> {
+    refused("loft sheet space with rails legacy sides")
+}
+
+/// A loft blend's sections read off bodies, as solidcore's adapter's `loft_blend` module names
+/// them.
+pub mod loft_blend {
+    use solidcraft_kernel_api::op_values::Frame;
+    use solidcraft_kernel_api::record::Vec3;
+
+    use super::super::body::{Body, refused};
+    use crate::Result;
+
+    /// The frames along the chain of `edges` of `body` a loft blend leaves from, `stations` of
+    /// them, leaving towards `leave`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_frames(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
+        refused("loft blend section frames")
+    }
 }

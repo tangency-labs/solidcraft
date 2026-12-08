@@ -1823,13 +1823,7 @@ pub fn loft_sheet_square_ends(
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
-/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
-/// or a chain of 3D sketch curves ([`crate::PointPath`]).
-#[derive(Clone, Debug)]
-pub enum SpaceLoftSection {
-    Planar { plane: Plane, segs: Vec<Seg2> },
-    Space(crate::PointPath),
-}
+pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
 /// sketch sections), all open, following 1…16 guide rails (`fit` saying how they reshape the
