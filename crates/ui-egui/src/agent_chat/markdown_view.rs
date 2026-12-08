@@ -1,5 +1,5 @@
 //! An assistant's text as the panel shows it: Markdown (paragraphs, headings, lists, quotes,
-//! fenced code, bold, italic, code, links), parsed by [`super::markdown`].
+//! fenced code, rules, and bold, italic, code and link spans), parsed by [`super::markdown`].
 //!
 //! Parsing and laying out a long reply every frame would show in the frame time while it streams,
 //! so the parsed blocks are kept per conversation item and parsed again only when its text
@@ -10,11 +10,38 @@ use crate::ui_kit::type_face::RichTextExt as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use super::entity_links::{EntityIndex, EntityRef};
 use super::markdown::{self, Block, Span};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Margin, RichText, Stroke, vec2};
 
 use solidcraft_theme::Tokens;
+
+/// Hover and click outcome from rendering an assistant Markdown message with entity links.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct LinkInteraction {
+    pub hovered: Option<EntityRef>,
+    pub clicked: Option<EntityRef>,
+}
+
+impl LinkInteraction {
+    fn merge(&mut self, other: Self) {
+        if self.hovered.is_none() {
+            self.hovered = other.hovered;
+        }
+        if self.clicked.is_none() {
+            self.clicked = other.clicked;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MatchedSpan {
+    /// Character range in the laid-out [`egui::Galley`] text.
+    start: usize,
+    end: usize,
+    entity: EntityRef,
+}
 
 /// The parsed blocks of `src`, kept in the context's temporary memory under `slot` (the item's
 /// index) and replaced when the text changes.
@@ -33,30 +60,129 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
     parsed
 }
 
-fn job(ui: &egui::Ui, spans: &[Span], size: f32, color: Color32) -> LayoutJob {
+fn job(
+    ui: &egui::Ui,
+    spans: &[Span],
+    size: f32,
+    color: Color32,
+    entities: Option<&EntityIndex>,
+    hovered_range: Option<(usize, usize)>,
+) -> (LayoutJob, Vec<MatchedSpan>) {
     let t = Tokens::get();
     let mut j = LayoutJob::default();
     j.wrap.max_width = ui.available_width();
     let base = FontId::proportional(size);
+    let mut matches = Vec::new();
+    let mut char_offset = 0usize;
+
+    let append_slice = |j: &mut LayoutJob, char_offset: &mut usize, text: &str, fmt: TextFormat| {
+        if text.is_empty() {
+            return;
+        }
+        *char_offset += text.chars().count();
+        j.append(text, 0.0, fmt);
+    };
+
+    let append_prose = |j: &mut LayoutJob, matches: &mut Vec<MatchedSpan>, char_offset: &mut usize, text: &str, normal: TextFormat| {
+        let Some(index) = entities.filter(|idx| !idx.is_empty()) else {
+            append_slice(j, char_offset, text, normal);
+            return;
+        };
+        let found = index.find_in_prose(text);
+        if found.is_empty() {
+            append_slice(j, char_offset, text, normal);
+            return;
+        }
+        let mut cursor = 0usize;
+        for (start, end, entity) in found {
+            if start > cursor {
+                append_slice(j, char_offset, &text[cursor..start], normal.clone());
+            }
+            let slice = &text[start..end];
+            let c_start = *char_offset;
+            let c_end = c_start + slice.chars().count();
+            let link_fmt = if hovered_range == Some((c_start, c_end)) {
+                TextFormat { color: t.accent, underline: Stroke::new(1.0, t.accent), ..normal.clone() }
+            } else {
+                TextFormat { color: normal.color, underline: Stroke::new(1.0, t.text_dim.gamma_multiply(0.35)), ..normal.clone() }
+            };
+            append_slice(j, char_offset, slice, link_fmt);
+            matches.push(MatchedSpan { start: c_start, end: c_end, entity: entity.clone() });
+            cursor = end;
+        }
+        if cursor < text.len() {
+            append_slice(j, char_offset, &text[cursor..], normal);
+        }
+    };
+
     for s in spans {
         let plain = TextFormat { font_id: base.clone(), color, ..Default::default() };
         match s {
-            Span::Text(x) => j.append(x, 0.0, plain),
-            Span::Bold(x) => j.append(x, 0.0, TextFormat { font_id: crate::ui_kit::type_face::semibold(size), color: t.text, ..plain }),
-            Span::Italic(x) => j.append(x, 0.0, TextFormat { italics: true, ..plain }),
-            Span::Code(x) => {
-                j.append(x, 0.0, TextFormat { font_id: FontId::monospace(size - (t.font_button - t.font_body)), background: t.field, ..plain })
+            Span::Text(x) => append_prose(&mut j, &mut matches, &mut char_offset, x, plain),
+            Span::Bold(x) => {
+                let bold = TextFormat { font_id: crate::ui_kit::type_face::semibold(size), color: t.text, ..plain };
+                append_prose(&mut j, &mut matches, &mut char_offset, x, bold);
             }
-            Span::Link { label, .. } => j.append(label, 0.0, TextFormat { color: t.accent, underline: Stroke::new(1.0, t.accent), ..plain }),
+            Span::Italic(x) => append_slice(&mut j, &mut char_offset, x, TextFormat { italics: true, ..plain }),
+            Span::Code(x) => {
+                let mono = FontId::monospace(size - (t.font_button - t.font_body));
+                if let Some(entity) = entities.and_then(|idx| idx.exact(x)) {
+                    let c_start = char_offset;
+                    let c_end = c_start + x.chars().count();
+                    let fmt = if hovered_range == Some((c_start, c_end)) {
+                        TextFormat { font_id: mono, color: t.accent, background: t.field, underline: Stroke::new(1.0, t.accent), ..plain }
+                    } else {
+                        TextFormat {
+                            font_id: mono,
+                            color,
+                            background: t.field,
+                            underline: Stroke::new(1.0, t.text_dim.gamma_multiply(0.35)),
+                            ..plain
+                        }
+                    };
+                    append_slice(&mut j, &mut char_offset, x, fmt);
+                    matches.push(MatchedSpan { start: c_start, end: c_end, entity: entity.clone() });
+                } else {
+                    append_slice(&mut j, &mut char_offset, x, TextFormat { font_id: mono, background: t.field, ..plain });
+                }
+            }
+            Span::Link { label, .. } => {
+                append_slice(&mut j, &mut char_offset, label, TextFormat { color: t.accent, underline: Stroke::new(1.0, t.accent), ..plain });
+            }
         }
     }
-    j
+    (j, matches)
 }
 
 /// The host of a web address: `example.com` for `https://example.com/a?b`.
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+fn selectable_galley(ui: &mut egui::Ui, label: egui::Label, selected: bool) -> (egui::Pos2, Arc<egui::Galley>, egui::Response) {
+    use egui::text_selection::LabelSelectionState;
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let (pos, galley, response) = label.selectable(true).layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+    // As `egui::Label` draws a label that is not a button.
+    let colour = ui.visuals().text_color();
+    if ui.is_rect_visible(response.rect) {
+        let underline = if response.has_focus() || response.highlighted() { Stroke::new(1.0, colour) } else { Stroke::NONE };
+        LabelSelectionState::label_text_selection(ui, &response, pos, Arc::clone(&galley), colour, underline);
+    } else if ui.ctx().plugin::<LabelSelectionState>().lock().has_selection() {
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(egui::Rect::NOTHING);
+        LabelSelectionState::label_text_selection(ui, &response, pos, Arc::clone(&galley), colour, Stroke::NONE);
+        ui.set_clip_rect(clip);
+    }
+    if selected {
+        let selection = ui.visuals().selection;
+        let corner = egui::CornerRadius::same(Tokens::get().radius_sm / 2);
+        let mark = egui::epaint::RectShape::new(response.rect, corner, selection.bg_fill, selection.stroke, egui::StrokeKind::Outside);
+        ui.painter().set(behind, mark);
+    }
+    (pos, galley, response)
 }
 
 /// A selectable label of the conversation. egui leaves a label scrolled out of view out of the
@@ -67,44 +193,125 @@ fn host(url: &str) -> &str {
 /// colour, as egui draws a label's own selection, and outlined with the selection stroke: a
 /// prompt's bubble is filled with that same colour, so the fill alone would not show there.
 pub(super) fn selectable(ui: &mut egui::Ui, label: egui::Label, selected: bool) -> egui::Response {
-    use egui::text_selection::LabelSelectionState;
-    let behind = ui.painter().add(egui::Shape::Noop);
-    let (pos, galley, response) = label.selectable(true).layout_in_ui(ui);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
-    // As `egui::Label` draws a label that is not a button.
-    let colour = ui.visuals().text_color();
-    if ui.is_rect_visible(response.rect) {
-        let underline = if response.has_focus() || response.highlighted() { Stroke::new(1.0, colour) } else { Stroke::NONE };
-        LabelSelectionState::label_text_selection(ui, &response, pos, galley, colour, underline);
-    } else if ui.ctx().plugin::<LabelSelectionState>().lock().has_selection() {
-        let clip = ui.clip_rect();
-        ui.set_clip_rect(egui::Rect::NOTHING);
-        LabelSelectionState::label_text_selection(ui, &response, pos, galley, colour, Stroke::NONE);
-        ui.set_clip_rect(clip);
+    selectable_galley(ui, label, selected).2
+}
+
+fn hit_at<'a>(pos: egui::Pos2, galley: &egui::Galley, matches: &'a [MatchedSpan], pointer: egui::Pos2) -> Option<&'a MatchedSpan> {
+    let rel = pointer - pos;
+    if rel.x < 0.0 || rel.y < 0.0 || rel.y > galley.size().y + 2.0 {
+        return None;
     }
-    if selected {
-        let selection = ui.visuals().selection;
-        let corner = egui::CornerRadius::same(Tokens::get().radius_sm / 2);
-        let mark = egui::epaint::RectShape::new(response.rect, corner, selection.bg_fill, selection.stroke, egui::StrokeKind::Outside);
-        ui.painter().set(behind, mark);
+    let at = galley.cursor_from_pos(rel).index.0;
+    if let Some(hit) = matches.iter().find(|m| m.start <= at && at < m.end) {
+        return Some(hit);
     }
-    response
+    // Cover the right half of the final character without matching trailing whitespace.
+    matches.iter().find(|m| {
+        if m.end == 0 || at != m.end {
+            return false;
+        }
+        let last = galley.pos_from_cursor(egui::text::CCursor::new(m.end - 1));
+        rel.y >= last.top() && rel.y <= last.bottom() && rel.x >= last.min.x && rel.x <= last.min.x + 10.0
+    })
 }
 
 /// A paragraph's text, then its links as buttons (a laid-out text cannot be clicked in parts).
-fn spans(ui: &mut egui::Ui, spans: &[Span], size: f32, color: Color32, selected: bool) {
-    spans_in(ui, spans, size, color, selected, true);
+fn spans(
+    ui: &mut egui::Ui,
+    spans: &[Span],
+    size: f32,
+    color: Color32,
+    selected: bool,
+    entities: Option<&EntityIndex>,
+    hover_key: egui::Id,
+) -> LinkInteraction {
+    spans_in(ui, spans, size, color, selected, true, entities, hover_key)
 }
 
 /// [`spans`]; `wrap` false keeps the text on one line however narrow the panel (a table cell: the
 /// table scrolls sideways instead of breaking words).
-fn spans_in(ui: &mut egui::Ui, spans: &[Span], size: f32, color: Color32, selected: bool, wrap: bool) {
+#[allow(clippy::too_many_arguments)]
+fn spans_in(
+    ui: &mut egui::Ui,
+    spans: &[Span],
+    size: f32,
+    color: Color32,
+    selected: bool,
+    wrap: bool,
+    entities: Option<&EntityIndex>,
+    hover_key: egui::Id,
+) -> LinkInteraction {
     let t = Tokens::get();
-    let mut text = job(ui, spans, size, color);
+    let prev_hovered = ui.data(|d| d.get_temp::<(usize, usize)>(hover_key));
+    let (mut text, matches) = job(ui, spans, size, color, entities, prev_hovered);
     if !wrap {
         text.wrap.max_width = f32::INFINITY;
     }
-    selectable(ui, egui::Label::new(text).wrap_mode(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend }), selected);
+    let (pos, galley, response) =
+        selectable_galley(ui, egui::Label::new(text).wrap_mode(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend }), selected);
+    let mut out = LinkInteraction::default();
+    if !matches.is_empty() {
+        let hovered = if response.hovered()
+            && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
+        {
+            hit_at(pos, &galley, &matches, pointer)
+        } else {
+            None
+        };
+        let next_range = hovered.map(|m| (m.start, m.end));
+        if next_range != prev_hovered {
+            if let Some(range) = next_range {
+                ui.data_mut(|d| d.insert_temp(hover_key, range));
+            } else {
+                ui.data_mut(|d| d.remove::<(usize, usize)>(hover_key));
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(m) = hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            response.clone().backing_on_hover_text_at_pointer(format!("{} · {}", m.entity.name, m.entity.kind.label()));
+            out.hovered = Some(m.entity.clone());
+        }
+        let press_key = egui::Id::unique(("agent_chat_link_press", ui.ctx().viewport_id()));
+        let pass = ui.ctx().cumulative_pass_nr();
+        let (primary_pressed, primary_down, primary_released, decidedly_dragging, event_press_origin, release_pos) = ui.input(|i| {
+            let event_press_origin = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            });
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.is_decidedly_dragging(),
+                i.pointer.press_origin().or(event_press_origin),
+                response.interact_pointer_pos().or_else(|| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos())),
+            )
+        });
+        if primary_pressed && let Some(origin) = event_press_origin {
+            ui.ctx().data_mut(|d| d.insert_temp(press_key, (pass, origin)));
+        } else if !primary_down && !primary_released {
+            ui.ctx().data_mut(|d| {
+                if d.get_temp::<(u64, egui::Pos2)>(press_key).is_some_and(|(saved_pass, _)| saved_pass < pass) {
+                    d.remove::<(u64, egui::Pos2)>(press_key);
+                }
+            });
+        }
+        let press_origin = event_press_origin.or_else(|| ui.ctx().data(|d| d.get_temp::<(u64, egui::Pos2)>(press_key).map(|(_, p)| p)));
+        let small_move = !decidedly_dragging && press_origin.zip(release_pos).is_none_or(|(a, b)| (b - a).length() <= 6.0);
+        let clicked_here = (response.clicked() || (primary_released && response.hovered())) && !response.double_clicked() && small_move;
+        if clicked_here
+            && let Some(click_pos) = release_pos
+            && let Some(m) = hit_at(pos, &galley, &matches, click_pos)
+            && press_origin.is_none_or(|origin| {
+                (click_pos - origin).length() <= 6.0
+                    || hit_at(pos, &galley, &matches, origin).is_some_and(|start| start.start == m.start && start.end == m.end)
+            })
+        {
+            ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+            out.clicked = Some(m.entity.clone());
+        }
+    }
     let links: Vec<(&str, &str)> =
         spans.iter().filter_map(|s| if let Span::Link { label, url } = s { Some((label.as_str(), url.as_str())) } else { None }).collect();
     if !links.is_empty() {
@@ -116,6 +323,7 @@ fn spans_in(ui: &mut egui::Ui, spans: &[Span], size: f32, color: Color32, select
             }
         });
     }
+    out
 }
 
 /// The blocks as plain text, as they read on screen: what Copy takes from a reply when the whole
@@ -142,15 +350,17 @@ pub(super) fn plain_text(blocks: &[Block]) -> String {
     out.join("\n\n")
 }
 
-/// Draw `src` as Markdown. `slot`: the conversation item it belongs to; `selected`: the whole
-/// transcript is selected.
-pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
+/// Draw `src` as Markdown, optionally making recognized part/entity names interactive links.
+pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool, entities: Option<&EntityIndex>) -> LinkInteraction {
     let t = Tokens::get();
     let size = t.font_button;
     let parsed = blocks(ui.ctx(), slot, src);
+    let mut out = LinkInteraction::default();
     for (n, block) in parsed.iter().enumerate() {
         match block {
-            Block::Paragraph(s) => spans(ui, s, size, t.text, selected),
+            Block::Paragraph(s) => {
+                out.merge(spans(ui, s, size, t.text, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize))));
+            }
             Block::Heading { level, spans: s } => {
                 let size = match level {
                     1 => t.font_article_heading,
@@ -182,7 +392,10 @@ pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
                     ui.horizontal_top(|ui| {
                         let mark = if *ordered { format!("{}.", start.saturating_add(i as u64)) } else { "•".to_string() };
                         ui.label(RichText::new(mark).size(size).color(t.text_dim));
-                        ui.vertical(|ui| spans(ui, item, size, t.text, selected));
+                        let item_out = ui.vertical(|ui| {
+                            spans(ui, item, size, t.text, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, i)))
+                        });
+                        out.merge(item_out.inner);
                     });
                 }
             }
@@ -190,7 +403,10 @@ pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
                 ui.horizontal_top(|ui| {
                     let (bar, _) = ui.allocate_exact_size(vec2(3.0, 16.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar, t.radius_sm / 4, t.border);
-                    ui.vertical(|ui| spans(ui, s, size, t.text_dim, selected));
+                    let quote_out = ui.vertical(|ui| {
+                        spans(ui, s, size, t.text_dim, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize)))
+                    });
+                    out.merge(quote_out.inner);
                 });
             }
             Block::Table { header, rows, .. } => {
@@ -201,10 +417,22 @@ pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
                             selectable(ui, egui::Label::new(head).extend(), selected);
                         }
                         ui.end_row();
-                        for row in rows {
-                            for cell in row {
+                        for (row_idx, row) in rows.iter().enumerate() {
+                            for (col_idx, cell) in row.iter().enumerate() {
                                 // One grid item per cell: the text and its link buttons share it.
-                                ui.vertical(|ui| spans_in(ui, cell, size, t.text, selected, false));
+                                let cell_out = ui.vertical(|ui| {
+                                    spans_in(
+                                        ui,
+                                        cell,
+                                        size,
+                                        t.text,
+                                        selected,
+                                        false,
+                                        entities,
+                                        egui::Id::unique(("agent_chat_link_hover", slot, n, row_idx * 32 + col_idx + 1)),
+                                    )
+                                });
+                                out.merge(cell_out.inner);
                             }
                             ui.end_row();
                         }
@@ -222,14 +450,52 @@ pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
         }
         ui.add_space(3.0);
     }
+    out
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::entity_links::{EntityIndex, EntityKind, EntityRef, EntityTarget};
+    use super::super::markdown;
+
     #[test]
     fn a_link_button_names_the_host() {
         assert_eq!(super::host("https://example.com/a?b#c"), "example.com");
         assert_eq!(super::host("http://localhost:8080/x"), "localhost:8080");
         assert_eq!(super::host("https://a.b"), "a.b");
+    }
+
+    #[test]
+    fn layout_job_and_plain_text_preserve_every_character_with_entity_links() {
+        let md = "Inspect `Cartridge`, **Bracket Assembly**, and [external Bracket](https://example.com/Bracket).";
+        let blocks = markdown::parse(md);
+        let index = EntityIndex::from_entries(vec![
+            EntityRef { name: "Cartridge".into(), kind: EntityKind::Occurrence, target: EntityTarget::Occurrence { path: vec![1], component: 2 } },
+            EntityRef { name: "Bracket Assembly".into(), kind: EntityKind::Body, target: EntityTarget::Body { name: "Bracket Assembly".into() } },
+            EntityRef { name: "Bracket".into(), kind: EntityKind::Body, target: EntityTarget::Body { name: "Bracket".into() } },
+        ]);
+        let super::markdown::Block::Paragraph(spans) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let ctx = crate::fonts::test_context();
+        let input = egui::RawInput::default();
+        let mut plain_job_text = String::new();
+        let mut linked_job_text = String::new();
+        let mut match_ranges = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let t = solidcraft_theme::Tokens::get();
+            plain_job_text = super::job(ui, spans, t.font_button, t.text, None, None).0.text;
+            let (linked_job, matches) = super::job(ui, spans, t.font_button, t.text, Some(&index), None);
+            linked_job_text = linked_job.text;
+            match_ranges = matches.into_iter().map(|m| (m.start, m.end, m.entity.name)).collect();
+        });
+        out.textures_delta.clear();
+        assert_eq!(linked_job_text, plain_job_text, "LayoutJob text must remain character-for-character identical");
+        assert_eq!(
+            match_ranges,
+            vec![(8, 17, "Cartridge".to_string()), (19, 35, "Bracket Assembly".to_string())],
+            "only backticked code and prose/bold outside external links should match"
+        );
+        assert_eq!(super::plain_text(&blocks), "Inspect Cartridge, Bracket Assembly, and external Bracket (https://example.com/Bracket).");
     }
 }

@@ -275,7 +275,7 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
 
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
-    form("appearance.assign", &["Objects", "Apply To", "Colour", "Opacity", "Library", "Search"]);
+    form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#336699","opacity":0.123456})).unwrap();
     h.app.start("appearance.assign");
@@ -816,6 +816,30 @@ fn physical_editor(h: &mut Harness) -> &mut crate::material_editor::Editor {
     editor
 }
 
+#[test]
+fn material_card_delete_keeps_sources_until_their_last_property_is_removed() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    draft.card_enabled = true;
+    draft.card.add_property("density", &draft.density);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", crate::tr!("material.editor.sources"))}})).unwrap();
+    h.frames(2);
+    let source_delete = "physical:source:source-1:remove";
+    assert!(scenario::handle_at(source_delete).is_none());
+    h.step(&json!({"click":{"handle":"physical:property:density:remove"}})).unwrap();
+    h.frames(2);
+    let card = &physical_editor(&mut h).draft.as_ref().unwrap().card;
+    assert!(card.properties.is_empty());
+    assert_eq!(card.sources.len(), 1);
+    h.step(&json!({"click":{"handle":source_delete}})).unwrap();
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().card.sources.is_empty());
+}
+
 fn physical_type(h: &mut Harness, field: &str, text: &str) {
     h.step(&json!({"click":{"handle":format!("material:field:{field}")}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -954,6 +978,19 @@ fn complete_physical_card() -> serde_json::Value {
             {"id":"analytic","title":"Original analytic constants","kind":"user_supplied","license":null,"reference":null},
             {"id":"retained","title":"Unused original source retained exactly","kind":"illustrative","license":"MIT","reference":"fixture:unused"}],
         "properties":properties})
+}
+
+#[test]
+fn elasticity_models_keep_independent_draft_constants() {
+    let mut draft = crate::material_editor::PropertyDraft::empty("elasticity", String::new());
+    draft.values = vec!["200e9".into(), "0.3".into()];
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values, vec![""; 9]);
+    draft.values[0] = "90e9".into();
+    draft.set_elasticity_model(false);
+    assert_eq!(draft.values, ["200e9", "0.3"]);
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values[0], "90e9");
 }
 
 #[test]
@@ -1347,6 +1384,167 @@ fn configurations_as_columns_swap_the_table_and_its_keys() {
     h.frames(3);
     assert!(scenario::rect_of("dialog:table:configuration_table:viewport").is_some(), "and switched back");
 }
+
+/// In Configurations-as-columns mode, the top bar converts "+ Add column" to "+ Add row",
+/// places a frozen "+" button in the top-right header corner behind a vertical divider so
+/// scrolling configuration columns reveal from its left, and the empty Configuration rules
+/// table keeps a left margin on "No matching rows." aligned with its headers.
+#[test]
+fn configurations_as_columns_top_bar_and_empty_rules_margin() {
+    let mut h = configuration_cells();
+    let t = solidcraft_theme::Tokens::get();
+    // Default mode: "+ Add column" on the top bar, "+ Add configuration" below the table.
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_some());
+    assert!(scenario::rect_of("dialog:menu:Add Row").is_none());
+    let bottom_add = scenario::rect_of("dialog:table:configuration_table:add").unwrap();
+    let col_btn = scenario::rect_of("dialog:menu:Add Column").unwrap();
+    assert!(bottom_add.top() > col_btn.bottom(), "Add configuration sits below the table in rows mode");
+
+    // Empty Configuration rules table: "No matching rows." aligns with the first column header.
+    let rules_vp = scenario::rect_of("dialog:table:configuration_rules:viewport").unwrap();
+    let rules_header = scenario::rect_of("dialog:column:configuration_rules:Enabled").unwrap();
+    let rules_note = scenario::rect_of("dialog:note:configuration_rules").unwrap();
+    assert!(
+        rules_note.left() >= rules_vp.left() + t.space_12 - 1.0,
+        "No matching rows should not touch the left edge: note={rules_note:?}, viewport={rules_vp:?}"
+    );
+    assert!(
+        (rules_note.left() - rules_header.left()).abs() <= 1.0,
+        "No matching rows should line up with the Enabled header: note={rules_note:?}, header={rules_header:?}"
+    );
+
+    // Switch to Configurations as columns.
+    let toggle_before = scenario::handle_at("config:as_columns").unwrap();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_none(), "Add column is replaced in columns mode");
+    let row_btn = scenario::rect_of("dialog:menu:Add Row").unwrap();
+    let toggle_after = scenario::handle_at("config:as_columns").unwrap();
+    assert!(
+        (row_btn.width() - col_btn.width()).abs() <= 0.5 && (toggle_after.x - toggle_before.x).abs() <= 0.5,
+        "Configurations as columns checkbox stays put when Add column becomes Add row: col={col_btn:?}, row={row_btn:?}, toggle={toggle_before:?}->{toggle_after:?}"
+    );
+    let plus_btn = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let table_vp = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    let divider = scenario::rect_of("dialog:table:configuration_table_swapped:frozen_right_divider").unwrap();
+    let first_col = scenario::rect_of("dialog:column:configuration_table_swapped:Default").unwrap();
+    assert!(
+        (plus_btn.center().y - first_col.center().y).abs() <= 2.0,
+        "+ button sits in the swapped table header row: plus={plus_btn:?}, header={first_col:?}"
+    );
+    assert!(
+        plus_btn.right() <= table_vp.right() && plus_btn.right() >= table_vp.right() - t.space_16,
+        "+ button is pinned in the top-right corner of the table: plus={plus_btn:?}, table={table_vp:?}"
+    );
+    assert!(divider.left() < plus_btn.left(), "vertical divider separates scrollable columns from +");
+
+    // Clicking "+ Add row" opens the same filtered menu; clicking "+" adds a configuration column
+    // and keeps "+" frozen at the right edge even when columns overflow and scroll sideways.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Row"}})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at("dialog:menu:Add Row:filter").is_some(), "Add row opens the filterable item menu");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    let before = h.app.session.doc.configs.rows.len();
+    for _ in 0..4 {
+        h.step(&json!({"click":{"handle":"dialog:table:configuration_table_swapped:add"}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(h.app.session.doc.configs.rows.len(), before + 4, "+ in the header adds configurations");
+    let plus_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let vp_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    assert!(
+        plus_overflow.right() <= vp_overflow.right() && (plus_overflow.right() - plus_btn.right()).abs() <= 2.0,
+        "+ stays frozen at the right edge when columns overflow: before={plus_btn:?}, overflow={plus_overflow:?}, vp={vp_overflow:?}"
+    );
+}
+
+/// Clicking the header "+" button in the same frame as leaving an edited parameter cell commits
+/// the pending edit before copying the active configuration into the new one.
+#[test]
+fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
+    let mut h = configuration_cells();
+    let active = h.app.session.doc.configs.rows[0].name.clone();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    // Focus Default's width cell and type a new value without pressing Enter so the draft is still pending.
+    h.run(&json!([{"click":{"handle":format!("config:cell:{active}:param:width")}}, {"key":"A","cmd":true}, {"text":"55 mm"}, {"frames":1}]))
+        .unwrap();
+    let plus = scenario::handle_at("dialog:table:configuration_table_swapped:add").unwrap();
+    let before_count = h.app.session.doc.configs.rows.len();
+    // Same-frame press + release on "+": value_cell commits "55 mm" before config.row copies active.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(plus),
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.configs.rows.len(), before_count + 1, "+ added a configuration");
+    let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
+    assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
+    assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
+
+/// In Configurations-as-columns mode, double-clicking a configuration column heading opens the
+/// inline rename editor: Escape cancels without renaming, Enter or losing focus commits the
+/// rename, and a dragged width follows the renamed configuration.
+#[test]
+fn configurations_as_columns_double_click_header_renames_configuration() {
+    let mut h = configuration_cells();
+    let names = |h: &Harness| h.app.session.doc.configs.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let original = names(&h);
+    let second = original[1].clone();
+
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::handle_at(&format!("config:name:{second}")).is_some(), "column header exposes rename handle");
+
+    // Escape cancels an in-progress rename and leaves the dialog open.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at(&format!("config:rename:{second}")).is_some(), "double-click opens inline header rename editor");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Cancelled"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "Escape cancels only the rename editor, not the dialog");
+    assert_eq!(names(&h), original, "Escape discards the rename");
+
+    // Double-click and Enter commits the rename.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Tall"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let mut expected = original.clone();
+    expected[1] = "Tall".to_owned();
+    assert_eq!(names(&h), expected, "Enter renames configuration column");
+    assert!(scenario::handle_at("config:name:Tall").is_some(), "renamed header publishes new handle");
+
+    // Drag the column wider, then rename by blurring focus and confirm the dragged width sticks.
+    let before_drag = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    let divider = scenario::rect_of("dialog:column_divider:configuration_table_swapped:2").unwrap();
+    h.step(&json!({"drag":[[divider.center().x, divider.center().y],[divider.center().x + 60.0, divider.center().y]]})).unwrap();
+    h.frames(3);
+    let dragged = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    assert!(dragged.width() > before_drag.width() + 30.0, "column resized: {before_drag:?} -> {dragged:?}");
+
+    h.frames(40);
+    h.step(&json!({"click":{"handle":"config:name:Tall"},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Extra tall"})).unwrap();
+    // Click Default's header (outside the rename field) to blur and commit.
+    h.step(&json!({"click":{"handle":format!("config:name:{}", original[0])}})).unwrap();
+    h.frames(3);
+    expected[1] = "Extra tall".to_owned();
+    assert_eq!(names(&h), expected, "blur commits configuration rename");
+    let renamed = scenario::rect_of("dialog:column:configuration_table_swapped:Extra tall").unwrap();
+    assert!((renamed.width() - dragged.width()).abs() <= 2.0, "dragged width follows renamed column: {dragged:?} -> {renamed:?}");
+}
 #[test]
 fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = Harness::new();
@@ -1483,4 +1681,66 @@ fn configuration_duplicate_folder_headers_include_ids() {
 
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f1})")).is_some());
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f2})")).is_some());
+}
+
+#[test]
+fn personal_materials_survive_preferences_and_seed_new_designs() {
+    let mut source = Harness::new();
+    source.app.run("material.create", json!({"name":"Workshop wood","density_g_cm3":0.7,"color":"#c8a573"})).unwrap();
+    let original = source.app.session.doc.user_material("Workshop wood").unwrap().clone();
+    source.app.run("file.new", json!({})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+    source.app.run("file.new", json!({"new_tab":true})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&source.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    assert!(restarted.app.session.doc.material_names().contains(&"Workshop wood".to_string()));
+    // A local edit stays local; applying startup defaults never overwrites a design's copy.
+    restarted.app.session.doc_mut().user_materials[0].density = 0.9;
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood").unwrap().density, 0.9);
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    // A failed creation must not add a material to the personal library.
+    assert!(restarted.app.run("material.create", json!({"name":"Invalid","density_g_cm3":-1})).is_err());
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert!(restarted.app.session.doc.user_material("Invalid").is_none());
+}
+
+#[test]
+fn personal_materials_full_library_reports_design_only_and_allows_replacement() {
+    let mut h = Harness::new();
+    h.app.run("material.create", json!({"name":"Saved 0","density_g_cm3":0.7})).unwrap();
+    let template = h.app.session.doc.user_material("Saved 0").unwrap().clone();
+    h.app.session.doc_mut().user_materials.clear();
+    h.app.personal_materials = (0..solidcraft_engine::doc::MAX_USER_MATERIALS)
+        .map(|i| {
+            let mut material = template.clone();
+            material.name = format!("Saved {i}");
+            material
+        })
+        .collect();
+    // This older design still has room even though the personal library is full.
+    h.app.run("material.create", json!({"name":"Design only","density_g_cm3":0.8})).unwrap();
+    assert!(h.app.session.doc.user_material("Design only").is_some());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    assert!(!h.app.personal_materials.iter().any(|m| m.name == "Design only"));
+    let (message, _, error) = h.app.status.as_ref().unwrap();
+    assert_eq!(message, "Saved in this design only: your personal library is full (1000 materials).");
+    assert!(!error);
+
+    h.app.status = None;
+    h.app.run("material.create", json!({"name":"sAVED 0","density_g_cm3":1.2})).unwrap();
+    assert!(h.app.status.is_none());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    let saved = h.app.personal_materials.iter().find(|m| m.name.eq_ignore_ascii_case("Saved 0")).unwrap();
+    assert_eq!(saved.density, 1.2);
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&h.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert!(restarted.app.session.doc.user_material("Design only").is_none());
+    assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
 }

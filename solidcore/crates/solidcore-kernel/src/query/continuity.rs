@@ -272,6 +272,27 @@ pub fn principal_curvatures(
     }
     let fu = crate::topology::face::p2::upward_faceuse(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a face use"))?;
+    principal_curvatures_on_use(k, b, f, fu, p)
+}
+
+/// [`principal_curvatures`] read against face use `fu` of `f` instead of the upward one:
+/// convex positive against that use's normal (a solid's outer use: positive round the
+/// material).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a point not finite, a face without a surface or a use of
+/// another face; the rest as [`principal_curvatures`].
+pub fn principal_curvatures_on_use(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    p: Point3,
+) -> Result<Option<Principal>> {
+    if !finite(p) {
+        return Err(SolidError::invalid_input(OP, "a point that is not finite"));
+    }
     let sign = sense(b, fu, f)?;
     let s = surface_of(b, f)?;
     let Some(one) = side(k, s, sign, p, None)? else {
@@ -717,6 +738,50 @@ pub fn seam_normal_angle(
         }
     }
     Ok((stations >= SEAM_MIN_STATIONS).then_some(worst))
+}
+
+/// Whether [`seam_normal_angle`] reads at most `limit`: the same stations in the same order,
+/// from the same guesses, given up at the first station whose angle is past `limit`. That
+/// station's angle is a lower bound of the reading, or the reading is `None` (a later angle
+/// not finite, too few stations), so either way the answer is no, and the stations after it
+/// need not be read. `Some(reading)` (as [`seam_normal_angle`]'s) where it is at most `limit`;
+/// `None` where it is not, or reads nothing.
+///
+/// # Errors
+///
+/// Those of [`continuity_on_surfaces`] at the stations read.
+pub fn seam_normal_angle_within(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    sides: [(&Surface, f64); 2],
+    limit: f64,
+) -> Result<Option<f64>> {
+    let mut worst = 0.0_f64;
+    let mut stations = 0_usize;
+    for ([f0, f1], n) in SEAM_PARTS {
+        // continuity_over_surfaces, a station at a time
+        let mut guess: [Option<Point2>; 2] = [None, None];
+        for step in fractions(n, false) {
+            let f = f0 + (f1 - f0) * step;
+            let Some(m) = continuity_on_surfaces(k, curve, interval.evaluate(f), sides, guess)?
+            else {
+                continue;
+            };
+            guess = [Some(m.uv[0]), Some(m.uv[1])];
+            let t = m.normal_angle;
+            if !t.is_finite() {
+                return Ok(None);
+            }
+            let t = t.min(std::f64::consts::PI - t);
+            if !(t <= limit) {
+                return Ok(None);
+            }
+            worst = worst.max(t);
+            stations += 1;
+        }
+    }
+    Ok((stations >= SEAM_MIN_STATIONS && worst <= limit).then_some(worst))
 }
 
 /// [`seam_normal_angle`] of edge `e` of `b` between its two faces (each in the sense of its

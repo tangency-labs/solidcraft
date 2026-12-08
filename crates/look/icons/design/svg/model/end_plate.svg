@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Endplate Connector: a square tube leaning on a plate with four corner bolt holes</title>
+  <path d="M4.27 33.16L32 49.16L32 53.16L4.27 37.16Z" fill="#b8c3cf"/>
+  <path d="M59.73 33.16L32 49.16L32 53.16L59.73 37.16Z" fill="#8e9faf"/>
+  <path d="M32 17.15L59.73 33.16L32 49.16L4.27 33.16Z" fill="#b9ddf8"/>
+  <path d="M32 17.15L59.73 33.16L59.73 37.16L32 53.16L4.27 37.16L4.27 33.16Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M4.27 33.16L32 49.16L59.73 33.16" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 49.16L32 53.16" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M46.54 33.16A2.45 1.42 0 1 0 51.44 33.16A2.45 1.42 0 1 0 46.54 33.16Z" fill="#236ead" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.56 33.16A2.45 1.42 0 1 0 17.46 33.16A2.45 1.42 0 1 0 12.56 33.16Z" fill="#236ead" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29.55 42.95A2.45 1.42 0 1 0 34.45 42.95A2.45 1.42 0 1 0 29.55 42.95Z" fill="#236ead" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31.66 15.59L39.89 20.35L32 37.91L23.77 33.16Z" fill="#b8c3cf"/>
+  <path d="M48.12 15.59L39.89 20.35L32 37.91L40.23 33.16Z" fill="#8e9faf"/>
+  <path d="M39.89 10.84L48.12 15.59L39.89 20.35L31.66 15.59Z" fill="#e2e8ef"/>
+  <path d="M39.89 10.84L48.12 15.59L40.23 33.16L32 37.91L23.77 33.16L31.66 15.59Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31.66 15.59L39.89 20.35L48.12 15.59" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.89 20.35L32 37.91" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.5 17.55L39.89 12.24L34.08 15.59L34.08 15.59Z" fill="#8e9faf"/>
+  <path d="M39.89 18.95L37.5 17.55L39.89 12.24L45.7 15.59L45.7 15.59Z" fill="#b8c3cf"/>
+  <path d="M39.89 12.24L45.7 15.59L39.89 18.95L34.08 15.59Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
