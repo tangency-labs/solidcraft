@@ -475,11 +475,8 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A design may link to a file on another computer (`\\host\share\…`); on Windows reading it, or
-/// only asking whether it is there, connects to that computer and may send it the user's sign-in.
-/// Update Links and Open Linked Design ask first, naming the server: Cancel reads nothing, Allow
-/// once reads it for that action alone, Always allow this server keeps it in the preferences.
-/// (Unix: the crafted link names a file beside the design, so nothing leaves this computer.)
+/// The row's Update Links asks only about its own component's server, and after Allow once
+/// starts a worker scoped to that component.
 #[cfg(unix)]
 #[test]
 fn scoped_update_links_asks_only_for_its_components_host() {
@@ -506,6 +503,12 @@ fn scoped_update_links_asks_only_for_its_components_host() {
     h.app.file_load.cancel();
 }
 
+/// A design may link to a file on another computer (`\\host\share\…`); on Windows reading it, or
+/// only asking whether it is there, connects to that computer and may send it the user's sign-in.
+/// Update Links and Open Linked Design ask first, naming the server: Cancel reads nothing, Allow
+/// once reads it for that action alone, Always allow this server keeps it in the preferences.
+/// (Unix: the crafted link names a file beside the design, so nothing leaves this computer.)
+#[cfg(unix)]
 #[test]
 fn update_links_and_open_linked_design_ask_before_a_network_location() {
     use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
@@ -575,6 +578,19 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     h.app.preferences.network_hosts.clear();
     crate::prefs::apply_network(&h.app.preferences);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pending network question belongs to the design it was asked for: switching designs drops it,
+/// so its component ids are never applied to another design.
+#[test]
+fn switching_designs_drops_a_pending_network_question() {
+    use crate::network_prompt::{NetworkPrompt, Then};
+    let mut h = crate::scenario::Harness::new();
+    crate::documents::new_design(&mut h.app);
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])) });
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.network_prompt, None);
+    assert!(h.app.file_load.idle());
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming

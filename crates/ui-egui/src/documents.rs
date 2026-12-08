@@ -869,6 +869,9 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
+    // A network question pending for the old design is about its links; its answer must not act
+    // on this one.
+    app.network_prompt = None;
     if fit && !app.docs.restore_views {
         app.fit_view();
     }
