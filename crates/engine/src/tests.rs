@@ -6383,6 +6383,57 @@ fn unequal_chamfers() {
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
 }
 
+/// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
+/// top rounded 2 mm and with the sides 5 mm, then the end face's outline (the two sides, the
+/// rounds, the chamfers and the top: nine edges) rounded 2 mm, which failed. Every face along
+/// the outline is square to the end face, so each round takes the spandrel
+/// `A = r² (1 - pi / 4)` swept along the outline, its centroid `c = r (10 - 3 pi) / (12 - 3 pi)`
+/// in from each face: on the four arcs, turning pi in all, it runs `c pi` shorter than the
+/// outline. A chamfer instead takes `r² / 2`, its centroid `r / 3` in.
+#[test]
+fn rounding_the_end_outline_of_a_block_with_rounded_chamfers_builds() {
+    let t = (PI / 8.0).tan();
+    // the end's outline: the sides up to the chamfers, the chamfers, the top; each 45 deg turn
+    // rounded at 5 (sides) or 2 (top), which shortens it by 2 rho tan 22.5 deg and adds rho pi / 4
+    let outline = 2.0 * 41.0 + 2.0 * 4.0 * 2f64.sqrt() + 40.0 - 2.0 * 2.0 * (5.0 + 2.0) * t + 2.0 * (5.0 + 2.0) * PI / 4.0;
+    // the block less the chamfers' prisms and the four rounds of 45 deg turns along its 70 mm
+    let base = 70.0 * 48.0 * 45.0 - 2.0 * 8.0 * 70.0 - 2.0 * 70.0 * (25.0 + 4.0) * (t - PI / 8.0);
+    let ends = json!([
+        [70.0, 0, 19.464466094067262],
+        [70, 0.380602337443566, 40.842349349959974],
+        [70, 2.4393398282201746, 43.43933982822018],
+        [70, 4.063060260016002, 44.84775906502257],
+        [70, 24, 45],
+        [70, 43.936939739983984, 44.847759065022586],
+        [70, 45.56066017177982, 43.43933982822018],
+        [70, 47.61939766255644, 40.84234934995996],
+        [70, 48, 19.464466094067255]
+    ]);
+    let r: f64 = 2.0;
+    let fillet = r * r * (1.0 - PI / 4.0) * (outline - r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * PI);
+    let chamfer = r * r / 2.0 * (outline - r / 3.0 * PI);
+    for (command, removed) in [("solid.fillet", fillet), ("solid.chamfer", chamfer)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 70, "width": 48, "height": 45}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[35, 0, 45], [35, 48, 45]], "distance": "4 mm"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[35, 4, 45], [35, 44, 45]], "radius": "2 mm"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[35, 0, 41], [35, 48, 41]], "radius": "5 mm"}));
+        assert!(rel(volume(&mut s), base) < 1e-9, "{} vs {base}", volume(&mut s));
+        let size = if command == "solid.fillet" { "radius" } else { "distance" };
+        let mut p = json!({"edges": ends});
+        p[size] = json!("2 mm");
+        if let Err(e) = s.execute(command, &p) {
+            panic!("{command}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{command}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{command}: {m}");
+        assert_eq!(m["bodies"][0]["faces"].as_u64(), Some(12 + 9), "{command}: {m}");
+        let v = volume(&mut s);
+        assert!(rel(base - v, removed) < 1e-6, "{command}: removed {} vs {removed}", base - v);
+    }
+}
+
 /// Unequal chamfers of a cylinder's circular rims: each cross-section is a right triangle
 /// revolved about the axis (Pappus: area × the path of its centroid).
 #[test]
