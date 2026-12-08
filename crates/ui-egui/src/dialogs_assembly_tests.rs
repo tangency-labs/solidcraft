@@ -81,9 +81,10 @@ fn coderabbit_review_alignment_resolves_component_origin_datums_and_rejects_nest
         app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     }
     let parent = app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
-    for selection in
-        [Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X"), feature: None }, Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ"), feature: None }]
-    {
+    for selection in [
+        Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X"), feature: None },
+        Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ"), feature: None },
+    ] {
         assert!(alignment_pick(&app.session, &selection, false).is_err(), "nested datums remain outside the supported scope");
     }
     assert_eq!(alignment_pick(&app.session, &Sel::Axis { name: "X".into(), feature: None }, false).unwrap()["occurrence"], 0);

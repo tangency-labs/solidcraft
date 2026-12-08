@@ -15880,7 +15880,9 @@ mod section_plane_tests {
         h.app.run("browser.visibility", json!({"tree_folders":[origins::folder(&[occurrence])],"visible":true})).unwrap();
         h.step(&json!({"start":"inspect.section"})).unwrap();
         h.frames(2);
-        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: origins::key(&[occurrence], "XY"), feature: None });
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0]
+            .items
+            .push(Sel::Plane { name: origins::key(&[occurrence], "XY"), feature: None });
         let d = h.app.dialog.as_ref().expect("the section dialog opens");
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();

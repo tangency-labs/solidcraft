@@ -3760,7 +3760,9 @@ impl Entry {
             Some(Sel::Feature { id }) => sketch_visible(app, *id),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
-            Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => !app.session.visibility.hidden_origin.contains(name),
+            Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
+                !app.session.visibility.hidden_origin.contains(name)
+            }
             _ => self.visible,
         }
     }

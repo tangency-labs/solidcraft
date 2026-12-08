@@ -992,7 +992,11 @@ mod tests {
     fn look_at_planes_uses_the_first_supported_selection_and_flips_on_repeat() {
         let original = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
         let mut s = Session {
-            selection: vec![Sel::Plane { name: "missing".into(), feature: None }, Sel::Plane { name: "XY".into(), feature: None }, Sel::Plane { name: "YZ".into(), feature: None }],
+            selection: vec![
+                Sel::Plane { name: "missing".into(), feature: None },
+                Sel::Plane { name: "XY".into(), feature: None },
+                Sel::Plane { name: "YZ".into(), feature: None },
+            ],
             camera: Some(original),
             ..Default::default()
         };

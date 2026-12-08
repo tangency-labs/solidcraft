@@ -3172,7 +3172,10 @@ fn adding_to_a_whole_body_selection_keeps_it_and_a_refused_pick_changes_nothing(
     // Adding something else adds it to the bodies the scope covers.
     run(&mut s, "select.set", json!({"items": [{"type": "plane", "name": "XY"}], "add": true}));
     assert!(!s.selection_all_bodies);
-    assert_eq!(s.selection, [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into(), feature: None }]);
+    assert_eq!(
+        s.selection,
+        [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into(), feature: None }]
+    );
     // A select that is refused leaves the selection as it was.
     select_every_shown_body(&mut s);
     assert!(s.execute("select.set", &json!({"items": [{"type": "body", "name": "Missing"}]})).is_err());

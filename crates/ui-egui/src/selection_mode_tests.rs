@@ -137,7 +137,9 @@ fn the_filter_narrows_the_mode() {
     assert!(!allowed(&h, &top) && !allowed(&h, &edge) && allowed(&h, &curve));
     // Sketch geometry is a sketch's own: no plane, axis or construction point.
     let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None };
-    for construction in [plane.clone(), Hit::Axis { name: "Z".into(), feature: None }, Hit::ConstructionPoint { name: "Point1".into(), feature: None }] {
+    for construction in
+        [plane.clone(), Hit::Axis { name: "Z".into(), feature: None }, Hit::ConstructionPoint { name: "Point1".into(), feature: None }]
+    {
         assert!(!allowed(&h, &construction), "{construction:?}");
     }
     set_mode(&mut h, PickMode::Faces);

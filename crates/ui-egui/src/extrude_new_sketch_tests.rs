@@ -137,7 +137,11 @@ fn cancel_sketch_goes_back_to_the_dialog_without_it() {
 fn a_plane_clicked_into_empty_profiles_starts_the_sketch_on_it() {
     let mut h = extrude_open();
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.candidate(&h.app.session, &xy()), Some(Sel::Plane { name: "XY".into(), feature: None }), "the plane is offered while Profiles is empty");
+    assert_eq!(
+        d.candidate(&h.app.session, &xy()),
+        Some(Sel::Plane { name: "XY".into(), feature: None }),
+        "the plane is offered while Profiles is empty"
+    );
     crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
     h.frames(2);
     assert!(h.app.session.active_sketch.is_some(), "the sketch opened on the plane at once");

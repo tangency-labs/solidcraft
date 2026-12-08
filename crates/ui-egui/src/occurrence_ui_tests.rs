@@ -1169,7 +1169,11 @@ fn case_only_name_collisions_keep_the_feature_first() {
     assert_eq!(crate::viewport::component_origin_item(&h.app, &axis_key), None, "{axis_key}: the case-variant feature keeps construction styling");
     assert_eq!(crate::dialogs::component_origin_label(&h.app.session, names, &plane_key), None, "{plane_key}: the chip keeps the feature's name");
     assert!(crate::dialogs::plane_by_name(&h.app.session, &plane_key).is_none(), "{plane_key}: the datum does not shadow the feature");
-    assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone(), feature: None }), None, "{axis_key}: the datum does not shadow the feature");
+    assert_eq!(
+        crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.clone(), feature: None }),
+        None,
+        "{axis_key}: the datum does not shadow the feature"
+    );
     let pl = crate::dialogs::plane_by_name(&h.app.session, &plane_key.to_ascii_lowercase()).unwrap();
     assert!(pl.origin.dist(Vec3::new(0., 0., 2.)) < 1e-8, "{pl:?}");
     assert_eq!(crate::dialogs::axis_of(&h.app, &Sel::Axis { name: axis_key.to_ascii_lowercase(), feature: None }), Some((Vec3::ZERO, Vec3::X)));

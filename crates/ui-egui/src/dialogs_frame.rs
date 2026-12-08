@@ -1802,10 +1802,12 @@ fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
             crate::primitive_placement::world_point(s, &Sel::ExternalSketchPoint { sketch: sketch.parse().ok()?, id: point.to_string() })
         }
         // The point picked, by its feature id when the pick carries one (#28984).
-        Sel::ConstructionPoint { name, feature } => match s.world_state().ok()?.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?.geom {
-            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
-            _ => None,
-        },
+        Sel::ConstructionPoint { name, feature } => {
+            match s.world_state().ok()?.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?.geom {
+                solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
+                _ => None,
+            }
+        }
         _ => crate::primitive_placement::world_point(s, sel),
     }
 }

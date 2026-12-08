@@ -1484,7 +1484,10 @@ mod tests {
         h.frames(2);
         let doc = h.app.session.doc.clone();
         // A Features row or History icon picks the feature: the view lights the plane by name.
-        assert_eq!(crate::viewport::displayed_selection(&h.app, &Sel::Feature { id: plane }), [Sel::Plane { name: "Shelf".into(), feature: Some(plane) }]);
+        assert_eq!(
+            crate::viewport::displayed_selection(&h.app, &Sel::Feature { id: plane }),
+            [Sel::Plane { name: "Shelf".into(), feature: Some(plane) }]
+        );
         // The plane picked in the view (or the Construction row) is that same feature in the lists.
         assert_eq!(crate::timeline::feature_of_sel(&doc, &Sel::Plane { name: "Shelf".into(), feature: None }), Some(plane));
         h.app.session.selection = vec![Sel::Plane { name: "Shelf".into(), feature: None }];
@@ -1705,7 +1708,8 @@ mod tests {
             h.frames(2);
             assert!(drawn_rows().iter().any(|(l, ..)| l == label), "{label}: {:?}", drawn_rows());
             assert!(h.app.tree.reveal_construction.is_none(), "{label}: the row was drawn and scrolled to");
-            let sel = if label == "Datum" { Sel::Plane { name: label.into(), feature: None } } else { Sel::Axis { name: label.into(), feature: None } };
+            let sel =
+                if label == "Datum" { Sel::Plane { name: label.into(), feature: None } } else { Sel::Axis { name: label.into(), feature: None } };
             assert_eq!(h.app.session.selection, [sel], "{label}");
         }
         // The origin planes are not construction features: nothing to find.

@@ -13979,8 +13979,9 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             {
                 let hovered =
                     matches!(&app.viewport.hover, Some(Hit::ConstructionPoint { name: n, .. }) if n == name) || browser_lit == Some(name.as_str());
-                let selected =
-                    highlighted.as_deref().is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, .. } if n == name)));
+                let selected = highlighted
+                    .as_deref()
+                    .is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, .. } if n == name)));
                 let (fill, stroke) = if hovered {
                     lit_dot
                 } else if selected {

@@ -3043,8 +3043,10 @@ fn trim_from_picked_members_and_targets() {
     let mut d = app.dialog.clone().unwrap();
     assert_eq!(d.inputs[0].items, [Sel::Body { name: "Rail".into() }], "the selected member is picked");
     assert!(apply_commands(&app, &d).is_err(), "nothing to trim to yet");
-    d.inputs[1].items =
-        vec![Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into(), feature: None }];
+    d.inputs[1].items = vec![
+        Sel::Face { body: "Post".into(), index: 0, point: cad_values::Vec3::new(22.5, 0.0, 0.0) },
+        Sel::Plane { name: "YZ".into(), feature: None },
+    ];
     let t = trim(&mut d);
     t.end = 1;
     t.gap = "2 mm".into();

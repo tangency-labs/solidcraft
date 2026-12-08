@@ -278,7 +278,10 @@ fn construction_axes_and_points_are_found_and_selected() {
     pick_kind(&mut h, "construction");
     assert_eq!((total(&h), count("Spine"), count("Pin")), (2, 1, 1));
     click(&mut h, "browser:search:select-all");
-    assert_eq!(h.app.session.selection, [Sel::Axis { name: "Spine".into(), feature: None }, Sel::ConstructionPoint { name: "Pin".into(), feature: None }]);
+    assert_eq!(
+        h.app.session.selection,
+        [Sel::Axis { name: "Spine".into(), feature: None }, Sel::ConstructionPoint { name: "Pin".into(), feature: None }]
+    );
 }
 
 #[test]
