@@ -6758,6 +6758,7 @@ dependencies = [
 name = "solidcraft-gpu"
 version = "0.58.3"
 dependencies = [
+ "cad-geom",
  "image",
  "log",
  "naga",
