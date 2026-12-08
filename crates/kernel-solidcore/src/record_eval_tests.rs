@@ -1,10 +1,10 @@
 //! The record evaluator's tests (`solidcraft_geom::brep`), with solidcore's checks as the oracle,
 //! and the record motions' ([`crate::placement`]) and face flux's ([`crate::face_flux`]).
 use crate::placement;
+use crate::services::brep::{eval, form};
 use solidcore_ops::{label, pcurve, record_check as check};
 use solidcore_record::Vec3;
 use solidcore_record::brep::*;
-use solidcraft_geom::brep::{eval, form};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Projections as _;
 use std::f64::consts::{FRAC_PI_2, TAU};
