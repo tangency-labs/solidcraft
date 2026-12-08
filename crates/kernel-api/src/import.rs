@@ -1,10 +1,13 @@
 //! What a file import brought in, as values every kernel's import gives the same: the file's
 //! product tree ([`StepNode`], with each product's [`StepMetadata`] and the solids [`LeftOut`]),
-//! its warnings by kind and part ([`ImportIssue`], [`IssueKind`]), and how far the checks that run
-//! after it are ([`ImportCheckProgress`]). Moved unchanged from solidcore's adapter (`step_in`),
+//! its warnings by kind and part ([`ImportIssue`], [`IssueKind`], gathered in an [`ImportReport`]),
+//! and how far the checks that run after it are ([`ImportCheckProgress`]); the import itself
+//! ([`StepImport`], its [`ImportedBody`]s and the [`ImportHeals`] of the parts healed after it)
+//! over the kernel's body. Moved unchanged from solidcore's adapter (`step_in`),
 //! which re-exports them; reading a file and checking its parts stay the kernel's.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -143,4 +146,217 @@ pub struct ImportCheckProgress {
     pub total: usize,
     /// A token stopped the run: it is finishing, and nothing it finds is kept.
     pub cancelled: bool,
+}
+
+/// A kernel's check of an import's parts, which may still run after the import: what an
+/// [`ImportReport`] reads of it. Copies share the one run.
+pub trait ImportCheckRun: Clone + Default {
+    /// What the checks found, `None` while they run (an empty list when there is no run).
+    fn issues(&self) -> Option<Arc<Vec<ImportIssue>>>;
+    /// [`Self::issues`], waiting for the checks to end; `None` when a token stopped them.
+    fn wait(&self) -> Option<Arc<Vec<ImportIssue>>>;
+    /// The checks are still running.
+    fn is_running(&self) -> bool;
+}
+
+/// What an import made of the file's parts, and its warnings by kind and part. `C` is the
+/// kernel's check of the parts ([`ImportCheckRun`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportReport<C> {
+    /// Parts (distinct solid items) the file places.
+    pub parts: usize,
+    /// Parts that came in as closed solids.
+    pub solids: usize,
+    /// In the order of the import's `warnings`.
+    pub issues: Vec<ImportIssue>,
+    /// The file has one root product (the import's own component): the first name of every
+    /// [`ImportIssue::paths`] entry is that root. Otherwise each root is a product below it.
+    #[serde(default)]
+    pub single_root: bool,
+    /// Edges that more than two faces of a surface model use, each counted once: the first two
+    /// uses keep it and every further use has a copy of its own, so the model is one open body.
+    #[serde(default)]
+    pub split_edges: usize,
+    /// The kernel's check of the parts, which may still be running after the import: what it
+    /// finds follows `issues` ([`Self::current`]). Not saved: a saved report holds what the
+    /// checks found in `issues` ([`Self::settled`]).
+    #[serde(skip)]
+    pub checks: C,
+}
+
+impl<C: ImportCheckRun> ImportReport<C> {
+    /// The report with what the checks have found so far: all of it once they have ended, none
+    /// of it while they run (so it never shows a part list that depends on which thread was
+    /// first).
+    pub fn current(&self) -> std::borrow::Cow<'_, ImportReport<C>> {
+        match self.checks.issues() {
+            Some(found) if !found.is_empty() => std::borrow::Cow::Owned(self.with_checks(&found)),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// The report once the checks have ended (waiting for them), their issues after the import's
+    /// own, with no checks left to run. `None` when a token stopped a check.
+    pub fn settled(&self) -> Option<ImportReport<C>> {
+        self.checks.wait().map(|found| self.with_checks(&found))
+    }
+
+    /// The checks are still running.
+    pub fn checking(&self) -> bool {
+        self.checks.is_running()
+    }
+
+    fn with_checks(&self, found: &[ImportIssue]) -> ImportReport<C> {
+        let mut issues = self.issues.clone();
+        issues.extend(found.iter().cloned());
+        ImportReport {
+            parts: self.parts,
+            solids: self.solids,
+            issues,
+            single_root: self.single_root,
+            split_edges: self.split_edges,
+            checks: C::default(),
+        }
+    }
+}
+
+/// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
+/// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
+#[derive(Clone, Debug)]
+pub struct StepImport<B, C> {
+    pub bodies: Vec<ImportedBody<B>>,
+    /// Root products (an assembly tree; a plain part is a single root).
+    pub tree: Vec<StepNode>,
+    /// What could not be read (unsupported entities, faces left out…).
+    pub warnings: Vec<String>,
+    /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
+    pub report: ImportReport<C>,
+    /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
+    pub schema: String,
+    /// FILE_NAME originating system.
+    pub system: String,
+    /// FILE_NAME preprocessor version.
+    pub preprocessor: String,
+    /// FILE_DESCRIPTION text.
+    pub description: String,
+    /// FILE_NAME author(s), joined with `"; "`.
+    pub author: String,
+    /// FILE_NAME organization(s), joined with `"; "`.
+    pub organization: String,
+    /// FILE_NAME authors, as written.
+    pub authors: Vec<String>,
+    /// FILE_NAME organizations, as written.
+    pub organizations: Vec<String>,
+    /// FILE_NAME name.
+    pub file_name: String,
+    /// FILE_NAME time stamp.
+    pub time_stamp: String,
+    /// FILE_NAME authorization.
+    pub authorization: String,
+}
+
+/// A body read from a STEP file. `B` is the kernel's body.
+#[derive(Clone, Debug)]
+pub struct ImportedBody<B> {
+    /// Immutable STEP source item, scoped to its embedded payload.
+    pub source_item: u64,
+    /// Original STEP face entity of each kernel face, including seam pieces.
+    pub face_origin: Vec<u64>,
+    /// Solid name (the brep's label), else the product name.
+    pub name: String,
+    /// Original face label shared by every imported face, when meaningful and unambiguous.
+    /// Kept separately so callers can still choose the source solid name.
+    pub common_face_name: Option<String>,
+    pub body: B,
+    /// Surface colour (linear-ish RGB 0..1) from the file's presentation styles.
+    pub color: Option<[f32; 3]>,
+    /// Product names from the root to the part that holds the body (the last is the part's own
+    /// name; empty for a solid outside any product).
+    pub path: Vec<String>,
+    /// The name of the assembly occurrence (instance) that holds the body: the usage's name in
+    /// the file, else its id. `None` for a body of a root product or outside any product.
+    pub instance: Option<String>,
+    /// The body is a closed solid (false: faces were left out, or the file had a surface model).
+    pub closed: bool,
+    /// Faces read from the file (each body face is one of them: `face_origin`).
+    pub file_faces: usize,
+    /// No B-rep could be made of the whole solid, and this is why (the import's warnings say so
+    /// too, naming each face left out): `body` is an open surface body of the solid's exact faces
+    /// but those.
+    pub refused: Option<String>,
+    /// The file marks the body invisible (`INVISIBILITY`), so the design starts with it hidden.
+    pub hidden: bool,
+    /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
+    /// its name; `None` when it is on none.
+    pub layer: Option<String>,
+}
+
+/// One body of an import replaced by its part healed (the kernel's heals of the parts its check
+/// fails). `B` is the kernel's body.
+#[derive(Clone, Debug)]
+pub struct HealedBody<B> {
+    /// The body's index in [`StepImport::bodies`].
+    pub index: usize,
+    /// The healed part, placed and dressed as the body was.
+    pub body: B,
+    /// The file face of each of its faces.
+    pub face_origin: Vec<u64>,
+    /// For each of its faces, the face of the body as read it was (the heal only removes
+    /// faces): what a reference to a face of the body as read finds in it.
+    pub face_source: Vec<usize>,
+}
+
+/// The bodies of an import whose parts the kernel's check healed, in the order of the import's
+/// bodies. `B` is the kernel's body.
+#[derive(Debug)]
+pub struct ImportHeals<B> {
+    bodies: Vec<HealedBody<B>>,
+    digest: u64,
+}
+
+impl<B> ImportHeals<B> {
+    /// The heals of `bodies`, sorted by index, with their digest; `face_count` counts a body's
+    /// faces.
+    pub fn new(mut bodies: Vec<HealedBody<B>>, face_count: impl Fn(&B) -> usize) -> ImportHeals<B> {
+        use std::hash::{Hash, Hasher};
+        bodies.sort_by_key(|b| b.index);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "import heals".hash(&mut h);
+        for b in &bodies {
+            (b.index, face_count(&b.body), &b.face_origin, &b.face_source).hash(&mut h);
+        }
+        // Never 0, which says "no heals" to a digest that folds this in.
+        ImportHeals { digest: h.finish() | 1, bodies }
+    }
+
+    /// The healed body that replaces the import's body `index`, if its part was healed.
+    pub fn body(&self, index: usize) -> Option<&HealedBody<B>> {
+        self.bodies.binary_search_by_key(&index, |b| b.index).ok().and_then(|i| self.bodies.get(i))
+    }
+
+    /// The healed bodies, by index.
+    pub fn bodies(&self) -> &[HealedBody<B>] {
+        &self.bodies
+    }
+
+    /// A digest of what was healed (which bodies, and their faces' file faces). It does not hash
+    /// the healed geometry: the heal of a file is the same every time (deterministic, whatever
+    /// the threads), and a heal is only ever compared with heals of the same text, so equal heals
+    /// of one file have equal digests.
+    pub fn digest(&self) -> u64 {
+        self.digest
+    }
+
+    /// `bodies` (an import's, by index) with the healed ones replaced.
+    pub fn apply(&self, bodies: &mut [ImportedBody<B>])
+    where
+        B: Clone,
+    {
+        for h in &self.bodies {
+            if let Some(b) = bodies.get_mut(h.index) {
+                b.body = h.body.clone();
+                b.face_origin.clone_from(&h.face_origin);
+            }
+        }
+    }
 }

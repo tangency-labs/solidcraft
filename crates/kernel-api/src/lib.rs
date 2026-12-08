@@ -103,7 +103,10 @@ pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
     HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
-pub use import::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+pub use import::{
+    HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut,
+    StepImport, StepMetadata, StepNode,
+};
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use modelling::{
