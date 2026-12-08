@@ -104,6 +104,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.origin" => app.set_origin_shown(!app.origin_shown()),
         "ui.unsection" => drop(app.run("inspect.section", json!({"clear": true}))),
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
+        "ui.nameDimension" => {
+            if let Some(constraint) = p.get("constraint").and_then(Value::as_str) {
+                crate::dim_view::name_driven(app, constraint);
+            }
+        }
         "ui.sectionView" => {
             // A face, or an origin or construction plane by its name (#28448).
             let face = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok());
@@ -314,10 +319,11 @@ fn section_view(app: &mut SolveApp, on: Sel) {
     let section_hatch = app.session.section_hatch;
     app.start_section_edit();
     if let Some(d) = app.dialog.as_mut()
-        && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
+        && let crate::dialogs::Kind::Section { add, flip, hatch, edit, .. } = &mut d.kind
     {
-        // A new section, beside any on show; it starts with their hatch.
-        (*add, *flip) = (true, false);
+        // A new section, beside any on show; it starts with their hatch. It replaces no plane:
+        // a recalled dialog may still hold the plane it edited last.
+        (*add, *flip, *edit) = (true, false, None);
         if adding {
             *hatch = section_hatch;
         }
