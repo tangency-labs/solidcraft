@@ -1237,6 +1237,12 @@ impl Sketch {
         self.curves.get(ci).is_some_and(|c| c.link.is_some())
     }
 
+    /// Does any sketch-owned piece name this curve as the linked curve it was cut from (#8979)?
+    /// Such a source stays in its link but is hidden, construction and never cut again.
+    pub fn cut_source_of(&self, ci: usize) -> bool {
+        self.curves.get(ci).is_some_and(|src| self.curves.iter().any(|c| c.cut_from.as_deref() == Some(src.id.as_str())))
+    }
+
     /// Is this curve text outline (linked, but drawn like normal geometry)?
     pub fn is_text_curve(&self, ci: usize) -> bool {
         self.curves.get(ci).and_then(|c| c.link.as_deref()).and_then(|l| self.link(l)).is_some_and(|l| l.kind == LinkKind::Text)
@@ -1388,6 +1394,7 @@ impl Sketch {
                 infinite: false,
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
+                cut_from: None,
             });
         }
         for li in &lay.lone {
