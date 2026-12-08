@@ -1430,12 +1430,19 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     // A curve or point of another sketch that this sketch already holds a projection of is
     // picked as that projection (#28355): its copy may be hidden, so the click reaches the
     // source, and projecting it again is refused.
-    if let Some(held) = held_projection(app, active, &r) {
+    if let Some(held) = held_projection(app, active, &r, false) {
         return Some(held);
     }
     let v = match app.run("sketch.project", json!({"refs": [r]})) {
         Ok(v) => v,
         Err(error) => {
+            // A frozen projection does not follow its source, so the source is projected as it
+            // is now; refused as already there, the frozen copy still lies on it and is the pick.
+            if error.contains("already projected into this sketch")
+                && let Some(held) = held_projection(app, active, &r, true)
+            {
+                return Some(held);
+            }
             // A pick may refuse, but it must not silently do nothing: its source cannot be
             // projected. The dialog paths say why too (`already_linked`).
             app.set_status(error, true);
@@ -1456,14 +1463,17 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// The projection sketch `active` holds of another sketch's curve or point, named by `r` as
 /// `sketch.project` takes it (`{sketch, curve}` or `{sketch, point}`): the projected curve
 /// (`true`), or the projected point (`false`) where there is no curve (a point, or a curve
-/// seen end-on). `None` for a model reference and for one not projected yet.
-fn held_projection(app: &SolveApp, active: u64, r: &Value) -> Option<(String, bool)> {
+/// seen end-on). `None` for a model reference and for one not projected yet. `frozen` chooses
+/// between the projections that follow their source and the frozen ones, which may lie
+/// elsewhere by now.
+fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Option<(String, bool)> {
     use solidcraft_engine::sketch::{LinkKind, LinkSource};
     let source = r.get("sketch")?.as_u64()?;
     let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
     let sk = app.session.doc.sketch(active).ok()?;
     let link = sk.links.iter().find(|l| {
         l.kind == LinkKind::Project
+            && l.frozen == frozen
             && match &l.source {
                 LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
                 LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),

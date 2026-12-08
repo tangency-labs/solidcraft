@@ -480,6 +480,21 @@ fn repicking_an_already_projected_curve_uses_its_projection() {
     // The drawn line is parallel to the copy now: vertical, as the foreign line is.
     let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
     assert!((a.x - b.x).abs() < 1e-6, "parallel to the copy: {a:?} {b:?}");
+    // A frozen projection does not follow its source, so the pick projects the source as it is
+    // now. Here the source has not moved: that is refused as already there, and the frozen
+    // copy, which still lies on the source, is the pick.
+    let link = h.app.session.doc.sketch(active).unwrap().links[0].id.clone();
+    h.app.run("sketch.freeze_link", json!({"link":link})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,-30],[60,-10]],"infer":false,"connect":false})).unwrap();
+    h.settle();
+    let before = constraints(&h);
+    h.app.start("sketch.constraint.parallel");
+    let line = h.call("ui.at", json!({"sketch":[40,-20]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let foreign = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
+    h.step(&json!({ "click": foreign })).unwrap();
+    assert_eq!(h.app.session.doc.sketch(active).unwrap().links.len(), 1, "still one link");
+    assert_eq!(constraints(&h), before + 1, "the frozen copy is picked: {:?}", h.app.status);
 }
 
 /// A click that hits both a body's edge and a foreign sketch's curve takes the edge: the
