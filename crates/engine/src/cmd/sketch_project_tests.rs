@@ -1329,6 +1329,7 @@ fn a_mesh_without_normals_is_round_only_where_its_facets_follow_a_round_closely(
 
 #[test]
 fn three_d_sketch_curves() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let mut s = Session::default();
     // Include keeps an out-of-plane edge 3D.
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
@@ -1366,7 +1367,7 @@ fn three_d_sketch_curves() {
     assert!((ends[0].x + ends[1].x).abs() < tol, "{ends:?}");
     // Along its exact curves (the wire's points are its spans' polygon), on the sphere's top.
     for c in &w.exact {
-        let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&c.curve).unwrap();
+        let eval = solidcraft_kernel::record_curve(&c.curve).unwrap();
         for k in 0..=32 {
             let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
             assert!((p.len() - 20.0).abs() < tol && p.y.abs() < tol && p.z >= top - tol, "{p:?}");
@@ -2006,6 +2007,7 @@ fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
 /// wall and meet nothing.
 #[test]
 fn project_to_surface_along_the_curves_sketch() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     fn on_surface_links(v: &Value, out: &mut Vec<Value>) {
         match v {
             Value::Object(o) => {
@@ -2055,7 +2057,7 @@ fn project_to_surface_along_the_curves_sketch() {
                 assert!((e.z - 10.0).abs() < tol || (e.z - 30.0).abs() < tol, "{}: {e:?}", w.id);
             }
             for c in &w.exact {
-                let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&c.curve).unwrap();
+                let eval = solidcraft_kernel::record_curve(&c.curve).unwrap();
                 for k in 0..=32 {
                     let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 32.0).unwrap();
                     assert!((p.x.hypot(p.y) - 20.0).abs() < tol && p.y > 0.0, "{}: {p:?}", w.id);
@@ -5062,6 +5064,7 @@ fn filleted_spline_blob(s: &mut Session) {
 /// three times, and on the rim edge everywhere, so a wall from it joins the face it was drawn on.
 #[test]
 fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let mut s = Session::default();
     filleted_spline_blob(&mut s);
     run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "name": "Top"}));
@@ -5084,7 +5087,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let on_top =
         |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
     let rim = record.edges.iter().find(|e| on_top(e) && !matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })).unwrap();
-    let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rim.parameters()).unwrap();
+    let curve = solidcraft_kernel::record_curve(rim.parameters()).unwrap();
     let [t0, t1] = rim.interval;
     let line: Vec<_> = (0..=200_000).map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 200_000.0).unwrap()).collect();
     let ci = ss.sketch.curve_index(lc[0]["id"].as_str().unwrap()).unwrap();
@@ -5119,6 +5122,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
 /// sketch's spline, drawn as 200000 chords) to within a tenth of the round's tolerance.
 #[test]
 fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     use solidcraft_kernel::api::record::brep::Curve as RecCurve;
     let mut s = Session::default();
     filleted_spline_blob(&mut s);
@@ -5137,7 +5141,7 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     let rim_points = spline_points(rim).unwrap();
     // at least three times fewer than the traced rail's 536
     assert!(rim_points < 536 / 3, "the rim holds {rim_points} control points");
-    let eval = |e: &solidcraft_kernel::api::record::brep::Edge| solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+    let eval = |e: &solidcraft_kernel::api::record::brep::Edge| solidcraft_kernel::record_curve(e.parameters()).unwrap();
     let (rim_curve, base_curve) = (eval(rim), eval(base));
     let [b0, b1] = base.interval;
     let line: Vec<_> = (0..=200_000).map(|i| base_curve.point(b0 + (b1 - b0) * f64::from(i) / 200_000.0).unwrap()).collect();

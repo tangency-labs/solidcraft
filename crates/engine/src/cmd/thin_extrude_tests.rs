@@ -587,3 +587,194 @@ fn a_thin_wall_along_a_spline_has_one_face_a_side() {
     let cold = Session::new(solidcraft_doc::Document::from_json(&whole.doc.to_json()).unwrap());
     assert_eq!(faces(&cold), faces(&whole));
 }
+
+/// #7016: a taper leans both sides of a closed curve's wall the same way, so the wall keeps its
+/// thickness across from the bottom to the top (a funnel), where it used to lean the outer side
+/// out and the inner side in and grow thicker as it rose. The volumes are closed forms: at height
+/// h the wall's section is the sketch's wall moved out by x = h tan(taper).
+#[test]
+fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
+    use solidcraft_kernel::{FaceSurface, face_surface, measure as measure_body};
+    use std::f64::consts::PI;
+    // A circle r 20, its wall 2 thick and 40 tall. Centred, the section is the ring between
+    // 19 + x and 21 + x, of area pi (80 + 4 x); over the height, pi (3200 + 3200 tan). Inside
+    // (18 + x to 20 + x) it is pi (3040 + 3200 tan), outside (20 + x to 22 + x) pi (3360 + 3200 tan).
+    // 30 degrees was refused before ("the taper closes the profile": the inner side leaning in
+    // reached the axis); a negative taper leans both sides in.
+    for (side, inner, taper) in [
+        ("center", 19.0, 5.0_f64),
+        ("center", 19.0, 10.0),
+        ("center", 19.0, 30.0),
+        ("center", 19.0, -5.0),
+        ("inside", 18.0, 5.0),
+        ("outside", 20.0, 5.0),
+    ] {
+        let at = format!("{side} at {taper} deg");
+        let t = taper.to_radians().tan();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": side, "distance": 40, "taper": format!("{taper} deg"), "name": "Funnel"}),
+        );
+        assert_eq!(body_count(&mut s), 1, "{at}");
+        let expected = PI * (80.0 * (inner + 1.0) * 2.0 + 3200.0 * t);
+        let v = volume(&mut s);
+        assert!((v - expected).abs() <= 1e-6 * expected, "{at}: {v} != {expected}");
+        let world = s.world_state().unwrap();
+        let body = world.bodies.first().unwrap();
+        let b = &body.body;
+        assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
+        let m = measure_body(b).unwrap();
+        assert_eq!(m.shells, 1, "{at}: one lump");
+        // Flat caps at 0 and 40, and the outer side's reach at its wider end.
+        assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 40.0).abs() < 1e-9, "{at}: {:?}", m.bbox);
+        let reach = inner + 2.0 + (40.0 * t).max(0.0);
+        assert!((m.bbox.max.x - reach).abs() < 1e-6 && (m.bbox.min.y + reach).abs() < 1e-6, "{at}: {:?} for {reach}", m.bbox);
+        // The two sides are cones about z of the taper's half angle, the one inside the other:
+        // their apexes lie 2 / tan(taper) apart along z, so the wall is 2 across at every height.
+        let mut apexes = Vec::new();
+        let mut caps = 0;
+        for i in 0..b.face_count() {
+            match face_surface(b, i) {
+                Some(FaceSurface::Cone { apex, axis, half_angle }) => {
+                    assert!(
+                        axis.vec().z.abs() > 1.0 - 1e-9 && apex.x.abs() < 1e-6 && apex.y.abs() < 1e-6,
+                        "{at}: a cone about {axis:?} from {apex:?}"
+                    );
+                    assert!((half_angle.abs() - taper.abs().to_radians()).abs() < 1e-9, "{at}: a cone of {half_angle}");
+                    apexes.push(apex.z);
+                }
+                Some(FaceSurface::Plane { normal, .. }) => {
+                    assert!(normal.z.abs() > 1.0 - 1e-9, "{at}: a flat face facing {normal:?}");
+                    caps += 1;
+                }
+                other => panic!("{at}: face {i} is {other:?}"),
+            }
+        }
+        assert_eq!((apexes.len(), caps), (2, 2), "{at}");
+        // The side through radius r at z = 0 has its apex at z = -r / tan.
+        apexes.sort_by(f64::total_cmp);
+        let mut want = [-(inner + 2.0) / t, -inner / t];
+        want.sort_by(f64::total_cmp);
+        for (got, want) in apexes.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6 * want.abs(), "{at}: an apex at {got}, not {want}");
+        }
+        // The faces keep the names a straight wall's have: the caps, and each side by the circle
+        // it runs beside (its left is its inside) or lies on.
+        let mut names: Vec<String> = solidcraft_doc::naming::face_names(body).to_vec();
+        names.sort();
+        let mut straight = Session::default();
+        run(&mut straight, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut straight, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut straight, "sketch.finish", json!({}));
+        run(
+            &mut straight,
+            "solid.extrude",
+            json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": side, "distance": 40, "name": "Funnel"}),
+        );
+        let world = straight.world_state().unwrap();
+        let mut want: Vec<String> = solidcraft_doc::naming::face_names(world.bodies.first().unwrap()).to_vec();
+        want.sort();
+        assert_eq!(names, want, "{at}");
+        assert_eq!(names.iter().filter(|name| name.contains(":wall:c1:") || name.contains(":side:c1")).count(), 2, "{at}: {names:?}");
+    }
+
+    // A wall along a closed chain of lines: the 40 x 20 rectangle from (5, 5), 2 thick about it
+    // and 10 tall at 5 degrees. The section lies between the rectangles 38 + 2 x by 18 + 2 x and
+    // 42 + 2 x by 22 + 2 x (the corners stay sharp), of area 240 + 16 x; over the height,
+    // 2400 + 800 tan. Its eight sides are planes leaning by the taper.
+    let t = 5.0_f64.to_radians().tan();
+    let mut s = Session::default();
+    rectangle(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "taper": "5 deg"}));
+    close(volume(&mut s), 2400.0 + 800.0 * t);
+    assert_eq!(body_count(&mut s), 1);
+    let world = s.world_state().unwrap();
+    let b = &world.bodies.first().unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    let (mut walls, mut caps) = (0, 0);
+    for i in 0..b.face_count() {
+        match face_surface(b, i) {
+            Some(FaceSurface::Plane { normal, .. }) if normal.z.abs() > 1.0 - 1e-9 => caps += 1,
+            Some(FaceSurface::Plane { normal, .. }) => {
+                walls += 1;
+                assert!((normal.z.abs() - 5.0_f64.to_radians().sin()).abs() < 1e-9, "a wall leaning {}", normal.z);
+            }
+            other => panic!("face {i} is {other:?}"),
+        }
+    }
+    assert_eq!((walls, caps), (8, 2));
+
+    // The wall cuts as it joins: a groove 10 deep into a 100 x 100 x 20 block from its bottom,
+    // the block's volume less pi (800 + 200 tan) (the centred ring's section over 10). And a wall
+    // far from the origin (its circle about (2e5, -3e5)) is the wall at it, moved.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -50], "p1": [50, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "taper": "5 deg", "operation": "cut"}));
+    close(volume(&mut s), 200_000.0 - PI * (800.0 + 200.0 * t));
+    assert_eq!(body_count(&mut s), 1);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [200_000, -300_000], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 40, "taper": "5 deg"}));
+    close(volume(&mut s), PI * (3200.0 + 3200.0 * t));
+
+    // Against the sketch's normal the wall is the same wall, below the sketch.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 40, "direction": "negative", "taper": "5 deg"}),
+    );
+    close(volume(&mut s), PI * (3200.0 + 3200.0 * t));
+    let bbox = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    close(bbox["min"][2].as_f64().unwrap_or(f64::NAN), -40.0);
+    close(bbox["max"][0].as_f64().unwrap_or(f64::NAN), 21.0 + 40.0 * t);
+
+    // A taper leaning in that closes the inner side inside the wall still builds (these built
+    // before, their sides leaning apart): the opening ends where its side closes and the wall
+    // is solid above. A circle r 3 with a wall 4 thick (radius 1 to 5), 20 tall at -5 degrees:
+    // the frustum from r 5 to 5 - 20 tan, less the cone of r 1 that closes at 1 / tan.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 4, "distance": 20, "taper": "-5 deg"}));
+    let top = 5.0 - 20.0 * t;
+    close(volume(&mut s), PI * 20.0 / 3.0 * (25.0 + 5.0 * top + top * top) - PI / (3.0 * t));
+    // The 40 x 6 rectangle from (0, 0) with a wall 4 thick (its inner side 36 x 2, its outer
+    // 44 x 10): the outer section (44 - 2 x)(10 - 2 x) over the height, less
+    // the inner (36 - 2 x)(2 - 2 x) up to x = 1, where it closes to a ridge:
+    // 8800 - 21600 tan + 32000 / 3 tan^2 - (106 / 3) / tan.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 4, "distance": 20, "taper": "-5 deg"}));
+    close(volume(&mut s), 8800.0 - 21600.0 * t + 32000.0 / 3.0 * t * t - 106.0 / 3.0 / t);
+    assert_eq!(body_count(&mut s), 1);
+
+    // An open wall is drafted as before, every side leaning away from it: a line 40 long, its
+    // wall 2 thick and 10 tall. The section is 40 + 2 x by 2 + 2 x, of area 80 + 84 x + 4 x^2;
+    // over the height, 800 + 4200 tan + 4000 / 3 tan^2.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "taper": "5 deg"}));
+    close(volume(&mut s), 800.0 + 4200.0 * t + 4000.0 / 3.0 * t * t);
+}

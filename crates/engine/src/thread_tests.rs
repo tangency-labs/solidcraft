@@ -959,6 +959,27 @@ fn a_hole_too_narrow_or_a_shaft_too_thick_takes_the_threads_size() {
     assert!((over_crests(&s, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&s, "Shaft"));
 }
 
+/// #15925: a modelled thread on a Ø44 x 30 shaft was refused, "this 44 mm shaft is too thick for
+/// a modelled M42 thread; make the shaft 42 mm for M42". A modelled thread sets its face to the
+/// thread's size first, so each builds with no warning: M42 turns the shaft down to 42 mm over
+/// its crests, M44x3 and M44x2 (ISO 261 sizes at 44 mm) keep it at 44, and with no size given
+/// the coarse size whose major diameter is nearest 44 is taken, M45 (M42 is 2 mm off, M45 1 mm).
+#[test]
+fn a_modelled_thread_on_a_44_mm_shaft_builds_at_its_size() {
+    for (designation, crests) in [(Some("M42"), 42.0), (Some("M44x3"), 44.0), (Some("M44x2"), 44.0), (None, 45.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 22, "height": 30, "body_name": "Shaft"}));
+        let mut ask = json!({"face": [22, 0, 15], "modeled": true});
+        if let Some(designation) = designation {
+            ask["designation"] = json!(designation);
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(made["warning"].is_null(), "{designation:?}: {made}");
+        assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty(), "{designation:?}");
+        assert!((over_crests(&s, "Shaft") - crests).abs() < 1e-6, "{designation:?}: {}", over_crests(&s, "Shaft"));
+    }
+}
+
 /// A hole of any size the thread fits is set to the thread's minor diameter first, D1 = d -
 /// 1.082532 P (M5: 4.134 mm; M5x0.5: 4.459 mm), whether it was drilled wider or narrower, and cut
 /// there with no warning: there is no limit on the wall left to cut into any more.
@@ -2565,6 +2586,46 @@ fn a_tip_at_the_start_chamfers_only_that_end() {
     run(&mut s, "solid.thread", json!({"face": [5, 0, 25], "designation": "M10", "tip": "both", "from": [5, 0, 10], "modeled": true}));
     let e = s.execute("solid.thread", &json!({"face": [5, 0, 25], "designation": "M10", "tip": "chamfer", "modeled": true}));
     assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("now `both`"));
+}
+
+/// #15319: a modelled M12 thread in a 12 mm hole through a plate, its start chamfered 15 deg to
+/// the axis and 2 mm deep, was refused as "a chamfered tip is for an external thread". An internal
+/// thread's chamfered tip is its hole's countersunk entry: one cone about the hole's axis at
+/// 15 deg, at the end the thread starts from (the top), which takes material away.
+#[test]
+fn a_chamfered_start_of_a_thread_in_a_through_hole_countersinks_its_entry() {
+    let plate = |tip: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 12, "height": 20, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+        let mut ask = json!({"face": [26, 20, 10], "from": [26, 20, 20], "designation": "M12", "modeled": true});
+        ask.as_object_mut().unwrap().extend(tip.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", ask);
+        s
+    };
+    let plain = exact_volume(&plate(json!({})), "Plate");
+    let s = plate(json!({"tip": "start", "chamfer_angle": "15", "chamfer_depth": "2"}));
+    let st = s.model.state();
+    let body = &st.body("Plate").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let faces = body.faces(1e-4).unwrap();
+    let cones: Vec<(f64, f64)> = faces
+        .iter()
+        .filter_map(|f| match solidcraft_kernel::face_surface(body, f.index) {
+            Some(solidcraft_kernel::FaceSurface::Cone { axis, half_angle, .. }) if axis.z.abs() > 1.0 - 1e-9 => Some((half_angle, f.centroid.z)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !cones.is_empty() && cones.iter().all(|&(a, z)| (a - 15f64.to_radians()).abs() < 1e-9 && z > 10.0),
+        "a 15 deg entry at the top: {cones:?}"
+    );
+    let chamfered = exact_volume(&s, "Plate");
+    // At most the whole cone: from the minor radius (D1 = 12 - 1.082532 x 1.75) out 2 mm, 2 / tan 15 deg deep.
+    let (r, h) = ((12.0 - 1.082532 * 1.75) / 2.0, 2.0 / 15f64.to_radians().tan());
+    let cone = PI * h / 3.0 * (r * r + r * (r + 2.0) + (r + 2.0) * (r + 2.0));
+    assert!(chamfered < plain && plain - chamfered < cone, "the countersink takes material away: {chamfered} vs {plain}, at most {cone}");
 }
 
 /// M10's groove section moved `d` out from the axis, clipped at the shaft's radius 5: the cut per

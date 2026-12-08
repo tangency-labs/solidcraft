@@ -339,7 +339,7 @@ pub fn string_list_or_default(p: &Value, k: &str) -> Vec<String> {
 /// it was given as), refused when it is not a word and when neither the active kernel nor
 /// solidcore, its fallback, builds that order ([`kernel::built_by`]).
 pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construction) -> Result<kernel::Continuity> {
-    let levels = kernel::solidcore_levels(by);
+    let levels = kernel::continuity_levels(by);
     let (lowest, highest) = (levels.lowest, levels.highest);
     let g = v
         .and_then(Value::as_str)
