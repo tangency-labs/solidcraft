@@ -1857,3 +1857,82 @@ pub fn sew_touching(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Re
 pub fn sew_touching_traced(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {
     refused("sew touching")
 }
+
+/// A Delete Face that may delete more than the pick, over the stub build's body.
+pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
+
+/// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
+/// selection heals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
+    refused("delete faces grown")
+}
+
+/// The uniform prism `body` is along `plane`'s normal, when its record proves it one.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn certified_prism_section(_body: &Body, _plane: &Plane) -> Result<Option<solidcraft_kernel_api::op_values::PrismSection>> {
+    refused("certified prism section")
+}
+
+/// The edges of `body` picked by the points `at` on them, chained, each with whether the chain
+/// runs along it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chain(_body: &Body, _at: &[Vec3]) -> Result<Vec<(usize, bool)>> {
+    refused("chain")
+}
+
+/// Whether `chain` of `body`'s edges closes on itself.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn chain_closes(_body: &Body, _chain: &[(usize, bool)]) -> bool {
+    unanswered("chain_closes", false)
+}
+
+/// The body of `solid`, a closed solid given as its faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn solid_from_faces(_solid: &solidcraft_kernel_api::faces::Solid) -> Result<Body> {
+    refused("solid from faces")
+}
+
+/// `bodies` sewn into one within `tolerance`, their edges first split at the operands' vertices.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_split(_bodies: &[&Body], _tolerance: f64) -> Result<Body> {
+    refused("split and stitch")
+}
+
+/// For each of the guide `points`, whether it comes within `tolerance` of the trimmed material of
+/// `body`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trimmed_guides(_body: &Body, _points: &[Vec3], _tolerance: f64) -> Result<Vec<bool>> {
+    refused("trimmed guides")
+}
+
+/// Whether face `face` of `body` is a spline face trimmed to the rectangle `span` of its
+/// parameters.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn has_rectangular_trim(_body: &Body, _face: usize, _span: [[f64; 2]; 2]) -> Result<bool> {
+    refused("rectangular trim")
+}
+
+/// The plane the edges `edges` of `body` lie in, when they lie in one.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edge_wire_plane(_body: &Body, _edges: &[usize]) -> Result<Option<Plane>> {
+    refused("edge wire plane")
+}

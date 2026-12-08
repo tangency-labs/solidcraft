@@ -1431,3 +1431,26 @@ pub struct FaceSpec {
     pub surface: SurfSpec,
     pub probe: Option<(Vec3, Vec3)>,
 }
+
+/// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
+/// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
+/// healed on its own. Generic over the build's body.
+#[derive(Clone, Debug)]
+pub struct Grown<B> {
+    pub body: B,
+    pub added: Vec<usize>,
+    pub growth: Option<Growth>,
+}
+
+/// A uniform prism along a plane's normal, read off a body's record: its levels above the plane
+/// and its section in the plane's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrismSection {
+    /// The levels of its bottom and its top cap above the plane (`lo < hi`).
+    pub lo: f64,
+    pub hi: f64,
+    /// Its section, exact: lines and arcs, the outer loop counter-clockwise, the holes clockwise.
+    pub region: crate::record::Region2,
+    /// How far the levels and section may be off the body's caps, including frame conversion.
+    pub tolerance: f64,
+}
