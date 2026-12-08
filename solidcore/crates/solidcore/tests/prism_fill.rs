@@ -10,8 +10,8 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcore::error::Reason;
 use solidcore::error::Result;
+use solidcore::error::{Bound, Reason};
 use solidcore::math::det;
 use solidcore::math::{Point2, Vec2};
 use solidcore::prism::fill::{
@@ -1516,6 +1516,82 @@ fn a_face_is_checked_against_the_walls_as_built_not_as_its_chord() {
     assert!(run(&Case {
         face: Contour::Convex { height: 3.0 },
         ..over(p(-3.0, 2.0))
+    })
+    .is_ok());
+}
+
+/// A fill's fit says which way the size must move and whether the fit itself builds: a face
+/// deeper than its walls allow is held at most to the deepest that builds, and a face shallower
+/// than the smallest arc at least to that arc, and a convex face too high at most to half a
+/// circle (a bulge of exactly 1, which builds): each met at the fit itself.
+#[test]
+fn a_fills_fit_says_which_way_the_size_moves_and_whether_the_fit_builds() {
+    // a concave face 4 deep in a square groove 6 wide touches the walls (3 deep): at most
+    let square = Case {
+        face: Contour::Concave { depth: 4.0 },
+        ..channel(
+            vec![line(p(-3.0, 0.0), p(-3.0, -6.0))],
+            vec![line(p(3.0, 0.0), p(3.0, -6.0))],
+        )
+    };
+    let fit = run(&square).unwrap_err().fit().unwrap();
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < 4.0);
+    assert!(run(&Case {
+        face: Contour::Concave { depth: fit.size },
+        ..square
+    })
+    .is_ok());
+    // a face 1e-4 high or deep in a groove 2000 wide, below its smallest arc (5e-4): at least
+    let wide = channel(
+        vec![line(p(-1000.0, 0.0), p(-999.0, -6.0))],
+        vec![line(p(1000.0, 0.0), p(999.0, -6.0))],
+    );
+    for face in [
+        Contour::Concave { depth: 1e-4 },
+        Contour::Convex { height: 1e-4 },
+    ] {
+        let fit = run(&Case {
+            face,
+            ..wide.clone()
+        })
+        .unwrap_err()
+        .fit()
+        .unwrap();
+        assert_eq!(
+            (fit.bound, fit.inclusive),
+            (Bound::AtLeast, true),
+            "{face:?}"
+        );
+        assert!(fit.size > 1e-4, "{face:?}");
+        let at_fit = match face {
+            Contour::Concave { .. } => Contour::Concave { depth: fit.size },
+            _ => Contour::Convex { height: fit.size },
+        };
+        assert!(run(&Case {
+            face: at_fit,
+            ..wide.clone()
+        })
+        .is_ok());
+    }
+    // a convex face 4.5 high between walls whose half toe distance is less: at most
+    let (l, r) = v_walls(6.0, 60.0, 0.0);
+    let flat = Case {
+        depth_normal: Some(Vec2::new(0.0, 1.0)),
+        ..channel(l, r)
+    };
+    let fit = run(&Case {
+        face: Contour::Convex { height: 4.5 },
+        ..flat.clone()
+    })
+    .unwrap_err()
+    .fit()
+    .unwrap();
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < 4.5);
+    assert!(run(&Case {
+        face: Contour::Convex { height: fit.size },
+        ..flat
     })
     .is_ok());
 }

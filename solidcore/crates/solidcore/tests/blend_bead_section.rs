@@ -32,7 +32,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::FitMeasure;
+use solidcore::error::{Bound, FitMeasure};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -1059,6 +1059,8 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    // a smaller sagitta builds, and so does the fit itself (the retry below)
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true), "{err}");
     let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     // the fit is the float below the planar bead's closed-form bound: never past the closed
     // form, and within rounding of it
