@@ -2,6 +2,9 @@
 mod caustic_receiver;
 mod closed_mesh;
 mod core;
+mod film;
+mod hdr_environment;
+pub use film::{FilmPlan, render_linear_scanlines};
 mod preview_capture;
 mod prism;
 mod textured;
@@ -612,6 +615,11 @@ struct Executor {
     brush: Vec<BrushedAppearance>,
 }
 
+fn glass_has_straight_shadow(scene: &ProductScene) -> bool {
+    scene.meshes.iter().any(|b| {
+        b.transmission.is_some_and(|t| t.shadow_transmission()) || b.faces.iter().any(|f| f.transmission.is_some_and(|t| t.shadow_transmission()))
+    })
+}
 fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
     o.validate()?;
     if request.width == 0
@@ -629,11 +637,9 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
     }
     if request.integrator != Integrator::Raster
         || request.raytrace.is_some()
-        || request.environment.is_some()
         || request.studio_weights.is_some()
         || o.texture_filtering
         || o.caustics.is_some()
-        || !o.aging.is_empty()
         || o.nested_media
         || o.volume.is_some()
         || o.adaptive.is_some()
@@ -979,6 +985,7 @@ fn lower_scene_profile(
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
+                passive_stage: body.name.starts_with("__render_stage__/"),
                 brush: [0.0; 4],
                 multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
                 vertices: p,
@@ -1015,6 +1022,13 @@ fn lower_scene_profile(
     Ok(triangles)
 }
 
+fn image_lighting_options(mut o: JobOptions, r: &ImageRequest) -> JobOptions {
+    if r.environment.is_some() && o.lighting.is_none() {
+        o.lighting = Some(Default::default());
+    }
+    o
+}
+
 fn benchmark_lighting(o: JobOptions, origin: Vec3, gpu: &Device) -> Result<(Studio, V3, V3)> {
     let Some(panels) = gpu.benchmark_panels.as_deref() else {
         return lighting(o, origin);
@@ -1049,15 +1063,12 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
     if s.sun.is_some()
-        || !s.punctual_lights.is_empty()
         || s.directional_lights.iter().count() > 1
-        || (s.directional_lights.iter().next().is_some() && s.area_lights.iter().next().is_some())
+        || (s.directional_lights.iter().next().is_some() && (s.area_lights.iter().next().is_some() || !s.punctual_lights.is_empty()))
     {
-        return Err(invalid(
-            "experimental Render v2 host accepts rectangular lights or one hard directional light; no mixed, sun-disk or punctual studio yet",
-        ));
+        return Err(invalid("Penumbra supports mixed rectangle/point/spot light rigs or one separate hard directional light; no sun disk"));
     }
-    let lights = s
+    let mut lights = s
         .area_lights
         .iter()
         .map(|l| {
@@ -1069,6 +1080,33 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    for l in s.punctual_lights.iter() {
+        l.validate_gpu()?;
+        let p = Vec3::new(l.position_mm[0], l.position_mm[1], l.position_mm[2]);
+        let ratio = l.reference_distance_mm / l.minimum_distance_mm;
+        let strength = l.color.map(|color| color * l.intensity);
+        if strength.into_iter().any(|c| c * ratio * ratio > 1.0e12) {
+            return Err(invalid("Penumbra punctual light exceeds the bounded incident radiance"));
+        }
+        let (axis, cone) = if let Some(c) = l.cone {
+            let [x, y, z] = c.emitted_axis;
+            let unit = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid spot emitted axis"))?;
+            (vec(unit.vec()), Some([c.outer_half_angle_radians.cos() as f32, c.inner_half_angle_radians.cos() as f32]))
+        } else {
+            ([0.; 3], None)
+        };
+        lights.push(Light::Punctual {
+            position: bounded(p - origin)?,
+            strength: strength.map(|c| c as f32),
+            reference_sq: l.reference_distance_mm.powi(2) as f32,
+            minimum_sq: l.minimum_distance_mm.powi(2) as f32,
+            axis,
+            cone,
+        });
+    }
+    if lights.len() > core::LIGHT_CAP {
+        return Err(invalid("Penumbra supports at most 16 finite emitters"));
+    }
     let (direction, rgb) = if let Some(l) = s.directional_lights.iter().next() {
         let d = UnitVec3::new(Vec3::new(l.direction[0], l.direction[1], l.direction[2])).ok_or_else(|| invalid("invalid directional light"))?;
         (vec(d.vec()), l.color.map(|c| (c * l.intensity) as f32))
@@ -1078,24 +1116,38 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
     Ok((Studio { environment: s.environment.map(|v| v as f32), lights, glossy_direct_mis: true }, direction, rgb))
 }
 fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume]) -> Result<Vec<u8>> {
+    camera_window(request, o, studio, sun, sun_rgb, glass, [request.width, request.height, 0, 0])
+}
+
+fn camera_window(
+    request: &ImageRequest,
+    o: JobOptions,
+    studio: &Studio,
+    sun: V3,
+    sun_rgb: V3,
+    glass: &[OpticalVolume],
+    film: [u32; 4],
+) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
     }
     for g in glass {
         for light in &studio.lights {
-            let &Light::Rectangle { position, half_u, half_v, .. } = light;
-            if !(0..3).any(|k| {
-                let half_extent = half_u[k].abs() + half_v[k].abs();
-                position[k] + half_extent < g.lo[k] || g.hi[k] < position[k] - half_extent
-            }) {
-                return Err(invalid("Penumbra requires rectangular light bounds disjoint from the glass volume"));
+            let (position, extent) = match *light {
+                Light::Rectangle { position, half_u, half_v, .. } => {
+                    (position, std::array::from_fn::<_, 3, _>(|k| half_u[k].abs() + half_v[k].abs()))
+                }
+                Light::Punctual { position, .. } => (position, [0.0; 3]),
+            };
+            if !(0..3).any(|k| position[k] + extent[k] < g.lo[k] || position[k] - extent[k] > g.hi[k]) {
+                return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
             }
         }
     }
     let c = &request.camera;
     let (right, up, back) = c.basis();
     let half_vertical = if c.fov > 0.0 { (c.fov * 0.5).tan() } else { c.half_height() };
-    let half_horizontal = half_vertical * f64::from(request.width) / f64::from(request.height);
+    let half_horizontal = half_vertical * f64::from(film[0]) / f64::from(film[1]);
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
@@ -1137,10 +1189,25 @@ fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_r
             vec4(&mut b, [x, y, z], offset);
         }
     }
+    for value in film {
+        b.extend_from_slice(&value.to_le_bytes());
+    }
+    let aging = if o.aging.active() {
+        o.aging.gpu_layers([c.target.x, c.target.y, c.target.z])?
+    } else {
+        [[0.0; 20]; solidcraft_render::job::aging::MAX_AGING_LAYERS]
+    };
+    for value in aging.into_iter().flatten() {
+        b.extend_from_slice(&value.to_le_bytes());
+    }
     Ok(b)
 }
 
 impl ImageExecutor for Executor {
+    fn supports_aging(&self) -> bool {
+        self.brush.is_empty() && self.caustic.is_none()
+    }
+
     fn supports_linear_exr(&self) -> bool {
         true
     }
@@ -1184,10 +1251,15 @@ impl ImageExecutor for Executor {
                     mode,
                     operation: RenderOperation::Image,
                     formats: vec![RenderFormat::Png],
-                    features: if !self.supports_glass_models() {
-                        vec![RenderFeature::Progressive, RenderFeature::Pbr]
-                    } else {
-                        vec![RenderFeature::Progressive, RenderFeature::Pbr, RenderFeature::Refraction]
+                    features: {
+                        let mut features = vec![RenderFeature::Progressive, RenderFeature::Pbr];
+                        if self.supports_glass_models() {
+                            features.push(RenderFeature::Refraction);
+                        }
+                        if self.caustic.is_none() && self.gpu.supports_hdr_storage(false) {
+                            features.push(RenderFeature::Hdri);
+                        }
+                        features
                     },
                 })
                 .collect(),
@@ -1199,6 +1271,10 @@ impl ImageExecutor for Executor {
             return Err(device_error("experimental Render v2 device is unavailable"));
         }
         check_request(request, o)?;
+        if o.aging.active() && !self.supports_aging() {
+            return Err(invalid("Penumbra aging is not yet qualified with brushed overrides or fixture caustics"));
+        }
+        o.aging.validate_scene(scene)?;
         for brush in &self.brush {
             brush.validate(scene, request, o)?;
         }
@@ -1329,7 +1405,15 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes;
+        let hdr_bytes = if let Some(environment) = request.environment.as_deref() {
+            if self.caustic.is_some() || glass_has_straight_shadow(scene) {
+                return Err(invalid("Penumbra HDRI does not admit fixture caustics or compatibility straight shadows"));
+            }
+            hdr_environment::admit(&self.gpu, environment, request.textures.is_some())?
+        } else {
+            0
+        };
+        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
@@ -1360,7 +1444,7 @@ impl ImageExecutor for Executor {
         if let Some(maps) = request.textures.as_deref() {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
-        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let _ = lower_scene_profile(
@@ -1373,6 +1457,9 @@ impl ImageExecutor for Executor {
             self.workload.recover_opaque_triangle(),
         )?;
         let _ = camera(request, o, &studio, d, rgb, &glass)?;
+        if let Some(hdr) = request.environment.as_deref() {
+            let _ = hdr_environment::pack(hdr, cancel)?;
+        }
         cancel.check()
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, o: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
@@ -1380,7 +1467,7 @@ impl ImageExecutor for Executor {
         if let Some(maps) = request.textures.as_deref() {
             textured::certify_dielectric_metallic(maps, &scene, &cancel)?;
         }
-        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
@@ -1401,6 +1488,7 @@ impl ImageExecutor for Executor {
             .as_deref()
             .map(|maps| textured::pack(&self.gpu, maps, scene.meshes.len(), request.camera.target, &cancel, self.workload.atlas()))
             .transpose()?;
+        let hdr = request.environment.as_deref().map(|source| hdr_environment::pack(source, &cancel)).transpose()?;
         drop(scene);
         cancel.check()?;
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
@@ -1417,6 +1505,8 @@ impl ImageExecutor for Executor {
             layout,
             texture_data,
             adaptive,
+            o.aging.active(),
+            hdr,
         )
         .map_err(core_setup_error)?;
         cancel.check()?;
