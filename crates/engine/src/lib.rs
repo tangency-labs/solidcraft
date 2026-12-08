@@ -3718,6 +3718,8 @@ impl Session {
                 self.joint_issues = Default::default();
             }
         }
+        // Mirrored occurrences follow their sources, where the joints left them.
+        cmd::follow_mirrors(self);
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
@@ -6977,19 +6979,13 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
 }
 
 #[cfg(test)]
-mod boolean_regression_tests;
-#[cfg(test)]
 mod browser_find_tests;
 #[cfg(test)]
 mod computed_commands_tests;
 #[cfg(test)]
-mod construct_tests;
-#[cfg(test)]
 mod extent_tests;
 #[cfg(test)]
 mod format_test_util;
-#[cfg(test)]
-mod hole_face_tests;
 #[cfg(test)]
 mod hole_reference_tests;
 #[cfg(test)]

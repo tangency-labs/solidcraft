@@ -3326,6 +3326,32 @@ fn host_saving(s: &Session) -> bool {
     HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid))
 }
 
+/// The files a save of the design to `path` writes, so that the digests cached for the other
+/// linked files can stay ([`super::component_link::forget_file_digests`]): the drawings kept in
+/// files of their own and the design, each also where a symbolic link at its path leads, and the
+/// version the design replaces (its `.bak`). Worked out before anything is written, since the
+/// `.bak` can replace a link one of them is. `None` when a link can't be followed.
+pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
+    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let mut files = Vec::new();
+    for given in drawings.chain([path]) {
+        let given = std::path::Path::new(given);
+        files.push(given.to_path_buf());
+        files.push(solidcraft_io::safe_write::atomic_write_path(given).ok()?);
+    }
+    // The design's own file came last.
+    let backup = solidcraft_io::safe_write::backup_path(files.last()?);
+    files.push(backup);
+    Some(files)
+}
+
+/// `files` ([`files_to_write`]) with their lengths now that the save wrote them. `None` when one
+/// can't be measured, as for the first save of a new file, which has no `.bak` yet: then every
+/// digest is forgotten.
+pub(super) fn measure_written(files: Option<Vec<std::path::PathBuf>>) -> Option<Vec<(std::path::PathBuf, u64)>> {
+    files?.into_iter().map(|file| solidcraft_io::vfs::len(&file.to_string_lossy()).ok().map(|len| (file, len))).collect()
+}
+
 fn write_bytes(
     s: &mut Session,
     path: &str,
@@ -3405,6 +3431,8 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
+    // What a host writes later is not known here: every cached digest is forgotten.
+    let to_write = if host_save { None } else { files_to_write(s, path) };
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3422,7 +3450,7 @@ fn write_bytes(
             }
         })?
     };
-    super::component_link::forget_file_digests();
+    super::component_link::forget_file_digests(measure_written(to_write).as_deref());
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -4892,8 +4920,19 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        let (bytes, warnings, report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
+        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
+        let mut now = s.doc.annotations.clone();
+        let mut gone = Vec::new();
+        for plane in &mut now.planes {
+            let fresh = super::annotation::plane_now(s, plane);
+            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+            plane.sketch = fresh.sketch;
+            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+        }
+        let (bytes, warnings, mut report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &now, &s.doc.units)?;
+        report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
@@ -7637,9 +7676,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.recheck_waiting(), "once the window is idle: not before");
         assert_eq!(volumes(&opened), volumes(&s));
         assert!(opened.settle_recheck(true).is_empty(), "the same bodies: nothing to say");
-        assert!(opened.model.recomputed > 0 && !opened.rechecking() && !opened.is_dirty());
+        // That build numbered every result as this one does: its results are kept, nothing evaluated.
+        assert!(opened.model.recomputed == 0 && !opened.rechecking() && !opened.is_dirty());
         assert_eq!(opened.doc.features.len(), 2);
         assert_eq!(volumes(&opened), volumes(&s));
+        // That build's fillets were numbered otherwise: the rebuild evaluates the fillet alone.
+        let mut fillets_otherwise = s.model.saved(&s.doc).unwrap();
+        let blend = &mut fillets_otherwise.records["features"][1]["results"]["blend"];
+        *blend = json!(blend.as_u64().unwrap() + 1);
+        let refilleted = with_stale_model(dir.path(), "fillets-otherwise.sc", &s.doc, &fillets_otherwise);
+        let mut rebuilt = windowed();
+        rebuilt.execute("doc.open", &json!({"path": refilleted})).unwrap();
+        assert_eq!(rebuilt.model.recomputed, 0, "taken at once");
+        assert!(rebuilt.settle_recheck(true).is_empty());
+        assert_eq!(rebuilt.model.recomputed, 1, "only the fillet is evaluated beside the window");
+        assert_eq!(volumes(&rebuilt), volumes(&s));
         // That build wrote its fingerprints otherwise (a field added since, a hash worked out
         // another way): the same document's model is taken all the same.
         let mut refingerprinted = s.model.saved(&s.doc).unwrap();
@@ -7674,6 +7725,8 @@ Shape { geometry Box { size 2 2 2 } }",
         other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
         let mut differs = s.model.saved(&s.doc).unwrap();
         differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        // A build that makes other bodies of the same features numbers its results otherwise.
+        bump_result_numbers(&mut differs);
         let path = with_stale_model(dir.path(), "differs.sc", &s.doc, &differs);
         let mut opened = windowed();
         opened.execute("doc.open", &json!({"path": path})).unwrap();
@@ -7704,6 +7757,8 @@ Shape { geometry Box { size 2 2 2 } }",
         failed.records["features"][1]["errored"] = json!(true);
         failed.records["features"][1]["error"] = json!("it failed in that build");
         failed.records["features"][1]["state"] = before;
+        // A failure is saved without a tag of the kernel families it used: never kept as made the same.
+        failed.records["features"][1].as_object_mut().unwrap().remove("results");
         let path_failed = with_stale_model(dir.path(), "failed.sc", &s.doc, &failed);
         let mut opened = windowed();
         opened.execute("doc.open", &json!({"path": path_failed})).unwrap();
@@ -7772,6 +7827,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.settle_recheck(true).is_empty());
         assert!(!opened.rechecking() && !opened.is_dirty());
         assert_eq!(volumes(&opened), volumes(&s));
+
+        // That build read the file otherwise (its exchange number differs), after a feature this
+        // build makes the same: the import is not evaluated again without the realign, the design
+        // is rebuilt whole.
+        let mut after = Session::default();
+        after.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Base"})).unwrap();
+        after.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut read_otherwise = after.model.saved(&after.doc).unwrap();
+        let exchange = &mut read_otherwise.records["features"][1]["results"]["exchange"];
+        *exchange = json!(exchange.as_u64().unwrap() + 1);
+        let path = with_stale_model(dir.path(), "read-otherwise.sc", &after.doc, &read_otherwise);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        let _ = opened.settle_recheck(true);
+        assert_eq!(opened.model.recomputed, after.doc.features.len(), "rebuilt whole");
+        assert_eq!(volumes(&opened), volumes(&after));
     }
 
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
@@ -7793,6 +7865,8 @@ Shape { geometry Box { size 2 2 2 } }",
         other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
         let mut differs = s.model.saved(&s.doc).unwrap();
         differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        // A build that makes other bodies of the same features numbers its results otherwise.
+        bump_result_numbers(&mut differs);
         let path = with_stale_model(dir.path(), "differs.sc", &s.doc, &differs);
         let fillet = s.doc.features[1].id;
         let close = |a: &[(String, f64)], b: &[(String, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.1 - y.1).abs() < 1e-6);
@@ -7911,6 +7985,18 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
     /// bytes of `doc` saved with `saved` as its model cache, stamped as another build's.
+    /// `saved` as a build that numbers each kernel family's results one higher wrote it: none of
+    /// its results is one this build makes the same.
+    fn bump_result_numbers(saved: &mut solidcraft_doc::SavedModel) {
+        for feature in saved.records["features"].as_array_mut().unwrap() {
+            if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+                for number in tag.values_mut() {
+                    *number = json!(number.as_u64().unwrap() + 1);
+                }
+            }
+        }
+    }
+
     fn with_stale_model(dir: &std::path::Path, name: &str, doc: &Document, saved: &solidcraft_doc::SavedModel) -> std::path::PathBuf {
         use std::io::{Read as _, Write as _};
         let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
