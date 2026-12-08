@@ -13043,6 +13043,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             blocked: Arc::from(vec![format!("b{n}")]),
         }),
         unchecked: None,
+        results: None,
     };
     let mut c = EvalCache::default();
     c.changes.budget = 1;
@@ -13076,6 +13077,7 @@ fn kept_results_are_bounded_by_bytes() {
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
+        results: None,
     };
     let kept = KeptResults::default();
     kept.put(1, &e, super::kept_bytes() + 1);

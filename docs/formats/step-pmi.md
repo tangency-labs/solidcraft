@@ -1,6 +1,6 @@
 # Semantic PMI in a STEP export
 
-`file.export_step` with `pmi: true` writes the model annotations' datums and geometric tolerances into the STEP file as AP242 semantic PMI, on the faces they control. Without `pmi` the file is the same as before.
+`file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions into the STEP file as AP242 semantic PMI, on the faces and edges they control. Without `pmi` the file is the same as before.
 
 ```json
 {
@@ -9,7 +9,7 @@
 }
 ```
 
-The reply's `pmi` says how many datums and tolerances were written and lists each datum or frame that was not, with the reason. Nothing is dropped without a line in `not_written`.
+The reply's `pmi` says how many datums, tolerances and dimensions were written and lists each datum, frame or dimension that was not, with the reason. Nothing is dropped without a line in `not_written`.
 
 What is written:
 
@@ -21,8 +21,12 @@ What is written:
 | Frame's datums | `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first, Ⓜ or Ⓛ as a simple datum reference modifier |
 | Ⓜ or Ⓛ on the zone | `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` |
 | Ø or SØ zone | `TOLERANCE_ZONE` with `TOLERANCE_ZONE_FORM` `cylindrical or circular` or `spherical` |
+| Ø or R dimension on a plane | `DIMENSIONAL_SIZE` named `diameter` or `radius` on a `SHAPE_ASPECT` of the cylinder, cone or sphere faces its circle lies on |
+| Distance between two projected model edges, or faces seen edge-on | `DIMENSIONAL_LOCATION` named `linear distance` between two `SHAPE_ASPECT`s, each with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` of the `EDGE_CURVE` the end was projected from |
+| Dimension value | `DIMENSIONAL_CHARACTERISTIC_REPRESENTATION` with a `SHAPE_DIMENSION_REPRESENTATION` holding the `nominal value` |
+| ± deviations or limits | `PLUS_MINUS_TOLERANCE` with a `TOLERANCE_VALUE` of the `lower limit` and `upper limit` as deviations from the nominal (limits 20.1 / 19.9 on 20 are written as +0.1 / -0.1) |
 
-Not written yet, each listed in `not_written`: datums and frames on edges, frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, and frames naming a datum that is not written. Dimensions and their tolerances are not written yet.
+Not written yet, each listed in `not_written`: datums and frames on edges, frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles and other dimension kinds, distances from a circle's centre or to a model corner, exact (basic) and auxiliary dimensions, dimensions with a count of like features, and fit codes.
 
 The export is flat: for a design with components, list the bodies in `bodies`. `face_names` and `stamp` work with `pmi`.
 

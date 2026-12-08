@@ -2,8 +2,8 @@
 use super::*;
 use crate::kernel;
 use solidcraft_feature_forms::fitting::{EdgeChart, PatchChart};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -103,7 +103,8 @@ fn station(body: &kernel::Body, piece: &kernel::DisplayGuide, first: bool) -> Re
             if let Some(vertex) = vertex {
                 return body.vertex_point(vertex as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide vertex".into()));
             }
-            CurveEval::new(edge.parameters())
+            solidcraft_kernel::record_eval()
+                .curve(edge.parameters())
                 .map_err(|error| DocError::Invalid(error.to_string()))?
                 .point(parameter)
                 .ok_or_else(|| DocError::Invalid("intrinsic native guide station does not evaluate".into()))
