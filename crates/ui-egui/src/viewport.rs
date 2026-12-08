@@ -1676,11 +1676,7 @@ fn outline_over_body(ink: [u8; 4], body: Color32, t: &Tokens) -> [u8; 4] {
 /// The display colour and box of each body of `st`, to tell what lies under a sketch's outline.
 /// A body whose display box is not worked out yet is left out rather than meshed for this.
 fn body_grounds(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, t: &Tokens) -> Vec<(solidcraft_engine::geom::Aabb3, Color32)> {
-    st.bodies
-        .iter()
-        .filter(|b| b.mesh_bounds_made())
-        .map(|b| (b.mesh_bounds(), body_color(&app.session.doc, b).unwrap_or(t.body)))
-        .collect()
+    st.bodies.iter().filter(|b| b.mesh_bounds_made()).map(|b| (b.mesh_bounds(), body_color(&app.session.doc, b).unwrap_or(t.body))).collect()
 }
 
 /// The colour of the body whose box holds `p` (a sketch outline's first point), if any.
