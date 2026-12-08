@@ -86,6 +86,48 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #20585: a 65 × 50 × 28 plate whose edge y = -50 runs through the middle of a boss (a ring of
+/// radii 10 and 32.5 about (0, -50), extruded 24 mm each way from z = 14 and joined), so the plate
+/// fills half of the boss's bore. A circle of radius 10 sketched at z = 14 on the bore, cut 14 mm
+/// each way, failed. It takes the half disc of the plate in the bore, 28 deep, and leaves the
+/// bore's wall where it was.
+#[test]
+fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: Value| {
+        if let Err(e) = s.execute(id, &p) {
+            panic!("{id} {p}: {e}");
+        }
+    };
+    run("solid.box", json!({"corner": [-32.5, -50, 0], "length": 65, "width": 50, "height": 28, "body_name": "Part"}));
+    run("sketch.create", json!({"plane": "XY", "offset": 14, "name": "Boss"}));
+    run("sketch.circle.center", json!({"center": [0, -50], "radius": 32.5}));
+    run("sketch.circle.center", json!({"center": [0, -50], "radius": 10}));
+    run("sketch.finish", json!({}));
+    run(
+        "solid.extrude",
+        json!({"sketch": "Boss", "profiles": [{"point": [20, -50]}], "distance": "24 mm", "distance2": "24 mm", "operation": "join", "targets": ["Part"]}),
+    );
+    // The plate, and the boss less the half of its ring the plate already holds.
+    let ring = std::f64::consts::PI * (32.5 * 32.5 - 10.0 * 10.0);
+    let joined = 65.0 * 50.0 * 28.0 + ring * 48.0 - ring / 2.0 * 28.0;
+    assert!((volume(&s, "Part") - joined).abs() < 1e-6 * joined, "{} vs {joined}", volume(&s, "Part"));
+    let mut run = |id: &str, p: Value| {
+        if let Err(e) = s.execute(id, &p) {
+            panic!("{id} {p}: {e}");
+        }
+    };
+    run("sketch.create", json!({"plane": "XY", "offset": 14, "name": "Bore"}));
+    run("sketch.circle.center", json!({"center": [0, -50], "radius": 10}));
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"sketch": "Bore", "profiles": [0], "operation": "cut", "distance": "14 mm", "distance2": "14 mm"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+    let want = joined - std::f64::consts::PI * 100.0 / 2.0 * 28.0;
+    assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
+}
+
 /// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
 /// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
 /// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
