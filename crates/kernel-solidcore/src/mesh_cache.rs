@@ -86,14 +86,15 @@ fn bytes(m: &Mesh) -> usize {
 
 /// `body`'s mesh at `t`: the one kept for its record, size, split lines and `t` if there is one,
 /// else `make`'s, kept. The lock is not held while `make` meshes, so bodies mesh in parallel; two
-/// asks of one mesh at once may both make it (the same mesh), and one is kept.
-pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
+/// asks of one mesh at once may both make it (the same mesh), and one is kept. The mesh given is
+/// the kept one itself, shared: a caller that changes it copies it.
+pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Arc<Mesh>> {
     let key = Key { record: body.record.arc(), splits: body.splits.as_ref(), size: body.size().to_bits(), tolerance: t.key() };
     let found = RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| key.finds(e)).map(|e| e.mesh.clone());
     if let Some(m) = found {
-        return Ok(Mesh::clone(&m));
+        return Ok(m);
     }
-    let made = make()?;
+    let made = Arc::new(make()?);
     let size = bytes(&made);
     if size > MOST_BYTES / 4 {
         return Ok(made);
@@ -103,7 +104,7 @@ pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result
         splits: key.splits.map(Arc::downgrade),
         size: key.size,
         tolerance: key.tolerance,
-        mesh: Arc::new(made.clone()),
+        mesh: made.clone(),
         bytes: size,
     };
     let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);

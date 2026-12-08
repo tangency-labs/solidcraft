@@ -779,16 +779,62 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
     (end > start).then_some(CylinderFace { axis_point: o, axis, radius: r, start, end, internal: !convex })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Triangles [`cylinder_face_at`] measured the point's distance from (a count of work, for
+    /// tests).
+    static TRIANGLES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The farthest [`cylinder_face_at`] skips triangles by their boxes at: a point farther than this
+/// from the origin, or a reach longer than this, has every triangle measured. Within it the
+/// rounding of a distance stays far below the `tol` (at least 1e-3) the boxes are widened by.
+const SKIP_REACH: f64 = 1e8;
+
+/// The first of `items` least far by `far`, and how far.
+fn first_least<T: Copy>(items: impl Iterator<Item = T>, far: impl Fn(T) -> f64) -> Option<(T, f64)> {
+    items.map(|t| (t, far(t))).fold(None, |best, (t, q)| if best.is_none_or(|(_, least)| q < least) { Some((t, q)) } else { best })
+}
+
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
+    // The kept mesh itself, shared and not copied: it is only read here.
+    let mesh = b.mesh_shared(&crate::display_tolerance(size)).ok()?;
+    let triangles = || mesh.triangles.iter().zip(&mesh.tri_face).filter_map(|(t, f)| Some((mesh.tri(t)?, *f)));
+    let distance = |[a, bb, c]: [Vec3; 3]| {
+        #[cfg(test)]
+        TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
+        solidcraft_geom::compare::closest_on_triangle(p, a, bb, c).dist(p)
+    };
+    // Squared, how far the point is from a triangle's box, and from its nearest corner (never
+    // nearer than its box).
+    let gap = |[a, bb, c]: [Vec3; 3]| (a.min(bb).min(c) - p).max(p - a.max(bb).max(c)).max(Vec3::ZERO).len2();
+    let corner = |[a, bb, c]: [Vec3; 3]| (a - p).len2().min((bb - p).len2()).min((c - p).len2());
+    // Only the faces within `tol` of the nearest are read below, and the nearest is no farther
+    // than any triangle measured. Two are measured first, the one whose box and the one whose
+    // corner is nearest the point: a triangle whose box lies farther than one of them (or than
+    // its box or corner, if farther, so that it is measured itself), and `tol`, and `tol` again
+    // for rounding, cannot change which faces those are nor their distances: it is not measured.
+    // A face with no triangle measured has no distance, as one that far would be left out.
+    let reach = [first_least(triangles().map(|(t, _)| t), gap), first_least(triangles().map(|(t, _)| t), corner)]
+        .into_iter()
+        .flatten()
+        .map(|(t, q)| (distance(t), q))
+        .filter(|(d, _)| !d.is_nan())
+        .map(|(d, q)| d.max(q.sqrt()))
+        .fold(f64::INFINITY, f64::min)
+        + 2.0 * tol;
+    let reach = if reach <= SKIP_REACH && [p.x, p.y, p.z].iter().all(|x| x.abs() <= SKIP_REACH) { reach } else { f64::INFINITY };
+    let beyond = |t: [Vec3; 3]| reach.is_finite() && t.iter().all(|v| v.is_finite()) && gap(t) > reach * reach;
     // Each face's distance from the point (its nearest triangle).
     let mut near: HashMap<u32, f64> = HashMap::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        let Some([a, bb, c]) = mesh.tri(t) else { continue };
-        let d = solidcraft_geom::compare::closest_on_triangle(p, a, bb, c).dist(p);
-        near.entry(*f).and_modify(|x| *x = x.min(d)).or_insert(d);
+    for (corners, f) in triangles() {
+        if beyond(corners) {
+            continue;
+        }
+        let d = distance(corners);
+        near.entry(f).and_modify(|x| *x = x.min(d)).or_insert(d);
     }
     let nearest = near.values().copied().fold(f64::INFINITY, f64::min);
     if nearest > size * 0.05 {
@@ -978,3 +1024,7 @@ fn cylinder_extent(mesh: &Mesh, face: u32, axis: UnitVec3, ap: Vec3, r: f64) -> 
     }
     CylinderFace { axis_point: ap, axis, radius: r, start: lo, end: hi, internal: inward < 0.0 }
 }
+
+#[cfg(test)]
+#[path = "cylinder_face_at_tests.rs"]
+mod cylinder_face_at_tests;
