@@ -1,6 +1,8 @@
 //! The stub build's weld beads, under the names the solidcore build's adapter gives them: the
-//! plain values are `cad-values`' (through kernel-api), and every bead and every read of a part's
-//! edges, corners and joints is refused, as the stub builds and reads no geometry.
+//! plain values are `solidcore-weld-values`' (through kernel-api), and every bead and every read
+//! of a part's edges, corners and joints is refused, as the stub builds and reads no geometry. The
+//! adapter's `angle_between` has no caller and no stub twin: the name is solidcore's vector maths
+//! (`cargo xtask maths-copies`).
 
 pub use solidcraft_kernel_api::bead_values::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
 
@@ -54,14 +56,6 @@ pub fn weld(_body: &Body, _runs: &[Run], _sagitta: f64, _spans: &[[f64; 2]], _en
 /// # Errors
 /// Always, in the stub build.
 pub fn weld_among(_parts: &[&Body], _joints: &[Placed], _sagitta: f64, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
-    refused(WHAT)
-}
-
-/// The angle between the two faces of a joint between parts.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn angle_between(_parts: &[&Body], _between: &Between) -> Result<f64> {
     refused(WHAT)
 }
 
