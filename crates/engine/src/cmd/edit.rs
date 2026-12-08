@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&RESTORE_CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("checkpoint: id; forget?: bool (true = drop it without going back). Goes back to it, undo history included. Restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
+        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
     CommandSpec::new("timeline.compute_all", "Compute All", crate::checked!("timeline.compute_all", compute_all))
         .at("SOLID", "MODIFY")
         .icon("compute")
@@ -607,11 +607,15 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )
     };
+    let keep = bool_(p, "keep") == Some(true);
     if bool_(p, "forget") == Some(true) {
+        if keep {
+            return Err(bad(cmd, "`forget` drops the checkpoint and `keep` keeps it: give one of them"));
+        }
         s.drop_checkpoint(id);
         return done(false, false);
     }
-    let form_restored = s.restore_checkpoint_with_form(id)?;
+    let form_restored = s.restore_checkpoint_keeping(id, keep)?;
     done(true, form_restored)
 }
 
@@ -3823,6 +3827,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
@@ -3910,8 +3915,20 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
     }
+    if let FeatureKind::Extrude { thin: Some(thin), .. } = &old.kind
+        && cid == "solid.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
+    }
     if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
         && cid == "solid.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Rib { whole_curves, .. } = &old.kind
+        && (cid == "solid.rib" || cid == "solid.web")
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
@@ -3928,12 +3945,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
-    if let FeatureKind::Revolve { convention, join_profile_arcs, .. } = &old.kind
+    if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("convention").or_insert_with(|| json!(convention));
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
+        parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"

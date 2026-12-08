@@ -5,8 +5,15 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Weld graphics are saved separately from timeline features and bodies. They do
-not create bead solids or change mass properties. The panel builds the symbol from the same settings for fillet and butt welds.
+Welds are saved separately from timeline features. A weld whose picks place it
+builds its bead as a body of the design, after every feature: `W1 bead` (or the
+weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
+`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
+own, and they count in mass properties and go into exports like any
+other body. No feature is built on a bead. A weld that does not build (its part or
+face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
+weld is built again only when its settings or the parts its picks name change.
+The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
 The first app integration leaves the panel's Where chips local: their strings
@@ -111,7 +118,12 @@ display texture from the number; texture is not saved. Process defaults are
 
 Choices are saved as names: `side` is `arrow` or `other`; `ends` is `square`,
 `tapered` or `rounded`; `spot_look` is `marks`, `ball`, `marks_ball`, `marks_pin`,
-`pin` or `dent`; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
+`pin` or `dent` (a resistance seam reads `ball` as its nugget alone, `marks_ball`
+as its marks and nugget, anything else as its marks); `nugget_depth`, a seam's only,
+is the fraction of each sheet its nugget reaches into, over 0 and under 1, half when
+left out. The nugget is built only for a resistance seam through two flat sheets: on
+curved sheets `ball` and `marks_ball` are refused (pick `marks` there), and a fusion
+seam keeps `nugget_depth` but does not draw it; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` and `all_around` remain saved settings for the future symbol editor
 and closed-path detection; they have no panel controls. Tack is a type.
