@@ -53,7 +53,7 @@
     "help.contact.check": "Kontaktu-multzoetan uneko posizioan elkar zeharkatzen duten pieza-bikoteak zerrendatzen ditu. Erabili talkak aurkitzeko, junturak eragin edo mugimendu-azterketa bat exekutatu aurretik.",
     "help.contact.create": "Bi pieza edo gehiago kontaktu-multzo batean biltzen ditu; junturak mugitzen diren bitartean haien gorputzek ezin dute elkar zeharkatu. Erabili elkar ukitzean gelditu behar duten piezetarako, adibidez palanka bat bere topearen kontra.",
     "help.contact.disable_all": "Kontaktua desaktibatzen du; eragindako junturak eta mugimendu-azterketak ez dira gelditzen piezek elkar ukitzean. Erabili piezak berriro aske mugitzeko, edo muntaketa handi bat arin mantentzeko.",
-    "help.contact.edit": "Kontaktu-multzo bat aldatzen du: dituen piezak, izena edo ezabatuta dagoen; multzoa ezaba ere dezake. Erabili zein piezak ezin duten elkar zeharkatu doitzeko.",
+    "help.contact.edit": "Kontaktu-multzo bat aldatzen du: dituen piezak, izena edo desaktibatuta dagoen; multzoa ezaba ere dezake. Erabili zein piezak ezin duten elkar zeharkatu doitzeko.",
     "help.contact.enable_all": "Muntaketako pieza guztiak kontaktu-multzo bakar batean jartzen ditu, junturak mugitzean bi piezak ere elkar zeharka ez dezaten. Erabili mekanismo oso bat azkar egiaztatzeko.",
     "help.contact.enable_sets": "Definitutako kontaktu-multzoetarako kontaktua aktibatzen du; eragindako junturak eta mugimendu-azterketak gelditu egiten dira piezek elkar zeharkatuko luketen tokian. Erabili kontaktua desaktibatu ondoren zure multzoak berreskuratzeko.",
     "help.contact.list": "Diseinuaren kontaktu-multzoak, bakoitzeko piezak eta kontaktua aktibo dagoen zerrendatzen ditu. Erabili muntaketa eragin aurretik kontaktua nola dagoen egiaztatzeko.",
