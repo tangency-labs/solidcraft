@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointOrigin, Snap};
 use solidcraft_doc::motion::{MotionTrace, TraceMotion};
 use solidcraft_doc::{IDENTITY, apply_point};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::{bad, bool_};
 use crate::{Result, Session};
@@ -161,7 +161,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // The plan reads only driving inputs, not the picked point or displayed placement.
     let p = params(t, at);
     placed_world(s, &t.occurrence)?;
-    let (default, given, plan) = super::motion_plan(s, &p, CMD)?;
+    let (default, given, mut plan) = super::motion_plan(s, &p, CMD)?;
     let n = super::sample_count(&p, default.min(super::MAX_TRACE), super::MAX_TRACE, CMD)?;
     let (occurrences, ids) = graph(s, t);
     let st = s.model.state();
@@ -206,7 +206,26 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         })
         .collect();
     let study = match &t.motion {
-        TraceMotion::Study { study } => s.doc.assembly.studies.iter().find(|m| m.id == *study).map(|m| json!([m.steps, m.keys])),
+        TraceMotion::Study { study } => match s.doc.assembly.studies.iter().find(|m| m.id == *study) {
+            Some(m) => {
+                let resolved = if m.has_model_keys() { m.clone() } else { super::resolve_study(s, m, CMD)? };
+                let config_rows: Vec<_> = resolved
+                    .configs
+                    .iter()
+                    .map(|c| {
+                        s.doc
+                            .configs
+                            .row(solidcraft_doc::config::RowKey::Name(&c.config))
+                            .map(|row| json!([row.name, row.cells]))
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                let config_table =
+                    if resolved.configs.is_empty() { Value::Null } else { json!([&s.doc.configs.columns, &s.doc.configs.rules, config_rows]) };
+                Some(json!([resolved.steps, resolved.keys, resolved.configs, resolved.params, config_table]))
+            }
+            None => None,
+        },
         _ => None,
     };
     let contact = if s.doc.assembly.contact_enabled {
@@ -220,7 +239,8 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // A plan fills unkeyed coordinates from the current pose. They belong to the retained
     // branch seed instead; normalizing the small value vectors avoids copying the document
     // merely to check whether a cached trace is still valid.
-    let mut ends = [plan(s, 0, n), plan(s, n - 1, n)];
+    let mut scratch = s.scratch();
+    let mut ends = [plan(&mut scratch, 0, n)?, plan(&mut scratch, n - 1, n)?];
     for end in &mut ends {
         for (id, values) in end {
             if let Some(seed) = seeds.get(id) {
@@ -274,7 +294,7 @@ fn same_points(a: &[Vec3], b: &[Vec3]) -> bool {
 fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
     let at = local(s, t)?;
     let mut scratch = seeded(s, t);
-    scratch.pending_moves.clear();
+    scratch.clear_pending_moves();
     let world = placed_world(&scratch, &t.occurrence)?;
     let p = params(t, apply_point(&world, at));
     let (mut points, _) = super::sample_trace(&scratch, &p, CMD)?;
@@ -288,8 +308,9 @@ fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
 /// Refresh generated curves once after the input model and joint origins are current. A
 /// failed dependency retains the last curve and publishes a warning instead of a stale success.
 pub(crate) fn refresh(s: &mut Session) {
-    // Designs without associations pay no dependency-walk or geometry-check cost.
-    if s.doc.assembly.traces.is_empty() {
+    // Designs without associations (and scratch evaluation copies) pay no trace-refresh cost
+    // and must not recursively re-enter `inputs`/`sample` during `StudyModelApplier` resets.
+    if s.is_copy || s.doc.assembly.traces.is_empty() {
         s.motion_traces.entries = Default::default();
         s.motion_traces.history = Default::default();
         return;

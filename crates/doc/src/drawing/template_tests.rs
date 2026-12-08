@@ -26,7 +26,7 @@ fn note(d: &Drawing) -> Option<&str> {
     d.sheets[0].title_block_overrides.get("general_tolerances").map(String::as_str)
 }
 
-/// Every built-in is a template on its ISO paper (A4 upright, the rest flat) with the ISO border
+/// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border
 /// and the built-in title block, a part's with the part note typed over its general tolerances and
 /// an assembly's with the assembly note, the same bytes each time it is made. Each size comes as
 /// both. Another name is none.
@@ -46,8 +46,7 @@ fn every_built_in_is_a_template_on_its_paper() {
         assert_eq!(d.sheets[0].title_block_overrides.get("document_type").map(String::as_str), Some(want), "{name}: its document type");
         let SheetSize::Standard(paper) = sheet.sheet.size else { panic!("{name}: a standard size") };
         assert_eq!(serde_json::to_value(paper).unwrap(), serde_json::json!(size), "{name}");
-        let upright = if size == "a4" { Orientation::Portrait } else { Orientation::Landscape };
-        assert_eq!((sheet.sheet.orientation, &sheet.border), (upright, &Some(DrawingBorderProfile::iso())), "{name}");
+        assert_eq!((sheet.sheet.orientation, &sheet.border), (Orientation::Landscape, &Some(DrawingBorderProfile::iso())), "{name}");
         assert_eq!(sheet.title_block, Some(title_block::default_block()), "{name}: the built-in block");
         assert_eq!(d.name, format!("ISO {}", size.to_uppercase()));
         assert_eq!(title(name), Some(d.name.clone()), "{name}: its title without making it");
@@ -232,4 +231,107 @@ fn a_drawing_from_a_template_has_ids_of_its_own() {
     // A drawing with a model makes none.
     let refusal = instantiate(&plate(), "Copy", &taken, &mut IdSource::seeded(9)).unwrap_err().to_string();
     assert!(refusal.starts_with("a template draws no design"), "{refusal}");
+}
+
+/// Saving a reusable sheet format must not leave annotations referring to the views it removes.
+#[test]
+fn a_template_drops_centre_annotations_with_their_views() {
+    use crate::drawing::centre_line::CentreLine;
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::drawing::dimension::{BodyPoint, ModelEdge, ModelPoint};
+
+    let mut d = plate();
+    let view = d.views[0].id;
+    let mut ids = IdSource::seeded(9419);
+    let edge = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
+    let mark = d.allocate_id(&mut ids).unwrap();
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0 })]);
+    let point = |name: &str| {
+        ModelPoint::Body(BodyPoint {
+            body: "Part".into(),
+            origin_feature: 1,
+            edges: vec![name.into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        })
+    };
+    let line = d.allocate_id(&mut ids).unwrap();
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0 })]);
+    d.validate().unwrap();
+    let refusal = check(&d).unwrap_err().to_string();
+    assert!(refusal.contains("centre marks") && refusal.contains("centre lines"), "{refusal}");
+    let template = from_drawing(&d).unwrap();
+    let reopened = read(&template.to_json().unwrap()).unwrap();
+    let created = instantiate(&reopened, "New part", &BTreeSet::new(), &mut IdSource::seeded(9421)).unwrap();
+    for drawing in [&template, &reopened, &created] {
+        assert!(drawing.views.is_empty() && drawing.centre_marks.is_empty() && drawing.centre_lines.is_empty());
+        check(drawing).unwrap();
+    }
+    assert_eq!((d.centre_marks.len(), d.centre_lines.len()), (1, 1), "the source drawing is unchanged");
+}
+
+/// A template keeps nothing that sits in a view: GD&T frames and datum features go with their views
+/// (#26613), as a symbol placed in one does. A symbol placed on a sheet stays, and a drawing made from
+/// the template gets its own copy of it, naming that drawing's symbol and sheet.
+#[test]
+fn a_template_drops_gdt_and_symbols_with_their_views() {
+    use crate::drawing::dimension::ModelEdge;
+    use crate::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
+    use crate::drawing::symbol::{Piece, PlacedSymbol, Symbol};
+    use cad_values::{Seg2, Vec2};
+    use solidcraft_geom::gdt::{Characteristic, DatumReference, Zone, ZoneShape};
+    use solidcraft_geom::paper::line::LineKind;
+
+    let mut d = plate();
+    let (view, sheet) = (d.views[0].id, d.sheets[0].id);
+    let mut ids = IdSource::seeded(26613);
+    let edge = || Controls::Edge { edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top".into(), path: Vec::new() }, along: None };
+    let datum = d.allocate_id(&mut ids).unwrap();
+    d.datum_features.add([Arc::new(DatumFeature { id: datum, view, controls: edge(), at: [0.0, -20.0], letters: "A".into() })]);
+    let frame = d.allocate_id(&mut ids).unwrap();
+    let zone = Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None };
+    let datums = vec![DatumReference { identifier: "A".into(), material: None }];
+    d.feature_frames.add([Arc::new(FeatureFrame {
+        id: frame,
+        view,
+        controls: edge(),
+        at: [10.0, 30.0],
+        characteristic: Characteristic::Parallelism,
+        zone,
+        datums,
+    })]);
+    let mark = d.allocate_id(&mut ids).unwrap();
+    let stroke = Piece::Stroke { path: vec![Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) }], closed: false, line: LineKind::Visible };
+    d.symbols.add([Arc::new(Symbol { id: mark, name: "Mark".into(), pieces: vec![stroke] })]);
+    let mut placed = Vec::new();
+    for anchor in [Anchor::Sheet(sheet), Anchor::View(view)] {
+        let id = d.allocate_id(&mut ids).unwrap();
+        d.placed_symbols.add([Arc::new(PlacedSymbol {
+            id,
+            symbol: mark,
+            anchor,
+            at: [40.0, 25.0],
+            scale: 1.0,
+            angle: 0.0,
+            answers: BTreeMap::new(),
+        })]);
+        placed.push(id);
+    }
+    d.validate().unwrap();
+    let refusal = check(&d).unwrap_err().to_string();
+    assert!(refusal.contains("feature control frames") && refusal.contains("datum features"), "{refusal}");
+    let template = from_drawing(&d).unwrap();
+    let reopened = read(&template.to_json().unwrap()).unwrap();
+    let created = instantiate(&reopened, "New plate", &BTreeSet::new(), &mut IdSource::seeded(26614)).unwrap();
+    for drawing in [&template, &reopened, &created] {
+        assert!(drawing.views.is_empty() && drawing.feature_frames.is_empty() && drawing.datum_features.is_empty());
+        assert_eq!(drawing.placed_symbols.len(), 1, "only the symbol on the sheet stays");
+        check(drawing).unwrap();
+    }
+    let kept = created.placed_symbols.iter().next().unwrap();
+    assert_eq!((template.placed_symbols.iter().next().unwrap().id, kept.anchor.clone()), (placed[0], Anchor::Sheet(created.sheets[0].id)));
+    assert!(!template.object_ids().any(|id| id == kept.id), "the new drawing's copy has an id of its own");
+    assert_eq!(kept.symbol, created.symbols.iter().next().unwrap().id, "it names the new drawing's symbol");
+    assert_eq!((d.feature_frames.len(), d.datum_features.len(), d.placed_symbols.len()), (1, 1, 2), "the source drawing is unchanged");
 }

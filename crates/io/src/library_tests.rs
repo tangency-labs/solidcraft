@@ -340,10 +340,10 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     let from = |source: &str| usable.iter().filter(|e| e.provenance.source_url.as_deref() == Some(source)).count();
     assert_eq!(
         [
-            from("assets/materials/library.rs"),
-            from("assets/appearances/library.rs"),
-            from("assets/appearances/opaque_finishes.rs"),
-            from("assets/appearances/starter_pack.rs")
+            from("crates/doc/embedded/assets/materials/library.rs"),
+            from("crates/doc/embedded/assets/appearances/library.rs"),
+            from("crates/doc/embedded/assets/appearances/opaque_finishes.rs"),
+            from("crates/doc/embedded/assets/appearances/starter_pack.rs")
         ],
         [14, solidcraft_doc::appearance::LIBRARY.len(), solidcraft_doc::appearance::OPAQUE_FINISHES.len(), 34]
     );

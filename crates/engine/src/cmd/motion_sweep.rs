@@ -8,13 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::Document;
 use solidcraft_doc::joints::JointKind;
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
-use super::contact_sweep::{ContactGeometry, Gap, ran_out};
+use super::contact_sweep::{ContactGeometry, Gap, MemberKey, member_pair, ran_out};
 use super::{drive_with_contact, joint_id, value};
 use crate::params::{bad, bool_, num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
@@ -187,9 +187,40 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
 
     let applied = apply && !Arc::ptr_eq(&r.doc, &s.doc);
     if applied {
+        let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
+            .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
+            .collect();
         let mut doc = (*r.doc).clone();
         doc.assembly.contact_enabled = s.doc.assembly.contact_enabled;
+        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+            j.exprs.set_value(index, None);
+        }
+        let mut moved = BTreeSet::new();
+        for (n, o) in doc.occurrences.iter().zip(&s.doc.occurrences) {
+            if (n.id == o.id && n.transform != o.transform) || n.id != o.id {
+                moved.insert(n.id);
+            }
+        }
         *s.doc_mut() = doc;
+        let exploded = &s.exploded;
+        s.pending_moves.retain(|occ_id, m| !moved.contains(occ_id) || exploded.get(occ_id) == Some(m));
+        s.pending_move_records.retain(|rec| !moved.contains(&rec.occurrence));
+        let mut pending = std::mem::take(&mut s.pending_joint_bases);
+        for (jid, old_vals, old_exprs) in before_vals {
+            if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
+                let dofs = j.kind.dofs().len();
+                let cur_exprs = crate::normalize_joint_exprs(&j.exprs.values, dofs);
+                if j.values != old_vals || cur_exprs != old_exprs {
+                    pending.entry(jid).or_insert((old_vals, old_exprs));
+                }
+            }
+        }
+        s.pending_joint_bases = pending;
     }
     let (stopped_at, stopped_by) = r.stop.map(|(v, stop)| (shown(v), stop)).unzip();
     let min_gap = report_gaps.then(|| r.nearest.into_iter().map(|(part, g)| (part, NearestGap { mm: g.mm, at_value: g.at, to: g.to })).collect());
@@ -326,7 +357,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let shown = |v: f64| if angle { v.to_degrees() } else { v };
     // On a copy, played from where the parts are placed; contact sets do not stop it.
     let mut t = s.scratch();
-    t.pending_moves.clear();
+    t.clear_pending_moves();
     t.doc_mut().assembly.contact_enabled = false;
     if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
         *limit = None;
@@ -353,7 +384,6 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // Nearer than this is touching (well below any `refine`).
     let touch = 1e-6 * scale;
     let mut work = 0usize;
-    let key = |x: u64, y: u64| (x.min(y), x.max(y));
     // Pairs touching where the sweep starts (parts joined face to face, a door on its frame)
     // stop it only when they pass into each other, deeper than they start (by more than their
     // meshes can be off): a door resting on its frame cannot sweep through it. Each pair of their
@@ -365,10 +395,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let Some(start) = within(geometry.gaps(&t, touch, &mut work, budget), &mut ran)? else {
         return Ok(unchecked(from, ran, &geometry, t.doc.clone()));
     };
-    let touching: BTreeSet<(u64, u64)> = start.iter().map(|g| key(g.a.0, g.b.0)).collect();
+    let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect();
     let touching_names: Vec<[String; 2]> = start.iter().map(|g| [g.a.1.clone(), g.b.1.clone()]).collect();
     let touching_parts: Vec<[PartPlace; 2]> = start.iter().map(|g| [place(&geometry, g.bodies.0), place(&geometry, g.bodies.1)]).collect();
-    let resting = geometry.take_pairs(|x, y| touching.contains(&key(x, y)));
+    let resting = geometry.take_pairs(|x, y| touching.contains(&member_pair(x, y)));
     let rest_depth: Vec<f64> = if resting.has_pairs() {
         match within(resting.depths(&t, &mut work, budget), &mut ran)? {
             Some(d) => d,
@@ -380,12 +410,12 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A pair of bodies' own margin: flat faces against flat faces are exact.
     let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
     // Parts already passing into each other, deeper than a touch: the deepest of their bodies.
-    let mut overlapping: BTreeMap<(u64, u64), (String, String, f64)> = BTreeMap::new();
+    let mut overlapping: BTreeMap<(MemberKey, MemberKey), (String, String, f64)> = BTreeMap::new();
     for (i, depth) in rest_depth.iter().enumerate() {
         if *depth > margin(i)
             && let Some((a, b)) = resting.members(i)
         {
-            let entry = overlapping.entry(key(a.0, b.0)).or_insert((a.1, b.1, 0.0));
+            let entry = overlapping.entry(member_pair(&a.0, &b.0)).or_insert((a.1, b.1, 0.0));
             entry.2 = entry.2.max(*depth);
         }
     }

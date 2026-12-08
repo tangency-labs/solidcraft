@@ -31,6 +31,7 @@ use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
 // The case's transform certificate log (test builds only).
 #[cfg(test)]
 use super::topology_brep_p5::transform_certificate::Fired as CertificateLog;
+use solidcore::math::det;
 
 /// The runner of `SmBrep::Mirror`.
 pub struct Runner;
@@ -216,7 +217,7 @@ impl Runner {
         #[cfg(test)] log: &mut CertificateLog,
     ) -> Result<Output, HarnessError> {
         let i: Inputs = case.parse()?;
-        let mut k = Kernel::default();
+        let mut k = crate::runner_kernel();
         // the Rust reader's B-rep of the same file, its geometry owners named by the
         // Rust reader (no C++ export or owner reaches the Rust side)
         let mut b = match crate::own_reader::read_file_rebuild(&mut k, &path(&i)?, i.rebuild)? {
@@ -290,7 +291,7 @@ impl UnitDiff for Runner {
             file: (*file).into(),
             ..Inputs::default()
         };
-        let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
         if rng.below(3) == 0 {
             // a plane perpendicular to a coordinate axis (Z of X x Y)
             {
@@ -358,7 +359,7 @@ impl UnitDiff for Runner {
 fn generate_matrix(rng: &mut Rng) -> Option<Value> {
     let file = FILES.get(rng.below(FILES.len() as u64) as usize)?;
     let (a, c) = (rng.uniform(-3.2, 3.2), rng.uniform(-3.2, 3.2));
-    let (ca, sa, cc, sc) = (a.cos(), a.sin(), c.cos(), c.sin());
+    let (ca, sa, cc, sc) = (det::cos(a), det::sin(a), det::cos(c), det::sin(c));
     // a rotation about Z then X
     let rot = [[ca, sa, 0.], [-sa * cc, ca * cc, sc], [sa * sc, -ca * sc, cc]];
     let d = match rng.below(9) {
@@ -374,9 +375,9 @@ fn generate_matrix(rng: &mut Rng) -> Option<Value> {
         ],
         4 => [-1., 1., 1.],
         5 => [-rng.uniform(0.2, 5.0), rng.uniform(0.2, 5.0), 1.],
-        6 => [1., 1., 10f64.powi(-(rng.range_i64(3, 10) as i32))],
+        6 => [1., 1., det::powi(10f64, -(rng.range_i64(3, 10) as i32))],
         7 => {
-            let s = 10f64.powi(rng.range_i64(-6, 6) as i32);
+            let s = det::powi(10f64, rng.range_i64(-6, 6) as i32);
             [s, s, s]
         }
         _ => [1., 1., 0.],
@@ -395,7 +396,7 @@ fn generate_matrix(rng: &mut Rng) -> Option<Value> {
             *x += shear;
         }
     }
-    let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+    let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
     let t = [
         rng.uniform(-10., 10.) * scale,
         rng.uniform(-10., 10.) * scale,
@@ -638,6 +639,56 @@ mod tests {
         }
     }
 
+    /// A refused transform must preserve the source record rather than publish
+    /// a partial image. These are the three changed/reinstated golden cases.
+    #[test]
+    fn near_singular_refusals_preserve_source_records() {
+        for name in ["mat0020", "mat0076", "mat0094"] {
+            let case = crate::case::regression_case(&Runner, name);
+            let input: Inputs = case.parse().unwrap();
+            let file = match path(&input) {
+                Ok(file) => file,
+                Err(error) => {
+                    assert!(
+                        std::env::var_os("SOLIDCORE_REQUIRE_UPSTREAM").is_none(),
+                        "required transform fixture is unavailable: {error}"
+                    );
+                    return;
+                }
+            };
+            // Read independently so serialization or validity checking does
+            // not populate the transform's caches before the operation.
+            let read = || {
+                let mut kernel = crate::runner_kernel();
+                let mut body =
+                    crate::own_reader::read_file_rebuild(&mut kernel, &file, input.rebuild)
+                        .unwrap()
+                        .unwrap();
+                body.set_editing_enabled(input.editing);
+                (kernel, body)
+            };
+            let (mut source_kernel, mut source) = read();
+            let before = crate::dump::smb_bytes(&source_kernel, &source).unwrap();
+            let source_valid = check_brep(&mut source_kernel, &mut source, CheckLevel::Level2)
+                .unwrap()
+                .is_valid();
+            let (mut kernel, mut body) = read();
+            let result = transform_matrix(
+                &mut kernel,
+                &mut body,
+                input.matrix.as_ref().unwrap(),
+                input.scale_tol,
+            );
+            assert!(result.is_err(), "{name}: must refuse: {result:?}");
+            let after = crate::dump::smb_bytes(&kernel, &body).unwrap();
+            assert_eq!(before, after, "{name}: source record changed");
+            let after_valid = check_brep(&mut kernel, &mut body, CheckLevel::Level2)
+                .unwrap()
+                .is_valid();
+            assert_eq!(source_valid, after_valid, "{name}: source validity changed");
+        }
+    }
+
     #[test]
     fn successful_near_singular_transform_is_valid_or_known() {
         let case = crate::case::regression_case(&Runner, "mat0076");
@@ -653,7 +704,7 @@ mod tests {
             }
         };
         let read = || {
-            let mut kernel = Kernel::default();
+            let mut kernel = crate::runner_kernel();
             let body = crate::own_reader::read_file_rebuild(&mut kernel, &file, input.rebuild)
                 .unwrap()
                 .unwrap();

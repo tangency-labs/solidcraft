@@ -49,6 +49,13 @@ this format.
   working radius of its tooling. A rule without them keeps the rule's own radius when picked,
   and its K-factor is estimated from the bend method (air bending, bottoming or coining) at that
   R/T, and said to be an estimate.
+- A rule may unfold from a 90° bend deduction or allowance instead of a K-factor: set
+  `unfold_method` (`k_factor`, the default, `deduction` or `allowance`) and `unfold_value` (a
+  length expression with a unit, may use `Thickness`). A personal rule that unfolds from one
+  keeps its `unfold_method` and `unfold_value` on export, along with the K-factor they work out
+  to (so older versions that skip those two fields still unfold the same way). A rule whose 90°
+  value, thickness or bend radius cannot be worked out without a design (it reads a design's
+  parameter) is left out of the export and named.
 - A rule may also give `relief_width`, `relief_depth`, `corner_relief`, `corner_relief_shape`
   (`notch`, `round`, `rectangular` or `tear`), `hem_gap`, `gap` and `angle_display` (`bend` or
   `included`), the values of `sheet.manage_rules`. Imported into personal rules, what a rule
@@ -79,8 +86,8 @@ with a message naming the rule and the value, when it is over 1 MiB or 1000 rule
 is not valid JSON or has unmatched CSV quotes, lacks a required value, has a length with no
 unit, a parameter definition (`T = 2 mm`), a parameter other than `Thickness`, a thickness
 outside 0 to 10000 mm, a K-factor outside 0 to 1, a bend radius of 0 or less, text over its
-length or with line breaks, an unknown corner relief shape or angle display, or two rules of one
-name.
+length or with line breaks, an unknown unfold method, an out-of-range or missing 90° unfold
+value, an unknown corner relief shape or angle display, or two rules of one name.
 
 ## Newer packs
 

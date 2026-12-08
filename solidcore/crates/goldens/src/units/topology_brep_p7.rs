@@ -28,7 +28,7 @@
 //! A `read` stream outside the stream contract ([`crate::cases::brep_stream`]) records
 //! `err("guard")`. A
 //! `MakeFaceWithCurves` with a curve on surface, 3D curves and no UV curves that gets
-//! past its own input checks crashes upstream (`plan/upstream-issues.md` UB-165); the
+//! past its own input checks crashes upstream (UB-165); the
 //! port refuses it (`InvalidInput`). Two inputs upstream dereferences null on are
 //! deferred: `cpp-guard:null-curve` (`GlueEdgesGeneral` with `SM_OT_SAME`, equal
 //! intervals and one edge without curve) and `cpp-guard:null-surface`
@@ -867,7 +867,7 @@ fn encode(i: &Inputs) -> Result<(Op, String, Vec<f64>), HarnessError> {
     Ok((op, path, v))
 }
 
-/// A `MakeFaceWithCurves` that crashes upstream (`plan/upstream-issues.md` UB-165,
+/// A `MakeFaceWithCurves` that crashes upstream (UB-165,
 /// AGENTS.md section 4, step 5.6): `pbOptCrvOnSurf` TRUE with 3D curves and no UV
 /// curves, past its own input checks (no loops, a degenerate surface:
 /// `SmBrep.cpp:15722-15741`, which return first). The same predicate as the shim's `-2`
@@ -1261,7 +1261,7 @@ fn rust_record(k: &mut Kernel, i: &Inputs, built: Option<Brep>) -> Record {
                 records: &mut records,
                 next_key: 1u64 << 50,
             };
-            let r = crate::refit::read_from_file(k, &mut b, bytes, FileType::Ascii, *rebuild, &mut env);
+            let r = p7::read_from_file(k, &mut b, bytes, FileType::Ascii, *rebuild, &mut env);
             let mut o = vec![status(&r)?];
             if r.is_ok() {
                 o.extend(brep_counts(&b));

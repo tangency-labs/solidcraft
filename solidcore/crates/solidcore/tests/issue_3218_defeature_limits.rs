@@ -26,6 +26,7 @@ use solidcore::error::defeature::DefeatureFailure;
 use solidcore::error::{Reason, SM_ERR};
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::mass::enclosure::enclose_volume;
+use solidcore::math::det;
 use solidcore::surface::implicit::AnalyticSupport;
 use solidcore::topology::brep::p1 as bp1;
 use solidcore::topology::brep::p10::TopologyEnv;
@@ -379,8 +380,8 @@ fn the_bevel_between_a_ball_and_a_plate_leaves_one_sharp_circle() {
         for (body, volume, area) in [
             (
                 &mut b,
-                (464.0 - 4.0 * radius.powi(3)) * PI / 3.0,
-                (176.0 + 4.0 * radius.powi(2)) * PI,
+                (464.0 - 4.0 * det::powi(radius, 3)) * PI / 3.0,
+                (176.0 + 4.0 * det::powi(radius, 2)) * PI,
             ),
             (
                 &mut removed,
@@ -1175,15 +1176,44 @@ fn model_supports(m: &Model) -> Vec<(&'static str, Sup)> {
     ]
 }
 
-/// Each face's support, its NURBS form proved on it ([`AnalyticSupport::check`]), matched to
-/// the nearest of `named`: the name and the certified distance bound.
+/// A face surface's support, its NURBS form proved on it: its analytic kind's
+/// ([`AnalyticSupport::check`]), or, for a B-spline face, the support of the analytic
+/// `CopyAndAddAnalytics` recognises in it ([`BSplineSurface::recognised_analytic`]) with
+/// the face's own form proved on that support's implicit surface by [`lies_on`]. (A face
+/// whose B-spline its recognised analytic does not give at the same parameters keeps the
+/// B-spline, an exact copy, WR-450 #18923: the support is the same point set.)
+///
+/// [`BSplineSurface::recognised_analytic`]: solidcore::nurbs::b_spline_surface::BSplineSurface::recognised_analytic
+fn proved_support(k: &Kernel, s: &solidcore::surface::surface::Surface) -> AnalyticSupport {
+    use solidcore::surface::implicit::lies_on;
+    use solidcore::surface::surface::SurfaceKind;
+    if AnalyticSupport::of(s).is_some() {
+        return AnalyticSupport::check(k, s).unwrap();
+    }
+    let SurfaceKind::BSpline(form) = s.kind() else {
+        panic!("a face of no analytic kind and no B-spline form");
+    };
+    let analytic = form
+        .recognised_analytic(k)
+        .unwrap()
+        .expect("an analytic recognised in the face's B-spline");
+    let support = AnalyticSupport::of(&analytic).expect("the analytic's support");
+    assert!(
+        lies_on(form, &support.implicit()).unwrap(),
+        "the face's B-spline off its recognised analytic {support:?}"
+    );
+    support
+}
+
+/// Each face's support, its NURBS form proved on it ([`proved_support`]), matched to the
+/// nearest of `named`: the name and the certified distance bound.
 fn match_supports(k: &Kernel, b: &Brep, named: &[(&'static str, Sup)]) -> Vec<(&'static str, f64)> {
     bp1::faces(b, None)
         .unwrap()
         .into_iter()
         .map(|f| {
             let s = b.face(f).unwrap().surface.as_ref().unwrap();
-            let sup = sup_of(&AnalyticSupport::check(k, s).unwrap());
+            let sup = sup_of(&proved_support(k, s));
             named
                 .iter()
                 .filter_map(|(name, m)| bound(m, &sup).map(|d| (*name, d)))
@@ -1214,7 +1244,7 @@ fn assert_within_r0(k: &Kernel, b: &Brep) {
             );
         }
         let corner = (0..3)
-            .map(|i| bx.min_at(i).abs().max(bx.max_at(i).abs()).powi(2))
+            .map(|i| det::powi(bx.min_at(i).abs().max(bx.max_at(i).abs()), 2))
             .sum::<f64>()
             .sqrt();
         assert!(corner <= 45.0, "{bx:?}");
@@ -1275,9 +1305,9 @@ fn grow(x: I, delta: f64) -> I {
 /// `b`'s certified volume enclosure, asked to 0.2: it must hold `model` grown by `delta`.
 fn holds_volume(k: &Kernel, b: &mut Brep, model: I, delta: f64, what: &str) -> I {
     const WIDTH: f64 = 0.2;
-    let v = enclose_volume(k, b, WIDTH).unwrap();
-    let v = I::new(v.lo, v.hi);
-    assert!(v.width() <= WIDTH, "{what}: {v:?}");
+    let full = enclose_volume(k, b, WIDTH).unwrap();
+    let v = I::new(full.lo, full.hi);
+    assert!(v.width() <= WIDTH, "{what}: {full:?}");
     assert!(
         v.contains(grow(model, delta)),
         "{what}: model {model:?}, built {v:?}"
@@ -1443,6 +1473,7 @@ mod ring_grooves {
     use solidcore::geom::vector3d::Vec3;
     use solidcore::kernel::UpstreamFixes;
     use solidcore::mass::enclosure::enclose_volume;
+    use solidcore::math::det;
     use solidcore::nurbs::b_spline_curve::{p1::BSplineCurve, NurbCircleParam};
     use solidcore::primitive::api_primitives::create_sphere;
     use solidcore::surface::implicit::AnalyticSupport;
@@ -1705,7 +1736,7 @@ mod ring_grooves {
         // down can leave their axial projections just short of 4 mm on the retry.
         let mut body = TAPERED.body(&mut k);
         let sufficient = sufficient_reach(&mut k, &mut body, &TAPERED, [0.001, 0.003]);
-        let axial = sufficient.map(|s| s / 1.0_f64.hypot(0.1));
+        let axial = sufficient.map(|s| s / det::hypot(1.0_f64, 0.1));
         assert!(axial[0] + axial[1] >= 4.0);
         remove(&mut k, &mut body, &TAPERED, Some(sufficient)).unwrap();
         solid(&mut k, &mut body, 3, PI * 20.0 / 3.0 * (25.0 + 35.0 + 49.0));
@@ -1839,7 +1870,11 @@ mod ring_grooves {
             let mut body = turned_part(&mut k, &profile, false);
             let blocked: Vec<_> = faces_in_band(&body, 7.5, 12.5)
                 .into_iter()
-                .filter(|&f| face_points(&body, f).iter().any(|p| p.x.hypot(p.y) < 4.25))
+                .filter(|&f| {
+                    face_points(&body, f)
+                        .iter()
+                        .any(|p| det::hypot(p.x, p.y) < 4.25)
+                })
                 .collect();
             let free = faces_in_band(&body, 14.5, 17.5);
             let kept = remove_two(&mut k, &mut body, &blocked, &free, blocked_first);
@@ -1851,10 +1886,11 @@ mod ring_grooves {
             }
             let lip = face_points(&body, face);
             assert!(lip.iter().all(|p| (9.5..11.5).contains(&p.z)));
-            assert!(lip.iter().any(|p| p.x.hypot(p.y) < 5.0));
-            assert!(lip.iter().any(|p| p.x.hypot(p.y) > 5.0));
+            assert!(lip.iter().any(|p| det::hypot(p.x, p.y) < 5.0));
+            assert!(lip.iter().any(|p| det::hypot(p.x, p.y) > 5.0));
             // Shaft with the 4 mm groove, plus the sleeve's three annular sections.
-            let volume = PI * (500.0 - 4.0 * 9.0 + 39.0 + 9.0 * 15.0 + (64.0 - 4.5_f64.powi(2)));
+            let volume =
+                PI * (500.0 - 4.0 * 9.0 + 39.0 + 9.0 * 15.0 + (64.0 - det::powi(4.5_f64, 2)));
             solid(&mut k, &mut body, 13, volume);
         }
     }
@@ -1882,7 +1918,7 @@ mod ring_grooves {
             failure.reason,
             Reason::Defeature(DefeatureFailure::PatchEnclosesFace { face: ball_face })
         );
-        let original = PI * (500.0 - 4.0 * 9.0 + 4.0 / 3.0 * radius.powi(3));
+        let original = PI * (500.0 - 4.0 * 9.0 + 4.0 / 3.0 * det::powi(radius, 3));
         solid(&mut k, &mut body, 8, original);
     }
 }

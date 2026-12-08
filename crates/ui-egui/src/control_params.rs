@@ -1,10 +1,10 @@
 //! The control methods' params as types. What a request leaves out is filled in or refused
 //! here, once, so the methods read plain values instead of testing every field.
 
+use cad_values::{Vec2, Vec3};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 
 /// Most points one `ui.worldToScreen` or `ui.sketchToScreen` answers.
 const MAX_POINTS: usize = 1000;
@@ -180,7 +180,7 @@ pub(crate) struct Click {
     pub double: bool,
 }
 
-/// `ui.drag {x0, y0, x1, y1, button?, shift?, ctrl?, alt?, steps?, hold?, hold_end?, via?}`.
+/// `ui.drag {x0, y0, x1, y1, button?, shift?, ctrl?, alt?, steps?, hold?, hold_end?, via?, chord?, chord_tap?}`.
 #[derive(Deserialize)]
 pub(crate) struct Drag {
     pub x0: f64,
@@ -200,6 +200,14 @@ pub(crate) struct Drag {
     /// Points `[x, y]` the pointer passes through; one that is not a pair of numbers is skipped.
     #[serde(default)]
     pub via: Vec<Value>,
+    /// A second button held down with the first for the whole drag (CATIA's middle plus a side
+    /// button, which turns the view).
+    #[serde(default)]
+    pub chord: Option<Button>,
+    /// The same button pressed and let go at once, which changes gear to zoom while the first
+    /// button stays down.
+    #[serde(default)]
+    pub chord_tap: Option<Button>,
 }
 
 impl Drag {
@@ -208,7 +216,7 @@ impl Drag {
     }
 }
 
-/// `ui.scroll {x, y, delta?, ctrl?, unit?}`: `unit` is checked where it is read, as `point` or `line`.
+/// `ui.scroll {x, y, delta?, ctrl?, alt?, hold_modifiers?, unit?}`: `unit` is checked where it is read, as `point` or `line`.
 #[derive(Deserialize)]
 pub(crate) struct Scroll {
     #[serde(flatten)]
@@ -216,6 +224,9 @@ pub(crate) struct Scroll {
     #[serde(default = "Scroll::default_delta")]
     pub delta: f64,
     pub ctrl: Option<bool>,
+    pub alt: Option<bool>,
+    #[serde(default)]
+    pub hold_modifiers: bool,
     #[serde(default, deserialize_with = "present")]
     pub unit: Option<Value>,
 }
@@ -302,29 +313,10 @@ pub(crate) struct Shortcut {
     pub replace: bool,
 }
 
-/// The workspaces.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Workspace {
-    Design,
-    Render,
-    Drawing,
-}
-
-impl Workspace {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Workspace::Design => "design",
-            Workspace::Render => "render",
-            Workspace::Drawing => "drawing",
-        }
-    }
-}
-
-/// `ui.workspace {workspace?}`: without one, the workspace shown.
+/// `ui.workspace {workspace?}`: built-in name or `plugin:<package>/<workspace>`.
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceParams {
-    pub workspace: Option<Workspace>,
+    pub workspace: Option<String>,
 }
 
 /// `ui.home {open?, sample?}`: `sample` is checked where it is read, against the samples there are.
@@ -361,7 +353,12 @@ pub(crate) struct Start {
 /// `ui.menu`: close the menu, open one at a point, or say what is open.
 pub(crate) enum Menu {
     Close,
-    Open { at: Xy, target: crate::context_menu::Target },
+    /// `pen`: as a pen's right-click (the view's menu opens as the pen wheel).
+    Open {
+        at: Xy,
+        target: crate::context_menu::Target,
+        pen: bool,
+    },
     Describe,
 }
 
@@ -371,6 +368,7 @@ impl Menu {
         field::<f64>(p, "x")?;
         field::<f64>(p, "y")?;
         field::<crate::context_menu::Target>(p, "target")?;
+        let pen = field::<bool>(p, "pen")?.unwrap_or(false);
         if field::<bool>(p, "close")?.unwrap_or(false) {
             return Ok(Menu::Close);
         }
@@ -378,7 +376,7 @@ impl Menu {
             return Ok(Menu::Describe);
         }
         let at = parse::<Xy>(p)?;
-        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default() })
+        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default(), pen })
     }
 }
 
@@ -443,6 +441,58 @@ pub(crate) struct Quit {
     pub ask: bool,
     #[serde(default)]
     pub force: bool,
+}
+
+/// `assistant.read {document?, since?, limit?, summary_only?, include_model_summary?}` (#23624,
+/// #24085): `document` is a tab's document id, tab id, path or title (the shown tab when left
+/// out); `since` the first transcript item to return (the newest `limit` when left out).
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantRead {
+    pub document: Option<IdOrName>,
+    pub since: Option<u64>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub summary_only: bool,
+    #[serde(default)]
+    pub include_model_summary: bool,
+}
+
+/// `assistant.send {prompt, document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantSend {
+    pub prompt: String,
+    pub document: Option<IdOrName>,
+}
+
+/// `assistant.stop {document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantStop {
+    pub document: Option<IdOrName>,
+}
+
+/// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
+/// conversation to a fresh zero-context session (leaving the person's unsent composer text and
+/// the design geometry untouched), and optionally switch the tab's agent profile.
+#[derive(Deserialize)]
+pub(crate) struct AssistantReset {
+    pub document: Option<IdOrName>,
+    pub agent: Option<String>,
+}
+
+/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
+/// (#24085): wait without polling until an Assistant tab settles, pauses for approval, emits items
+/// past `since`, closes, or `timeout_ms` elapses.
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantWait {
+    pub document: Option<IdOrName>,
+    pub documents: Option<Vec<IdOrName>>,
+    pub since: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub summary_only: bool,
+    #[serde(default)]
+    pub include_model_summary: bool,
 }
 
 /// `ui.worldToScreen {points}`, `ui.sketchToScreen {points}`: the first 1000 points.

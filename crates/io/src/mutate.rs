@@ -2,7 +2,7 @@
 //! case gives an error or a result, never a panic, within the time budget and the reader's own
 //! caps. The mutations and the check are `solidcraft_testkit`'s.
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_testkit::{mutations, survives};
 
@@ -244,6 +244,7 @@ fn designs_survive_mutation() {
         triangles: vec![0, 1, 2].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     let preview = crate::DesignPreview { meshes: vec![mesh] };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();
@@ -310,7 +311,7 @@ impl solidcraft_geom::paper::Pictures for Grey {
 /// pictures at 25 dpi: an error or a document, never a panic.
 #[test]
 fn paper_scenes_survive_mutation_into_svg() {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
     let p = Vec2::new;
@@ -342,7 +343,7 @@ fn paper_scenes_survive_mutation_into_svg() {
 /// prepared and written by both writers: an error or a file, never a panic.
 #[test]
 fn paper_scenes_with_clips_survive_mutation() {
-    use solidcore_record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Clip, Group, Item, ObjectKind, Picture, Scene};
     let p = Vec2::new;
@@ -372,7 +373,7 @@ fn paper_scenes_with_clips_survive_mutation() {
 /// PNG: an error or an image, never a panic.
 #[test]
 fn paper_scenes_survive_mutation_into_png() {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
     let p = Vec2::new;
@@ -407,7 +408,7 @@ fn paper_scenes_survive_mutation_into_png() {
 /// picture is passed over.
 #[test]
 fn paper_scenes_survive_mutation_into_pdf() {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
     let p = Vec2::new;
@@ -426,7 +427,13 @@ fn paper_scenes_survive_mutation_into_pdf() {
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
     let json = serde_json::to_vec(&scene).unwrap();
-    let options = crate::paper::PdfOptions { layers: true, title: Some("Sheet 1".into()), output_time: Some(1_761_436_800), actual_size: false };
+    let options = crate::paper::PdfOptions {
+        layers: true,
+        title: Some("Sheet 1".into()),
+        output_time: Some(1_761_436_800),
+        actual_size: false,
+        text: crate::paper::PdfText::Outlines,
+    };
     let write = |b: &[u8]| -> Option<usize> {
         let scene: Scene = serde_json::from_slice(b).ok()?;
         crate::paper::paper_pdf(&scene.prepare().ok()?, &options).ok().map(|(bytes, _)| bytes.len())

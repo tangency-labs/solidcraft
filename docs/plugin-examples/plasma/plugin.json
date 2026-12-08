@@ -1,0 +1,21 @@
+{
+  "id": "plasma",
+  "name": "Plasma",
+  "version": "1.0.0",
+  "description": "An animated plasma on a face of your model: a live screen drawn by a shader alone.",
+  "capabilities": ["screen@0.1", "shaders@0.2"],
+  "shaders": [
+    {
+      "id": "plasma",
+      "name": "Plasma",
+      "kind": "screen",
+      "source": "plasma.wgsl",
+      "animated": true,
+      "settings": [
+        {"id": "speed", "name": "Speed", "min": 0.0, "max": 3.0, "default": 1.0},
+        {"id": "scale", "name": "Scale", "min": 0.5, "max": 4.0, "default": 1.5}
+      ]
+    }
+  ],
+  "screen": {"title": "Plasma", "width": 320, "height": 240, "rate_hz": 30, "shader": "plasma"}
+}
