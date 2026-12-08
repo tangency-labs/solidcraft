@@ -44,6 +44,15 @@ const FACES_KEPT: usize = 4;
 /// were worked out on: by face, count each way and display quality.
 type IsoLines = (Option<Body>, std::collections::HashMap<(usize, usize, usize), Arc<[kernel::IsoLine]>>);
 
+/// Which of a body's edges are smooth joins, as far as asked ([`ModelBody::smooth_edges`]): for
+/// each body they were worked out on, the latest first, by display edge, `None` where the kernel
+/// could not tell.
+type SmoothEdges = Vec<(Body, std::collections::HashMap<usize, Option<bool>>)>;
+
+/// How many bodies' smooth joins a body's clones keep ([`ModelBody::smooth_edges`]): clones share
+/// them, and a clone whose body was replaced must not drop the others' answers.
+const SMOOTH_KEPT: usize = 4;
+
 /// O(1) weak identity of a body's lazy rigid mesh placement (if any), preventing ABA reuse
 /// without retaining the placement or triggering tessellation.
 #[derive(Clone)]
@@ -182,6 +191,8 @@ pub struct ModelBody {
     surface: Arc<OnceLock<(Body, bool)>>,
     /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
     iso: Arc<std::sync::Mutex<IsoLines>>,
+    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
+    smooth: Arc<std::sync::Mutex<SmoothEdges>>,
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
@@ -404,6 +415,7 @@ impl ModelBody {
             measured: Arc::new(OnceLock::new()),
             surface: Arc::new(OnceLock::new()),
             iso: Default::default(),
+            smooth: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
@@ -1013,6 +1025,42 @@ impl ModelBody {
         let lines = make()?;
         cache.1.insert(key, lines.clone());
         Ok(lines)
+    }
+
+    /// Whether each of display edges `edges` is a smooth join, its faces meeting tangentially all
+    /// along it, so a blend has nothing to round there ([`kernel::smooth_picks`] at `at(edge)`, a
+    /// point inside the edge). `None` when the kernel cannot tell for one of them.
+    ///
+    /// Worked out once per edge and shared by every clone of this body: a Fillet dialog with a
+    /// picked face asks for the face's edges at every frame it draws, and each ask of the kernel
+    /// reads the whole body's faces again.
+    pub fn smooth_edges(&self, edges: &[usize], at: impl Fn(usize) -> Vec3) -> Option<Vec<bool>> {
+        let work = |edges: &[usize]| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.smooth_edges += 1);
+            kernel::smooth_picks(&self.body, &edges.iter().map(|&e| at(e)).collect::<Vec<_>>()).ok()
+        };
+        let Ok(mut cache) = self.smooth.lock() else { return work(edges) };
+        // This body's answers first: a body replaced in a clone since has answers of its own.
+        match cache.iter().position(|(body, _)| body.same(&self.body)) {
+            Some(i) => cache.get_mut(..=i).into_iter().for_each(|latest| latest.rotate_right(1)),
+            None => {
+                cache.insert(0, (self.body.clone(), Default::default()));
+                cache.truncate(SMOOTH_KEPT);
+            }
+        }
+        let Some((_, known)) = cache.first_mut() else { return work(edges) };
+        let mut missing: Vec<usize> = edges.iter().copied().filter(|e| !known.contains_key(e)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            match work(&missing) {
+                Some(smooth) if smooth.len() == missing.len() => known.extend(missing.into_iter().zip(smooth.into_iter().map(Some))),
+                // A refusal is kept too: a body never changes in place, so it is refused again.
+                _ => known.extend(missing.into_iter().map(|e| (e, None))),
+            }
+        }
+        edges.iter().map(|e| known.get(e).copied().flatten()).collect()
     }
 }
 
