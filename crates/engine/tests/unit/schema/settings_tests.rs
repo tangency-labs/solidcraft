@@ -5,7 +5,6 @@ use super::{
     ProfileApplyParams, ProfileApplyResult, ProfileDeleteParams, ProfileDeleteResult, ProfileExportParams, ProfileExportResult, ProfileImportParams,
     ProfileImportResult, ProfileListParams, ProfileListResult, ProfileRenameParams, ProfileRenameResult, ProfileSaveParams, ProfileSaveResult,
 };
-use crate::Session;
 use crate::cmd::settings::{MAX_PATH, MAX_PROFILE_NAME, path_value, profile_name};
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -146,7 +145,7 @@ fn strict_keeps_todays_errors() {
 #[test]
 fn strict_takes_the_nulls_the_handler_takes() {
     let doc = json!({ "format": "solidcraft-profile/1", "name": "Laptop" });
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     for (id, p) in [
         ("settings.profile.export", json!({"name": "A", "path": null})),
         ("settings.profile.import", json!({"path": null, "profile": doc})),
@@ -176,7 +175,7 @@ fn replies_match_the_output_schemas() {
             vec![json!({"path": "/tmp/p.json"}), json!({"profile": doc, "name": "B"}), json!({"profile": doc, "name": null})],
         ),
     ];
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for (id, output, calls) in cases {
         for p in &calls {
             let reply = s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
