@@ -126,19 +126,7 @@ pub fn split(ctrl: &[HPoint], x: f64) -> (Vec<HPoint>, Vec<HPoint>) {
     (left, right)
 }
 
-/// Below this length a direction has none (the applications' shared `EPS`, 1e-9 mm).
-const DIRECTION_EPS: f64 = 1e-9;
-
-/// The length of `v`, as the square root of its dot product with itself.
-fn len(v: Vec3) -> f64 {
-    crate::vector::dot(v.into(), v.into()).sqrt()
-}
-
-/// `v` scaled to length one; `None` for a length at or below [`DIRECTION_EPS`] or not finite.
-fn normalized(v: Vec3) -> Option<Vec3> {
-    let l = len(v);
-    (l > DIRECTION_EPS && l.is_finite()).then(|| v / l)
-}
+use crate::sketch::{len3 as len, unit3 as normalized};
 
 /// A rational Bézier span in space (a sweep path's free-form segment): degree
 /// 1…[`MAX_BEZIER_DEGREE`], homogeneous control points `(x·w, y·w, z·w, w)` with positive weights,
