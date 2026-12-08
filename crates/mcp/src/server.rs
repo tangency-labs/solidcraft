@@ -327,6 +327,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    step_log: Option<crate::StepLog>,
 }
 
 impl Agent {
@@ -499,7 +501,7 @@ impl Tools for Agent {
         let open = self.backend.design_path();
         self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
         let scope = self.scope.clone();
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
+        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
         let backend = self.backend.as_mut();
@@ -631,6 +633,7 @@ impl Server {
             last_design: None,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            step_log: None,
         };
         Self {
             inner: solidcraft_mcp_server::Server::new(info, agent),
@@ -656,6 +659,11 @@ impl Server {
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
         self.inner.tools().options = options;
+        self
+    }
+    /// Log each step that gets a `delta` to `log` (`--step-log`, `crate::step_log`).
+    pub fn with_step_log(mut self, log: Option<crate::StepLog>) -> Self {
+        self.inner.tools().step_log = log;
         self
     }
     /// Attach a sink that receives every server-to-client JSON-RPC notification as it is emitted.
