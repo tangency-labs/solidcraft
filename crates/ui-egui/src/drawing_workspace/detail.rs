@@ -20,12 +20,8 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use super::panels::Tool;
-use super::tool_card::{self, Card};
 use crate::SolveApp;
-use crate::dialogs::tool_body::ToolBody;
 use crate::drawing_sheet_page::OnScreen;
-use crate::tool_form::host::{SecondaryAction, ToolActions};
-use crate::tool_form::{Control, Field};
 use crate::ui_kit::Action;
 
 /// What the tool has so far, kept while it is in hand.
@@ -39,15 +35,6 @@ pub(crate) struct Draft {
     pub(crate) half: Option<Vec2>,
     /// The sheet the clicks are on: another sheet shown starts the tool again.
     pub(crate) sheet: Option<u64>,
-}
-
-/// The card's key: its window, its remembered drag and its scenario handles.
-const CARD: &str = "drawing:detail";
-/// The shape icons, in the order of [`shape_field`]'s choices: Circle, Rectangle.
-const SHAPE_ICONS: [&str; 2] = ["drawing_detail_circle", "drawing_detail_rect"];
-
-fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr_by_id(id)
 }
 
 /// The view whose region holds `point`, the topmost of those that do.
@@ -151,17 +138,8 @@ fn saved(app: &SolveApp, view: u64) -> Option<(DetailBoundary, bool)> {
     }
 }
 
-/// The region's shape as icons: Circle, then Rectangle.
-fn shape_field(selected: &mut usize) -> Field<'_> {
-    const LABELS: [&str; 2] = ["ui.drawing_detail.circle", "ui.drawing_detail.rectangle"];
-    static NAMES: std::sync::LazyLock<[&'static str; 2]> = std::sync::LazyLock::new(|| LABELS.map(tr));
-    Field::control(
-        "drawing:detail:shape",
-        Control::Icons { leading: None, label: tr!("ui.drawing_detail.shape"), selected, labels: &*NAMES, icons: &SHAPE_ICONS },
-    )
-}
-
-/// The tool's card, or detail view `view`'s while it is edited: drawn every frame either is open.
+/// The tool's card, or detail view `view`'s while it is edited: drawn every frame either is open
+/// ([`crate::drawing_detail_tool_panel`] builds them).
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, view: Option<u64>) {
     match view {
         None => placing(app, ctx),
@@ -178,10 +156,8 @@ fn placing(app: &mut SolveApp, ctx: &egui::Context) {
         (Some(_), None) => "ui.drawing_detail.step_size",
         (Some(_), Some(_)) => "ui.drawing_detail.step_place",
     };
-    let actions = ToolActions { accept: None, cancel: "ui.drawing_panel.finish", secondary: None, valid: true, applying: false };
-    let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.title"), actions };
     let mut shape = usize::from(draft.rectangle);
-    let answer = tool_card::show(app, ctx, card, |_, body| body.fields(vec![shape_field(&mut shape), Field::hint(step, tr(step))]));
+    let answer = crate::drawing_detail_tool_panel::placing(app, ctx, &mut shape, step);
     if draft.half.is_none() {
         draft.rectangle = shape == 1;
     }
@@ -200,12 +176,8 @@ fn editing(app: &mut SolveApp, ctx: &egui::Context, view: u64) {
     };
     let mut edit =
         app.drawing_workspace.detail_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| DetailEdit::of(view, read));
-    // Labels are keys or English labels: the card's footer translates them, as a feature form's.
-    let actions =
-        ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(edit.region.boundary().is_some()) };
-    let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.edit_title"), actions };
     let mut settings = false;
-    let answer = tool_card::show(app, ctx, card, |_, body| edit.fields(body, &mut settings));
+    let answer = edit.show(app, ctx, &mut settings);
     if answer == Some(Action::Cancel) {
         super::close_panel(app);
         return;
@@ -298,28 +270,22 @@ impl DetailEdit {
         (!set.is_empty()).then_some(serde_json::Value::Object(set))
     }
 
-    /// The card's fields: shape, centre, size, border and View settings…. Switching the shape keeps
-    /// the centre and size ([`DetailBoundary::switched`]).
-    fn fields(&mut self, body: &mut impl ToolBody, settings: &mut bool) {
+    /// Draws the card this frame and returns the button pressed. Switching the shape keeps the
+    /// centre and size ([`DetailBoundary::switched`]).
+    fn show(&mut self, app: &mut SolveApp, ctx: &egui::Context, settings: &mut bool) -> Option<Action> {
+        let valid = self.region.boundary().is_some();
         let mut shape = usize::from(!self.region.circle);
         let circle = self.region.circle;
         let RegionRows { centre: [x, y], size: [a, b], .. } = &mut self.region;
-        let centre = Control::Pair { label: tr!("ui.center"), values: [x, y], axes: ["X", "Y"], names: None };
-        let mut fields = vec![shape_field(&mut shape), Field::control("drawing:detail:centre", centre)];
-        if circle {
-            fields.push(Field::expr("drawing:detail:radius", tr!("ui.radius"), a, "10"));
-        } else {
-            fields.push(Field::expr("drawing:detail:width", tr!("ui.width"), a, "20"));
-            fields.push(Field::expr("drawing:detail:height", tr!("ui.height"), b, "20"));
-        }
-        fields.push(Field::toggle("drawing:detail:border", tr!("ui.drawing_panel.border"), &mut self.border));
-        fields.push(Field::action("drawing:detail:view_settings", tr!("ui.drawing_detail.view_settings"), true, settings));
-        body.fields(fields);
+        let rows =
+            crate::drawing_detail_tool_panel::Rows { shape: &mut shape, circle, centre: [x, y], size: [a, b], border: &mut self.border, settings };
+        let answer = crate::drawing_detail_tool_panel::editing(app, ctx, valid, rows);
         if (shape == 0) != circle
             && let Some(typed) = self.region.boundary()
         {
             self.region = RegionRows::of(typed.switched());
         }
+        answer
     }
 }
 
