@@ -824,6 +824,108 @@ pub fn proved_bounding_box(
     Ok(Some(bx))
 }
 
+/// A box that holds every point of face `f` of `b` within the tolerances of the face, its edges
+/// and its vertices, or `None` when none is proved. A face on a plane: its vertices and the
+/// certified boxes ([`Curve::certified_bounding_box`]) of its edges' curves over their
+/// intervals, grown by the zone tolerance of twice the largest of those tolerances (a region of
+/// a plane lies in the hull of its boundary); any other face: [`proved_bounding_box`]'s.
+/// `scratch` is that function's copy of `b`; where a face's UV trims are missing they are made
+/// on it, and the tolerances they can raise there are covered too.
+///
+/// # Errors
+///
+/// A cancellation. Any other failure gives `None`.
+pub fn proved_face_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<Extent3d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        // the net's box, grown by how far the definition it approximates may lie from it
+        let bound = surface.procedural_definition().map_or(0.0, |d| d.bound());
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        return Ok(proved_bounding_box(k, b, f, scratch)?.map(|mut x| {
+            x.expand_absolute(bound);
+            x
+        }));
+    }
+    // the face's trims as they are, or, where an edge use lacks one, on `scratch` (a copy
+    // standing for `b`): a classification makes the missing ones, and a trim can raise its
+    // edge's tolerance, which the box must cover
+    let complete = probe(crate::topology::trimming_tools::face_uv_curves_present(
+        b, f,
+    ))? == Some(true);
+    let trims_on: &Brep = if complete {
+        b
+    } else {
+        if scratch.is_none() {
+            *scratch = probe(b.clone_for_trial())?;
+        }
+        match scratch.as_mut() {
+            Some(copy) => {
+                make_missing_uv_trims(k, copy, f)?;
+                copy
+            }
+            None => return Ok(None),
+        }
+    };
+    let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
+        return Ok(None);
+    };
+    let mut held = Extent3d::new();
+    let Some(vertices) = probe(crate::query::face::p2::face_vertices(b, f, false, None))? else {
+        return Ok(None);
+    };
+    for v in vertices {
+        let Some(p) = probe(vertex::point(b, v))? else {
+            return Ok(None);
+        };
+        held.add_point(p);
+        for on in [b, trims_on] {
+            let Some(t) = probe(vertex::tolerance(on, v))? else {
+                return Ok(None);
+            };
+            tol = tol.max(t);
+        }
+    }
+    let Some(edges) = probe(topology_traverser::face_edges(b, f))? else {
+        return Ok(None);
+    };
+    for e in edges {
+        let (Some(Some(curve)), Some(interval)) =
+            (probe(edge::curve(b, e))?, probe(edge::interval(b, e))?)
+        else {
+            return Ok(None);
+        };
+        // (a box of an interval past the curve's own is of the clamped interval)
+        if !interval.is_contained_by(&curve.natural_interval(), 0.0) {
+            return Ok(None);
+        }
+        let Some(Some(x)) = probe(curve.certified_bounding_box(k, &interval))? else {
+            return Ok(None);
+        };
+        held = held.union(&x);
+        for on in [b, trims_on] {
+            let Some(t) = probe(edge::tolerance(on, e))? else {
+                return Ok(None);
+            };
+            tol = tol.max(t);
+        }
+    }
+    // a face with no vertex and no edge leaves the box as it began, inside out: no proof
+    if held.has_negative_volume() {
+        return Ok(None);
+    }
+    held.expand_absolute(zone_tol3d(k, 2.0 * tol));
+    Ok(Some(held))
+}
+
 /// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
 /// when none is proved; for bounds over the face read from its surface's parameters
 /// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
