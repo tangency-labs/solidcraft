@@ -1130,27 +1130,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             // [[ids]], [{curves: [...]}] or recipe-style [{loops: [{outer: true, curves: [...]}]}].
             let mut loops = Vec::new();
             for x in a {
-                let ids: Vec<String> = match x {
-                    Value::Array(ids) => ids.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
-                    Value::Object(_) => {
-                        if x.get("curves").is_some() {
-                            string_list(cmd, x, "curves")?
-                        } else if let Some(ls) = x.get("loops").and_then(Value::as_array) {
-                            let outer = ls.iter().find(|l| l.get("outer").and_then(Value::as_bool).unwrap_or(true)).or(ls.first());
-                            match outer {
-                                Some(l) => string_list(cmd, l, "curves")?,
-                                None => Vec::new(),
-                            }
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    _ => Vec::new(),
-                };
-                if ids.is_empty() {
-                    return Err(bad(cmd, "each profile must be an index, a list of curve ids, {curves}, {loops} or {point}"));
-                }
-                loops.push(ids);
+                loops.push(curve_entry_ids(cmd, x)?);
             }
             Ok(ProfileSel::Curves { loops, sides: Vec::new() })
         }
@@ -1696,8 +1676,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         profiles: match face_profile {
             Some(f) => f,
             None if thin.is_some() => ProfileSel::All,
-            None if p.get("profiles").is_none() => default_extrude_profiles(s, sketch),
-            None => profiles(&p, cmd)?,
+            None => profiles_or_default(s, &p, sketch, cmd)?,
         },
         extent,
         operation,
@@ -1800,9 +1779,97 @@ fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_bod
     Ok(Some(parts))
 }
 
+/// The curve ids of one `profiles` entry: `[ids]`, `{curves: [...]}` or the outer loop of
+/// `{loops: [...]}`. An entry naming none is refused.
+fn curve_entry_ids(cmd: &str, x: &Value) -> Result<Vec<String>> {
+    let ids: Vec<String> = match x {
+        Value::Array(ids) => ids.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+        Value::Object(_) => {
+            if x.get("curves").is_some() {
+                string_list(cmd, x, "curves")?
+            } else if let Some(ls) = x.get("loops").and_then(Value::as_array) {
+                let outer = ls.iter().find(|l| l.get("outer").and_then(Value::as_bool).unwrap_or(true)).or(ls.first());
+                match outer {
+                    Some(l) => string_list(cmd, l, "curves")?,
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    if ids.is_empty() {
+        return Err(bad(cmd, "each profile must be an index, a list of curve ids, {curves}, {loops} or {point}"));
+    }
+    Ok(ids)
+}
+
+/// One entry of a `profiles` list that mixes forms.
+pub(crate) enum MixedPick {
+    Index(usize),
+    Point(solidcraft_kernel::api::record::Vec2),
+    Curves(Vec<String>),
+}
+
+/// The entries of a `profiles` list that mixes index, `{point}` and curve picks, in order; `None`
+/// for any other value (including a list of one form), which [`profiles`] reads.
+pub(crate) fn mixed_picks(v: &Value, cmd: &str) -> Result<Option<Vec<MixedPick>>> {
+    let Value::Array(a) = v else { return Ok(None) };
+    if a.is_empty() || a.len() > 10_000 || a.iter().all(Value::is_u64) || a.iter().all(|x| x.get("point").is_some()) {
+        return Ok(None);
+    }
+    if !a.iter().any(|x| x.is_u64() || x.get("point").is_some()) {
+        return Ok(None);
+    }
+    let mut picks = Vec::with_capacity(a.len());
+    for x in a {
+        picks.push(if let Some(i) = x.as_u64() {
+            MixedPick::Index(usize::try_from(i).map_err(|_| bad(cmd, format!("there is no profile {i}")))?)
+        } else if x.get("point").is_some() {
+            MixedPick::Point(x.get("point").and_then(vec2).ok_or_else(|| bad(cmd, "profile point must be [x, y]"))?)
+        } else {
+            MixedPick::Curves(curve_entry_ids(cmd, x)?)
+        });
+    }
+    Ok(Some(picks))
+}
+
+/// A mixed `profiles` list as curve loops: each index or point pick becomes the curves around
+/// the region it names in the sketch as now solved, so the list builds like the all-curves one.
+fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &str) -> Result<ProfileSel> {
+    use solidcraft_doc::sketch::profile_at_point;
+    let st = s.model.state();
+    let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not solved yet"))?;
+    let mut loops = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let index = match pick {
+            MixedPick::Curves(ids) => {
+                loops.push(ids);
+                continue;
+            }
+            MixedPick::Index(i) => i,
+            MixedPick::Point(q) => {
+                profile_at_point(&ss.profiles, q).ok_or_else(|| bad(cmd, format!("no profile of {} contains the point {q:?}", ss.name)))?
+            }
+        };
+        match solidcraft_doc::capture_profile_selection(ss, &[index])? {
+            ProfileSel::Curves { loops: named, .. } if named.len() == 1 => loops.extend(named),
+            _ => {
+                return Err(bad(cmd, format!("profile {index} of {} cannot be named by its curves; list it with its curve ids instead", ss.name)));
+            }
+        }
+    }
+    Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+}
+
 /// A solid feature's `profiles`: as given, or, when omitted, what an extrude takes (#14395).
 fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
-    if p.get("profiles").is_none() { Ok(default_extrude_profiles(s, sketch)) } else { profiles(p, cmd) }
+    let Some(v) = p.get("profiles") else { return Ok(default_extrude_profiles(s, sketch)) };
+    match mixed_picks(v, cmd)? {
+        Some(picks) => resolve_mixed_picks(s, sketch, picks, cmd),
+        None => profiles(p, cmd),
+    }
 }
 
 /// The profiles an extrude takes when `profiles` is omitted: even-odd nesting over what was drawn,

@@ -1303,8 +1303,12 @@ pub struct ProfilesParam(pub Value);
 impl<'de> Deserialize<'de> for ProfilesParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles") {
-            Ok(_) => Ok(ProfilesParam(v)),
+        // A list that mixes forms is read with the sketch, by the features that take one.
+        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles")
+            .map(drop)
+            .or_else(|e| if matches!(crate::cmd::mixed_profile_picks(&v, "profiles"), Ok(Some(_))) { Ok(()) } else { Err(e) })
+        {
+            Ok(()) => Ok(ProfilesParam(v)),
             // The helper's messages as they are, apart from two terse ones, which get the
             // contract's `must be` wording.
             Err(crate::EngineError::BadParams { msg, .. }) => Err(D::Error::custom(match msg.as_str() {

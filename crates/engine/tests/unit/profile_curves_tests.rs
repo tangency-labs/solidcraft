@@ -491,3 +491,65 @@ fn curve_picks_save_load_and_edit() {
     let t = Session::new(solidcraft_doc::format::read(&old).unwrap());
     assert!((volumes(&t)[0] - 6000.0).abs() < 1.0, "{:?}", volumes(&t));
 }
+
+/// Two separate 10 x 10 squares, the first at x 0..10 and the second at x 20..30, each named by
+/// its four lines.
+fn two_squares() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pair"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true, "ids": ["a1", "a2", "a3", "a4"]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0], [30, 10], [20, 10]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A `profiles` list that mixes `{curves}` and `{point}` picks is one extrude of every region
+/// picked, the same as the all-curves list.
+#[test]
+fn a_profiles_list_can_mix_curve_and_point_picks() {
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [25, 5]}], "distance": 5}));
+    assert_eq!(last_error(&s), None);
+    let mixed = volumes(&s);
+    // The squares do not touch, so each is a body of its own: 2 x 10 x 10 x 5 mm^3 in all.
+    assert_eq!(mixed.len(), 2, "{mixed:?}");
+    assert!((mixed.iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{mixed:?}");
+    let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
+    assert_eq!(loops.len(), 2);
+
+    let mut t = two_squares();
+    run(
+        &mut t,
+        "solid.extrude",
+        json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"curves": ["b1", "b2", "b3", "b4"]}], "distance": 5}),
+    );
+    assert_eq!(volumes(&t).len(), mixed.len());
+    assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
+}
+
+/// An index may sit beside a curve pick too; the points of the list can come first.
+#[test]
+fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"point": [5, 5]}, ["b1", "b2", "b3", "b4"]], "distance": 5}));
+    assert!((volumes(&s).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+    let mut s = two_squares();
+    let first = solidcraft_doc::profile_selection_indices(
+        s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
+        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+    )
+    .unwrap()[0];
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
+    assert!((volumes(&s).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+}
+
+/// A point in no region is refused with an error, also beside curve picks.
+#[test]
+fn a_mixed_profiles_list_with_a_point_outside_every_region_is_refused() {
+    let mut s = two_squares();
+    let err = s
+        .execute("solid.extrude", &json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}, {"point": [15, 5]}], "distance": 5}))
+        .unwrap_err();
+    assert!(err.to_string().contains("contains the point"), "{err}");
+    assert!(volumes(&s).is_empty());
+}
