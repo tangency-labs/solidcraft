@@ -338,8 +338,19 @@ mod web {
             // The listeners live as long as the page.
             on.forget();
         };
+        // The pointer the canvas captured, let go when the window loses the focus or the page is
+        // hidden: a capture must not outlive the buttons it was for.
+        let captured = Rc::new(std::cell::Cell::new(None));
+        let release_capture = {
+            let (captured, canvas) = (captured.clone(), canvas.clone());
+            move || {
+                if let Some(id) = captured.take() {
+                    let _ = canvas.release_pointer_capture(id);
+                }
+            }
+        };
         for name in ["pointerdown", "pointermove", "pointerup"] {
-            let (tracker, canvas, ctx, win) = (tracker.clone(), canvas.clone(), ctx.clone(), window.clone());
+            let (tracker, canvas, ctx, win, captured) = (tracker.clone(), canvas.clone(), ctx.clone(), window.clone(), captured.clone());
             listen(
                 name,
                 Box::new(move |e: web_sys::Event| {
@@ -352,7 +363,9 @@ mod web {
                     if name == "pointerdown" && e.target().is_some_and(|t| canvas.is_same_node(t.dyn_ref::<web_sys::Node>())) {
                         down_on_canvas = true;
                         // The release then comes here wherever it happens, even outside the window.
-                        let _ = canvas.set_pointer_capture(e.pointer_id());
+                        if canvas.set_pointer_capture(e.pointer_id()).is_ok() {
+                            captured.set(Some(e.pointer_id()));
+                        }
                     }
                     let (changed, confirm) = {
                         let mut tracker = tracker.borrow_mut();
@@ -382,8 +395,9 @@ mod web {
             );
         }
         let lost = {
-            let (tracker, ctx, win) = (tracker.clone(), ctx.clone(), window.clone());
+            let (tracker, ctx, win, release_capture) = (tracker.clone(), ctx.clone(), window.clone(), release_capture.clone());
             move || {
+                release_capture();
                 let (changed, confirm) = {
                     let mut tracker = tracker.borrow_mut();
                     (tracker.note(Happened::Lost), tracker.take_pending_menu_check())
@@ -408,6 +422,9 @@ mod web {
                 "blur",
                 Box::new(move |e: web_sys::Event| {
                     let of_window = e.target().is_some_and(|t| t.dyn_ref::<web_sys::Window>().is_some());
+                    if of_window {
+                        release_capture();
+                    }
                     let (changed, confirm) = {
                         let mut tracker = tracker.borrow_mut();
                         (tracker.note(Happened::Blur { of_window }), tracker.take_pending_menu_check())

@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::case::{repo_root, CaseContext};
-use crate::golden::{diff, encode};
+use crate::golden_format1::{diff, encode};
 use crate::output::Output;
 use crate::rng::fnv1a64;
 use crate::UnitDiff;

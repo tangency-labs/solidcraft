@@ -1,0 +1,170 @@
+# UI architecture: modules, one vocabulary, layouts as data, hosts per form factor
+
+Status: accepted (2026-12-05). Decisions D1–D18 are what PRs cite; changing one means amending this file in the same PR (D8). The implementation runs in milestones M0–M7, tracked on the umbrella issue.
+
+## 1. The goal, sharpened
+
+The request was "modules define purpose and content; renderers place them". That is necessary but not sufficient, because the three upcoming scopes vary different things:
+
+| Scope | Varies | Must not vary |
+|---|---|---|
+| Familiar layouts (SolidWorks-, Onshape-, Shapr3D-style) | **where** surfaces sit and **which presenter** shows a role (ribbon vs. command manager vs. contextual palette) | content, commands, behaviour |
+| Tablet | **how** each element is presented (touch targets, no hover, sheets, segmented choices, number pad) | content, arrangement semantics |
+| VR | both, plus input (ray, hands), spatial anchoring, its own frame clock, possibly its own process | content, intents, commands |
+
+These are three independent axes: **content** (what), **arrangement** (where; per familiarity), **presentation** (how; per form factor). A two-layer "module + renderer" design merges arrangement into presentation and makes every renderer re-implement every layout (hosts × layouts). So:
+
+```
+           describe(cx)                         layout catalogue (data)
+ Module ───────────────▶ Node tree (data) ───┐  role → band/zone + presenter variant
+   ▲                                          ▼
+   │ handle(intent)                 Host (form factor): desktop │ touch │ vr │ agent │ test
+   │                                          │
+   └────────── IntentQueue (shared, ordered) ◀┘
+```
+
+## 2. What already exists and is kept
+
+- `panel-layout` placement (zones, `PanelSpec`, reducer, `LayoutEnvelope`, `CatalogueState`, `layout.*`/`panel.*` commands) is **the** arrangement store; it is extended, never duplicated (D4).
+- `views` stays a separate, design-saved concern (tiles, pop-outs).
+- `ui-kit` stays the egui widget library; it becomes the home of desktop/touch presenters.
+- `ui-text` (egui-free i18n) is used by descriptions as message ids.
+- Commands remain the only way to change the model.
+
+## 3. Decisions
+
+### D1. One content vocabulary: crate `ui-intent`
+New shared crate `crates/ui-intent`: toolkit-free, wasm, `serde` + `schemars`, depends only on `ui-text` and std. Contents:
+
+- **`NodeId`**: stable, locale-independent path (`browser/row/feature:42`, `catalog/solid/create/solid.extrude`). Also the automation and accessibility identity (D9).
+- **`Text`**: `Msg(id, args)` | `User(String)`. Never pre-translated.
+- **`IconRef(name)`**. Textures and painters belong to hosts.
+- **`ActionRef`**: `Command { id, params }` | `Ui(UiAction)`; `UiAction` is a typed serde enum. No stringly `ui.*`, no `"-"`/`"#"` sentinels.
+- **State**: `Availability { Enabled | Disabled(Text) | Hidden }`, `checked`, `pressed`, `busy`; `help: Option<Text>`, `shortcut` on actions.
+- **Hints (a host may ignore them; there is never geometry)**: `Priority { Essential | Primary | Secondary | Overflow }`, `Emphasis { Normal | Accent | Danger }`, `Tint(AccentRamp)`, `Density`, `Anchor { Screen | Viewport(corner) | World | Entity(ref) | Hand }`, `Flow { Stack | Inline }`, `Continuous` (for values edited by dragging).
+- **Node kinds (18 variants, closed; purposes are sub-enums):**
+  - Structure: `Group { purpose: Section | Steps | Tabs | Disclosure | Toolbar | Inline }`, `FocusScope`, `Modal`
+  - Text: `Text { role: Heading | Body | Note | Hint | Caption }`, `Readout` (read-only labelled value)
+  - Actions: `Action`, `ActionSet { purpose: Plain | Split { default } | Gallery | Exit, reorder: Option<MoveRules> }`, `Menu` (may contain values and submenus), `Separator`
+  - Values: `Value { ty, value, revision, constraints, commit: OnChange | OnRelease | OnSubmit }` with `ValueType` = `Bool | Number{unit,range,step} | Integer | Length | Angle | Expression | Text | Search | Color | Choice{options, cardinality} | Reference{filter, multiplicity}`
+  - Collections: `Collection { shape: List | Tree | Table, columns, source: RowSource, selection_actions, reorder, drag: Option<DragPayloadKind> }`; each row carries its own `actions` (Action nodes whose ids are children of the row id), and `selection_actions` act on the current selection, so every action has its own `NodeId`
+  - Streams: `Feed`, `Notice { severity, actions, lifetime }`, `StatusItem`, `Progress`, `Attention` (a pulse or reveal request toward another node)
+  - Deferral: `Deferred { key }` (lazy submenu, option-preview figure, long pick list; the host asks the module to fill it on demand)
+  - `Canvas { kind: CanvasKind, data, fallback }` (D7)
+- `validate()` and a published JSON Schema.
+
+`panel-layout::form`/`tool` move into `ui-intent` once the adapter (D17) is in place; `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
+
+### D2. Snapshot + intent, with an explicit interaction contract
+```rust
+trait Module {
+    fn id(&self) -> ModuleId;
+    fn role(&self) -> Role;
+    fn describe(&self, cx: &DescribeCx) -> Node;                    // pure read
+    fn handle(&mut self, cx: &mut HandleCx, i: Intent) -> Outcome;  // the only write path
+}
+struct Intent { node: NodeId, instance: InstanceEpoch, act: Act, phase: Phase }
+enum Phase { Live, Commit, Cancel }
+enum Act { Activate, Set(Value), Select(..), Pick(..), Move{items,to}, Drop{payload,to},
+           Rename(String), Expand(bool), Focus, Hover, Dismiss, Gesture(GesturePhase), Canvas(CanvasIntent) }
+struct Outcome { effects: Vec<Effect> }   // FocusRequest{node,reason}, WakeAfter(dt), Close, OpenMenu{target snapshot}, …
+```
+Contract (every host and module obeys it):
+1. **Order.** Intents are applied in arrival order, after presentation and before the next `describe`. If any were applied, the host runs **one settle pass** (describe + present again in the same frame, at most once) so dependent rows (hole extent → later rows) never flicker.
+2. **Phases.** `Live` drives previews and is coalesced (slider drag, typing); `Commit` is the undoable step and fires plugin `on_change`; `Cancel` restores. `Value.commit` says which phase a host must send for that value.
+3. **Text editing.** The host owns a local buffer, caret and IME composition, keyed by (host instance, `NodeId`). It sends `Set(Live)` per change and `Set(Commit)` on submit/blur; it keeps its buffer while focused and while the module's `revision` still equals what it last acknowledged; a newer revision from elsewhere (slider drag into a focused box) replaces it. Completion popups are presenter-owned; candidates come from the module.
+4. **Focus.** Modules request focus via `Effect::FocusRequest { node, reason: Auto | User }`; hosts report focus with `Focus` intents; `FocusScope`/`Modal` define order and trapping. Touch hosts may decline `Auto` (as `touch_keyboard.rs` does).
+5. **Staleness.** `InstanceEpoch` names the module instance (dialog session, document, menu-open snapshot). An intent whose epoch or referenced item no longer exists is dropped and logged, never applied to a replaced dialog or reordered reference.
+6. **Context capture.** A menu or popover captures the target context it needs (pick point, sketch coordinates, screen-derived distances) at open, in `OpenMenu { target snapshot }`; its later intents use that snapshot.
+7. **Time.** Animations and playback use `Effect::WakeAfter(dt)` and a `Tick` delivered as `Gesture`/`Canvas` intent with elapsed time; modules never read a clock themselves.
+8. **Presentation-instance state** (scroll, open popups, folds per presentation, drag capture, measured widths) is host-owned, keyed by (host instance, `NodeId`), never visible to modules. Folds that are *document* state (Browser fold persisted with the design) stay module state.
+9. **Undo.** The module declares, in its `Outcome`, what kind of change handling an intent made: `UndoClass::Document` (through commands), `Ui` (layout) or `None`. It is not a static property of the `Act`: `Set` on a tool draft changes nothing undoable, while `Move` in the Browser reorders features.
+
+### D3. Roles: what a surface is for
+Every module has one `Role`: `AppMenu`, `DocumentTabs`, `CommandCatalog`, `CommandSearch`, `SelectionFilter`, `ObjectTree`, `History`, `ToolPanel`, `Inspector`, `ViewNavigation`, `ViewportOverlay`, `Notices`, `StatusLine`, `Assistant`, `Library`, `Window`. Roles extend `ui_kit::Surface` (container purpose) to whole modules. Layouts place roles, so a plugin module with role `Inspector` lands where inspectors go in every layout.
+
+### D4. Arrangement extends the panel-layout catalogue (no second preset system)
+`LayoutEnvelope` v3 gains a `shell` section, stored and selected through the existing `CatalogueState`, `PresetKind`, workspaces and `layout.*` commands:
+```
+shell: {
+  bands:      role → Band { Top | Bottom | Leading | Trailing | ViewportCorner(n) | Hidden }
+  presenters: role → PresenterVariant   // "ribbon", "command-manager", "vertical-bar", "context-palette", "radial", "wrist" …
+  hosts:      set of hosts this layout supports
+}
+```
+- Panel roles keep using zones/sections; shell bands cover chrome roles that are not panels. `Zone` sides are renamed `Leading`/`Trailing` with serde aliases for `Left`/`Right`.
+- `views` is not part of a layout (at most a default for new documents).
+- **Classic** reproduces today pixel-for-pixel and keeps `CompatibilityPreset::Classic`'s permanence contract.
+- **Familiar layouts** are built-in presets that copy **arrangement only**. Never another product's icons, labels, text or feature names (ground rules). Display names are "<Product> style" (owner decision 1).
+- Settings profiles (#6237) reference a layout preset by id.
+
+### D5. Hosts are form factors; presenters are per node kind and per role variant
+```rust
+trait Host {
+    fn caps(&self) -> HostCaps;  // input sources (mouse, pen, finger, ray, hands), hover, pointer precision,
+                                 // text-entry cost, producible intents (e.g. no Rename/Move in VR), 2D/3D, screen class
+    fn present(&mut self, layout: &Layout, frame: &Frame, out: &IntentSink);
+}
+```
+- **Shared intent queue**, multi-instance: the main window, native pop-outs and a VR compositor on its own clock all post to one ordered `IntentQueue`, drained once per main frame. A host never calls modules directly.
+- Each host provides a **generic presenter for every node kind** (a new module works everywhere on day one), **role presenters** for the variants it supports, and **canvas presenters** for the canvas kinds it supports (fallback otherwise).
+- Hosts: `desktop` (egui + ui-kit, today's look), `touch` (egui, coarse metrics, sheets, segmented, number pad, no hover-only affordances; #25639 builds on it), `vr` (#18712: wrist palette for `CommandCatalog`, world-anchored panels, `Hover` → model highlight, haptics as host feedback on `Activate`), `agent` (control channel: `ui.describe`, `ui.intent`), `test` (headless, unit tests).
+- Host (form factor) × layout (familiarity) are independent; a layout lists the hosts it supports.
+- Right-to-left mirroring happens only in hosts.
+
+### D6. Commands remain the currency of change; command state moves down
+Modules change the model only through `cx.run(id, params)`. Command *state* (`checked`, `pressed`) becomes a side table in a new engine file keyed by command id, computed from `Session` **plus a toolkit-free UI overlay** (running tool, open window), replacing `PERSISTENT_COMMANDS`/`shows_pressed`/`command_open`. `CommandInfo` carries it. Not new fields on `CommandSpec` (that file is touched by ~67 open PRs).
+
+### D7. Canvas is the only escape hatch, and it is fenced
+Inherently drawn things (horizontal timeline strip, motion plot, material spheres, navigator/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
+
+### D8. Vocabulary governance
+Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
+
+### D9. One tree for automation and accessibility
+`NodeId` is the handle. `ui.describe` / `ui.intent` replace label-keyed handles (`dialog:<label>`) and drawing-side `publish_target` over time. The desktop host **generates the accesskit tree** (role, name, order) from the description and maps `NodeId → egui::Id`, so agents, screen readers and tests share one source. `ui-registry` remains only for `NodeId → rect`.
+
+### D10. Module code is toolkit-free, enforced
+- `xtask/src/layers.rs` gets a **`TOOLKIT_FREE`** list (`ui-intent`, `panel-layout`, `views`, `control`, `ui-text`, `viewport`, `color`): these may not depend, directly or transitively, on `UI_CRATES`. (`NEUTRAL_CRATES` already means kernel-neutral; do not reuse it.)
+- Modules start in `crates/ui-egui/src/modules/`; `cargo xtask ui-modules` forbids `egui`, `eframe`, `ui_kit` imports and `ctx.data` there.
+- **`DescribeCx`/`HandleCx` are eight typed read interfaces**: document/model, selection/visibility, commands, workspace/views, tools/windows, browser state, preferences/customisation, contextual capabilities. Each module gets only the subset it needs. They start as thin facades over `&SolveApp`.
+
+### D11. In-situ UI is ratcheted out
+`xtask/ui-in-situ.txt` lists every surface still drawn without a description (seeded from the audit; `tool-panel-layouts.txt` folds into it). It only shrinks.
+
+### D12. Preferences become a schema; the window becomes a module
+Preference metadata (type, default, page, range, control, help key) moves to a toolkit-free schema so all ~214 fields declare a control. The Preferences window is a `Window`-role module generated from it; search reads metadata instead of drawing pages invisibly. Figures are canvas kinds.
+
+### D13. Quality gates for every migration PR
+- Classic on desktop is **visually unchanged** unless the PR says otherwise; the author captures before/after screenshots (AGENTS rule).
+- Each module has a `test`-host unit test driving it only by intents, and shows up in `ui.describe`.
+- Bench (`cargo bench -p solidcraft-ui-egui --bench ui_modules --features bench-support`, `docs/design/ui-architecture-bench.md`): warm idle, warm scroll, selection change, cold rebuild and ribbon-only frames on a ~5k-row fixture. Timings vary up to ~20% between runs, so the **hard gate is allocations and bytes per frame** (deterministic): no warm scenario may rise by more than 5%. Timing is compared by interleaved A/B (base and head alternately, at least 5 rounds each, same session); the median of per-round medians may not regress by more than 10%.
+- Browser caching splits revision-keyed structure (session UID, `doc_revision`, `model_revision`, locale, theme, link mode) from per-frame overlays (selection, hover, search, folds). No selection generation is promised until `selection` is wrapped.
+- `cargo xtask ui-modules`, `layers`, `ui-in-situ`, `wasm` pass.
+
+### D14. Plugin UI is translated, never broken
+Plugin UI v2 (`column`, `line`, `label`, `button`, `checkbox`, `slider`) and v1 (`Split`, `Chart`) are translated into nodes **each time the plugin sends its tree**: `line` → `Group{Inline}`, `label.role` → `Text{role}`, `tone` → `Emphasis`, `slider` → `Value{Number, Continuous, commit: OnRelease}`, `Split` → `Group` + `Flow` hint, `Chart` → canvas kind. Bindings and event routes are compiled at load; plugin-scoped ids, fallback values and the one-second optimistic draft are kept. The public schema does not change.
+
+### D15. Drag and drop is typed and cross-module
+`DragPayloadKind` (feature, body, occurrence, material, library item, file, …) on a collection or action; drops arrive as `Drop { payload, to }` to the target module, which validates against the current order (stale references are rejected per D2.5).
+
+### D16. Hosts own chrome that is not content
+Window caption buttons, title-bar drag regions, OS menus and resize grips are host chrome, not nodes. The macOS native menu is generated by the desktop host from the `AppMenu` module, which removes today's drift.
+
+### D17. Migration bridge for tool panels: adapter first, rewrites later
+A `Field → Node` adapter in `tool_form` builds the borrowed `Field`s each frame, snapshots them into nodes, and applies queued intents into the same `&mut` drafts on the next build (fields already have stable ids). All ~1,300 form call sites in ~80 files become description-producing without being edited. Native `describe`/`handle` rewrites then happen one tool family at a time, when that family's open-PR load is low. The adapter's double-build cost is measured in the bench.
+
+### D18. End state
+`ui-intent` (vocabulary + runtime), `panel-layout` (placement + layout catalogue with `shell`), `views`, `crates/app-ui` (all modules, toolkit-free, over the eight read interfaces), hosts: `ui-kit` presenters for desktop and touch, `vr`, agent host in `control`. `cad_ui` becomes `host.present(layout, frame, sink)`; `ui-in-situ.txt` and `canvas-kinds.txt` are the only lists of exceptions.
+
+## 4. Rejected alternatives
+- **Generic widget tree (DOM of rows, columns, buttons).** It puts layout into content; a VR or touch host would only redraw the desktop. Rejected for semantic nodes (D1).
+- **Keep borrowed drafts and add a VR `ToolBody`.** In-process and same-frame only, no agents, keeps the presentation leaks in the trait (`fillet_setback_limit`, `font_families`, drag hooks). Rejected (D2), but kept as the migration bridge (D17).
+- **One renderer per familiar layout.** Hosts × layouts. Rejected: layouts are data (D4).
+- **A separate `ShellProfile` store.** Would duplicate `CatalogueState`, presets, size bounds and `layout.*` commands. Rejected for a `shell` section (D4).
+- **Retained-mode toolkit swap.** Unnecessary: the description is retained data; presentation stays immediate-mode egui on desktop.
+
+## 5. Owner decisions (2026-12-05)
+1. **Familiar-layout names** use the real product name followed by "style" (e.g. "SolidWorks style", "Onshape style", "Shapr3D style"). Arrangement only; no icons, labels or text are copied (D4).
+2. **#26033 is retargeted** onto `ui-intent`: after PR-01 lands, it moves `panel-layout::form`/`tool` into `ui-intent` together with its semantic-layout work (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
+3. **VR (#18712) and iPad (#25639) are not paused.** After the M1 gate their authors are asked to build on the intent queue and `HostCaps`.

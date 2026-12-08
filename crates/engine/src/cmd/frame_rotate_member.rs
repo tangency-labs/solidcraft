@@ -79,7 +79,7 @@ fn parallel_angle(s: &Session, plane: &PlaneRef, member: &end_cap::Member, targe
     let axis = end_cap::member_axis(&s.doc, &s.model.state(), member).map_err(|_| bad(cmd, "Select a face of a frame member"))?;
     let PlaneRef::Face { plane: picked, .. } = plane else { return Err(bad(cmd, "Select a face of a frame member")) };
     let normal = picked.normal();
-    let v = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let v = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let delta = turn_to_parallel(v(axis), v(normal), v(line)).map_err(|e| match e {
         ParallelTurnError::NotASide => bad(cmd, "The member's face must be a flat side"),
         ParallelTurnError::NotALine => line_err(),

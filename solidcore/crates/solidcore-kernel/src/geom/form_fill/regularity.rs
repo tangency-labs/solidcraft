@@ -486,7 +486,7 @@ struct Piece {
     original: [bool; 4],
     position: Option<Position>,
     halved: [usize; 2],
-    depth: usize,
+    pub depth: usize,
 }
 fn prove_normal(
     normal: Normal,

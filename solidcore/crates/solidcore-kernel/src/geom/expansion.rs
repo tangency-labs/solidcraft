@@ -32,7 +32,7 @@ const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
 #[inline]
-pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -168,7 +168,7 @@ pub(crate) fn add_mul_into(acc: &mut Vec<f64>, e: &[f64], f: &[f64]) -> Option<(
 }
 
 /// `e + f` as an expansion.
-pub(crate) fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
+pub fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
     let mut acc = Vec::new();
     let _ = acc.try_reserve(e.len().saturating_add(f.len()));
     for &c in e {
@@ -181,7 +181,7 @@ pub(crate) fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
 }
 
 /// `e - f` as an expansion.
-pub(crate) fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
+pub fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
     let mut acc = Vec::new();
     let _ = acc.try_reserve(e.len().saturating_add(f.len()));
     for &c in e {
@@ -197,7 +197,7 @@ pub(crate) fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
 /// exactly when `a` or `b` is. `None` out of range: `a` or `b` subnormal or not
 /// finite, or the rounded product not finite or below [`LEAST_EXACT_PRODUCT`] (where
 /// the error, or the product itself, could underflow).
-pub(crate) fn product(a: f64, b: f64) -> Option<Vec<f64>> {
+pub fn product(a: f64, b: f64) -> Option<Vec<f64>> {
     if a == 0.0 || b == 0.0 {
         return (a.is_finite() && b.is_finite()).then(|| vec![0.0]);
     }
@@ -206,7 +206,7 @@ pub(crate) fn product(a: f64, b: f64) -> Option<Vec<f64>> {
 }
 
 /// `e b` as an expansion: each component's product, summed.
-pub(crate) fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
+pub fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
     if !b.is_finite() {
         return None;
     }
@@ -225,49 +225,61 @@ pub(crate) fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
 /// their integer product fits in 106 bits. For nonzero products, the leading-bit
 /// exponent followed by the left-aligned significand orders magnitudes exactly.
 pub(crate) fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
-    fn parts(value: f64) -> (u64, i32) {
-        let bits = value.to_bits();
-        let fraction = bits & ((1_u64 << 52) - 1);
-        let exponent = ((bits >> 52) & 0x7ff) as i32;
-        if exponent == 0 {
-            (fraction, -1074)
-        } else {
-            (fraction | (1_u64 << 52), exponent - 1075)
-        }
-    }
+    cad_geom::exact::diff_products_sign(a1, b1, a2, b2)
+}
 
-    fn product_key(a: f64, b: f64) -> (i32, (i32, u128)) {
-        let (sa, ea) = parts(a);
-        let (sb, eb) = parts(b);
-        let product = u128::from(sa) * u128::from(sb);
-        if product == 0 {
-            return (0, (0, 0));
-        }
-        let sign = if a.is_sign_negative() == b.is_sign_negative() {
-            1
-        } else {
-            -1
-        };
-        // Nonzero u128 has 0..=127 leading zeros, so the shift cannot overflow.
-        let shift = product.leading_zeros();
-        (sign, (ea + eb + 127 - shift as i32, product << shift))
-    }
+fn significand_exponent(value: f64) -> (u64, i32) {
+    cad_geom::exact::significand_exponent(value)
+}
 
-    if ![a1, b1, a2, b2].into_iter().all(f64::is_finite) {
+/// Exact orientation of three finite binary64 points, including a zero area.
+/// Products of exact coordinate differences reuse the two-product comparison.
+pub(crate) fn orient2d_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<std::cmp::Ordering> {
+    if a.into_iter().chain(b).chain(c).any(|x| !x.is_finite()) {
         return None;
     }
-
-    let (s1, p1) = product_key(a1, b1);
-    let (s2, p2) = product_key(a2, b2);
-    Some(match s1.cmp(&s2) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Equal => match p1.cmp(&p2) {
-            std::cmp::Ordering::Less => -s1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => s1,
-        },
-    })
+    let [(bx, e0), (by, e1), (cx, e2), (cy, e3)] = [
+        two_sum(b[0], -a[0]),
+        two_sum(b[1], -a[1]),
+        two_sum(c[0], -a[0]),
+        two_sum(c[1], -a[1]),
+    ];
+    if [e0, e1, e2, e3] == [0.0; 4] {
+        return diff_products_sign(bx, cy, by, cx).map(|sign| sign.cmp(&0));
+    }
+    // A finite f64 is an integer times 2^-1074. In units of 2^-2148 a
+    // product fits 4196 bits; adding six magnitudes needs at most 4199.
+    // 66 little-endian u64 words cover both sums with no dynamic allocation.
+    let mut positive = [0u64; 66];
+    let mut negative = [0u64; 66];
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        for (x, y, subtract) in [(p[0], q[1], false), (p[1], q[0], true)] {
+            let (mx, ex) = significand_exponent(x);
+            let (my, ey) = significand_exponent(y);
+            let product = u128::from(mx) * u128::from(my);
+            let words = if x.is_sign_negative() ^ y.is_sign_negative() ^ subtract {
+                &mut negative
+            } else {
+                &mut positive
+            };
+            let offset = (ex + ey + 2148) as usize;
+            for (i, part) in [product as u64, (product >> 64) as u64]
+                .into_iter()
+                .enumerate()
+            {
+                let mut carry = u128::from(part) << (offset % 64);
+                for word in words.iter_mut().skip(offset / 64 + i) {
+                    if carry == 0 {
+                        break;
+                    }
+                    carry += u128::from(*word);
+                    *word = carry as u64;
+                    carry >>= 64;
+                }
+            }
+        }
+    }
+    Some(positive.iter().rev().cmp(negative.iter().rev()))
 }
 
 /// `a1 * b1 - a2 * b2` as an expansion without intermediate allocations.
@@ -285,7 +297,7 @@ fn diff_products(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<Vec<f64>> {
 }
 
 /// `u × v`, each component an expansion.
-pub(crate) fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
+pub fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
     Some([
         diff_products(u.y, v.z, u.z, v.y)?,
         diff_products(u.z, v.x, u.x, v.z)?,
@@ -294,7 +306,7 @@ pub(crate) fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
 }
 
 /// `u · v` as an expansion.
-pub(crate) fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
+pub fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
     let (ex, px) = product_pair(u.x, v.x)?;
     let (ey, py) = product_pair(u.y, v.y)?;
     let (ez, pz) = product_pair(u.z, v.z)?;
@@ -310,7 +322,7 @@ pub(crate) fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
 }
 
 /// `det(a, b, c) = (a × b) · c` as an expansion.
-pub(crate) fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
+pub fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
     let [x, y, z] = cross(a, b)?;
     let mut acc = Vec::new();
     acc.try_reserve(12).ok()?;
@@ -321,14 +333,14 @@ pub(crate) fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
 }
 
 /// Whether the expansion is zero exactly.
-pub(crate) fn is_zero(e: &[f64]) -> bool {
+pub fn is_zero(e: &[f64]) -> bool {
     e.iter().all(|&c| c == 0.0)
 }
 
 /// The expansion's exact sign: `-1`, `0` or `1`. The components do not overlap and
 /// are stored least significant first, so the most significant non-zero one's sign
 /// is the value's.
-pub(crate) fn sign(e: &[f64]) -> i32 {
+pub fn sign(e: &[f64]) -> i32 {
     match e.iter().rev().find(|&&c| c != 0.0) {
         Some(c) if *c > 0.0 => 1,
         Some(_) => -1,
@@ -346,7 +358,7 @@ pub(crate) fn sign(e: &[f64]) -> i32 {
 /// subnormal underflow. Callers use it for a quotient or a displacement, a
 /// rounding-level estimate, and read exactness from [`is_zero`] and [`sign`], never
 /// from this value.
-pub(crate) fn to_f64(e: &[f64]) -> f64 {
+pub fn to_f64(e: &[f64]) -> f64 {
     e.iter().rev().fold(0.0, |sum, &c| sum + c)
 }
 

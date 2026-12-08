@@ -833,7 +833,7 @@ pub fn boolean_post_process(
 ///
 /// # Errors
 /// As [`boolean_post_process`].
-pub(crate) fn boolean_post_process_with_notifications(
+pub fn boolean_post_process_with_notifications(
     k: &mut Kernel,
     brep: &mut Brep,
     relations: &CleanupRelations,
@@ -973,12 +973,22 @@ pub(crate) fn boolean_post_process_with_notifications(
         // the merged face is the periodic face whose seam runs on through that part. Add
         // the missing piece of the seam, splitting the edges that cross it, as a face on a
         // periodic surface has it.
+        let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
         crate::topology::face::p1::complete_merged_face_seam(
             k,
             brep,
             notifications.as_deref_mut(),
             keep,
         )?;
+        // #26436: the seam the completion has just put in has the merged face on both its
+        // sides too, but it is the face's own seam, not an operand edge left inside it.
+        // Queued, it was removed again (the loop split, its orientation walked), the
+        // completion put a new one back, and that one was queued in its turn, without end.
+        for face_edge in face_edges(brep, keep)? {
+            if !before_seam.contains(&face_edge) && edge::faces(brep, face_edge, None)?.len() == 1 {
+                queued.insert(face_edge);
+            }
+        }
         // WR-304: an operand edge between two faces that are now one bounds the
         // merged face on both sides (a slit); check it by the same test.
         for face_edge in face_edges(brep, keep)? {
@@ -1432,7 +1442,7 @@ fn reset_vertex_face_gaps(brep: &mut Brep, v: VertexId) -> Result<()> {
 /// Those of [`face_corner_to_move_to`] and of `SmVertex::SetPoint`; a body that is not a closed
 /// manifold solid is left as it is (#16532: moving its vertices only hides its defect); a vertex the cleanup
 /// deleted ([`SolidError::NotFound`]) is skipped.
-pub(crate) fn place_vertices_on_face_corners(
+pub fn place_vertices_on_face_corners(
     k: &mut Kernel,
     brep: &mut Brep,
     vertices: &[VertexId],

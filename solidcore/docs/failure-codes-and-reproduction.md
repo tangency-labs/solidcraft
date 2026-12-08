@@ -10,9 +10,11 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 
 | Piece | Where | What it gives |
 |---|---|---|
-| `ErrorKind` | `crates/solidcore-kernel/src/error.rs` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 to 133 the blend classes, 200 and up offset. Codes never change meaning once released. |
+| `ErrorKind` | `crates/solidcore-failure/src/kind.rs`, re-exported as `solidcore::error::ErrorKind` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 and up the blend classes, 200 and up offset. Codes never change meaning once released; every code has its row in the registry `crates/solidcore-failure/kinds.txt`, and `ErrorKind::response()` says how a caller responds to each. |
 | `SolidError::operation()` | same | The `&'static str` path of the routine that failed (`"blend::fillet_executive::…"`). |
 | `SolidError::site()` | same, `Site` | The edge, face or vertex of the caller's body the failure is about, and the point, where the error names one. |
+| `SolidError::fit()` | `Fit` in `crates/solidcore-failure/src/fit.rs` | The size that builds, where the refusing check computed one: what it measures, which way a size must move (`Bound`: at most or at least), and whether the size itself meets the check (`inclusive`). |
+| `Failure::remedy()` | `Remedy` and `ErrorKind::remedy()` in `crates/solidcore-failure/src/remedy.rs` | What to do about the failure: a different size (the fit, where the check computed one), a named change of the input, `Unsupported` (this kernel does not build it), more fuel, or a report. Derived from the kind and the fit of the error that decides the failure's class, never stored. |
 | ops `Error` | `crates/solidcore-ops/src/error.rs` | What applications see. `status()` maps every `SolidError` to it. |
 | failure hook | `crates/solidcore-ops/src/session.rs`, `Failure` | The failed call's name, its error as text, and its input bodies as `.smb`. |
 | kernel rig | `crates/solidcore/tests/kernel_cases/`, runner `crates/solidcore-ops/tests/kernel_cases.rs` | Operation-level cases as data: the calls (`op`, `inputs`, `params`, `outputs` or `error`), the operand records, the fix set; replayed on the kernel alone. `KERNEL_CASES_CASE` selects cases by name. |
@@ -132,7 +134,7 @@ A `Missing` site is a defect unless the missing thing came from the caller.
 - A solve that stops with its numbers: a named cause that carries them (the residual, the tolerance, the iterations). It is a defect. `BlendFailure::StationDidNotConverge` is the model.
 - A refusal only where a separate check measures the fit. Then the refusal carries the fit.
 - A drop or an intersection that stops with no numbers: `Defect { why }` only when the site establishes that the stop is the kernel's fault (the inputs were proved fit, and the step still stopped).
-- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `ssi` crate, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/ssi/src/lib.rs`). Such a contact is never a `Defect`.
+- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `patches` module of `solidcore-ssi`, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/solidcore-ssi/src/patches.rs`). Such a contact is never a `Defect`.
 
 ### 4. What a `why` is
 

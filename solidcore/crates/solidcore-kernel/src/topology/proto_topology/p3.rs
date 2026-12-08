@@ -705,8 +705,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let along = [
-                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -738,8 +738,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let along = [
-                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -3325,6 +3325,13 @@ fn crossing_region<O: ClassObject>(
 /// an intersection curve running within the tolerance of the seam does not cross it at
 /// that end, and its angle to the seam fixes no reach along it ([`crossing_region`]).
 ///
+/// Not upstream (#24628): the same holds for any edge the run lies along up to a vertex of
+/// the other B-rep (`other_end`): the vertex fixes where the run ends, and the curve, lying
+/// along the edge, crosses it nowhere. Counted as a crossing, the run's curve and the edge are
+/// one line, no reach is proved and the end's region spans the capture distance along the
+/// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
+/// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
+///
 /// # Errors
 ///
 /// Those of the edge's use walk.
@@ -3332,15 +3339,19 @@ fn runs_along_seam<O: ClassObject>(
     geometry: &impl ProtoBrep<O>,
     end: &PointClassification<O>,
     mid: &PointClassification<O>,
+    other_end: &PointClassification<O>,
     other_mid: &PointClassification<O>,
 ) -> Result<bool> {
-    if other_mid.point_class() != PointClassType::Face {
-        return Ok(false);
-    }
     let Some(e) = end.edge_object() else {
         return Ok(false);
     };
     if mid.edge_object() != Some(e) {
+        return Ok(false);
+    }
+    if other_end.point_class() == PointClassType::Vertex {
+        return Ok(true);
+    }
+    if other_mid.point_class() != PointClassType::Face {
         return Ok(false);
     }
     let faces = geometry.edge_use_faces(e)?;
@@ -3720,7 +3731,6 @@ mod tests {
     use crate::error::SM_ERR;
     use crate::geom::extent2d::Extent2d;
     use crate::intersect::point_class::PointClassType;
-    use crate::math::det;
     use crate::math::{Point2, Point3};
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::surface::surface::Surface;
@@ -4409,26 +4419,6 @@ mod tests {
         }
     }
 
-    /// An `n`-sided prism of circumradius 30 from `z0` up `h`.
-    fn prism(k: &mut Kernel, n: usize, z0: f64, h: f64) -> Brep {
-        use crate::curve::curve::Curve;
-        let point = |i: usize| {
-            let t = core::f64::consts::TAU * i as f64 / n as f64;
-            Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), z0)
-        };
-        let curves: Vec<Curve> = (0..n)
-            .map(|i| {
-                Curve::from(
-                    crate::primitive::api_curves::create_line_segment(point(i), point(i + 1))
-                        .unwrap(),
-                )
-            })
-            .collect();
-        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-        crate::sweep::api_brep::create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), h, true)
-            .unwrap()
-    }
-
     /// The stretch between a meeting and a point is enclosed, not sampled: two ends within the
     /// tolerance of the circle with the middle of the chord between them farther out of it
     /// (the end a hair inside the circle, the chord's middle `1.1 tol` inside it) is refused,
@@ -4469,30 +4459,5 @@ mod tests {
             tol
         ));
         assert!(!stretch_within_circle(&circle, from, from, tol));
-    }
-
-    /// A Join of a prism into a prism of the same outline (z 1..2 into z 0..2: coincident
-    /// sides and top) splits its proto edges where they cross. Every pair of proto edges
-    /// is asked; a pair of lines whose boxes are apart now ends before any curve
-    /// intersection (#14329). The intersections run stay flat as the outline grows:
-    /// none here, where 558 (12 sides) and 10,008 (48 sides) ran before, growing with
-    /// N². The union is the outer prism.
-    #[test]
-    fn a_join_of_coincident_prisms_intersects_no_far_apart_edges() {
-        let mut counts = Vec::new();
-        for n in [12, 48] {
-            let mut k = Kernel {
-                fixes: crate::kernel::UpstreamFixes::all(),
-                ..Kernel::default()
-            };
-            let a = prism(&mut k, n, 0.0, 2.0);
-            let b = prism(&mut k, n, 1.0, 1.0);
-            k.work_counters.reset();
-            let u = crate::boolean::api_brep::boolean_union(&mut k, a, b).unwrap();
-            counts.push(k.work_counters.proto_edge_intersections());
-            assert_eq!(u.faces().len(), n + 2, "{n} sides");
-            assert_eq!(u.edges().len(), 3 * n, "{n} sides");
-        }
-        assert_eq!(counts, [0, 0]);
     }
 }

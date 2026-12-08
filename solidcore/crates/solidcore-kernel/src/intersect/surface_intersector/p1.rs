@@ -118,7 +118,7 @@
 //!   `SM_DEBUG_CODE` blocks (graphics and jump statistics).
 //!
 
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p6::DropPointCaches;
 use crate::curve::curve::Curve;
@@ -298,6 +298,11 @@ pub struct TsectPnt {
     /// `SmFilletNx2Corner::AdjustTangentCorner`, went with the fork's smlib#113 (34288e5,
     /// #2400).
     pub user_pointer: [Option<UserSurface>; 2],
+    /// Not upstream (#18488): the second point of a corner the trace turns on a `C0` knot
+    /// line (`SurfaceIntersector::corner_at_stall`): the point before it in the curve,
+    /// at the same curve parameter, seen from the line's other side.
+    /// [`SurfaceIntersector::flush_curve`] starts the next span at it.
+    pub corner: bool,
 }
 
 /// A surface held by an intersection point's user pointer (`(void*)pSrf`). Copies of
@@ -342,6 +347,7 @@ impl TsectPnt {
             deviation: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
+            corner: false,
         }
     }
 
@@ -367,6 +373,14 @@ impl TsectPnt {
         self.deviation = other.deviation;
         self.user_doubles = other.user_doubles;
         self.user_pointer.clone_from(&other.user_pointer);
+        self.corner = other.corner;
+    }
+
+    /// Not upstream (#27201): true when the UV point on surface `srf` is classified on a
+    /// side of its domain (start, end or both, in u or in v).
+    #[must_use]
+    pub const fn is_on_domain_side(&self, srf: SrfIndex) -> bool {
+        is_boundary_type(self.u_param_type(srf)) || is_boundary_type(self.v_param_type(srf))
     }
 
     /// True when either UV point is classified on a natural domain boundary or
@@ -647,7 +661,11 @@ pub struct SurfaceIntersector<'s> {
     pub start_parallel_tol_radians: f64,
     /// `m_dCurveTraceDirection`: `+1` along `N0 x N1`, `-1` against it.
     pub curve_trace_direction: f64,
-    /// `m_dLastThroughParmeter`.
+    /// `m_dLastThroughParmeter`: while clipping an extension
+    /// ([`Self::doing_extension_clipping`]), where the clipped extension is measured
+    /// from; `0` until the trace reaches it. Not upstream (#26569): during the extension
+    /// back from the start of a trace that reached it, the start's parameter on the
+    /// reversed curve.
     pub last_through_parameter: f64,
     /// `m_dExtensionDistance`.
     pub extension_distance: f64,
@@ -660,6 +678,8 @@ pub struct SurfaceIntersector<'s> {
     /// repeat its UV, and the end-point and loop checks, which compare UV too, do not
     /// see it close. Off by default.
     pub extension_stops_on_closure: bool,
+    /// Not upstream (#17218): each surface's `[u, v]` period, for a through point a period away.
+    pub uv_periods: [[Option<f64>; 2]; 2],
     /// Not upstream (#2500): while an extension runs with
     /// [`Self::extension_stops_on_closure`], the traced curve's point it must not pass:
     /// the start for the extension after the end, the end for the one back from the
@@ -715,10 +735,16 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) points: Vec<TsectPnt>,
     /// `m_pStartPoint`.
     pub start_point: Option<TsectId>,
+    /// Not upstream: the boundary start point the trace running now began at. A closed curve
+    /// that only touches the domain's boundary, at that point, comes back round to it, and the
+    /// trace closes there as one from [`Self::start_point`] does; without it the trace went round
+    /// the curve until it reached [`MAX_TRACE_POINTS`](super::p4::MAX_TRACE_POINTS) (a sphere
+    /// cut touching a cylinder's seam went round nine times).
+    pub boundary_start: Option<TsectId>,
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
     /// `m_vCurvePoints`.
-    pub(crate) curve_points: Vec<TsectId>,
+    pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
     pub(crate) start_points: Vec<TsectId>,
     /// `m_vThroughPoints`.
@@ -922,6 +948,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_distance: 0.0,
             doing_extension_clipping: false,
             extension_stops_on_closure: false,
+            uv_periods: [[None; 2]; 2],
             extension_closes_at: None,
             extension_left_closure: false,
             extension_closed: false,
@@ -937,6 +964,7 @@ impl<'s> SurfaceIntersector<'s> {
             do_boundary_point_on_curve_test: true,
             points: Vec::new(),
             start_point: None,
+            boundary_start: None,
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),
@@ -1931,6 +1959,9 @@ impl<'s> SurfaceIntersector<'s> {
     /// curve and UV tangents, re-parameterises so the old end is `0` (same range),
     /// and reverses the curve point order. An empty curve is the caller's
     /// [`IntersectFailure::NoCurveToReverse`] (`SM_ERR_NULL_POINTER`).
+    ///
+    /// Not upstream (#18488): the mark [`TsectPnt::corner`] moves to the other point of its
+    /// corner, which comes second in the reversed order.
     pub fn reverse_curve_direction(&mut self) -> Result<()> {
         if self.curve_points.is_empty() {
             return Err(SolidError::intersect(
@@ -1939,6 +1970,10 @@ impl<'s> SurfaceIntersector<'s> {
             ));
         }
         let pnts = core::mem::take(&mut self.curve_points);
+        let corners = pnts
+            .iter()
+            .map(|&id| self.point(id).map(|p| p.corner))
+            .collect::<Result<Vec<_>>>()?;
 
         let mut curr_param = 0.0;
         for i in (1..=pnts.len()).rev() {
@@ -1955,6 +1990,8 @@ impl<'s> SurfaceIntersector<'s> {
             p.curve_pv[1] = -p.curve_pv[1];
             p.uv_curve_pv[0][1] = -p.uv_curve_pv[0][1];
             p.uv_curve_pv[1][1] = -p.uv_curve_pv[1][1];
+            // the corner's second point is now the one that came before it
+            p.corner = corners.get(i).copied().unwrap_or(false);
 
             // change parameters so that old end is parameter = 0
             let delta_param = before.map_or(0.0, |b| p.curve_parameter - b);
@@ -1972,7 +2009,9 @@ impl<'s> SurfaceIntersector<'s> {
     /// `SM_EFF_ZERO`) within `4 * this_approx_tol_3d` of its start; another within
     /// `this_approx_tol_3d` of its drop point (`DropPoint`, `SM_SO_INTERSECT` with
     /// `10 * this_approx_tol_3d`), or within ten times that when the surfaces do not
-    /// diverge between the point and the curve point.
+    /// diverge between the point and the curve point. Not upstream (#18488): the drop
+    /// within `this_approx_tol_3d` is asked for first at that tolerance, since the one at
+    /// ten times it need not answer with the nearest curve point.
     ///
     /// A failing `EvaluatePoint` (`:7376`) or `DropPoint` (`:7391`) status propagates
     /// as `Err(...)` (`WR-52`); upstream maps it to `TRUE` (`SER` inside `SmBoolean`).
@@ -2017,7 +2056,27 @@ impl<'s> SurfaceIntersector<'s> {
             } else {
                 let ivl = curve.natural_interval();
 
-                // Find nearest point on curve to test point within 10*tolerance.
+                // Not upstream (#18488): a curve point within the tolerance, asked for at
+                // the tolerance. The drop at ten times it answers with the first curve
+                // point it finds within that, not the nearest: beside a sharp corner of a
+                // curve (a C0 knot line it crosses) that can be a point on the other branch
+                // while the point lies on this one
+                let near = curve.drop_point_in(
+                    k,
+                    &ivl,
+                    point,
+                    None,
+                    self.this_approx_tol_3d,
+                    None,
+                    SolverOperation::Intersect,
+                    caches,
+                    jj,
+                )?;
+                if near.success && near.distance < self.this_approx_tol_3d {
+                    return Ok(true);
+                }
+
+                // Find a point on curve to test point within 10*tolerance.
                 let drop = curve.drop_point_in(
                     k,
                     &ivl,
@@ -2694,7 +2753,7 @@ fn evaluate_normal_section(eval: &[[Vec3; 3]; 3], direction: Vec3) -> Result<f64
 
 /// `crSurface.LocalPointSolve(domain, SM_SO_MINIMIZE, point, guess, ..)`: found flag
 /// and the solution's start parameters.
-fn surface_local_point_solve(
+pub(super) fn surface_local_point_solve(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
@@ -3263,6 +3322,48 @@ mod tests {
             si.point(ids[0]).unwrap().crv_deriv(),
             Vec3::new(-1.0, 0.0, 0.0)
         );
+    }
+
+    /// #18488: a corner's mark stays on the point that starts the span after it, which is
+    /// the other point of the pair once the curve runs the other way (a trace back).
+    #[test]
+    fn reverse_moves_the_corner_mark() {
+        let k = &Kernel::default();
+        let s1 = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &s1, &d, &s1, &d, false).unwrap();
+        let ids: Vec<TsectId> = [0.0, 2.0, 2.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut p = TsectPnt::new();
+                p.curve_parameter = t;
+                p.corner = i == 2;
+                si.alloc_point(p)
+            })
+            .collect();
+        for &id in &ids {
+            si.add_point_to_curve(id).unwrap();
+        }
+        let marks = |si: &SurfaceIntersector<'_>| -> Vec<bool> {
+            si.curve_points()
+                .iter()
+                .map(|&id| si.point(id).unwrap().corner)
+                .collect()
+        };
+        let params = |si: &SurfaceIntersector<'_>| -> Vec<f64> {
+            si.curve_points()
+                .iter()
+                .map(|&id| si.point(id).unwrap().curve_parameter)
+                .collect()
+        };
+        si.reverse_curve_direction().unwrap();
+        assert_eq!(si.curve_points(), &[ids[3], ids[2], ids[1], ids[0]]);
+        assert_eq!(marks(&si), [false, false, true, false]);
+        assert_eq!(params(&si), [0.0, 2.0, 2.0, 4.0]);
+        si.reverse_curve_direction().unwrap();
+        assert_eq!(si.curve_points(), ids.as_slice());
+        assert_eq!(marks(&si), [false, false, true, false]);
     }
 
     #[test]

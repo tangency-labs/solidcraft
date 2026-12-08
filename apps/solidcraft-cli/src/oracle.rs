@@ -4,8 +4,8 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::kernel::api::record::Vec3;
 
 use crate::spatial::{self, Tri};
 use crate::{read_json, recipe};

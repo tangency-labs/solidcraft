@@ -1,6 +1,8 @@
 //! A timeline feature that fails fails `run`, and nothing is written: the bodies lack what the
 //! feature should have made, and handing them out with exit 0 hides the failure. `eval` still
-//! prints its report, and fails on the same rule (#11225).
+//! prints its report, and fails on the same rule (#11225). A body the kernel cannot measure fails
+//! them the same way, after its files are written: the totals leave it out, so they read as an
+//! empty part (#25680).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,6 +31,27 @@ impl Scratch {
             {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
             {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
         ]});
+        std::fs::write(&path, script.to_string()).unwrap();
+        path
+    }
+
+    /// #25627's part: every step works, and the last one, a move of 10000 mm, left a body its
+    /// kernel could not measure. The two rounded edges are picked by a point on each, as the report
+    /// gives them. #25674 measures it now, so the tests below read the report instead of assuming
+    /// the kernel still refuses it.
+    fn once_unmeasurable_commands() -> Vec<Value> {
+        vec![
+            json!({"command": "solid.cylinder", "params": {"radius": 20.0, "height": 60.0, "base": [0.0, 0.0, 0.0], "axis": "Z", "operation": "new", "body_name": "Part"}}),
+            json!({"command": "solid.fillet", "params": {"edges": [[0.0, -20.0, 60.0]], "radius": 2.0}}),
+            json!({"command": "solid.cylinder", "params": {"radius": 2.4, "height": 20.0, "base": [19.856170322823253, 2.394264001949907, 40.0], "axis": "Z", "operation": "cut", "targets": ["Part"]}}),
+            json!({"command": "solid.chamfer", "params": {"edges": [[17.473429884084464, 2.1069523217159185, 60.0]], "distance": 4.0, "distance2": 2.0}}),
+            json!({"command": "solid.move", "params": {"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}}),
+        ]
+    }
+
+    fn unmeasurable_script(&self) -> PathBuf {
+        let path = self.0.join("unmeasurable.json");
+        let script = json!({"commands": Self::once_unmeasurable_commands()});
         std::fs::write(&path, script.to_string()).unwrap();
         path
     }
@@ -66,7 +89,8 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     let output = cli().arg("run").arg(dir.broken_script()).arg("--allow-errors").arg("--out").arg(&step).arg("--save").arg(&saved).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(&format!("{}: warning: Model cache saved partially", saved.display())), "{stderr}");
+    // The failing fillet is saved with its error in the model cache: the cache is whole.
+    assert!(!stderr.contains("Model cache saved partially"), "{stderr}");
     let measured: Value = serde_json::from_slice(&output.stdout).unwrap();
     // SMLib integrates the volume (a relative accuracy of 1e-4 asked for; a box comes out within
     // a few units in the last place), so the box's 4000 mm³ is checked to 1e-9, not to the bit.
@@ -224,4 +248,96 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let expected_volume = std::f64::consts::PI * 100.0 * 30.0 + (1000.0 - std::f64::consts::PI * 4.0 * 10.0);
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
+}
+
+/// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as
+/// an empty part (`total` holds `-0.0` and no faces) while every step of the script worked. Only
+/// `unmeasured_bodies` and that body's own `error` said so, and the run exited 0; `run` and `eval`
+/// now name those bodies on stderr and exit 1, as a failed feature does.
+///
+/// Which design a kernel fails to measure is the kernel's choice, and it moves: this part (#25627)
+/// measured wrongly until #25674 fixed it, and no script builds a body that every kernel refuses
+/// today. So this checks the rule the CLI owes its caller, which holds whatever the kernel decides:
+/// the exit status and stderr follow the report it printed, and the files the geometry does support
+/// are written either way. Both branches of that check are covered on every platform by
+/// `a_body_left_out_of_the_measurement_fails_the_run`.
+#[test]
+fn the_run_fails_exactly_when_the_measurement_leaves_a_body_out() {
+    let dir = Scratch::new();
+    let script = dir.unmeasurable_script();
+    let step = dir.0.join("part.step");
+    let output = cli().arg("run").arg(&script).arg("--out").arg(&step).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let left_out = report.get("unmeasured_bodies").and_then(Value::as_array).into_iter().flatten().any(|b| b["body"] == "Part");
+    // Either way the design is there and the report is the report a caller has always read.
+    assert!(std::fs::metadata(&step).unwrap().len() > 0, "nothing was written: {stderr}");
+    assert!(report["bodies"].as_array().unwrap().iter().any(|b| b["name"] == "Part"), "{report}");
+    if left_out {
+        // A body is left out of the totals: the run fails and says which and why, and the totals
+        // stay the empty ones a caller would otherwise take for a whole part.
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("1 body(s) could not be measured") && stderr.contains("Part"), "{stderr}");
+        assert_eq!(report["total"]["faces"], 0, "{report}");
+        assert!(report["bodies"].as_array().unwrap().iter().any(|b| b["name"] == "Part" && b["error"].is_string()), "{report}");
+        // `--quiet` silences the report, not the failure; `--results` prints the steps and fails too.
+        for extra in [&[][..], &["--quiet"][..], &["--results", "--quiet"][..]] {
+            let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{extra:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("could not be measured"), "{extra:?}");
+        }
+    } else {
+        // Every body measured: the run is the run it always was, status 0 and nothing on stderr.
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+    // Asked to check a design that isn't whole on purpose: the report and status 0, and no stderr.
+    let output = cli().arg("run").arg(&script).arg("--allow-errors").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    // `eval` follows the same rule, after printing its whole report. It gives an unmeasurable body
+    // on the body itself, as its report has no `unmeasured_bodies`.
+    let output = cli().arg("eval").arg(&script).output().unwrap();
+    let eval_report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let eval_left_out = eval_report["bodies"].as_array().unwrap().iter().any(|b| b["name"] == "Part" && b["error"].is_string());
+    if eval_left_out {
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("could not be measured") && stderr.contains("Part"), "{stderr}");
+    } else {
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+    let output = cli().arg("eval").arg(&script).arg("--allow-errors").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A design with a failing timeline feature: `eval` names it on stderr and exits 1. A body the
+/// kernel can't measure is named there too, so a caller that reads no JSON sees both and not only
+/// the first (#25833 review); whether this kernel measures the part is its own choice, so the test
+/// asks for the feature line always and for the body line exactly when the report leaves the body
+/// out. The box is made after the part and broken last: a failing feature leaves the bodies as they
+/// were before it, so the part is still there to be measured.
+#[test]
+fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
+    let dir = Scratch::new();
+    let script = dir.0.join("both.json");
+    let mut commands = Scratch::once_unmeasurable_commands();
+    commands.push(json!({"command": "parameters.add", "params": {"name": "Size", "expression": "10 mm"}}));
+    commands.push(json!({"command": "solid.box", "params": {"length": "Size", "width": 10, "height": 10, "body_name": "Block"}}));
+    commands.push(json!({"command": "parameters.change", "params": {"name": "Size", "expression": "0 mm"}}));
+    std::fs::write(&script, json!({"commands": commands}).to_string()).unwrap();
+    let output = cli().arg("eval").arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("Box1"), "{stderr}");
+    // The report gives the feature's `error` in `timeline` and the body's on the body.
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["timeline"].as_array().unwrap().iter().any(|f| f["name"] == "Box1" && f["error"].is_string()), "{}", report["timeline"]);
+    let left_out = report["bodies"].as_array().unwrap().iter().any(|b| b["name"] == "Part" && b["error"].is_string());
+    assert_eq!(stderr.contains("could not be measured"), left_out, "{stderr}\n{report}");
+    if left_out {
+        assert!(stderr.contains("1 body(s) could not be measured") && stderr.contains("Part"), "{stderr}");
+    }
 }
