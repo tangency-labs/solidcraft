@@ -287,7 +287,9 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     {
         let view = ui.clip_rect();
         let near = |depth: f32| (depth / t.space_24).clamp(0.0, 1.0);
-        let pull = near(view.left() + t.space_24 - pp.x) - near(pp.x - (view.right() - t.space_24));
+        let back = near(view.left() + t.space_24 - pp.x);
+        let on = near(pp.x - (view.right() - t.space_24));
+        let pull = back - on;
         if pull != 0.0 {
             let step = pull * DRAG_SCROLL_SPEED * ui.input(|i| i.stable_dt).min(0.1);
             ui.scroll_with_delta_animation(vec2(step, 0.0), egui::style::ScrollAnimation::none());
