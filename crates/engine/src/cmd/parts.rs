@@ -5406,5 +5406,6 @@ mod tests {
 #[cfg(test)]
 #[path = "parts_catalog_tests.rs"]
 mod catalog_tests;
+#[cfg(test)]
 #[path = "parts_hole_scene_tests.rs"]
 mod hole_scene_tests;
