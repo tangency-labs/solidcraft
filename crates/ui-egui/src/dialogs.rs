@@ -11798,6 +11798,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
 /// reference).
 pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(sel) = d.inputs.get(1).and_then(|i| i.items.first()) {
+        // A sketch line goes to the command as a reference (#28545), and the command turns about
+        // it in the direction the model gives every followed axis: the handle turns the same way.
+        if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
+            return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
+        }
         return axis_of(app, sel);
     }
     let stored = d.extra.get("axis")?;
@@ -14342,6 +14347,7 @@ mod refused_ok_tests {
         let mut session = Session::default();
         let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         session.execute("sketch.line", &json!({"points":[[0,10],[30,10]],"ids":["hinge"]})).unwrap();
+        session.execute("sketch.line", &json!({"points":[[30,20],[0,20]],"ids":["back"]})).unwrap();
         session.execute("sketch.finish", &json!({})).unwrap();
         let mut app = SolveApp::new(session, Default::default());
         let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
@@ -14362,6 +14368,11 @@ mod refused_ok_tests {
         );
         let edit = for_feature(&app, made.id, None).expect("the plane edits");
         assert!(matches!(&edit.inputs[1].items[..], [Sel::SketchCurve { id, .. }] if id == "hinge"), "{:?}", edit.inputs[1].items);
+        // A line drawn right to left: the handle turns about the direction the model gives the
+        // followed line (+X), not the way the line was drawn, so it turns as the plane does.
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "back".into(), sketch: Some(sketch) }];
+        let (_, dir) = angle_axis(&app, &dialog).expect("the line is an axis");
+        assert!(dir.x > 0.99, "{dir:?}");
     }
 
     /// A box, and a hole dialog with a position picked on its top.
