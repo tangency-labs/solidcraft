@@ -5043,13 +5043,8 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
     let mut hovered = None;
     for owner in owners {
         let list: Vec<PlacementJoint> = joints.iter().filter(|j| j.owner == owner).cloned().collect();
-        let assembly = if owner == 0 {
-            crate::documents::tab_name(app, &app.session)
-        } else {
-            let doc = &app.session.doc;
-            let component = doc.occurrences.iter().find(|o| o.id == owner).map(|o| o.component);
-            doc.components.iter().find(|c| Some(c.id) == component).map(|c| c.name.clone()).unwrap_or_default()
-        };
+        // A subassembly's name comes from the index, made once per design version.
+        let assembly = if owner == 0 { crate::documents::tab_name(app, &app.session) } else { owner_name(&app.session.doc, owner) };
         let label = tr!("browser.joints_in", assembly = &assembly).to_string();
         // The design's folder keeps the key it always had, so whether it is open carries over.
         let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
@@ -5248,48 +5243,36 @@ struct JointIndex {
     owned_by_component: std::collections::HashMap<u64, Vec<(usize, PlacementJoint)>>,
     /// The joints the design owns itself.
     design: std::collections::HashSet<u64>,
+    /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
+    owner_names: std::collections::HashMap<u64, String>,
 }
 
-/// Where each joint is listed, in the design's joint order, in one pass over the joints.
-///
-/// A joint is owned by the deepest placement both its sides are inside. A side's way down is
-/// the placements from the design to the one it is on: up through each occurrence's parent
-/// component (by the first placement of it, as `solidcraft_doc::joints::placed` finds a part
-/// named alone), then on down through the occurrences its `inside` names. When the two ways
-/// are one, the side's own placement holds both ends and the owner is the one above it.
+/// The name of the subassembly placed at `owner`, which owns some of the design's joints.
+pub(crate) fn owner_name(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, owner: u64) -> String {
+    with_joint_index(doc, |index| index.owner_names.get(&owner).cloned()).unwrap_or_default()
+}
+
+/// Where each joint is listed, in the design's joint order, in one pass over the joints. Which
+/// placement owns a joint is the design's to say ([`solidcraft_engine::doc::joints::Joint::owner`]);
+/// this only groups the joints for the Browser.
 fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     use std::collections::{HashMap, HashSet};
     let names: HashMap<u64, &str> = doc.occurrences.iter().rev().map(|o| (o.id, o.name.as_str())).collect();
     let name_of = |o: u64| names.get(&o).map(|n| (*n).to_string()).unwrap_or_default();
-    let at: HashMap<u64, (u64, u64)> = doc.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
-    let mut first: HashMap<u64, u64> = HashMap::new();
-    for o in &doc.occurrences {
-        first.entry(o.component).or_insert(o.id);
-    }
+    let component_of: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
+    let component_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
     // The flexible occurrences' own joints (`LinkTree::flexible`): owned by that occurrence,
     // not by every placement of the linked component.
     let linked: HashSet<u64> =
         doc.links.values().filter_map(|l| l.tree.as_ref()).flat_map(|t| t.flexible.values().flat_map(|joints| joints.values().copied())).collect();
-    let way_down = |side: &solidcraft_engine::doc::joints::JointOrigin| -> Vec<u64> {
-        let mut up = Vec::new();
-        let mut at_occ = side.occurrence;
-        while at_occ != 0 && up.len() < 64 && !up.contains(&at_occ) {
-            up.push(at_occ);
-            at_occ = at.get(&at_occ).and_then(|(_, parent)| if *parent == 0 { None } else { first.get(parent).copied() }).unwrap_or(0);
-        }
-        up.reverse();
-        up.extend(side.inside.iter().copied());
-        up
-    };
     let mut index = JointIndex::default();
     let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
     for (order, j) in doc.assembly.joints.iter().enumerate() {
-        let (a, b) = (way_down(&j.a), way_down(&j.b));
-        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-        if shared == a.len() && shared == b.len() {
-            shared = shared.saturating_sub(1);
+        let owner = j.owner(doc);
+        if owner != 0 && !index.owner_names.contains_key(&owner) {
+            let name = component_of.get(&owner).and_then(|c| component_names.get(c)).map(|n| (*n).to_string()).unwrap_or_default();
+            index.owner_names.insert(owner, name);
         }
-        let owner = shared.checked_sub(1).and_then(|i| a.get(i).copied()).unwrap_or(0);
         let joint = |other: &str| PlacementJoint {
             id: j.id,
             name: j.name.clone(),
@@ -5303,7 +5286,7 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
             index.design.insert(j.id);
         } else if linked.contains(&j.id) {
             index.owned_by_occurrence.entry(owner).or_default().push((order, joint("")));
-        } else if let Some((component, _)) = at.get(&owner) {
+        } else if let Some(component) = component_of.get(&owner) {
             index.owned_by_component.entry(*component).or_default().push((order, joint("")));
         }
         // The folders of the joints that attach a placement leave out those it owns itself.
