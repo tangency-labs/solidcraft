@@ -12,30 +12,46 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
-    // every object in the design, without recursion (a pick sits in a feature, a section or a
-    // nested record alike)
-    let mut stack = vec![v];
+    // every `profiles` in the features, a feature's or a section's alike, without recursion; a
+    // linked part's importer options are the plugin's own and are kept as they are
+    let Some(features) = v.get_mut("features") else { return Ok(()) };
+    let mut stack = vec![features];
     while let Some(node) = stack.pop() {
         match node {
             Value::Object(map) => {
-                if map.get("type").and_then(Value::as_str) == Some("curves") {
-                    match kept_sides(map.get("loops"), map.get("sides")) {
-                        Kept::All => {}
-                        Kept::None => {
-                            map.remove("sides");
+                for (key, value) in map.iter_mut() {
+                    match key.as_str() {
+                        "importer" => {}
+                        "profiles" => {
+                            mend(value);
+                            stack.push(value);
                         }
-                        Kept::Some(sides) => {
-                            map.insert("sides".into(), Value::Array(sides));
-                        }
+                        _ => stack.push(value),
                     }
                 }
-                stack.extend(map.values_mut());
             }
             Value::Array(items) => stack.extend(items.iter_mut()),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// A curve pick's `sides`, mended as [`kept_sides`] says; anything else is left as it is.
+fn mend(pick: &mut Value) {
+    let Some(map) = pick.as_object_mut() else { return };
+    if map.get("type").and_then(Value::as_str) != Some("curves") {
+        return;
+    }
+    match kept_sides(map.get("loops"), map.get("sides")) {
+        Kept::All => {}
+        Kept::None => {
+            map.remove("sides");
+        }
+        Kept::Some(sides) => {
+            map.insert("sides".into(), Value::Array(sides));
+        }
+    }
 }
 
 /// What a curve pick keeps of its `sides`.
@@ -87,9 +103,19 @@ fn curve_ids(loop_: &Value) -> Option<BTreeSet<&str>> {
     loop_.as_array()?.iter().map(Value::as_str).collect()
 }
 
-/// The curves a sides entry names, or `None` where it is not a list of `{curve, ...}` sides.
+/// The curves a sides entry names, or `None` where it is not a list of sides as they are
+/// written: exactly a `curve` id and a `side` this format knows.
 fn sided_curves(entry: &Value) -> Option<BTreeSet<&str>> {
-    entry.as_array()?.iter().map(|side| side.get("curve").and_then(Value::as_str)).collect()
+    const SIDES: [&str; 5] = ["inside", "outside", "left", "right", "both"];
+    entry
+        .as_array()?
+        .iter()
+        .map(|side| {
+            let side = side.as_object()?;
+            let known = side.len() == 2 && side.get("side").and_then(Value::as_str).is_some_and(|s| SIDES.contains(&s));
+            known.then(|| side.get("curve").and_then(Value::as_str)).flatten()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -140,8 +166,26 @@ mod tests {
         // a shape the validator judges is left as it is
         let odd = json!([["r1", 7]]);
         assert_eq!(sides_after(pick(odd.clone(), json!([[side("r1", "left")]]))), Some(json!([[side("r1", "left")]])));
-        let malformed = json!([[{"side": "left"}], []]);
-        assert_eq!(sides_after(pick(loops, malformed.clone())), Some(malformed));
+        for malformed in [
+            json!([[{"side": "left"}], []]),
+            json!([[{"curve": "x"}], []]),
+            json!([[{"curve": "x", "side": "above"}], []]),
+            json!([[{"curve": "x", "side": "left", "extra": 1}], []]),
+        ] {
+            assert_eq!(sides_after(pick(loops.clone(), malformed.clone())), Some(malformed));
+        }
+    }
+
+    #[test]
+    fn a_linked_parts_importer_options_are_kept() {
+        let options = json!({"type": "curves", "loops": [["a"]], "sides": [[{"curve": "b", "side": "left"}]]});
+        let mut v = json!({"features": [
+            {"type": "link", "importer": {"format": "x.y", "options": options.clone()}},
+            {"type": "extrude", "importer": {"options": {"profiles": options.clone()}}}
+        ]});
+        let before = v.clone();
+        super::step(&mut v).unwrap();
+        assert_eq!(v, before, "a plugin's options are its own");
     }
 
     #[test]
