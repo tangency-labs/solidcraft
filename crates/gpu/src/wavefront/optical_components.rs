@@ -24,23 +24,13 @@ fn error(code: ErrorCode, message: &'static str) -> JobError {
 
 fn check_domain(mesh: &[Triangle], cancel: &CancelToken) -> Result<()> {
     if mesh.is_empty() || mesh.len() > MAX_TRIANGLES {
-        return Err(error(
-            ErrorCode::LimitExceeded,
-            "component audit triangle limit",
-        ));
+        return Err(error(ErrorCode::LimitExceeded, "component audit triangle limit"));
     }
     let minimum = f64::from_bits((1023 - 128) << 52);
     for tri in mesh {
         cancel.check()?;
-        if tri
-            .iter()
-            .flatten()
-            .any(|&v| !v.is_finite() || v.abs() > 1e12 || (v != 0. && v.abs() < minimum))
-        {
-            return Err(error(
-                ErrorCode::InvalidScene,
-                "component audit exact-coordinate domain",
-            ));
+        if tri.iter().flatten().any(|&v| !v.is_finite() || v.abs() > 1e12 || (v != 0. && v.abs() < minimum)) {
+            return Err(error(ErrorCode::InvalidScene, "component audit exact-coordinate domain"));
         }
     }
     Ok(())
@@ -86,61 +76,35 @@ fn components(mesh: &[Triangle], cancel: &CancelToken) -> Result<Vec<Vec<Point>>
             }
         }
         if pieces.len() > MAX_COMPONENTS {
-            return Err(error(
-                ErrorCode::LimitExceeded,
-                "component audit connected-component limit",
-            ));
+            return Err(error(ErrorCode::LimitExceeded, "component audit connected-component limit"));
         }
     }
     Ok(pieces.into_values().collect())
 }
 
 fn project(p: Point, axis: usize) -> Coord<f64> {
-    Coord {
-        x: p[(axis + 1) % 3],
-        y: p[(axis + 2) % 3],
-    }
+    Coord { x: p[(axis + 1) % 3], y: p[(axis + 2) % 3] }
 }
 
 fn xyz(p: Point) -> Coord3D<f64> {
-    Coord3D {
-        x: p[0],
-        y: p[1],
-        z: p[2],
-    }
+    Coord3D { x: p[0], y: p[1], z: p[2] }
 }
 
 fn bounds(points: impl IntoIterator<Item = Point>) -> (Point, Point) {
-    points.into_iter().fold(
-        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-        |(lo, hi), p| {
-            (
-                std::array::from_fn(|i| lo[i].min(p[i])),
-                std::array::from_fn(|i| hi[i].max(p[i])),
-            )
-        },
-    )
+    points.into_iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
+        (std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i])))
+    })
 }
 
 /// True means odd (inside). A ray grazing a projected edge/vertex is
 /// ambiguous, not a counted hit and not permission to assume outside.
-fn cast(
-    shell: &[Triangle],
-    boxes: &[(Point, Point)],
-    p: Point,
-    axis: usize,
-    visits: &mut usize,
-    cancel: &CancelToken,
-) -> Result<Option<bool>> {
+fn cast(shell: &[Triangle], boxes: &[(Point, Point)], p: Point, axis: usize, visits: &mut usize, cancel: &CancelToken) -> Result<Option<bool>> {
     let q = project(p, axis);
     let mut parity = false;
     for (t, &(lo, hi)) in shell.iter().zip(boxes) {
         *visits += 1;
         if *visits > MAX_VISITS {
-            return Err(error(
-                ErrorCode::LimitExceeded,
-                "component audit exact-ray visit limit",
-            ));
+            return Err(error(ErrorCode::LimitExceeded, "component audit exact-ray visit limit"));
         }
         if *visits % 1024 == 0 {
             cancel.check()?;
@@ -153,19 +117,14 @@ fn cast(
         if area == 0. {
             // Conservatively reject this ray if it can lie in the triangle
             // plane; a remote parallel face not on the projected line is OK.
-            let (u, v) = [(a, b), (a, c), (b, c)]
-                .into_iter()
-                .find(|(u, v)| u.x != v.x || u.y != v.y)
-                .unwrap_or((a, a));
+            let (u, v) = [(a, b), (a, c), (b, c)].into_iter().find(|(u, v)| u.x != v.x || u.y != v.y).unwrap_or((a, a));
             if orient2d(u, v, q) == 0. {
                 return Ok(None);
             }
             continue;
         }
         let e = [orient2d(a, b, q), orient2d(b, c, q), orient2d(c, a, q)];
-        if e.into_iter()
-            .any(|s| s != 0. && s.is_sign_positive() != area.is_sign_positive())
-        {
+        if e.into_iter().any(|s| s != 0. && s.is_sign_positive() != area.is_sign_positive()) {
             continue;
         }
         let s = orient3d(xyz(t[0]), xyz(t[1]), xyz(t[2]), xyz(p));
@@ -207,11 +166,7 @@ fn classify(
 /// Counts exact-vertex connected components of a subject, never assuming
 /// it is watertight. Separate surfaces by exact contact first; a certified
 /// connected subject component cannot change side without touching a shell.
-pub fn component_membership(
-    shell: &[Triangle],
-    subject: &[Triangle],
-    cancel: &CancelToken,
-) -> Result<ComponentMembership> {
+pub fn component_membership(shell: &[Triangle], subject: &[Triangle], cancel: &CancelToken) -> Result<ComponentMembership> {
     check_domain(shell, cancel)?;
     check_domain(subject, cancel)?;
     let shell_bounds = bounds(shell.iter().flatten().copied());
@@ -222,9 +177,7 @@ pub fn component_membership(
         let mut vote = None;
         let mut conflict = false;
         for p in piece {
-            if let Some(value) =
-                classify(shell, &boxes, shell_bounds, p, &mut result.visits, cancel)?
-            {
+            if let Some(value) = classify(shell, &boxes, shell_bounds, p, &mut result.visits, cancel)? {
                 if vote.is_some_and(|last| last != value) {
                     conflict = true;
                     break;
@@ -255,10 +208,7 @@ mod tests {
         let c = CancelToken::default();
         for axis in 0..3 {
             assert_eq!(cast(&t, &b, [1.; 3], axis, &mut 0, &c).unwrap(), Some(true));
-            assert_eq!(
-                cast(&t, &b, [3.; 3], axis, &mut 0, &c).unwrap(),
-                Some(false)
-            );
+            assert_eq!(cast(&t, &b, [3.; 3], axis, &mut 0, &c).unwrap(), Some(false));
         }
         assert_eq!(cast(&t, &b, [1., 0., 2.], 0, &mut 0, &c).unwrap(), None);
     }
@@ -274,18 +224,8 @@ mod tests {
     fn pre_cancel_and_nonfinite_fail_without_certification() {
         let c = CancelToken::default();
         c.cancel();
-        assert_eq!(
-            component_membership(&tetra(), &tetra(), &c)
-                .unwrap_err()
-                .code,
-            ErrorCode::Cancelled
-        );
+        assert_eq!(component_membership(&tetra(), &tetra(), &c).unwrap_err().code, ErrorCode::Cancelled);
         let invalid = [[[f64::NAN; 3]; 3]];
-        assert_eq!(
-            component_membership(&tetra(), &invalid, &CancelToken::default())
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidScene
-        );
+        assert_eq!(component_membership(&tetra(), &invalid, &CancelToken::default()).unwrap_err().code, ErrorCode::InvalidScene);
     }
 }
