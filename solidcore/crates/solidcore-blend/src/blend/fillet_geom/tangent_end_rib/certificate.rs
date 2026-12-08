@@ -1081,6 +1081,10 @@ impl Rib<'_, '_> {
                     pieces.push((m, b, depth + 1));
                     pieces.push((a, m, depth + 1));
                 }
+                // bounded only in the scaled norm (the plain `q` 1 or more over the box, where
+                // the plain norm refuses every solve): unenclosed, as in the plain norm, so a
+                // regular start's first span still goes on to its graded pieces (#28037)
+                Some(_) if q.is_some_and(|q| q >= 1.0) => return Ok(Bound::Unenclosed),
                 Some(_) => return Ok(Bound::Over),
                 None => return Ok(Bound::Unenclosed),
             }
