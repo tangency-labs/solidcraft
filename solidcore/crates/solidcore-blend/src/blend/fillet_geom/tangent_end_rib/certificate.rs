@@ -143,7 +143,8 @@ pub(super) enum Bound {
     Over,
     /// A piece not bounded at all: the rib's root, its path or a derivative not enclosed
     /// (Krawczyk's test does not contract), or an error not enclosed over the box the
-    /// curves' errors widen.
+    /// curves' errors widen; also a piece over the tolerance after the last halving whose
+    /// plain `q` is 1 or more, bounded only in the scaled norm ([`contraction_of`]).
     Unenclosed,
     /// The first span only: at least one graded piece is certified, the pieces stop at
     /// `t*` (a piece not bounded at all, no Newton root, or the last of [`GRADES`]), and
@@ -901,8 +902,9 @@ impl Rib<'_, '_> {
     ///
     /// Also, where the piece is not bounded within `tol`, the contraction `q` of the rib's
     /// Jacobian over its box ([`Self::contraction_over`]) when it is [`CONTRACTED`] or more:
-    /// the solves its errors' derivatives take over the box are refused there, or enclose
-    /// more than twice their step, and a narrower piece contracts better
+    /// the solves its errors' derivatives take over the box enclose more than twice their
+    /// step there, or from 1 hold only in the scaled norm ([`contraction_of`]) or are
+    /// refused, and a narrower piece contracts better
     /// ([`CONTRACTION_LEVELS`], #25641).
     fn piece(
         &self,
@@ -1740,5 +1742,38 @@ mod tests {
         assert!(path.holds(0.25, around(0.5, 1e-12)));
         assert!(!path.holds(0.25, around(0.5 + 2e-9, 1e-12)));
         assert!(!path.holds(0.25, around(0.5, 2e-9)));
+    }
+
+    /// A system whose unknowns differ in scale by 275 (#28037: a unit of the fillet's
+    /// `alpha` against one of a plane's `u`) is solved where the plain maximum norm's `q`
+    /// is 2, and its enclosure holds every solution. `J` has columns `(275, s, 0)`,
+    /// `(0, 1, 0)`, `(0, 0, 1)` with `s` in `[−2, 2]` and `b = (275, 1, 1)`, so `x = (1, 1 −
+    /// s, 1)`: `I − C J` has the entry `s` (plain `q` 2), scaled by the columns `s / 275`.
+    #[test]
+    fn a_system_on_unlike_scales_is_solved_and_enclosed() {
+        let at = Ivl::from;
+        let col = |x: Ivl, y: Ivl, z: Ivl| V3 { x, y, z };
+        let cols = [
+            col(at(275.0), Ivl::new(-2.0, 2.0), at(0.0)),
+            col(at(0.0), at(1.0), at(0.0)),
+            col(at(0.0), at(0.0), at(1.0)),
+        ];
+        let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+        let c = inverse_of_columns3(&mid).unwrap();
+        let rows: [[Ivl; 3]; 3] = core::array::from_fn(|r| cols.map(|k| arr(k)[r]));
+        assert!(contraction(&c, &rows).1 >= 1.0);
+        let x = solve_over(cols, col(at(275.0), at(1.0), at(1.0))).unwrap();
+        for s in [-2.0, -1.0, 0.0, 1.5, 2.0] {
+            let exact = [1.0, 1.0 - s, 1.0];
+            for (xi, e) in x.iter().zip(exact) {
+                assert!(xi.lo <= e && e <= xi.hi, "{x:?} misses {exact:?}");
+            }
+        }
+        // `alpha` and `v` stay tight; `u` spans the solutions, within twice their width
+        assert!(
+            x[0].hi - x[0].lo < 1e-9 && x[2].hi - x[2].lo < 1e-9,
+            "{x:?}"
+        );
+        assert!(x[1].hi - x[1].lo < 8.0, "{x:?}");
     }
 }
