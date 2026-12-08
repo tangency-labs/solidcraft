@@ -6402,6 +6402,7 @@ version = "0.58.1"
 name = "solidcraft-doc"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "log",
  "serde",
