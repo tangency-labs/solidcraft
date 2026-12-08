@@ -76,8 +76,7 @@ impl Similarity2 {
 
     /// The point [`Self::apply`] takes to `p`: moved back, turned back and scaled back.
     pub fn unapply(&self, p: Vec2) -> Vec2 {
-        let q = p - self.shift;
-        Vec2::new(self.cos * q.x + self.sin * q.y, self.cos * q.y - self.sin * q.x) * (1.0 / (self.scale * self.scale))
+        cad_geom::affine::similarity_preimage(self.cos, self.sin, self.shift, p)
     }
 }
 

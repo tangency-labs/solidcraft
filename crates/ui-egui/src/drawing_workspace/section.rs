@@ -46,10 +46,7 @@ fn tr(id: &'static str) -> &'static str {
 /// The view nearest `point`, within [`NEAR_MM`] of its boundary (inside counts as 0); the topmost
 /// of those as near.
 fn view_near(objects: &[SheetObject], point: Vec2) -> Option<u64> {
-    let gap = |o: &SheetObject| {
-        let b = o.boundary_mm.unwrap_or(o.bounds_mm);
-        Vec2::new((b.min.x - point.x).max(point.x - b.max.x).max(0.0), (b.min.y - point.y).max(point.y - b.max.y).max(0.0)).len()
-    };
+    let gap = |o: &SheetObject| o.boundary_mm.unwrap_or(o.bounds_mm).distance_to(point);
     objects
         .iter()
         .rev()
@@ -74,7 +71,8 @@ fn end_at(start: Vec2, point: Vec2, axis: bool) -> Vec2 {
 /// away from the arrows in third angle, towards them in first (as the drawing places it).
 fn arrows_for(a: Vec2, b: Vec2, point: Vec2, projection: Projection) -> &'static str {
     let (d, p) = (b - a, point - a);
-    let left = d.x * p.y - d.y * p.x > 0.0;
+    // The exact sign of the cross product: a point on the line (or not finite) counts as right.
+    let left = cad_geom::exact::diff_products_sign(d.x, p.y, d.y, p.x) == Some(1);
     match (projection, left) {
         (Projection::First, true) | (Projection::Third, false) => "left",
         (Projection::First, false) | (Projection::Third, true) => "right",

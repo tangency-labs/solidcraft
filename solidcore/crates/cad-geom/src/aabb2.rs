@@ -108,6 +108,16 @@ impl Aabb2 {
     pub fn overlaps(&self, o: &Aabb2) -> bool {
         self.min.x < o.max.x && o.min.x < self.max.x && self.min.y < o.max.y && o.min.y < self.max.y
     }
+    /// How far `p` is from the box: 0 on or in it; +∞ for an empty box or a point that is not
+    /// finite.
+    pub fn distance_to(&self, p: Vec2) -> f64 {
+        if self.is_empty() || !p.is_finite() {
+            return f64::INFINITY;
+        }
+        let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
+        let dy = (self.min.y - p.y).max(p.y - self.max.y).max(0.0);
+        Vec2::new(dx, dy).len()
+    }
     /// Where `p` sits in the box: (0, 0) at `min`, (1, 1) at `max`, each side taken as at least
     /// 1e-9 long so a flat box still divides.
     pub fn relative(&self, p: Vec2) -> Vec2 {
@@ -138,6 +148,37 @@ impl Extend<Vec2> for Aabb2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point's distance from a box: 0 inside and on the sides, straight across beside a side,
+    /// to the corner off a corner; +∞ from an empty box or for a point that is not finite.
+    #[test]
+    fn a_points_distance_from_a_box_is_to_its_nearest_point() {
+        let b = Aabb2 {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(4.0, 2.0),
+        };
+        assert_eq!(b.distance_to(Vec2::new(1.0, 1.0)), 0.0, "inside");
+        assert_eq!(b.distance_to(Vec2::new(4.0, 2.0)), 0.0, "on a corner");
+        assert_eq!(b.distance_to(Vec2::new(6.0, 1.0)), 2.0, "beside a side");
+        assert_eq!(
+            b.distance_to(Vec2::new(-1.0, 1.0)),
+            1.0,
+            "beside the other side"
+        );
+        assert_eq!(b.distance_to(Vec2::new(7.0, 6.0)), 5.0, "off a corner");
+        assert_eq!(Aabb2::EMPTY.distance_to(Vec2::ZERO), f64::INFINITY);
+        let inverted = Aabb2 {
+            min: Vec2::new(1.0, 0.0),
+            max: Vec2::new(0.0, 1.0),
+        };
+        assert_eq!(
+            inverted.distance_to(Vec2::new(0.5, 0.5)),
+            f64::INFINITY,
+            "a box with its corners crossed holds nothing"
+        );
+        assert_eq!(b.distance_to(Vec2::new(f64::NAN, 0.0)), f64::INFINITY);
+        assert_eq!(b.distance_to(Vec2::new(f64::INFINITY, 0.0)), f64::INFINITY);
+    }
 
     #[test]
     fn a_box_from_points_holds_them_and_grows() {
