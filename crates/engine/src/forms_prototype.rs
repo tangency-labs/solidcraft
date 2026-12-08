@@ -1372,6 +1372,7 @@ pub(crate) fn checked_finish_options(
     if let Some(operation) = &options.operation {
         use crate::doc::Operation;
         let operation = match (operation.len() <= 32).then(|| Operation::parse(operation)).flatten() {
+            Some(Operation::NewBody) if Operation::names_new_component(operation) => "new_component",
             Some(Operation::NewBody) => "new",
             Some(Operation::Join) => "join",
             Some(Operation::Cut) => "cut",
