@@ -1012,6 +1012,27 @@ impl PendingChecks {
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
 impl SavedModel {
+    /// The model another build saved, kept up to the first feature whose result this build may
+    /// make otherwise: one whose tag of kernel families and their numbers
+    /// (`kernel::result_versions`) is not this build's, or that has no tag. That feature and every
+    /// one after it lose their states, so [`Model::adopt`] evaluates them again as it does those a
+    /// file left out; the features before keep that build's results, whose fingerprints must
+    /// match. `None` when the first feature already differs (nothing to keep) or the records are
+    /// not well formed.
+    #[must_use]
+    pub fn up_to_first_changed(&self) -> Option<SavedModel> {
+        let features = self.records.get("features")?.as_array()?;
+        let first = features.iter().position(|r| saved_results(r).is_none()).unwrap_or(features.len());
+        if first == 0 {
+            return None;
+        }
+        let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
+        for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
+            r.remove("state");
+        }
+        Some(kept)
+    }
+
     /// The states the records hold, every record checked.
     fn states(&self) -> Result<Vec<Arc<ModelState>>> {
         let bodies = &self.bodies_with_rounds()?;
@@ -2362,6 +2383,65 @@ mod tests {
         let adopted = Model::adopt(&doc, &other).expect("adopt another build's tags");
         assert_eq!(adopted.results[0].results, None, "no tag");
         assert_eq!(adopted.results[1].results, None, "another number");
+    }
+
+    /// A model another build saved is taken up to the first feature whose tag is not this build's:
+    /// that feature and those after it are evaluated again, the ones before keep the saved result.
+    #[test]
+    fn another_builds_model_is_taken_up_to_the_first_result_this_build_may_make_otherwise() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("result versions adopt");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+
+        // Every tag this build's: nothing evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed().expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // That build's fillets were another number: the fillet is evaluated again, the box kept.
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
+        let taken = Model::adopt(&doc, &other.up_to_first_changed().expect("kept up to the fillet")).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the fillet");
+        assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some()));
+        let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
+        assert!((volume(&taken) - volume(&model)).abs() < 1e-6);
+
+        // A first feature without a tag leaves nothing to take.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][0].as_object_mut().expect("record").remove("results");
+        assert!(untagged.up_to_first_changed().is_none());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
