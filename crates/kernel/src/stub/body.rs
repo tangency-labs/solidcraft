@@ -206,7 +206,7 @@ impl Body {
     /// rounding).
     #[must_use]
     pub fn planar_edges_tolerance(&self) -> f64 {
-        match self.0.planar_edges_tolerance() {
+        match self.held.planar_edges_tolerance() {
             Some(Ok(t)) if t.is_finite() && t >= 0.0 => t,
             _ => unanswered("Body::planar_edges_tolerance", 0.0),
         }
