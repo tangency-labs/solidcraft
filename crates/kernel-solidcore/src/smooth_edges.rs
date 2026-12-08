@@ -9,8 +9,10 @@
 //! the edge's exact pcurve in that face (the use's own pcurve, so a seam a face meets itself
 //! across is the same test with its two pcurves), turned by the side the shell uses the face on.
 //! The edge is smooth when the normals agree within [`ANGLE`] and the curvatures within [`BEND`]
-//! at every station; it is a crease where the normals differ by more than the
-//! evaluation can account for anywhere (a crease far too small to see is both). Smoothness is
+//! at every station and its faces are of one kind ([`one_kind`]: both analytic, or both
+//! freeform), so a G2 round's boundary on a plane or a cylinder stays drawn. It is a crease
+//! where the normals differ by more than the evaluation can account for anywhere (a crease far
+//! too small to see is both). Smoothness is
 //! display-only: the edge keeps its identity, stays pickable and stays in the wireframe, and its
 //! faces stay apart (pieces of one surface are [`crate::topo::seam_flags`]'s business). Unknown
 //! geometry (a station that does not evaluate) keeps its existing presentation.
@@ -21,7 +23,7 @@
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Loop, Shell};
+use solidcore_record::brep::{Brep, Loop, Shell, Surface};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
@@ -255,6 +257,30 @@ fn same_bend(a: &Station, b: &Station, along: Option<Vec3>, length: f64) -> bool
     (ka - kb).abs() <= BEND * scale
 }
 
+/// Are the faces at edge `e` of one kind: both analytic (plane, cylinder, cone, sphere, torus)
+/// or both freeform? Pieces of one smooth surface are (a sphere's or a cylinder's seam, the spans
+/// of one sweep or spline). A freeform face meeting an analytic one with G2 is a curvature-
+/// continuous round or loft ending on the part's own faces: a feature line, drawn.
+fn one_kind(record: &Brep, e: usize) -> bool {
+    let analytic = |face: u32| {
+        record.faces.get(face as usize).map(|f| {
+            matches!(
+                f.surface,
+                Surface::Plane { .. }
+                    | Surface::PlaneThrough { .. }
+                    | Surface::Cylinder { .. }
+                    | Surface::Cone { .. }
+                    | Surface::Sphere { .. }
+                    | Surface::Torus { .. }
+                    | Surface::BallPatch { .. }
+            )
+        })
+    };
+    let Some(edge) = record.edges.get(e) else { return true };
+    let kinds: Vec<Option<bool>> = edge.uses.iter().map(|u| analytic(u.face)).collect();
+    kinds.windows(2).all(|w| matches!(w, [Some(a), Some(b)] if a == b))
+}
+
 /// Does the mesh's edge `e` bound the faces the record's edge `e` is used by? A mesh that says
 /// otherwise is not this record's, and its edge keeps its presentation.
 fn same_faces(record: &Brep, mesh: &Mesh, e: usize) -> bool {
@@ -301,7 +327,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
             let Join { smooth: g2, crease, tangent } =
                 if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
-            if let (true, Some(flag)) = (g2, smooth.get_mut(current)) {
+            if let (true, Some(flag)) = (g2 && one_kind(&rec, current), smooth.get_mut(current)) {
                 *flag = true;
             }
             if let (true, Some(flag)) = (tangent, tangent_joins.get_mut(current)) {
