@@ -1433,7 +1433,7 @@ fn sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Result<Option<Vec<
     let mut pieces = Vec::with_capacity(order.len());
     for (k, reversed) in order {
         let (id, curves) = read.get_mut(k).and_then(Option::take).ok_or_else(|| bad("a curve of the chain is gone"))?;
-        let length: f64 = curves.iter().map(|(c, i)| kernel::route::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum();
+        let length: f64 = curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum();
         if !(length.is_finite() && length >= 0.0) {
             return Err(bad("a curve of the chain has no length"));
         }
