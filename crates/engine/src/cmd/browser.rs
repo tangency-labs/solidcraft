@@ -2802,6 +2802,23 @@ mod tests {
         }
     }
 
+    /// #28152: a construction plane named like a body. The Browser sends a body by its name, so
+    /// the name reached the plane: Isolate refused ("no body"), and Hide hid the plane, not the
+    /// body. The body is found, and a name both share shows or hides both.
+    #[test]
+    fn a_body_sharing_its_name_with_a_plane_is_isolated_hidden_and_shown() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Top Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"body_name": "Base", "length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+        run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": false}));
+        assert!(!s.body_visible("Top Plate"), "Hide hides the body: {:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true}));
+        assert!(s.body_visible("Top Plate") && s.visibility.hidden_bodies.is_empty());
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true, "isolate": true}));
+        assert!(s.body_visible("Top Plate") && !s.body_visible("Base"), "{:?}", s.visibility.hidden_bodies);
+    }
+
     fn names(s: &Session) -> Vec<String> {
         s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
     }
