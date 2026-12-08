@@ -7918,7 +7918,7 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
             s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
         }
-        GeoRef::ConstructPoint { name } => Some(Sel::ConstructionPoint { name: name.to_string(), feature: None }),
+        GeoRef::ConstructPoint { feature } => s.doc.feature(feature.0).map(|f| Sel::ConstructionPoint { name: f.name.clone(), feature: Some(f.id) }),
         _ => None,
     }
 }
