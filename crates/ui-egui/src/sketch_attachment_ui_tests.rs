@@ -761,7 +761,7 @@ fn plane_redefinition_takes_an_offset_from_the_chosen_plane() {
     h.app.finish_sketch();
     crate::browser::redefine_sketch(&mut h.app, sketch);
     h.frames(5);
-    assert!(scenario::rect_of("dialog:field:Offset").is_some());
+    assert!(scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     h.app.tree.redefine_draft.as_mut().unwrap().offset = " 10 mm ".into();
     h.frames(3);
