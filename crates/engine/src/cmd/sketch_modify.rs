@@ -508,6 +508,11 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
         }
         _ => return Err(bad(cmd, "not supported yet for ellipses, splines and conics")),
     }
+    // Every piece cut from a projected curve (#8979) is tied to its source here, whichever
+    // command split it (Trim, Break, Fillet, Corner), so none is left behind when the model moves.
+    for &p in &pieces {
+        tie_to_source(sk, p)?;
+    }
     Ok((pieces, pts))
 }
 

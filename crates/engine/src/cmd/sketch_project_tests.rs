@@ -1268,9 +1268,8 @@ fn deleting_a_cut_source_releases_its_pieces() {
     let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
     run(&mut s, "sketch.delete", json!({"entities": [bottom.clone()]}));
     let sk = s.doc.sketch(sid).unwrap();
-    if let Some(i) = sk.curve_index(&piece) {
-        assert!(sk.curves[i].cut_from.is_none(), "an orphan piece names no source");
-    }
+    let i = sk.curve_index(&piece).expect("the piece stays when its source is deleted");
+    assert!(sk.curves[i].cut_from.is_none(), "an orphan piece names no source");
     assert!(sk.curves.iter().all(|c| c.cut_from.as_deref() != Some(bottom.as_str())));
 }
 
@@ -1318,6 +1317,67 @@ fn a_broken_projected_arc_follows_its_moving_centre() {
             for end in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
                 assert!(((end - c).len() - 12.0).abs() < 1e-6, "{piece} keeps to the source's circle: {end:?}");
             }
+        }
+    }
+}
+
+/// A Fillet that splits a cut piece of a projected edge leaves the new piece following the model
+/// too (#8979), for a line and for an arc: each piece has exactly one tie to its source.
+#[test]
+fn a_fillet_that_splits_a_cut_piece_keeps_the_new_piece_tied_to_its_source() {
+    // A line: trim the bottom edge, then round a free stem that ends on the middle of the piece.
+    let mut s = Session::default();
+    let (sid, bottom, _) = top_face_sketch(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]], "ids": ["cut"]}));
+    run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    let piece = pieces_of(s.doc.sketch(sid).unwrap(), &bottom)[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[25, 15], [25, 0]], "ids": ["stem"]}));
+    run(&mut s, "sketch.fillet", json!({"a": "stem", "b": piece, "radius": 2}));
+    let sk = s.doc.sketch(sid).unwrap();
+    assert!(pieces_of(sk, &bottom).len() >= 2, "the fillet split the piece: {:?}", pieces_of(sk, &bottom));
+    assert_each_piece_tied(sk, &bottom);
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    assert_each_piece_tied(&sk, &bottom);
+
+    // An arc: trim the projected half circle at both ends, then round a stem on its middle.
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 180}))["created"]["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{arc}.center"), "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "radius", "value": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": arc}]}));
+    let projected = s.doc.sketch(target).unwrap().curves.iter().find(|c| c.link.is_some()).unwrap().id.clone();
+    for (id, x) in [("left", -5), ("right", 5)] {
+        run(&mut s, "sketch.line", json!({"points": [[x, -30], [x, 30]], "ids": [id]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    let t = 15f64.to_radians();
+    let first = run(&mut s, "sketch.trim", json!({"curve": projected, "at": [10.0 * t.cos(), 10.0 * t.sin()]}));
+    let piece = first["result"]["trimmed"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.trim", json!({"curve": piece, "at": [-10.0 * t.cos(), 10.0 * t.sin()]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]], "ids": ["stem"]}));
+    run(&mut s, "sketch.fillet", json!({"a": "stem", "b": piece, "radius": 1}));
+    let sk = s.doc.sketch(target).unwrap();
+    assert!(pieces_of(sk, &projected).len() >= 2, "the fillet split the piece: {:?}", pieces_of(sk, &projected));
+    assert_each_piece_tied(sk, &projected);
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "15 mm"}));
+    let sk = evaluated(&s, target);
+    for piece in pieces_of(&sk, &projected) {
+        let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(&piece).unwrap()].kind else { panic!("{piece} is not an arc") };
+        let c = sk.point(c).unwrap();
+        for end in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+            assert!(((end - c).len() - 15.0).abs() < 1e-6, "{piece} follows the source's radius: {end:?}");
         }
     }
 }
