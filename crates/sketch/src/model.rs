@@ -90,6 +90,12 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::fresh`]: the same id, asked of the ids the batch keeps. As there, the sketch
+    /// does not hold the id until the entity that takes it is added.
+    pub fn fresh(&mut self, prefix: &str) -> Result<String> {
+        self.sketch.next_id(prefix, Some(&self.taken))
+    }
+
     /// The sketch as the batch has left it so far.
     pub fn sketch(&self) -> &Sketch {
         self.sketch

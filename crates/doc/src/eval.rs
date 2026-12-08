@@ -723,13 +723,44 @@ impl ModelBody {
         self.plan_mesh_at(crate::display_quality::current())
     }
 
-    /// The display plan's mesh at a given display quality.
+    /// The display plan's mesh at a given display quality. At the level that plans at the
+    /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
+    /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
         self.plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
-                None => self.display_plan_at(q).and_then(|plan| self.body.mesh_of(&plan).ok()).map(Arc::new),
+                None => {
+                    // Planned first, as before: no plan is still no mesh, and the plan's cell is
+                    // filled as it was.
+                    let plan = self.display_plan_at(q)?;
+                    // The reference mesh is `self.body.mesh(t)` at `t` = (display_tol,
+                    // DISPLAY_ANGLE) ([`placed_mesh::reference_mesh`]), and for a body solidcore
+                    // plans itself (not a mesh body, not one another kernel holds, not a placed
+                    // copy showing its original's mesh moved) `Body::mesh(t)` is
+                    // `mesh_of(mesh_plan_shared(t))`, made here, kept by the body's memo or
+                    // found in the kernel's recent meshes, to the bit. The plan here is
+                    // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
+                    // both tolerances have the same bits (Normal, for a finite size), both
+                    // meshes are the same function of the same inputs. An empty reference (the
+                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // taken when made: making it here would plan the body a second time.
+                    let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
+                    let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
+                    if let Some(reference) = self.mesh.get()
+                        && reference.triangle_count() != 0
+                        && !self.body.is_mesh()
+                        && self.body.held_body().is_none()
+                        && self.body.display_share().is_none()
+                        && reference_tolerance.key() == plan_tolerance.key()
+                    {
+                        return Some(reference.clone());
+                    }
+                    #[cfg(test)]
+                    cost_tests::count_plan_mesh();
+                    self.body.mesh_of(&plan).ok().map(Arc::new)
+                }
             })
             .clone()
     }

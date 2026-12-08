@@ -70,9 +70,10 @@ pub(super) fn readers(graph: &Value) -> BTreeMap<String, Vec<String>> {
     reverse.into_iter().map(|(name, readers)| (name, readers.into_iter().collect())).collect()
 }
 
-/// Share the revision's evaluated rows with rendering and completed asynchronous edits.
+/// Share the model revision's evaluated rows with rendering and completed asynchronous edits.
 pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> {
-    if d.listed.as_ref().is_none_or(|(rev, _)| *rev != app.session.revision) {
+    let key = (app.session.document_id.clone(), app.session.model_revision());
+    if d.listed.as_ref().is_none_or(|(listed_key, _)| *listed_key != key) {
         let mut rows = rows(app);
         let graph = app.session.execute("parameters.graph", &json!({})).unwrap_or_default();
         let mut readers = readers(&graph);
@@ -88,7 +89,7 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
                 .collect::<BTreeSet<_>>()
                 .len();
         }
-        d.listed = Some((app.session.revision, Arc::new(rows)));
+        d.listed = Some((key, Arc::new(rows)));
         d.lists += 1;
     }
     let all = d.listed.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
@@ -317,7 +318,7 @@ pub(super) fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut 
     }
     if col == EXPRESSION
         && app.preferences.parameters_apply_live
-        && let Err(error) = check(app, &text, &row.unit)
+        && let Err(error) = check_cached(app, d, &text, &row.unit)
     {
         d.error = Some(error);
         return false;
