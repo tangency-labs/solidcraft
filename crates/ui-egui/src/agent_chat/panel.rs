@@ -4878,7 +4878,15 @@ mod tests {
                 },
             ],
         );
-        let (a_mid, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        let (mut a_mid, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        for _ in 0..60 {
+            let (next, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+            let settled = (next - a_mid).abs() < 0.01 && chat_a.scroll_state.is_none_or(|s| s.velocity().length() < 0.01);
+            a_mid = next;
+            if settled {
+                break;
+            }
+        }
         assert!(a_mid > 0.0 && a_mid < a_bottom - 20.0, "expected scrolled-up chat A offset below {a_bottom}, got={a_mid}");
 
         let mut chat_c = AgentChat::default();
