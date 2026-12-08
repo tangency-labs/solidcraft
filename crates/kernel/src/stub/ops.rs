@@ -1698,3 +1698,36 @@ pub mod loft_blend {
         refused("loft blend section frames")
     }
 }
+
+/// What a search for the largest blend size that fits found, over the stub build's body.
+pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, crate::KernelError>;
+
+/// `chamfer_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Option<f64>) -> Result<FitSearch> {
+    refused("chamfer max why")
+}
+
+/// `chamfer_sides_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<FitSearch> {
+    refused("chamfer sides max why")
+}
+
+/// The stretches of a run that `others` leave open together.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn open_stretches_among(
+    _others: &[&Body],
+    _run: [[f64; 3]; 2],
+    _gap: [f64; 2],
+    _air: [f64; 3],
+    _tol: f64,
+) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
+    refused("open stretches among")
+}

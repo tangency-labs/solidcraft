@@ -826,9 +826,10 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     })
 }
 
-/// What [`largest_that_fits`] found ([`solidcore_ops::FitSearch`]): the largest size it built,
-/// with its result, or (none built) the smallest size it tried and that candidate's own refusal.
-pub type FitSearch = solidcore_ops::FitSearch<Body, KernelError>;
+/// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
+/// largest size it built, with its result, or (none built) the smallest size it tried and that
+/// candidate's own refusal.
+pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelError>;
 
 /// The largest size below `size` (to three significant digits) at which `blend` works, over at
 /// most [`FIT_CANDIDATES`] blends: the kernel's search ([`solidcore_ops::largest_that_fits`]).
@@ -876,7 +877,8 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
-    solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)
+    let s = solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)?;
+    Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
 /// [`fillet_max`] for each group of the edges that may limit each other's radius (sharing a

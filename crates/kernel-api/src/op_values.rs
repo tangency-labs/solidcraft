@@ -514,3 +514,95 @@ pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
 }
+
+/// What a search for the largest blend size that fits found: the largest size it built, with its
+/// result, or (none built) the smallest size it tried and that candidate's own refusal, so a
+/// caller can describe what was tried instead of repeating the first refusal's estimate. `B` is
+/// the kernel's body and `E` its error. A copy of solidcore's `FitSearch`, which the adapter
+/// converts.
+pub struct FitSearch<B, E> {
+    /// The largest size built, with its result.
+    pub found: Option<(f64, B)>,
+    /// When nothing built: the smallest size tried and how it failed.
+    pub smallest_refused: Option<(f64, E)>,
+    /// How many candidates were built or refused (the search's work).
+    pub tried: usize,
+}
+
+/// What the nearest points of two faces held to a section plane are
+/// (`Body::nearest_in_section`). A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SectionNearest {
+    /// Each face's point in the section, within `tol` of its plane, and their distance, settled
+    /// to `tol` (what the points still have to go, at the rate they slow, is no more than `tol`).
+    Found {
+        /// The first face's point, then the second's.
+        points: [[f64; 3]; 2],
+        /// Their distance.
+        gap: f64,
+    },
+    /// A face with no nearest point, or no normal at one (a point off the face).
+    NoAnswer,
+    /// A face that does not reach the section: parallel to it off it, or trimmed short of it.
+    OffSection,
+    /// The points not settled when the kernel's turns ran out: the distance is not established.
+    Unsettled,
+}
+
+/// The arc a run turns along: from the run's first end round `axis` (right-hand rule) by `sweep`
+/// to its second, on the circle about `centre` of `radius`. A copy of solidcore's, which the
+/// adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunArc {
+    /// The circle's centre.
+    pub centre: [f64; 3],
+    /// The unit axis it turns about.
+    pub axis: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
+    /// The angle it turns through, radians, more than 0 and less than a whole turn.
+    pub sweep: f64,
+}
+
+/// How two bodies meet along a [`Contact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    /// An edge of one body on a planar face of the other, in an open inside corner.
+    InsideCorner,
+    /// An edge of each body side by side, the faces beside them flush.
+    Flush,
+}
+
+/// A place where two bodies meet along a straight run or an arc (`Body::contacts_with`), in
+/// record indices. A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    /// Whether it is an inside corner or flush edges.
+    pub kind: ContactKind,
+    /// `(body, face)`, the body 0 or 1 as given. Inside corner: the face the edge lies on, then
+    /// the face beside the edge rising from it. Flush: the two flush faces, body 0's first.
+    pub faces: [(usize, usize); 2],
+    /// `(body, edge)`: the edge lying on the other body (inside corner), body 0's edge (flush).
+    pub edge: (usize, usize),
+    /// The stretch where the bodies meet, its two ends.
+    pub run: [[f64; 3]; 2],
+    /// The arc the run turns along between its ends; None for a straight run.
+    pub arc: Option<RunArc>,
+    /// The gap across the contact at the run's ends; negative where the bodies overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space beside it, for
+    /// `Body::open_stretches` (straight runs only).
+    pub air: [f64; 3],
+}
+
+/// A stretch of a run that a body leaves open (`Body::open_stretches`). A copy of solidcore's,
+/// which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenStretch {
+    /// Where it starts and ends along the run, from 0 at its first end to 1 at its second.
+    pub t: [f64; 2],
+    /// Its two ends on the run.
+    pub run: [[f64; 3]; 2],
+    /// The gap at its two ends, taken along the run from the run's own.
+    pub gap: [f64; 2],
+}

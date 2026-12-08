@@ -144,8 +144,9 @@ pub use solidcraft_kernel_api::heal_preference::{
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
-    Boundary, ExtendMode, FaceOffset, Frame, Growth, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MeetingEdge,
-    OffsetFrom, RadiusSpline, RepairOptions, Ruled, RuledCorners, RuledMode, SpaceLoftSection, Taper, UntrimHoles,
+    Boundary, Contact, ContactKind, ExtendMode, FaceOffset, Frame, Growth, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape,
+    LoftShown, MeetingEdge, OffsetFrom, OpenStretch, RadiusSpline, RepairOptions, Ruled, RuledCorners, RuledMode, RunArc, SectionNearest,
+    SpaceLoftSection, Taper, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
