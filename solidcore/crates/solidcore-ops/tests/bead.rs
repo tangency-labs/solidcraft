@@ -1455,6 +1455,97 @@ fn joints_meeting_end_to_end_are_one_stretch() {
     assert_eq!(stretches(&ring, 1e-6), (1, 6.0));
 }
 
+/// Which toes lie over a hole (#24180 W19 item 2): a web on a base with a hole through it under
+/// the base's leg (x from 40 to 44, y from 41 to 49), legs 6. Two parts, their faces picked: the
+/// bead is built over the hole (the triangle along 100), and [`holes_under`] names the base, the
+/// second part, for the one joint; over a span past the hole (from 0.6 to 1 of the joint) it
+/// names none. One body, the same joint as a run: its bead is built over the hole too, the
+/// triangle to the accuracy of its closed form, and the body itself is named.
+#[test]
+fn holes_under_names_the_part_with_a_hole_under_its_toe() {
+    use solidcore_ops::bead::{holes_under, HoleUnder};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let holed = || {
+        let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+        let hole = make_box([40.0, 41.0, -1.0], [4.0, 8.0, 12.0]).unwrap();
+        boolean(base, hole, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let web = || make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let triangle = LEG * LEG / 2.0 * LENGTH;
+
+    let (w, base) = (web(), holed());
+    let (side, web_order) = record_face_at(&w, [45.0, 50.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let meet = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    });
+    let bead = weld_among(&parts, &[meet], 0.0, &[], [End::Square; 2]).unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - triangle).abs() <= 1e-3, "{v}");
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 1 }]
+    );
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[[0.6, 1.0]]).unwrap(),
+        []
+    );
+
+    let one = boolean(web(), holed(), BooleanOp::Union).unwrap().unwrap();
+    let (edge, order) = record_edge_at(&one, [45.0, 20.0, 10.0]);
+    let (side, _) = record_face_at(&one, [45.0, 20.0, 30.0]);
+    let (top, _) = record_face_at(&one, [20.0, 10.0, 10.0]);
+    let run = Run {
+        edge,
+        faces: Some([side, top]),
+        size: Size::Legs([LEG, LEG]),
+    };
+    let bead = weld_body(&one, &order, &[run], 0.0, &[], [End::Square; 2]).unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - triangle).abs() <= 1e-6 * triangle, "{v}");
+    assert_eq!(
+        holes_under(&[(&one, &order)], &[Placed::Run { part: 0, run }], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 0 }]
+    );
+}
+
+/// One body whose station toe lands inside a hole (x from 38 to 44, y from 44 to 56): the exact
+/// flat bead's own toe check ignores the hole too, so the exact bead is built, not left to the
+/// foot blend's fitted net. A convex face 1 high tells them apart: over the hole it is the same
+/// bead as on the body with no hole, to rounding.
+#[test]
+fn one_body_keeps_its_exact_bead_over_a_hole() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let body = |hole: bool| {
+        let mut base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+        if hole {
+            let cut = make_box([38.0, 44.0, -1.0], [6.0, 12.0, 12.0]).unwrap();
+            base = boolean(base, cut, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+        boolean(web, base, BooleanOp::Union).unwrap().unwrap()
+    };
+    let convex = |one: &Body| {
+        let (edge, order) = record_edge_at(one, [45.0, 20.0, 10.0]);
+        let (side, _) = record_face_at(one, [45.0, 20.0, 30.0]);
+        let (top, _) = record_face_at(one, [20.0, 10.0, 10.0]);
+        let run = Run {
+            edge,
+            faces: Some([side, top]),
+            size: Size::Legs([LEG, LEG]),
+        };
+        weld_body(one, &order, &[run], 1.0, &[], [End::Square; 2])
+            .unwrap()
+            .volume(1e-12)
+            .unwrap()
+    };
+    let (holed, whole) = (convex(&body(true)), convex(&body(false)));
+    assert!((holed - whole).abs() <= 1e-9 * whole, "{holed} {whole}");
+}
+
 /// A turn of a test part: its name, the turn (rows the images of x, y and z) and the shift.
 type Turn = (&'static str, [[f64; 3]; 3], [f64; 3]);
 

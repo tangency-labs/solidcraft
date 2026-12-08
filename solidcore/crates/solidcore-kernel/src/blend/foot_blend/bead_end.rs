@@ -135,16 +135,16 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
             'loops: for (l, rim) in inner {
                 match compute_loop_orientation(k, copy, face, l, None, false) {
                     Ok(OrientType::Opposite) => {}
-                    Ok(_) => continue,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => continue,
+                    // another orientation, or one not read: not a hole
+                    Ok(_) | Err(_) => continue,
                 }
                 for eu in rim {
                     match is_convex_radial_sector(k, copy, eu, HOLE_RIM_SAMPLES, true, 0.0) {
                         Ok(true) => {}
-                        Ok(false) => continue 'loops,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => continue 'loops,
+                        // a concave rim edge (a boss), or one not read: not a hole
+                        Ok(false) | Err(_) => continue 'loops,
                     }
                 }
                 holes.push(l);
