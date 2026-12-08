@@ -1396,11 +1396,8 @@ impl Running {
         } else {
             0
         };
-        let sparse_checkpoint_passes = if work.regrade.is_none() {
-            work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options))
-        } else {
-            None
-        };
+        let sparse_checkpoint_passes =
+            if work.regrade.is_none() { work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options)) } else { None };
         let checkpoints = (|| {
             let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
