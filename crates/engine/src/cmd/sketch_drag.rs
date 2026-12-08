@@ -618,6 +618,18 @@ impl Dragged {
     }
 }
 
+/// Move a dragged entity straight to `to` in one step, for a sketch on a curved face: there are
+/// no held solves (the surface solver runs once after this), so a surface drag is the honest
+/// chart move the frame gives, refused rather than fudged when the face does not carry it. A
+/// locked entity, or one that cannot move, is left where it is (`reached` 0).
+pub(super) fn surface_drag(sk: &mut Sketch, e: Ent, with: &[Ent], from: Vec2, to: Vec2) -> Dragged {
+    let path = if with.is_empty() { plan(sk, e, from, to) } else { plan_group(sk, e, with, to - from) };
+    let Some((path, _hold)) = path else { return Dragged::default() };
+    let moving: Vec<(usize, Vec2)> = path.points().filter_map(|q| Some((q, sk.point(q)?))).collect();
+    path.apply(sk, 1.0);
+    Dragged { reached: 1.0, moving, line_grab: None, retry: false }
+}
+
 /// The grabbed position in a line's frame, retained through rotation and constraint correction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LineGrab {

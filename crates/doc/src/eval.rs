@@ -1031,6 +1031,53 @@ impl SketchFrame<'_> {
             SketchFrame::Surface { chart, .. } => Some(chart.region(p.x, p.y)),
         }
     }
+
+    /// Lift a chart/plane polyline to 3D for drawing. A plane's points go straight through it;
+    /// a surface's chart points are sampled by metric length first and each sample taken through
+    /// the surface a hair along its normal, so a straight chart segment draws as a curve that
+    /// follows the face instead of a chord through the body ([`lift_chart_polyline`]).
+    #[must_use]
+    pub fn lift_polyline(&self, pts: &[Vec2]) -> Vec<Vec3> {
+        match self {
+            SketchFrame::Plane(plane) => pts.iter().map(|p| plane.to_world(*p)).collect(),
+            SketchFrame::Surface { chart, .. } => lift_chart_polyline(chart, pts).into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect(),
+        }
+    }
+}
+
+/// The surface lift of a chart polyline: each segment split by its metric length, each sample
+/// taken through the surface and lifted a hair (0.02 mm) along the face's normal, so it reads
+/// in front of the face instead of fighting it for depth. A polyline with fewer than two points
+/// lifts to what its points give (an empty one to nothing), so callers drawing segments can rely
+/// on the result's points.
+pub(crate) fn lift_chart_polyline(chart: &kernel::surface_chart::SurfaceChart<'_>, pts: &[Vec2]) -> Vec<[f64; 3]> {
+    let mut samples: Vec<[f64; 3]> = Vec::new();
+    for pair in pts.windows(2) {
+        let [a, b] = pair else { continue };
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let steps = match chart.metric(a.x, a.y) {
+            Some(m) => {
+                let length = (m.e * dx * dx + 2.0 * m.f * dx * dy + m.g * dy * dy).max(0.0).sqrt();
+                (length / 0.5).ceil().clamp(1.0, 64.0) as usize
+            }
+            None => 16,
+        };
+        for k in 0..steps {
+            let t = k as f64 / steps as f64;
+            let (x, y) = (a.x + dx * t, a.y + dy * t);
+            if let Some(point) = chart.point(x, y) {
+                samples.push(chart.normal(x, y).map_or(point, |n| [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]));
+            }
+        }
+    }
+    if let Some(last) = pts.last().and_then(|p| {
+        chart
+            .point(p.x, p.y)
+            .map(|point| chart.normal(p.x, p.y).map_or(point, |n| [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]))
+    }) {
+        samples.push(last);
+    }
+    samples
 }
 
 /// One more placement of a component's sketch than the one it is drawn and edited at: where the
@@ -23491,40 +23538,7 @@ fn eval_feature_kind(
             // follows the face instead of cutting a chord through the body.
             let mut lines = Vec::new();
             for index in 0..solved.curves.len() {
-                let chart_points = solved.polyline(index);
-                let mut samples: Vec<[f64; 3]> = Vec::new();
-                for pair in chart_points.windows(2) {
-                    let [a, b] = pair else { continue };
-                    let (dx, dy) = (b.x - a.x, b.y - a.y);
-                    let steps = match chart.metric(a.x, a.y) {
-                        Some(m) => {
-                            let length = (m.e * dx * dx + 2.0 * m.f * dx * dy + m.g * dy * dy).max(0.0).sqrt();
-                            (length / 0.5).ceil().clamp(1.0, 64.0) as usize
-                        }
-                        None => 16,
-                    };
-                    for k in 0..steps {
-                        let t = k as f64 / steps as f64;
-                        let (x, y) = (a.x + dx * t, a.y + dy * t);
-                        if let Some(point) = chart.point(x, y) {
-                            // Lifted a hair along the face's normal: a curve lying exactly on the
-                            // surface fights it for depth and draws as a dashed flicker.
-                            let offset = chart.normal(x, y).map_or(point, |n| {
-                                [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]
-                            });
-                            samples.push(offset);
-                        }
-                    }
-                }
-                if let Some(last) = chart_points.last().and_then(|p| {
-                    chart.point(p.x, p.y).map(|point| {
-                        chart.normal(p.x, p.y).map_or(point, |n| {
-                            [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]
-                        })
-                    })
-                }) {
-                    samples.push(last);
-                }
+                let samples = lift_chart_polyline(&chart, &solved.polyline(index));
                 if samples.len() >= 2 {
                     lines.push(samples);
                 }

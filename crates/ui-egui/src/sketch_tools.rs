@@ -2588,6 +2588,14 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     let Some(sid) = active_sketch(app) else { return };
     let st = crate::open_meshing::session_world(&app.session);
+    // A sketch on a curved face: the same preview, lifted through the chart in samples (a
+    // straight chart segment draws as a curve that follows the face).
+    if let Some(frame) = app.session.doc.sketch_frame(&st, sid)
+        && let solidcraft_engine::doc::SketchFrame::Surface { .. } = &frame
+    {
+        preview_surface(app, t, &frame, painter, proj);
+        return;
+    }
     let Some(ss) = st.sketch(sid) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = solidcraft_theme::Tokens::get();
@@ -2675,6 +2683,47 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        }
+    }
+}
+
+/// The preview drawn while a tool is mid-draw on a sketch on a curved face: the same rubber band
+/// and radius preview the plane path draws, but every chart polyline is lifted through the frame
+/// in samples, so a straight chart segment draws as a curve that follows the face instead of a
+/// chord through the body.
+fn preview_surface(app: &SolveApp, t: &Tool, frame: &solidcraft_engine::doc::SketchFrame<'_>, painter: &egui::Painter, proj: &Proj) {
+    let tk = solidcraft_theme::Tokens::get();
+    let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // The cursor ring at the hover's chart point, lifted to the surface.
+    if !crate::tools::is_constraint_pick_tool(t)
+        && let Some((hp, snap)) = &t.hover
+        && let Some(sp) = frame.to_world(*hp).and_then(|world| proj.to_screen(world))
+    {
+        painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, stroke);
+    }
+    let faint = Stroke::new(1.0, tk.sketch_accent.gamma_multiply(0.6));
+    let mode = crate::sketch_palette::mode(app);
+    // The committed segments of the tool, then the rubber band from its last point to the cursor.
+    for w in t.pts.windows(2) {
+        crate::tools::paint_sketch_path(&frame.lift_polyline(&[w[0].0, w[1].0]), mode, 0.0, painter, proj, faint);
+    }
+    if let (Some(last), Some((h, _))) = (t.pts.last(), t.hover.as_ref()) {
+        crate::tools::paint_sketch_path(&frame.lift_polyline(&[last.0, *h]), mode, 0.0, painter, proj, stroke);
+    }
+    // The circle/arc/slot radius preview the plane path draws from `preview_curve`, lifted curve
+    // by curve through the chart.
+    if let Some(hover) = t.hover.as_ref()
+        && let Some(curve) = crate::tools::preview_curve(
+            t,
+            crate::sketch_dims::shown(app, t, hover),
+            None,
+            crate::sketch_dims::locked_value(app, t, "Rho"),
+            crate::sketch_dims::locked_value(app, t, "Width"),
+        )
+    {
+        for index in 0..curve.curves.len() {
+            let polyline: Vec<Vec2> = curve.polyline(index);
+            crate::tools::paint_sketch_path(&frame.lift_polyline(&polyline), mode, 0.0, painter, proj, stroke);
         }
     }
 }

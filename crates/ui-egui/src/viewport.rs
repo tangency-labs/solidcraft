@@ -915,9 +915,16 @@ fn picture_far(app: &SolveApp, cam: &Camera) -> f64 {
 }
 
 /// Sketches drawn in the viewport: the active one, and finished ones not yet used by a feature.
+/// Sketches on curved faces are included too: they are shown and picked the same way, their ids
+/// simply resolve to a chart rather than a plane in the code below.
 pub(crate) fn visible_sketches(app: &SolveApp) -> Vec<u64> {
     let st = crate::open_meshing::shown_world(app);
-    st.sketches.iter().filter(|s| solidcraft_engine::view::sketch_shown(&app.session, s.feature)).map(|s| s.feature).collect()
+    st.sketches
+        .iter()
+        .filter(|s| solidcraft_engine::view::sketch_shown(&app.session, s.feature))
+        .map(|s| s.feature)
+        .chain(st.surface_sketches.iter().filter(|s| solidcraft_engine::view::sketch_shown(&app.session, s.feature)).map(|s| s.feature))
+        .collect()
 }
 
 /// The other placements of a component sketch it is drawn at: each copy of its part that is
@@ -5667,6 +5674,30 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         hits.extend(mids.hits());
     }
+    // A sketch on a curved face: its line midpoints pick the same way, lifted through the chart.
+    if include_midpoints
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && let Some(sid) = crate::sketch_view::active_sketch(app)
+        && let Some(ss) = st.surface_sketch(sid)
+        && let Some(frame) = app.session.doc.sketch_frame(&st, sid)
+    {
+        let mut mids = Near::new(all);
+        for (i, curve) in ss.sketch.curves.iter().enumerate() {
+            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+                continue;
+            }
+            if let Some(at) = crate::selection::line_midpoint(&ss.sketch, i)
+                && let Some(screen) = frame.to_world(at).and_then(|world| proj.to_screen(world))
+            {
+                let distance = screen.distance(pos);
+                if distance < 8.0 {
+                    mids.offer(distance, Hit::SketchMidpoint { sketch: sid, id: curve.id.clone(), at });
+                }
+            }
+        }
+        hits.extend(mids.hits());
+    }
     // Sketch points of the active sketch (of every shown sketch while a command takes points,
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
@@ -5783,6 +5814,29 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // Sketch points of sketches on curved faces: their chart points lifted through the frame (no
+    // plane), point snap only. A surface sketch has no 3D wires or spline guides, so there are
+    // none of the planar loop's extra cases.
+    for sid in point_sketches.iter().copied() {
+        let Some(ss) = st.surface_sketch(sid) else { continue };
+        if move_points && ss.sketch.view.hide_points {
+            continue;
+        }
+        let Some(frame) = app.session.doc.sketch_frame(&st, sid) else { continue };
+        let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
+        let locked = ss.sketch.locked_points();
+        for (p, locked) in ss.sketch.points.iter().zip(locked.iter().copied()) {
+            if !visible.takes(p) {
+                continue;
+            }
+            let Some(sp) = frame.to_world(p.pos).and_then(|world| proj.to_screen(world)) else { continue };
+            let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+            let rank = (dd, prefer_free && locked);
+            if dd < 8.0 && best.wants(rank) {
+                best.offer(rank, Hit::SketchPoint { sketch: sid, id: p.id.clone(), at: p.pos });
+            }
+        }
+    }
     // A joint's origin also takes the points of component sketches on the other copies of their
     // parts shown: picked there, the joint holds that copy (each copy shows its part's sketches).
     if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) && !crate::render_workspace::active(app) {
@@ -5895,6 +5949,48 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     if wants_c || wants_s {
                         let point = ray_segment_closest(o, d, seg[0].1, seg[1].1);
                         let hit = Hit::SketchCurve { sketch: sid, id: w.id.clone(), straight, point, ink_frame: None };
+                        if wants_c {
+                            bestc.offer((tier, dd), hit.clone());
+                        }
+                        if wants_s {
+                            best_straight.offer((tier, dd), hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sketch curves of sketches on curved faces: their chart samples are already lifted to the
+    // body (one polyline per curve, `SolvedSurfaceSketch::lines`), so the screen test runs on
+    // the drawn polylines directly — no plane, no re-sampling.
+    for sid in sketches.iter().copied().filter(|_| !crate::render_workspace::active(app)) {
+        let Some(ss) = st.surface_sketch(sid) else { continue };
+        let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        let bonus = if active { 2.0 } else { 0.0 };
+        let tier = u8::from(!active);
+        for (i, c) in ss.sketch.curves.iter().enumerate() {
+            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+                continue;
+            }
+            let straight = matches!(c.kind, CurveKind::Line { .. });
+            let helper = if c.construction || c.centerline { 0.5 } else { 0.0 };
+            let Some(part) = ss.lines.get(i) else { continue };
+            let pts: Vec<(Pos2, Vec3)> = part
+                .iter()
+                .filter_map(|q| {
+                    let q = Vec3::new(q[0], q[1], q[2]);
+                    proj.to_screen(q).map(|sp| (sp, q))
+                })
+                .collect();
+            for w in pts.windows(2) {
+                let dd = seg_dist(pos, w[0].0, w[1].0) - bonus + helper;
+                if dd < 6.0 {
+                    curve_near = curve_near.min(dd);
+                    let wants_c = bestc.wants((tier, dd));
+                    let wants_s = wants_straight_line && straight && best_straight.wants((tier, dd));
+                    if wants_c || wants_s {
+                        let point = ray_segment_closest(o, d, w[0].1, w[1].1);
+                        let hit = Hit::SketchCurve { sketch: sid, id: c.id.clone(), straight, point, ink_frame: None };
                         if wants_c {
                             bestc.offer((tier, dd), hit.clone());
                         }
@@ -10619,10 +10715,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_some()
         && !held
     {
+        // The raw sketch point under the pointer: the plane's, or a surface sketch's chart point
+        // (off the face it is `None`, so a surface drag refuses to leave the face rather than
+        // clamping back onto it).
         let on_plane = |app: &SolveApp, p: Pos2| {
-            let ss = crate::sketch_view::active_sketch(app).and_then(|sid| crate::open_meshing::shown_world(app).sketch(sid).cloned())?;
-            let (o, d) = proj.ray(p);
-            ss.plane.intersect_ray(o, d).map(|w| ss.plane.to_local(w))
+            let sid = crate::sketch_view::active_sketch(app)?;
+            let st = crate::open_meshing::shown_world(app);
+            let frame = app.session.doc.sketch_frame(&st, sid)?;
+            match frame {
+                solidcraft_engine::doc::SketchFrame::Plane(plane) => {
+                    let (o, d) = proj.ray(p);
+                    plane.intersect_ray(o, d).map(|w| plane.to_local(w))
+                }
+                solidcraft_engine::doc::SketchFrame::Surface { .. } => surface_cursor(app, &proj, p, &frame, sid),
+            }
         };
         // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
         // (before the dimension's lines, which end on the geometry they measure), as for clicks.
@@ -12812,6 +12918,64 @@ fn paint_device_pivot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
+/// The points of the active sketch on a curved face, drawn as a planar sketch's are: the
+/// origin ring, determined/free point squares (or a construction point's outline) and the
+/// selection ring. Lifted through the chart (no plane); a surface sketch has no profiles, wires
+/// or spline guides to draw.
+fn draw_surface_sketch_points(app: &SolveApp, sid: u64, st: &solidcraft_engine::doc::ModelState, painter: &egui::Painter, proj: &Proj) {
+    let t = Tokens::get();
+    let Some(ss) = st.surface_sketch(sid) else { return };
+    let Some(frame) = app.session.doc.sketch_frame(st, sid) else { return };
+    let sk = &ss.sketch;
+    let locked = sk.locked_points();
+    let virtual_corners: Vec<usize> = sk.virtual_corners().into_iter().map(|(i, _)| i).collect();
+    let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
+    let selected: std::collections::HashSet<_> = app
+        .highlighted()
+        .iter()
+        .filter_map(|item| {
+            // A selected circle or arc keeps its centre marked even after its hover sleeps.
+            let curve = match item {
+                Sel::SketchCurve { id, sketch } if sketch.is_none_or(|owner| owner == sid) => Some(id),
+                Sel::ExternalSketchCurve { id, sketch } if *sketch == sid => Some(id),
+                _ => None,
+            };
+            if let Some(id) = curve {
+                return match sk.curves.get(sk.curve_index(id)?)?.kind {
+                    CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } => Some(c),
+                    _ => None,
+                };
+            }
+            crate::sketch_modify_ui::point_id(&app.session, item).and_then(|id| sk.resolve_point(id))
+        })
+        .collect();
+    for (i, p) in sk.points.iter().enumerate() {
+        if !visible.takes(p) {
+            continue;
+        }
+        let hidden = (sk.view.hide_points && i != 0) || (sk.view.hide_projected && p.link.is_some());
+        let Some(sp) = frame.to_world(p.pos).and_then(|world| proj.to_screen(world)).filter(|_| !hidden) else { continue };
+        let det = ss.report.point_determined.get(i).copied().unwrap_or(false);
+        let c = if p.link.is_none() && locked.get(i).copied().unwrap_or(false) {
+            t.sketch_locked
+        } else if det {
+            t.sketch_point
+        } else {
+            t.sketch_point_free
+        };
+        if i == 0 {
+            painter.circle(sp, 3.5, Color32::from_rgb(240, 200, 60), Stroke::new(1.0, t.body_edge));
+        } else if virtual_corners.binary_search(&i).is_ok() || p.construction {
+            painter.rect_stroke(Rect::from_center_size(sp, vec2(6.0, 6.0)), 0.0, Stroke::new(1.2, c), egui::StrokeKind::Middle);
+        } else {
+            painter.rect_filled(Rect::from_center_size(sp, vec2(5.0, 5.0)), 0.0, c);
+        }
+        if selected.contains(&i) {
+            painter.circle_stroke(sp, 6.0, Stroke::new(2.0, t.sel_edge));
+        }
+    }
+}
+
 fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let st = crate::open_meshing::shown_world(app);
@@ -12851,6 +13015,13 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
     }
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
+    // A sketch on a curved face: its points are drawn and selected as a planar sketch's are,
+    // lifted through the chart. No profiles, wires or spline guides apply, so nothing after the
+    // points is drawn for it.
+    if st.sketch(sid).is_none() {
+        draw_surface_sketch_points(app, sid, &st, painter, proj);
+        return;
+    }
     // While a dimension's value is typed, its points where that value puts them.
     let st = crate::dim_view::preview_world(app).unwrap_or(st);
     let Some(ss) = st.sketch(sid) else { return };

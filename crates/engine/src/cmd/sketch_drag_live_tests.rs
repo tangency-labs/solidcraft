@@ -56,6 +56,18 @@ fn determined_pattern_geometry_does_not_attempt_conflicting_held_solves() {
     assert!((pt(&s, "l1.start").dist(pt(&s, "l1.end")) - 3.0).abs() < 1e-6);
 }
 
+/// The index of the one curved face of the first body that holds `point` (a cylinder's wall).
+fn curved_face_at(s: &Session, point: [f64; 3]) -> usize {
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    body.faces_within(Vec3::new(point[0], point[1], point[2]), 0.5)
+        .expect("the body's faces")
+        .into_iter()
+        .map(|(index, _)| index)
+        .find(|index| body.planar_face(*index).is_none())
+        .expect("the wall")
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -531,4 +543,51 @@ fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
         let start = pt(&s, "l1.start");
         assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
+}
+
+/// A sketch on a curved face is dragged in its chart: `sketch.drag` writes chart coordinates
+/// through the frame (never a plane), the lifted curves stay on the wall, and a drop that leaves
+/// the face is refused rather than clamped back onto it.
+#[test]
+fn a_surface_sketch_point_drags_in_chart_coordinates_and_refuses_a_drop_off_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Wall"}));
+    let wall = curved_face_at(&s, [5.0, 0.0, 5.0]);
+    let sketch = run(&mut s, "sketch.create", json!({"plane": {"body": "Wall", "index": wall, "face": [5.0, 0.0, 5.0]}}))["sketch"]
+        .as_u64()
+        .expect("a surface sketch");
+    assert!(matches!(s.doc.feature(sketch).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::SurfaceSketch { .. })));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 1.0], [2.0, 1.0]]}));
+    let before = sketch_of(&s);
+    let line = before.curves.first().expect("the line").clone();
+    let end_id = format!("{}.end", line.id);
+    let end_before = match line.kind {
+        solidcraft_sketch::CurveKind::Line { b, .. } => before.point(b).expect("the end position"),
+        _ => panic!("a line"),
+    };
+    // Drag the end to (2, 3) in chart coordinates: its chart position follows, no plane involved.
+    let d = run(&mut s, "sketch.drag", json!({"entity": end_id, "from": [end_before.x, end_before.y], "to": [2.0, 3.0], "live": true}));
+    assert_eq!(d["reached"], json!(1.0), "{d}");
+    let after = sketch_of(&s);
+    let end_after = match after.curves.first().expect("the line").kind.clone() {
+        solidcraft_sketch::CurveKind::Line { b, .. } => after.point(b).expect("the end position"),
+        _ => panic!("a line"),
+    };
+    assert!((end_after.x - 2.0).abs() < 1e-9 && (end_after.y - 3.0).abs() < 1e-9, "{end_after:?}");
+    // The lifted curve stays on the wall (radius 5, plus the 0.02 mm lift that keeps a drawn
+    // curve from z-fighting the face): the drag lifted through the chart, not a plane.
+    let lines = s.model.state().surface_sketch(sketch).map(|solved| solved.lines.clone()).expect("a solved surface sketch");
+    for line in &lines {
+        for point in line {
+            let radius = (point[0] * point[0] + point[1] * point[1]).sqrt();
+            assert!((5.0 - 1e-6..=5.03).contains(&radius), "off the wall: {point:?}");
+        }
+    }
+    // A drop far past the face is refused (never clamped back onto it), and the sketch is unchanged.
+    let refused = s.execute("sketch.drag", &json!({"entity": end_id, "from": [2.0, 3.0], "to": [100.0, 100.0], "live": false}));
+    let message = match refused {
+        Err(error) => error.to_string(),
+        Ok(value) => panic!("a drop off the face must be refused: {value}"),
+    };
+    assert!(message.contains("leaves the face"), "{message}");
 }

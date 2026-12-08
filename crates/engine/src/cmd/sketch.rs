@@ -43,7 +43,7 @@ pub(super) mod face;
 use super::sketch_store;
 pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
-use drag::drag_entity;
+use drag::{drag_entity, surface_drag};
 
 /// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
@@ -6558,6 +6558,12 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         return Ok((result, None));
     }
     let id = sketch_store::target(s, p, cmd)?;
+    // A sketch on a curved face is dragged in its chart: set the entity to `to` in chart
+    // coordinates, solve it on the surface, and refuse a drop that leaves the face. There are
+    // no held solves to keep, so a live frame solves once, as the gesture's end does.
+    if matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::SurfaceSketch { .. })) {
+        return surface_drag_frame(s, p, cmd, id, to, from);
+    }
     // The sketch's report as last evaluated: a live frame keeps its degrees of freedom.
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
@@ -6602,6 +6608,95 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         DragResult { sketch: rep.as_ref().map(solve_info), reached: d.reached, at: [at.x, at.y], retry: d.retry, param_warnings: Vec::new() },
     )?;
     Ok((out, rep.filter(|_| live).map(|report| crate::LiveEdit { sketch: id, report })))
+}
+
+/// `sketch.drag` of a sketch on a curved face: move the entity to `to` in its chart, solve it
+/// intrinsically and refuse a drop that leaves the face (never clamp it). The chart coordinates
+/// come straight from the frame, so a surface sketch never reads a plane. A live frame is the
+/// same as the gesture's end here, so the model is refreshed the same way either way.
+fn surface_drag_frame(s: &mut Session, p: &Value, cmd: &str, id: u64, to: Vec2, from: Vec2) -> Result<(Value, Option<crate::LiveEdit>)> {
+    let mut doc = (*s.doc).clone();
+    let surface = match doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::SurfaceSketch { surface, .. }) => surface.clone(),
+        _ => return Err(bad(cmd, format!("feature {id} is not a surface sketch"))),
+    };
+    let mut sk = sketch_store::read(&doc, id)?.clone();
+    let state = s.model.state();
+    let chart = match doc.surface_attachment(&surface, &state) {
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Healthy { chart, .. } => chart,
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Lost { message } => return Err(EngineError::Other(message)),
+    };
+    // The entity to move, and its selection companions, found before any point moves.
+    let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
+    let e = ent(&sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
+    let with = match p.get("with") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let ids = v.as_array().ok_or_else(|| bad(cmd, "`with` must be a list of sketch point or curve ids"))?;
+            if ids.len() > sk.points.len() + sk.curves.len() {
+                return Err(bad(cmd, "`with` lists more entities than the sketch has"));
+            }
+            ids.iter()
+                .map(|v| {
+                    let r = v.as_str().ok_or_else(|| bad(cmd, "`with` must be a list of sketch point or curve ids"))?;
+                    ent(&sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+    let d = surface_drag(&mut sk, e, &with, from, to);
+    // Across a periodic chart direction a line has many images: take the one nearest its start,
+    // so the drawn line goes the short way round the seam (as a drawn line does).
+    if let Some(period) = chart.period()[0] {
+        for curve in &sk.curves {
+            let CurveKind::Line { a, b } = curve.kind else { continue };
+            let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
+            let turns = ((pb.x - pa.x) / period).round();
+            if turns != 0.0
+                && let Some(point) = sk.points.get_mut(b)
+            {
+                point.pos.x -= turns * period;
+            }
+        }
+    }
+    // A drop is only meaningful where the surface carries it: a point or a curve past the face's
+    // edge is refused here, never clamped back onto the face.
+    for (index, point) in sk.points.iter().enumerate() {
+        if !chart.in_domain(point.pos.x, point.pos.y) || chart.region(point.pos.x, point.pos.y) != crate::doc::kernel::surface_chart::Region::OnFace {
+            return Err(EngineError::Other(format!("point `{}` leaves the face", sk.points[index].id)));
+        }
+    }
+    for index in 0..sk.curves.len() {
+        for point in sk.polyline(index) {
+            if !chart.in_domain(point.x, point.y) || chart.region(point.x, point.y) != crate::doc::kernel::surface_chart::Region::OnFace {
+                return Err(EngineError::Other("the curve leaves the face".into()));
+            }
+        }
+    }
+    let mut solved = sk.clone();
+    let report = solidcraft_sketch::surface::surface_solve(&mut solved, &*chart).map_err(|refusal| EngineError::Other(refusal.message()))?;
+    if !report.solved() {
+        return Err(EngineError::Other(match report.refused.as_ref() {
+            Some(refusal) => refusal.message(),
+            None => "the sketch does not solve after the drag".into(),
+        }));
+    }
+    sketch_store::checked(&solved)?;
+    sketch_store::write(&mut doc, id, solved)?;
+    s.set_doc(doc);
+    let sk = sketch_store::read(&s.doc, id)?;
+    let at = d.at(sk, from, to);
+    let out = reply(
+        cmd,
+        DragResult {
+            sketch: Some(SketchSolve { solved: true, dof: report.dof, planar_dof: None, wires_solved: None }),
+            reached: d.reached,
+            at: [at.x, at.y],
+            retry: d.retry,
+            param_warnings: Vec::new(),
+        },
+    )?;
+    Ok((out, None))
 }
 
 /// Ends a live drag: the snap constraint it let go on, if any, then one evaluation of the model.
