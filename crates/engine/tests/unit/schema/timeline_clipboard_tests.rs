@@ -7,7 +7,7 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 fn warn_session() -> Session {
-    Session { param_check: ParamCheck::Warn, ..Session::default() }
+    crate::schema::tests::session_at(ParamCheck::Warn)
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -109,7 +109,7 @@ fn paste_strict_keeps_todays_errors() {
             let mut p = case.clone();
             p["from_design"] = json!(design);
             let error = |level: ParamCheck| {
-                let mut s = Session { param_check: level, ..Session::default() };
+                let mut s = crate::schema::tests::session_at(level);
                 plate(&mut s);
                 s.foreign_copy = source.foreign_copy.clone();
                 run(&mut s, "timeline.copy", json!({"features": ["S"]}));
@@ -393,7 +393,12 @@ fn add_and_export_replies_match_the_output_schema() {
     if std::env::var_os(RELATIVE_CHILD).is_none() {
         let here = temp_folder();
         let out = std::process::Command::new(std::env::current_exe().unwrap_or_else(|e| panic!("{e}")))
-            .args(["--exact", "schema::timeline_clipboard::tests::add_and_export_replies_match_the_output_schema", "--test-threads=1", "--nocapture"])
+            .args([
+                "--exact",
+                "unit::schema::timeline_clipboard::tests::add_and_export_replies_match_the_output_schema",
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .current_dir(here.path())
             .env(RELATIVE_CHILD, "1")
             .output()
