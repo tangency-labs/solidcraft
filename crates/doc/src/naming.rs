@@ -1520,7 +1520,7 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
-pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1640,7 +1640,7 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
     let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
         // Exact B-rep match: when records were preserved directly without a STEP round-trip,
         // face indices agree 1:1 with no tessellation or spatial lookup needed.
-        if let Some(exact) = solids.iter().filter(|b| b.body.record() == read.body.record()).max_by_key(|b| b.name == read.name) {
+        if let Some(exact) = solids.iter().filter(|b| b.body.same_content(&read.body)).max_by_key(|b| b.name == read.name) {
             if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
                 return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
             }
@@ -2212,8 +2212,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);

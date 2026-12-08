@@ -29,10 +29,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
-use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::Sketch;
 
 use crate::drawing::dimension::{check_edge, check_face};
@@ -176,6 +176,15 @@ pub struct ModelDatum {
     /// The middle of its box's lower side, in millimetres on its plane.
     pub at: [f64; 2],
     pub letters: String,
+}
+
+/// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
+/// none when the name finds no face or several.
+pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
+    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
+        [face] => Some(*face),
+        _ => None,
+    }
 }
 
 fn is_zero(v: &f64) -> bool {

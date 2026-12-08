@@ -50,6 +50,7 @@ mod color;
 mod compare;
 mod confirm;
 pub mod container;
+pub mod continuity;
 mod dash;
 mod details;
 mod disclosure;

@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
+pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -142,4 +142,18 @@ pub fn meet_read(parts: &[&Body], meet: &Meet) -> Result<Option<MeetRead>> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
     guard(WHAT, || solidcore_ops::bead::meet_read(&pairs, meet).map_err(kernel_error))
+}
+
+/// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` (record
+/// indices; one part twice for a joint of one body) meet at `at`, a point of both within `reach`,
+/// as a T joint: one part's foot ends inside the other's face, either way round, where a corner
+/// joint's part ends at it ([`solidcore_ops::bead::is_tee`]). Read on the parts' exact faces and
+/// material, no mesh.
+///
+/// # Errors
+/// An index past its list, a mesh part, the kernel's errors.
+pub fn is_tee(parts: &[&Body], bodies: [usize; 2], faces: [usize; 2], at: [f64; 3], reach: f64) -> Result<bool> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    guard(WHAT, || solidcore_ops::bead::is_tee(&pairs, bodies, faces, at, reach).map_err(kernel_error))
 }

@@ -10,9 +10,9 @@
 //! box's side, where the outer loop's polygon closes. Every iso line of a closed surface is
 //! therefore one line across the box, cut where it crosses the loops.
 
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -42,7 +42,7 @@ pub struct IsoLine {
 /// A face's surface and its loops in (u, v), read once for any number of iso lines.
 pub(crate) struct FaceTrims<'a> {
     surface: &'a brep::Surface,
-    eval: SurfaceEval,
+    eval: ExactSurface,
     pub(crate) domain: [[f64; 2]; 2],
     spans: Vec<TrimSpan<'a>>,
 }
@@ -122,7 +122,7 @@ impl<'a> FaceTrims<'a> {
     pub(crate) fn new(body: &'a Body, face: usize) -> Result<FaceTrims<'a>> {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
         let surface = f.parameters();
-        let eval = SurfaceEval::new(surface).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
+        let eval = ExactSurface::new(surface).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
         let mut spans = Vec::new();
         for wire in &f.loops {
             let brep::Loop::Edges { edges } = wire else { continue };

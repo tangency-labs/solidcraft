@@ -159,6 +159,47 @@ fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #28326: `mirror_meets` compares each placed body at its actual world placement against the
+/// mirror plane in world coordinates, even when the active component or a nested child component
+/// has been moved.
+#[test]
+fn mirror_meets_checks_placed_body_against_world_mirror_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Leg"}));
+    // Move Frame so Leg sits at world x in [95, 105] while its local bounds still straddle x = 0.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [100, 0, 0]}));
+    let world_yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "world YZ at x = 0 does not meet Leg at world x in [95, 105]"
+    );
+    let world_touch = json!({"origin": [95, 0, 0], "normal": [1, 0, 0]});
+    assert_eq!(s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_touch})).unwrap(), Some(true), "world x = 95 touches Leg's left face");
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": "YZ"})).unwrap(),
+        Some(true),
+        "Frame's own local YZ (world x = 100) cuts through Leg"
+    );
+
+    // Nested moved child inside Frame:1: local x in [-5, 5], moved +50 -> world x in [145, 155].
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [95, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Foot"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Sub:1", "translate": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Frame"}));
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "nested moved child at world x in [145, 155] is apart from world YZ"
+    );
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": {"origin": [145, 0, 0], "normal": [1, 0, 0]}})).unwrap(),
+        Some(true),
+        "nested moved child meets world x = 145"
+    );
+}
+
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
 fn plate_with_hole() -> Session {
     let mut s = Session::default();
@@ -1189,6 +1230,12 @@ fn component_pattern_follows_its_count_parameter() {
     run(&mut s, "parameters.change", json!({"name": "n", "expression": "4"}));
     assert_eq!(names(&s).len(), 4, "{:?}", names(&s));
     assert!(s.doc.occurrences.iter().any(|o| o.id == first_copy), "survivor keeps its id after grow again");
+
+    // #22942: the pattern is still a feature that follows its count after save and reload.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(names(&reopened), names(&s));
+    run(&mut reopened, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(names(&reopened), ["Unit:1", "Unit:2", "Unit:3"], "{:?}", names(&reopened));
 }
 
 #[test]
@@ -3127,6 +3174,103 @@ fn a_pattern_of_a_join_and_a_later_to_object_cut_whose_stop_is_removed_keeps_the
     assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³ (four slots)");
 }
 
+/// #27418: a wall with a rail joined to it, a window cut through the wall, and an R3 fillet on the
+/// window's four edges along x, patterned 50 mm up. With `rail_bottom` -5, the rail's copy (z 45
+/// to 48) only touches the top of the original window. With -6, it reaches 1 mm into the window's
+/// span (z 44 to 47), in front of the wall. Cutting the original window again before its copies
+/// took the original's rounds with it; only the copies kept theirs. With `moved`, it is all built
+/// in a component, which is then moved 60 mm along x.
+fn window_pattern_with_a_rail(rail_bottom: f64, moved: bool) -> Session {
+    let mut s = Session::default();
+    if moved {
+        run(&mut s, "component.create", json!({"name": "Unit"}));
+    }
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-5, -100, -15], "length": 5, "width": 100, "height": 175, "body_name": "Wall"})),
+        ("solid.box", json!({"corner": [0, -100, rail_bottom], "length": 10, "width": 30, "height": 3, "operation": "join", "name": "Rail"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "WindowSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-80, 20], "p1": [-10, 45]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 10, "operation": "cut", "direction": "symmetric", "through_all": true, "name": "Window"})),
+        ("solid.fillet", json!({"edges": [[-2.5, -80, 20], [-2.5, -10, 20], [-2.5, -80, 45], [-2.5, -10, 45]], "radius": 3, "name": "Rounds"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rail", "Window", "Rounds"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50}));
+    assert!(r["error"].is_null(), "{r}");
+    if moved {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        // The first part is grounded when it is made; this one is moved.
+        run(&mut s, "occurrence.ground", json!({"occurrence": 2, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": 2, "translate": [60, 0, 0]}));
+    }
+    s
+}
+
+/// Both windows of [`window_pattern_with_a_rail`] keep their rounds: eight cylinder faces, and
+/// the volume of the wall and two rails, less two windows through the 5 mm wall, plus eight
+/// rounds of 3² (1 − π/4) × 5 mm³ each, less `refilled` (the rail copy's part in the window).
+fn assert_both_windows_rounded(s: &mut Session, refilled: f64) {
+    let want = 5.0 * 100.0 * 175.0 + 2.0 * 10.0 * 30.0 * 3.0 - 2.0 * 5.0 * 70.0 * 25.0 + 8.0 * 9.0 * (1.0 - PI / 4.0) * 5.0 - refilled;
+    let v = volume(s);
+    assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³");
+    let cylinders = run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"]["cylinder"].clone();
+    assert_eq!(cylinders, json!(8), "both windows keep their four rounds");
+}
+
+#[test]
+fn a_pattern_whose_join_copy_touches_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-5.0, false);
+    assert_both_windows_rounded(&mut s, 0.0);
+}
+
+/// The rail's copy reaches 1 mm into the original window's span: that 10 × 10 × 1 mm of it, in
+/// front of the wall, is cut away as the window cuts it, and the original window keeps its rounds.
+#[test]
+fn a_pattern_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-6.0, false);
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
+/// The same, all in a component that is moved after the pattern: the rail's copy is met in the
+/// frame the window's tool is built in, so the part of it in the window is still found.
+#[test]
+fn a_pattern_in_a_moved_component_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-6.0, true);
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
+/// The same, with the wall and the rail in a component moved 60 mm along x, and the window and its
+/// rounds made in the root: the rail's copy is built in the component's frame and the window's
+/// tool in the root's, so the copy is moved into the tool's frame to find its part in the window.
+#[test]
+fn a_pattern_of_a_join_in_a_moved_component_and_a_cut_in_the_root_keeps_its_fillets() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}));
+    let unit = s.doc.occurrences.first().expect("occurrence").id;
+    run(&mut s, "solid.box", json!({"corner": [-5, -100, -15], "length": 5, "width": 100, "height": 175, "body_name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -100, -6], "length": 10, "width": 30, "height": 3, "operation": "join", "name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": unit, "translate": [60, 0, 0]}));
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "YZ", "name": "WindowSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-80, 20], "p1": [-10, 45]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"distance": 10, "operation": "cut", "direction": "symmetric", "through_all": true, "targets": ["Wall"], "name": "Window"}),
+        ),
+        ("solid.fillet", json!({"edges": [[57.5, -80, 20], [57.5, -10, 20], [57.5, -80, 45], [57.5, -10, 45]], "radius": 3, "name": "Rounds"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rail", "Window", "Rounds"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50}));
+    assert!(r["error"].is_null(), "{r}");
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
 /// #15054: a boss (`Boss`) joined to a bar, and a cut (`Slot`) up to the boss's top that splits
 /// the boss in two. Mirrored or patterned together, each copy of the cut ends at the copy of that
 /// top, as the cut did: the top the cut was made up to is in two pieces once the cut has run, so
@@ -4804,6 +4948,32 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
     assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
+}
+
+/// #27509: a Hole feature with several spots, one over a bore whose wall cannot take the thread,
+/// says how many of its holes are left unthreaded, not that the whole feature is.
+#[test]
+fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+    // The right half is a step only 3 mm thick.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, p) in [("a", [10, 15]), ("b", [30, 15])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    // A bore through the 12 mm part and one through the 3 mm step.
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's does not.
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Tapped"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
+    assert!(!r.to_string().contains("the hole is not threaded"), "{r}");
 }
 
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
