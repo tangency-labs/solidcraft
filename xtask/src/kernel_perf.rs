@@ -1856,7 +1856,7 @@ echo 'RESULT'
         );
         let m = unversioned(&changed, &base).expect("fails");
         assert!(
-            m.contains("feature 2 (F2)") && m.contains("boolean 1, blend 1") && m.contains("boolean or blend") && m.contains("RESULT_VERSIONS"),
+            m.contains("feature 2 (F2)") && m.contains("blend 1, boolean 1") && m.contains("blend or boolean") && m.contains("RESULT_VERSIONS"),
             "{m}"
         );
         assert!(cmp(&changed, &base).unversioned.is_some());
