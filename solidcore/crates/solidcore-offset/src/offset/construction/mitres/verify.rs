@@ -1,4 +1,4 @@
-//! Closedness and geometric verification of the Stage S2 raw offset surface (`Σ`).
+//! Certified closedness and geometric verification of the Stage S2 raw offset surface (`Σ`).
 //!
 //! Upstream: none (solidcore-native, tangency-labs/solidcraft#13827 §1.2 and §6 step 2).
 //!
@@ -8,20 +8,29 @@
 //! | [`ClosednessReport`]     | none     |
 //! | [`verify_closed`]        | none     |
 //!
-//! Deviations: not upstream. Checks both combinatorial closure (`∂Σ = 0`: every mitre edge
-//! used exactly twice with opposite orientations and every sheet loop chained end-to-end)
-//! and geometric closure (edge endpoints within vertex tolerance, edge midpoints on both
-//! incident sheets' surfaces within tolerance). No input-driven recursion; cancellation is
-//! polled per edge.
+//! Deviations: not upstream. Checks both combinatorial closure (`∂Σ = 0`: no dangling
+//! references, every mitre edge used exactly once forward and once reversed, and every sheet
+//! loop chained end-to-end) and geometric closure:
+//! - edge endpoints lie within their stored tolerance budget `τ_e + τ_v`;
+//! - every mitre edge curve is **proved** to lie on both incident sheets' surfaces over its
+//!   entire trimmed interval within `τ_e + τ_f` via
+//!   [`crate::offset::curve_on_surfaces::curve_on_surfaces`].
+//!
+//! For sheets carrying an [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition),
+//! incidence is proved against the underlying exact offset definition (`S + d n`). For
+//! spheres and tori (which `solidcore` evaluates through their exact rational NURB),
+//! incidence is proved against their rational NURB via `curve_on_surfaces`. No input-driven
+//! recursion; cancellation is polled per sheet and per edge.
 
 use std::collections::BTreeMap;
 
 use solidcore_kernel::error::Result;
-use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
-use solidcore_kernel::geom::vector3d::Point3;
 use solidcore_kernel::kernel::Kernel;
+use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
-use solidcore_kernel::surface::surface::p4::NoObject;
+use solidcore_kernel::topology::brep::p3::with_nurb;
+
+use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
 use super::{EdgeDirection, MitreEdgeId, MitreVertexId, RawOffsetSurface, SheetId};
 
@@ -42,6 +51,26 @@ pub enum ClosednessDefect {
         sheet: SheetId,
         /// Index of the loop on the sheet.
         loop_index: usize,
+    },
+    /// A sheet loop references a [`MitreEdgeId`] that does not exist in `RawOffsetSurface::edges`.
+    DanglingEdgeRef {
+        /// The sheet containing the loop.
+        sheet: SheetId,
+        /// Index of the loop on the sheet.
+        loop_index: usize,
+        /// Position of the oriented edge inside the loop.
+        edge_position: usize,
+        /// The missing or mismatched edge id.
+        edge: MitreEdgeId,
+    },
+    /// An edge references a [`MitreVertexId`] that does not exist in `RawOffsetSurface::vertices`.
+    DanglingVertexRef {
+        /// The edge referencing the missing vertex.
+        edge: MitreEdgeId,
+        /// `true` for the start endpoint, `false` for the end endpoint.
+        at_start: bool,
+        /// The missing or mismatched vertex id.
+        vertex: MitreVertexId,
     },
     /// Consecutive oriented edges in a loop do not share the connecting vertex.
     BrokenLoopChain {
@@ -65,7 +94,7 @@ pub enum ClosednessDefect {
         /// Number of `Reversed` uses across all sheet loops.
         reversed_uses: usize,
     },
-    /// An edge's 3D curve endpoint lies farther from its assigned vertex than allowed.
+    /// An edge's 3D curve endpoint lies farther from its assigned vertex than `τ_e + τ_v`.
     EndpointMismatch {
         /// The edge whose endpoint diverges.
         edge: MitreEdgeId,
@@ -73,23 +102,22 @@ pub enum ClosednessDefect {
         at_start: bool,
         /// Measured Euclidean gap between the curve endpoint and the vertex point.
         gap: f64,
-        /// Maximum allowed gap.
+        /// Stored tolerance budget `τ_e + τ_v`.
         limit: f64,
     },
-    /// An edge's midpoint lies farther from an incident sheet's surface than allowed.
-    MidpointOffSheet {
-        /// The edge whose midpoint was checked.
+    /// An edge curve could not be proved within `τ_e + τ_f` of an incident sheet's surface
+    /// over its trimmed interval via [`curve_on_surfaces`].
+    CurveOffSheet {
+        /// The edge that failed certified incidence.
         edge: MitreEdgeId,
         /// The incident sheet.
         sheet: SheetId,
-        /// Measured distance from the edge midpoint to the sheet's surface.
-        gap: f64,
-        /// Maximum allowed gap.
+        /// Stored tolerance budget `τ_e + τ_f`.
         limit: f64,
     },
 }
 
-/// Summary of verifying that a [`RawOffsetSurface`] is closed and consistently oriented.
+/// Summary of verifying that a [`RawOffsetSurface`] is closed and geometrically certified.
 #[derive(Debug, Clone)]
 pub struct ClosednessReport {
     /// Number of trimmed sheets checked.
@@ -98,51 +126,61 @@ pub struct ClosednessReport {
     pub edge_count: usize,
     /// Number of mitre vertices checked.
     pub vertex_count: usize,
-    /// Worst measured endpoint gap across all mitre edges.
+    /// Worst measured endpoint gap across all mitre edges with valid vertex references.
     pub max_endpoint_gap: f64,
-    /// Worst measured midpoint-to-sheet distance across all incident edge/sheet pairs.
-    pub max_sheet_gap: f64,
-    /// All combinatorial or geometric defects found (empty when `Σ` is closed).
+    /// All combinatorial or geometric defects found (empty when `Σ` is closed and certified).
     pub defects: Vec<ClosednessDefect>,
 }
 
 impl ClosednessReport {
-    /// Whether `Σ` passed every combinatorial and geometric closedness check.
+    /// Whether `Σ` passed every combinatorial and certified geometric closedness check.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.defects.is_empty()
     }
 }
 
-/// Distance from `point` to `surface` (exact plane distance for planes, global solve
-/// over the surface's natural UV domain for curved surfaces).
-fn distance_to_surface(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> Result<f64> {
-    if let SurfaceKind::Plane(plane) = surface.kind() {
-        let (origin, normal, _) = plane.is_planar();
-        if let Ok(unit) = normal.unitize() {
-            return Ok((point - origin).dot(unit).abs());
+/// Resolves a sheet's surface into the form [`curve_on_surfaces`] certifies:
+/// - `Plane`, `Cone`, bare `BSpline`, and `OffsetSurface(BSpline)` pass through directly.
+/// - A `BSpline` carrying a kept [`OffsetDefinition`] checks against the exact
+///   `OffsetSurface(def.base(), def.distance())` when its base is a bare `BSpline`, or the
+///   certified bare net with `def.bound()` accounted for in the sheet tolerance.
+/// - `Sphere` and `Torus` (which `solidcore` evaluates through their exact rational NURB)
+///   resolve to that exact rational `BSplineSurface`.
+fn surface_for_incidence_proof(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    if let Some(def) = surface.offset_definition() {
+        if matches!(def.base().kind(), SurfaceKind::BSpline(_))
+            && def.base().procedural_definition().is_none()
+        {
+            let exact =
+                OffsetSurface::new(k, def.distance(), def.base().clone(), true, SS_UNKNOWN)?;
+            return Ok(Some(Surface::from(exact)));
         }
+        return Ok(None);
     }
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let sols = surface.global_point_solve::<NoObject>(
-        k,
-        None,
-        &domain,
-        SolverOperation::Minimize,
-        point,
-        tol.max(1e-7),
-        None,
-        SolutionRequested::Single,
-    )?;
-    if let Some(first) = sols.as_slice().first() {
-        return Ok(first.start.solution_value.abs());
+    if surface.procedural_definition().is_some() {
+        return Ok(None);
     }
-    Ok(f64::INFINITY)
+    match surface.kind() {
+        SurfaceKind::Plane(_)
+        | SurfaceKind::Cone(_)
+        | SurfaceKind::BSpline(_)
+        | SurfaceKind::OffsetSurface(_) => Ok(Some(surface.clone())),
+        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+            Ok(with_nurb(k, surface)?.map(|cow| Surface::from(cow.into_owned())))
+        }
+        _ => Ok(None),
+    }
 }
 
-/// Verifies that `raw` (`Σ`) is topologically closed (`∂Σ = 0`: every mitre edge used
-/// once forward and once reversed, every loop chained end-to-end) and geometrically
-/// consistent (endpoints match vertices and midpoints lie on both incident sheets).
+/// Verifies that `raw` (`Σ`) is topologically closed (`∂Σ = 0`: no dangling references,
+/// every mitre edge used once forward and once reversed, every loop chained end-to-end) and
+/// geometrically certified (endpoints within `τ_e + τ_v` and every edge proved on both
+/// incident sheets within `τ_e + τ_f` via [`curve_on_surfaces`]).
+///
+/// # Errors
+///
+/// Propagates kernel cancellation or curve/surface evaluation errors.
 pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessReport> {
     let mut defects = Vec::new();
     let mut edge_counts: BTreeMap<MitreEdgeId, (usize, usize)> = BTreeMap::new();
@@ -153,7 +191,10 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
         edge_sheets.insert(edge.id, Vec::new());
     }
 
-    // 1. Sheet loop chaining and edge-use incidence counts.
+    let lookup_edge = |id: MitreEdgeId| raw.edges.get(id.0).filter(|e| e.id == id);
+    let lookup_vertex = |id: MitreVertexId| raw.vertices.get(id.0).filter(|v| v.id == id);
+
+    // 1. Sheet loop dangling-reference, chaining, and edge-use incidence checks.
     for sheet in &raw.sheets {
         k.check_cancelled(OP)?;
         if sheet.loops.is_empty() {
@@ -173,8 +214,13 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
                 let Some(curr) = mloop.edges.get(pos) else {
                     continue;
                 };
-                let next_pos = if pos + 1 == len { 0 } else { pos + 1 };
-                let Some(next) = mloop.edges.get(next_pos) else {
+                let Some(curr_edge) = lookup_edge(curr.edge) else {
+                    defects.push(ClosednessDefect::DanglingEdgeRef {
+                        sheet: sheet.id,
+                        loop_index,
+                        edge_position: pos,
+                        edge: curr.edge,
+                    });
                     continue;
                 };
 
@@ -188,9 +234,11 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
                     list.push(sheet.id);
                 }
 
-                if let (Some(curr_edge), Some(next_edge)) =
-                    (raw.edges.get(curr.edge.0), raw.edges.get(next.edge.0))
-                {
+                let next_pos = if pos + 1 == len { 0 } else { pos + 1 };
+                let Some(next) = mloop.edges.get(next_pos) else {
+                    continue;
+                };
+                if let Some(next_edge) = lookup_edge(next.edge) {
                     let curr_end = match curr.direction {
                         EdgeDirection::Forward => curr_edge.end,
                         EdgeDirection::Reversed => curr_edge.start,
@@ -223,57 +271,89 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
         }
     }
 
-    // 2. Geometric endpoint and surface-incidence checks.
+    // Pre-resolve sheet surfaces for certified curve-on-surface checks.
+    let mut sheet_proof_surfs: Vec<Option<Surface>> = Vec::new();
+    for sheet in &raw.sheets {
+        k.check_cancelled(OP)?;
+        sheet_proof_surfs.push(surface_for_incidence_proof(k, &sheet.surface)?);
+    }
+
+    // 2. Geometric endpoint checks (exact `τ_e + τ_v`) and certified surface-incidence proofs
+    //    (exact `τ_e + τ_f` via `curve_on_surfaces`).
     let mut max_endpoint_gap: f64 = 0.0;
-    let mut max_sheet_gap: f64 = 0.0;
     for edge in &raw.edges {
         k.check_cancelled(OP)?;
         let p_start = edge.curve_3d.evaluate_point(k, edge.interval.min())?;
         let p_end = edge.curve_3d.evaluate_point(k, edge.interval.max())?;
-        let p_mid = edge
-            .curve_3d
-            .evaluate_point(k, edge.interval.evaluate(0.5))?;
 
-        if let Some(vs) = raw.vertices.get(edge.start.0) {
-            let gap = p_start.distance(vs.point);
-            max_endpoint_gap = max_endpoint_gap.max(gap);
-            let limit = (edge.tolerance + vs.tolerance).max(raw.tolerance * 10.0);
-            if gap > limit {
-                defects.push(ClosednessDefect::EndpointMismatch {
+        match lookup_vertex(edge.start) {
+            Some(vs) => {
+                let gap = p_start.distance(vs.point);
+                max_endpoint_gap = max_endpoint_gap.max(gap);
+                let limit = edge.tolerance + vs.tolerance;
+                if gap > limit {
+                    defects.push(ClosednessDefect::EndpointMismatch {
+                        edge: edge.id,
+                        at_start: true,
+                        gap,
+                        limit,
+                    });
+                }
+            }
+            None => {
+                defects.push(ClosednessDefect::DanglingVertexRef {
                     edge: edge.id,
                     at_start: true,
-                    gap,
-                    limit,
+                    vertex: edge.start,
                 });
             }
         }
-        if let Some(ve) = raw.vertices.get(edge.end.0) {
-            let gap = p_end.distance(ve.point);
-            max_endpoint_gap = max_endpoint_gap.max(gap);
-            let limit = (edge.tolerance + ve.tolerance).max(raw.tolerance * 10.0);
-            if gap > limit {
-                defects.push(ClosednessDefect::EndpointMismatch {
+
+        match lookup_vertex(edge.end) {
+            Some(ve) => {
+                let gap = p_end.distance(ve.point);
+                max_endpoint_gap = max_endpoint_gap.max(gap);
+                let limit = edge.tolerance + ve.tolerance;
+                if gap > limit {
+                    defects.push(ClosednessDefect::EndpointMismatch {
+                        edge: edge.id,
+                        at_start: false,
+                        gap,
+                        limit,
+                    });
+                }
+            }
+            None => {
+                defects.push(ClosednessDefect::DanglingVertexRef {
                     edge: edge.id,
                     at_start: false,
-                    gap,
-                    limit,
+                    vertex: edge.end,
                 });
             }
         }
 
         if let Some(sheets) = edge_sheets.get(&edge.id) {
+            // Deduplicate seam edges (same sheet referenced twice) so each sheet is proved once.
+            let mut checked_sheets: Vec<SheetId> = Vec::new();
             for &sid in sheets {
-                let Some(sheet) = raw.sheets.get(sid.0) else {
+                if checked_sheets.contains(&sid) {
+                    continue;
+                }
+                checked_sheets.push(sid);
+                let Some(sheet) = raw.sheets.get(sid.0).filter(|s| s.id == sid) else {
                     continue;
                 };
-                let gap = distance_to_surface(k, &sheet.surface, p_mid, raw.tolerance)?;
-                max_sheet_gap = max_sheet_gap.max(gap);
-                let limit = (edge.tolerance * 10.0).max(raw.tolerance * 100.0);
-                if gap > limit {
-                    defects.push(ClosednessDefect::MidpointOffSheet {
+                let limit = edge.tolerance + sheet.tolerance;
+                let proved = match sheet_proof_surfs.get(sid.0).and_then(Option::as_ref) {
+                    Some(surf) => {
+                        curve_on_surfaces(k, &edge.curve_3d, edge.interval, [surf, surf], limit)?
+                    }
+                    None => false,
+                };
+                if !proved {
+                    defects.push(ClosednessDefect::CurveOffSheet {
                         edge: edge.id,
                         sheet: sid,
-                        gap,
                         limit,
                     });
                 }
@@ -286,7 +366,6 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
         edge_count: raw.edges.len(),
         vertex_count: raw.vertices.len(),
         max_endpoint_gap,
-        max_sheet_gap,
         defects,
     })
 }

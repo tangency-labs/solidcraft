@@ -8,13 +8,15 @@
 //! | Rust              | Upstream |
 //! |-------------------|----------|
 //! | [`bernstein`]     | none     |
-//! | [`mitres`]        | none (S2; pure-function mitres, step walls, vertex graphs, closedness) |
+//! | [`mitres`]        | none (S2 part (a): core types, S1 sheet prep, certified closedness) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
 //!
-//! Built so far: S1 ([`sheets`]) and S2 ([`mitres`]). The stages after S2 (S3 to S5:
-//! arrangement, winding-number cavity rule, extraction) are not built yet; until they are,
-//! S1 runs inside today's executive while S2 builds and verifies the closed raw offset
-//! surface independently. For every offset but the local operation, B-spline
+//! Built so far: S1 ([`sheets`]) and S2 part (a) ([`mitres`]: core types, per-face sheet
+//! preparation, and certified closedness verification). The remaining S2 parts (edges,
+//! vertices + `build_raw_offset_surface`) and S3–S5 (arrangement, winding-number cavity
+//! rule, extraction, and switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
+//! over while deleting its legacy mitre/step-wall/vertex-cap code) follow in this series.
+//! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
 //! faces whose offset is not proved regular are refused, naming the largest wall that works
 //! where a radius bounds it ([`crate::error::offset::OffsetFailure::Folds`],
 //! [`crate::error::offset::OffsetFailure::NotCertified`]). Where the shell and the thicken

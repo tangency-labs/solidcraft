@@ -991,289 +991,285 @@ fn unmerged_inset_whose_crossing_check_runs_out_after_a_crossing_is_refused() {
     assert!((first - 5.5).abs() <= 1e-9, "{high} steps: {first}");
 }
 
-// ---- Stage S2 (mitres): pure-function closed raw offset surface Σ (#13827 §1.2, §6 step 2) ----
+// ---- Stage S2 part (a): types, S1 sheet preparation, and certified closedness (#13827) ----
 
 #[test]
-fn s2_box_shell_and_solid_offset_close_exactly() {
+fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
     use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreOptions, OffsetSpec,
-    };
-    use solidcore::primitive::api_primitives::create_box;
-    use std::collections::BTreeSet;
-
-    let mut k = Kernel::default();
-    let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
-    body.refresh_cached_topology();
-
-    // 1. Closed inward shell by -2.0: 6 sheets, 12 edges, 8 vertices on [2, 38] x [2, 28] x [2, 8].
-    let closed_spec = OffsetSpec::Shell {
-        thickness: -2.0,
-        open_faces: BTreeSet::new(),
-    };
-    let raw =
-        build_raw_offset_surface(&k, &mut body, &closed_spec, &MitreOptions::default()).unwrap();
-    let report = raw.verify_closed(&k).unwrap();
-    assert!(
-        report.is_closed(),
-        "closed shell defects: {:?}",
-        report.defects
-    );
-    assert_eq!(raw.sheets.len(), 6);
-    assert_eq!(raw.edges.len(), 12);
-    assert_eq!(raw.vertices.len(), 8);
-    assert!(
-        report.max_endpoint_gap < 1e-9,
-        "gap {}",
-        report.max_endpoint_gap
-    );
-    assert!(
-        report.max_sheet_gap < 1e-9,
-        "sheet gap {}",
-        report.max_sheet_gap
-    );
-
-    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
-    for v in &raw.vertices {
-        min_x = min_x.min(v.point.x);
-        max_x = max_x.max(v.point.x);
-        min_y = min_y.min(v.point.y);
-        max_y = max_y.max(v.point.y);
-        min_z = min_z.min(v.point.z);
-        max_z = max_z.max(v.point.z);
-    }
-    assert!((min_x - 2.0).abs() < 1e-9 && (max_x - 38.0).abs() < 1e-9);
-    assert!((min_y - 2.0).abs() < 1e-9 && (max_y - 28.0).abs() < 1e-9);
-    assert!((min_z - 2.0).abs() < 1e-9 && (max_z - 8.0).abs() < 1e-9);
-
-    // 2. Open-top inward shell by -2.0: top stays at z = 10, bottom at z = 2.
-    let top = planar_faces_at(&k, &body, 2, 10.0);
-    assert_eq!(top.len(), 1);
-    let open_spec = OffsetSpec::Shell {
-        thickness: -2.0,
-        open_faces: top.into_iter().collect(),
-    };
-    let raw_open =
-        build_raw_offset_surface(&k, &mut body, &open_spec, &MitreOptions::default()).unwrap();
-    let rep_open = raw_open.verify_closed(&k).unwrap();
-    assert!(
-        rep_open.is_closed(),
-        "open shell defects: {:?}",
-        rep_open.defects
-    );
-    let max_open_z = raw_open
-        .vertices
-        .iter()
-        .map(|v| v.point.z)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let min_open_z = raw_open
-        .vertices
-        .iter()
-        .map(|v| v.point.z)
-        .fold(f64::INFINITY, f64::min);
-    assert!((max_open_z - 10.0).abs() < 1e-9 && (min_open_z - 2.0).abs() < 1e-9);
-
-    // 3. Outward solid offset by +2.0: vertices on [-2, 42] x [-2, 32] x [-2, 12].
-    let out_spec = OffsetSpec::SolidOffset { distance: 2.0 };
-    let raw_out =
-        build_raw_offset_surface(&k, &mut body, &out_spec, &MitreOptions::default()).unwrap();
-    let rep_out = raw_out.verify_closed(&k).unwrap();
-    assert!(
-        rep_out.is_closed(),
-        "outward offset defects: {:?}",
-        rep_out.defects
-    );
-    let min_out_x = raw_out
-        .vertices
-        .iter()
-        .map(|v| v.point.x)
-        .fold(f64::INFINITY, f64::min);
-    let max_out_x = raw_out
-        .vertices
-        .iter()
-        .map(|v| v.point.x)
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!((min_out_x - (-2.0)).abs() < 1e-9 && (max_out_x - 42.0).abs() < 1e-9);
-}
-
-#[test]
-fn s2_analytic_solids_cylinder_sphere_torus_close_and_collapse() {
-    use offset_fixture::planar_faces_at;
-    use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
-    };
+    use solidcore::offset::construction::mitres::sheets::{build_offset_sheets, sheet_plane};
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
     use solidcore::offset::construction::sheets::SheetClass;
-    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere, create_torus};
+    use solidcore::primitive::api_primitives::{
+        create_box, create_cone, create_cylinder, create_sphere, create_torus,
+    };
     use std::collections::BTreeSet;
 
-    let mut k = Kernel::default();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Default::default()
+    };
 
-    // 1. Cylinder cup (r=10, h=20, open top, t=-2).
+    // 1. Box open on top (z=10) shelled -2: exact planes (tolerance == 0) and derived reach
+    //    on both moved faces and the unmoved open face.
+    let mut box_body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    box_body.refresh_cached_topology();
+    let top = planar_faces_at(&k, &box_body, 2, 10.0);
+    assert_eq!(top.len(), 1);
+    let top_face = top[0];
+    let plan = build_offset_sheets(
+        &k,
+        &mut box_body,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: [top_face].into_iter().collect(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.sheets.len(), 6);
+    assert!(plan.spine_faces.is_empty());
+    for s in &plan.sheets {
+        assert_eq!(s.class, SheetClass::Regular);
+        assert_eq!(s.tolerance, 0.0);
+        assert!(sheet_plane(s).is_some());
+    }
+    let top_sheet = &plan.sheets[plan.by_face[&(top_face, SheetSide::Forward)].0];
+    assert_eq!(top_sheet.displacement, 0.0);
+    assert!(
+        top_sheet.extension_margin > 0.0,
+        "unmoved face must derive positive reach from adjacent moved walls"
+    );
+
+    // 2. Cylinder, cone frustum, sphere (regular, spine collapse, inverted), and torus.
     let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
     cyl.refresh_cached_topology();
-    let cyl_top = planar_faces_at(&k, &cyl, 2, 20.0);
-    assert_eq!(cyl_top.len(), 1);
-    let raw_cyl = build_raw_offset_surface(
+    let cyl_plan = build_offset_sheets(
         &k,
         &mut cyl,
-        &OffsetSpec::Shell {
-            thickness: -2.0,
-            open_faces: cyl_top.into_iter().collect(),
-        },
+        &OffsetSpec::SolidOffset { distance: -2.0 },
         &MitreOptions::default(),
     )
     .unwrap();
-    let rep_cyl = raw_cyl.verify_closed(&k).unwrap();
-    assert!(
-        rep_cyl.is_closed(),
-        "cylinder cup defects: {:?}",
-        rep_cyl.defects
-    );
+    assert_eq!(cyl_plan.sheets.len(), 3);
+    assert!(cyl_plan.sheets.iter().all(|s| s.tolerance == 0.0));
 
-    // 2. Closed sphere (R=10): t=-2 closes; t=-10 collapses to spine -> Collapses refusal.
+    let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 4.0, 15.0).unwrap();
+    cone.refresh_cached_topology();
+    let cone_plan = build_offset_sheets(
+        &k,
+        &mut cone,
+        &OffsetSpec::SolidOffset { distance: -1.0 },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(cone_plan.sheets.len(), 3);
+    assert!(cone_plan.sheets.iter().all(|s| s.tolerance == 0.0));
+
     let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
     sph.refresh_cached_topology();
-    let raw_sph = build_raw_offset_surface(
+    let sph_reg = build_offset_sheets(
         &k,
         &mut sph,
-        &OffsetSpec::Shell {
-            thickness: -2.0,
-            open_faces: BTreeSet::new(),
-        },
+        &OffsetSpec::SolidOffset { distance: -2.0 },
         &MitreOptions::default(),
     )
     .unwrap();
-    let rep_sph = raw_sph.verify_closed(&k).unwrap();
-    assert!(rep_sph.is_closed(), "sphere defects: {:?}", rep_sph.defects);
+    assert_eq!(sph_reg.sheets.len(), 1);
+    assert_eq!(sph_reg.sheets[0].class, SheetClass::Regular);
 
-    let err_sph = build_raw_offset_surface(
+    let sph_err = build_offset_sheets(
         &k,
         &mut sph,
-        &OffsetSpec::Shell {
-            thickness: -10.0,
-            open_faces: BTreeSet::new(),
-        },
+        &OffsetSpec::SolidOffset { distance: -10.0 },
         &MitreOptions::default(),
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            err_sph.failure().map(|f| &f.reason),
-            Some(Reason::Offset(OffsetFailure::Collapses { .. }))
-        ),
-        "expected Collapses at r + d = 0, got {err_sph:?}"
+    assert!(matches!(
+        sph_err.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::Collapses { .. }))
+    ));
+
+    let sph_inv = build_offset_sheets(
+        &k,
+        &mut sph,
+        &OffsetSpec::SolidOffset { distance: -12.0 },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sph_inv.sheets[0].class, SheetClass::Inverted);
+    assert_ne!(
+        sph_inv.sheets[0].outward_reversed,
+        sph_reg.sheets[0].outward_reversed
     );
 
-    // 3. Closed torus (R=20, r=5): t=-1 Regular, t=-5 Collapses (Spine), t=-7 Inverted swallowtail.
-    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
     tor.refresh_cached_topology();
-    let raw_tor = build_raw_offset_surface(
+    let tor_err = build_offset_sheets(
         &k,
         &mut tor,
-        &OffsetSpec::Shell {
-            thickness: -1.0,
-            open_faces: BTreeSet::new(),
-        },
-        &MitreOptions::default(),
-    )
-    .unwrap();
-    let rep_tor = raw_tor.verify_closed(&k).unwrap();
-    assert!(
-        rep_tor.is_closed(),
-        "torus t=-1 defects: {:?}",
-        rep_tor.defects
-    );
-
-    let err_tor = build_raw_offset_surface(
-        &k,
-        &mut tor,
-        &OffsetSpec::Shell {
-            thickness: -5.0,
-            open_faces: BTreeSet::new(),
-        },
+        &OffsetSpec::SolidOffset { distance: -3.0 },
         &MitreOptions::default(),
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            err_tor.failure().map(|f| &f.reason),
-            Some(Reason::Offset(OffsetFailure::Collapses { .. }))
-        ),
-        "expected torus Collapses at r + d = 0, got {err_tor:?}"
-    );
-
-    let raw_tor_inv = build_raw_offset_surface(
+    assert!(matches!(
+        tor_err.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::Collapses { .. }))
+    ));
+    let tor_inv = build_offset_sheets(
         &k,
         &mut tor,
-        &OffsetSpec::Shell {
-            thickness: -7.0,
-            open_faces: BTreeSet::new(),
-        },
+        &OffsetSpec::SolidOffset { distance: -4.0 },
         &MitreOptions::default(),
     )
     .unwrap();
-    assert!(raw_tor_inv.sheets.iter().any(|s| matches!(
-        s.role,
-        SheetRole::OffsetFace {
-            class: SheetClass::Inverted,
-            ..
-        }
-    )));
-    let rep_tor_inv = raw_tor_inv.verify_closed(&k).unwrap();
-    assert!(
-        rep_tor_inv.is_closed(),
-        "inverted torus defects: {:?}",
-        rep_tor_inv.defects
-    );
+    assert_eq!(tor_inv.sheets[0].class, SheetClass::Inverted);
+
+    // 3. `316` filleted bottom rounds: r=2.4 Regular, r=2.0 Spine (4 dropped), r=1.5 Inverted.
+    for (r, expect_spines, expect_inverted) in
+        [(2.4_f64, 0, false), (2.0, 4, false), (1.5, 0, true)]
+    {
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+        let bottom_edges: Vec<_> = b
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                [e.interval.min(), e.interval.max()].into_iter().all(|u| {
+                    let p = c.evaluate_point(&k, u).unwrap();
+                    p.z.abs() < 1e-9
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        fillet_edges(&mut k, &mut b, &bottom_edges, r, 1, 1, 1.0).unwrap();
+        b.refresh_cached_topology();
+        let open_faces: BTreeSet<FaceId> = planar_faces_at(&k, &b, 2, 0.0).into_iter().collect();
+        let p = build_offset_sheets(
+            &k,
+            &mut b,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces,
+            },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(p.spine_faces.len(), expect_spines, "316 r={r}");
+        assert_eq!(
+            p.sheets.iter().any(|s| s.class == SheetClass::Inverted),
+            expect_inverted,
+            "316 r={r}"
+        );
+    }
 }
 
 #[test]
-fn s2_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
+fn s2a_sheets_parabolic_certified_repeated_offset_and_fold_refusal() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::sheets::{
+        build_offset_sheets, sheet_displacement_normal_at,
     };
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
 
     let mut k = Kernel::default();
     for two_spans in [false, true] {
         let mut sheet = parabola_sheet(&mut k, two_spans);
+        let tol = sheet.tolerance();
 
-        // One-sided thicken (0, 2) and symmetric thicken (-1, 1) in one pass (§1.5).
-        for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0), (-1.0, 1.0)] {
-            let raw = build_raw_offset_surface(
-                &k,
-                &mut sheet,
-                &OffsetSpec::Thicken { d1, d2 },
-                &MitreOptions::default(),
-            )
-            .unwrap();
-            let report = raw.verify_closed(&k).unwrap();
+        // Symmetric thicken (-1, 1): both sides carry kept OffsetDefinitions certified <= tol.
+        let plan = build_offset_sheets(
+            &k,
+            &mut sheet,
+            &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.sheets.len(), 2);
+        assert!(plan.is_thicken);
+        for s in &plan.sheets {
             assert!(
-                report.is_closed(),
-                "two_spans={two_spans} ({d1}, {d2}) defects: {:?}",
-                report.defects
+                s.base_surface.offset_definition().is_some(),
+                "base_surface must keep its OffsetDefinition (two_spans={two_spans})"
             );
-            assert_eq!(raw.sheets.len(), 6, "2 offset sheets + 4 step walls");
-            let step_count = raw
-                .sheets
-                .iter()
-                .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
-                .count();
-            assert_eq!(step_count, 4);
+            assert!(
+                s.extended_surface.offset_definition().is_some(),
+                "extended_surface must keep its OffsetDefinition (two_spans={two_spans})"
+            );
+            assert!(
+                s.tolerance <= tol,
+                "sheet tolerance {} exceeded brep tol {tol}",
+                s.tolerance
+            );
         }
 
-        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5).
-        // Check both signs because the parabola's normal points toward or away from focus.
-        let r_neg = build_raw_offset_surface(
+        // Apex point (0, 5, 10) on the quadratic parabola (-10,0)-(0,10)-(10,0) has vertical normal.
+        let apex_n =
+            sheet_displacement_normal_at(&k, &plan.sheets[0], Point3::new(0.0, 5.0, 10.0), tol)
+                .unwrap();
+        assert!(apex_n.x.abs() < 1e-6 && apex_n.z.abs() < 1e-6 && apex_n.y.abs() > 1.0 - 1e-6);
+
+        // Repeated offset on an already-certified sheet certifies against the original base S
+        // at cumulative distance 2.0 (not offsetting the approximate net).
+        let fwd_sheet = plan
+            .sheets
+            .iter()
+            .find(|s| s.side == SheetSide::Forward)
+            .unwrap();
+        let orig_def = fwd_sheet.base_surface.offset_definition().unwrap();
+        let first_d = orig_def.distance();
+        let dom = fwd_sheet
+            .base_surface
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let mut second_brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        {
+            let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+            let mut state = ArenaNotifyState::new(&second_brep);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(
+                &mut k,
+                &mut second_brep,
+                Some(fwd_sheet.base_surface.clone()),
+                &dom,
+                &mut fenv,
+            )
+            .unwrap();
+        }
+        second_brep.refresh_cached_topology();
+        let second_plan = build_offset_sheets(
+            &k,
+            &mut second_brep,
+            &OffsetSpec::SolidOffset { distance: 1.0 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        let repeated_def = second_plan.sheets[0]
+            .base_surface
+            .offset_definition()
+            .expect("repeated offset must keep OffsetDefinition");
+        assert!(
+            (repeated_def.distance().abs() - (first_d.abs() + 1.0)).abs() < 1e-9,
+            "repeated offset must accumulate on original definition: got {}, expected {}",
+            repeated_def.distance(),
+            first_d.abs() + 1.0
+        );
+
+        // D5 fold refusal at t=11 toward center of curvature (apex radius == 10).
+        let r_neg = build_offset_sheets(
             &k,
             &mut sheet,
             &OffsetSpec::Thicken { d1: -11.0, d2: 0.0 },
             &MitreOptions::default(),
         );
-        let r_pos = build_raw_offset_surface(
+        let r_pos = build_offset_sheets(
             &k,
             &mut sheet,
             &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
@@ -1286,455 +1282,250 @@ fn s2_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
         let Some(&Reason::Offset(OffsetFailure::Folds { largest, .. })) =
             fold_err.failure().map(|f| &f.reason)
         else {
-            panic!("expected OffsetFailure::Folds naming 10, got {fold_err:?}");
+            panic!("expected OffsetFailure::Folds, got {fold_err:?}");
         };
-        assert!((largest - 10.0).abs() < 1e-2, "largest={largest}");
-    }
-}
-
-#[test]
-fn s2_k4_vertex_mitre_graph_splits_non_concurring_apex() {
-    use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec,
-    };
-    use solidcore::primitive::api_primitives::create_pyramid;
-    use solidcore::topology::brep::p1 as bp1;
-    use std::collections::BTreeMap;
-
-    let mut k = Kernel::default();
-    let mut pyr = create_pyramid(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 15.0).unwrap();
-    pyr.refresh_cached_topology();
-
-    // Assign unequal inward displacements to opposite pairs of side faces so the 4 sloped
-    // planes no longer meet at a single apex point, forcing a k = 4 vertex mitre graph split.
-    let mut displacements = BTreeMap::new();
-    for f in bp1::faces(&pyr, None).unwrap() {
-        let surf = pyr.face(f).unwrap().surface.as_ref().unwrap();
-        if let solidcore::surface::surface::p2::SurfaceKind::Plane(pl) = surf.kind() {
-            let (_, n, _) = pl.is_planar();
-            let d = if n.z.abs() > 0.99 {
-                -1.0 // base
-            } else if n.x.abs() > n.y.abs() {
-                -2.0 // E/W sides
-            } else {
-                -1.0 // N/S sides
-            };
-            displacements.insert(f, d);
-        }
-    }
-
-    let raw = build_raw_offset_surface(
-        &k,
-        &mut pyr,
-        &OffsetSpec::PerFace { displacements },
-        &MitreOptions::default(),
-    )
-    .unwrap();
-    let report = raw.verify_closed(&k).unwrap();
-    assert!(
-        report.is_closed(),
-        "k=4 pyramid defects: {:?}",
-        report.defects
-    );
-    let ridge_edges = raw
-        .edges
-        .iter()
-        .filter(|e| e.kind == MitreKind::VertexGraph)
-        .count();
-    assert_eq!(
-        ridge_edges, 1,
-        "expected 1 newly minted ridge edge from k=4 apex split"
-    );
-    assert_eq!(
-        raw.vertices.len(),
-        6,
-        "4 base corners + 2 split apex vertices"
-    );
-}
-
-#[test]
-fn s2_rig_316_step_walls_collapsed_spine_and_inverted_round_close() {
-    use offset_fixture::planar_faces_at;
-    use solidcore::blend::fillet_executive::api::fillet_edges;
-    use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
-    };
-    use solidcore::offset::construction::sheets::SheetClass;
-    use solidcore::primitive::api_primitives::create_box;
-    use std::collections::BTreeSet;
-
-    // 40 x 30 x 10 box with bottom outline filleted at radius `r`, shelled `t = -2.0` open
-    // at the bottom (tangency-labs/solidcraft#316, ruling D1):
-    // - r = 2.4 (> t): 4 regular r=0.4 offset rounds + 4 unified step walls
-    // - r = 2.0 (= t): 4 rounds collapse to Spine -> dropped and walls mitre directly across
-    // - r = 1.5 (< t): 4 Inverted swallowtail r=0.5 rounds + 4 unified step walls
-    for (r, expect_steps, expect_spines, expect_inverted) in [
-        (2.4_f64, 4usize, 0usize, false),
-        (2.0_f64, 0usize, 4usize, false),
-        (1.5_f64, 4usize, 0usize, true),
-    ] {
-        let mut k = Kernel {
-            fixes: solidcore::kernel::UpstreamFixes::all(),
-            ..Default::default()
-        };
-        let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
-        let bottom_edges: Vec<_> = body
-            .edges()
-            .iter()
-            .filter(|(_, e)| {
-                let c = e.curve.as_ref().unwrap();
-                [e.interval.min(), e.interval.max()].into_iter().all(|u| {
-                    let p = c.evaluate_point(&k, u).unwrap();
-                    p.z.abs() < 1e-9
-                })
-            })
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(bottom_edges.len(), 4);
-        fillet_edges(&mut k, &mut body, &bottom_edges, r, 1, 1, 1.0).unwrap();
-        body.refresh_cached_topology();
-
-        let bottom = planar_faces_at(&k, &body, 2, 0.0);
-        assert_eq!(bottom.len(), 1);
-        let open_faces: BTreeSet<FaceId> = bottom.into_iter().collect();
-
-        let raw = build_raw_offset_surface(
-            &k,
-            &mut body,
-            &OffsetSpec::Shell {
-                thickness: -2.0,
-                open_faces,
-            },
-            &MitreOptions::default(),
-        )
-        .unwrap();
-        let report = raw.verify_closed(&k).unwrap();
+        assert_eq!(fold_err.kind(), ErrorKind::OffsetFolds);
         assert!(
-            report.is_closed(),
-            "316 r={r} defects: {:?}",
-            report.defects
+            (largest - 10.0).abs() < 1e-2,
+            "two_spans={two_spans}: expected largest ~ 10, got {largest}"
         );
-        let step_count = raw
-            .sheets
-            .iter()
-            .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
-            .count();
-        assert_eq!(step_count, expect_steps, "316 r={r}: step wall count");
-        assert_eq!(
-            raw.dropped_spines.len(),
-            expect_spines,
-            "316 r={r}: spine count"
-        );
-        let has_inv = raw.sheets.iter().any(|s| {
-            matches!(
-                s.role,
-                SheetRole::OffsetFace {
-                    class: SheetClass::Inverted,
-                    ..
-                }
-            )
-        });
-        assert_eq!(has_inv, expect_inverted, "316 r={r}: inverted sheet flag");
-        if expect_spines > 0 {
-            assert!(
-                raw.edges.iter().any(|e| e.kind == MitreKind::AcrossSpine),
-                "316 r={r}: expected AcrossSpine mitre edges"
-            );
-        }
     }
 }
 
 #[test]
-fn s2_rig_cov_shell_again_step_walls_splice_into_sharp_neighbours() {
-    use offset_fixture::{planar_faces_at, shell};
-    use solidcore::blend::fillet_executive::api::fillet_edges;
-    use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
-    };
-    use solidcore::primitive::api_primitives::create_box;
-    use std::collections::BTreeSet;
-
-    // 70 x 50 x 30 box with R6 vertical rounds, shelled 2 mm open on top, then Stage S2 run
-    // for a second 0.5 mm shell open at the inner flat wall y = -23 (D2).
-    let mut k = Kernel {
-        fixes: solidcore::kernel::UpstreamFixes::all(),
-        ..Default::default()
-    };
-    let mut box_body =
-        create_box(&mut k, Point3::new(-35.0, -25.0, 0.0), 70.0, 50.0, 30.0).unwrap();
-    let vertical_edges: Vec<_> = box_body
-        .edges()
-        .iter()
-        .filter(|(_, e)| {
-            let c = e.curve.as_ref().unwrap();
-            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
-            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
-            (p0.x - p1.x).abs() < 1e-9 && (p0.y - p1.y).abs() < 1e-9 && (p0.z - p1.z).abs() > 1.0
-        })
-        .map(|(id, _)| id)
-        .collect();
-    assert_eq!(vertical_edges.len(), 4);
-    fillet_edges(&mut k, &mut box_body, &vertical_edges, 6.0, 1, 1, 1.0).unwrap();
-    box_body.refresh_cached_topology();
-
-    let top = planar_faces_at(&k, &box_body, 2, 30.0);
-    assert_eq!(top.len(), 1);
-    let mut shelled = shell(&mut k, box_body, -2.0, &top).unwrap();
-    shelled.refresh_cached_topology();
-
-    let inner_wall = planar_faces_at(&k, &shelled, 1, -23.0);
-    assert_eq!(inner_wall.len(), 1);
-    let open_faces: BTreeSet<FaceId> = inner_wall.into_iter().collect();
-
-    let raw = build_raw_offset_surface(
-        &k,
-        &mut shelled,
-        &OffsetSpec::Shell {
-            thickness: -0.5,
-            open_faces,
-        },
-        &MitreOptions::default(),
-    )
-    .unwrap();
-    let report = raw.verify_closed(&k).unwrap();
-    assert!(
-        report.is_closed(),
-        "cov-shell-again defects: {:?}",
-        report.defects
-    );
-    let step_count = raw
-        .sheets
-        .iter()
-        .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
-        .count();
-    assert_eq!(
-        step_count, 2,
-        "expected 2 vertical step walls along the inner flat's tangent edges"
-    );
-}
-
-#[test]
-fn s2_shell_rig_sweep_closes_across_varied_solids() {
-    use offset_fixture::planar_faces_at;
-    use solidcore::blend::fillet_executive::api::fillet_edges;
-    use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
-    };
-    use solidcore::offset::construction::sheets::SheetClass;
-    use solidcore::primitive::api_primitives::{create_box, create_cone, create_wedge};
-    use std::collections::BTreeSet;
-
-    let mut k = Kernel {
-        fixes: solidcore::kernel::UpstreamFixes::all(),
-        ..Default::default()
-    };
-
-    // 1. Cone frustum (r_bot=10, r_top=4, h=15): open bottom, open top, inward/outward solid offset.
-    let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 4.0, 15.0).unwrap();
-    cone.refresh_cached_topology();
-    let cone_bot = planar_faces_at(&k, &cone, 2, 0.0);
-    let cone_top = planar_faces_at(&k, &cone, 2, 15.0);
-    assert_eq!(cone_bot.len(), 1);
-    assert_eq!(cone_top.len(), 1);
-
-    for (label, spec) in [
-        (
-            "cone open bottom",
-            OffsetSpec::Shell {
-                thickness: -1.5,
-                open_faces: cone_bot.iter().copied().collect(),
-            },
-        ),
-        (
-            "cone open top",
-            OffsetSpec::Shell {
-                thickness: -1.5,
-                open_faces: cone_top.iter().copied().collect(),
-            },
-        ),
-        (
-            "cone inward solid",
-            OffsetSpec::SolidOffset { distance: -1.0 },
-        ),
-        (
-            "cone outward solid",
-            OffsetSpec::SolidOffset { distance: 1.0 },
-        ),
-    ] {
-        let raw = build_raw_offset_surface(&k, &mut cone, &spec, &MitreOptions::default()).unwrap();
-        let rep = raw.verify_closed(&k).unwrap();
-        assert!(rep.is_closed(), "{label} defects: {:?}", rep.defects);
-    }
-
-    // 2. Wedge (sloped planes): shell open at y=0 and outward solid offset.
-    let mut wedge = create_wedge(
-        &mut k,
-        Point3::new(0.0, 0.0, 0.0),
-        [30.0, 20.0, 15.0],
-        [5.0, 25.0],
-        [3.0, 12.0],
-    )
-    .unwrap();
-    wedge.refresh_cached_topology();
-    let wedge_base = planar_faces_at(&k, &wedge, 1, 0.0);
-    assert_eq!(wedge_base.len(), 1);
-    for (label, spec) in [
-        (
-            "wedge shell",
-            OffsetSpec::Shell {
-                thickness: -1.5,
-                open_faces: wedge_base.into_iter().collect(),
-            },
-        ),
-        ("wedge outward", OffsetSpec::SolidOffset { distance: 1.5 }),
-    ] {
-        let raw =
-            build_raw_offset_surface(&k, &mut wedge, &spec, &MitreOptions::default()).unwrap();
-        let rep = raw.verify_closed(&k).unwrap();
-        assert!(rep.is_closed(), "{label} defects: {:?}", rep.defects);
-    }
-
-    // 3. Through-tube box (open on both z=0 and z=10).
-    let mut tube_box = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
-    tube_box.refresh_cached_topology();
-    let mut open_both: BTreeSet<FaceId> = BTreeSet::new();
-    open_both.extend(planar_faces_at(&k, &tube_box, 2, 0.0));
-    open_both.extend(planar_faces_at(&k, &tube_box, 2, 10.0));
-    assert_eq!(open_both.len(), 2);
-    let raw_tube = build_raw_offset_surface(
-        &k,
-        &mut tube_box,
-        &OffsetSpec::Shell {
-            thickness: -2.0,
-            open_faces: open_both,
-        },
-        &MitreOptions::default(),
-    )
-    .unwrap();
-    let rep_tube = raw_tube.verify_closed(&k).unwrap();
-    assert!(
-        rep_tube.is_closed(),
-        "through-tube defects: {:?}",
-        rep_tube.defects
-    );
-
-    // 4. Vertical-filleted box (r=4 on all 4 vertical edges, open top z=10) swept through
-    //    regular (t=-2), collapsed spine (t=-4), and inverted swallowtail (t=-5).
-    let mut fbox = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
-    let vertical_edges: Vec<_> = fbox
-        .edges()
-        .iter()
-        .filter(|(_, e)| {
-            let c = e.curve.as_ref().unwrap();
-            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
-            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
-            (p0.x - p1.x).abs() < 1e-9 && (p0.y - p1.y).abs() < 1e-9 && (p0.z - p1.z).abs() > 1.0
-        })
-        .map(|(id, _)| id)
-        .collect();
-    assert_eq!(vertical_edges.len(), 4);
-    fillet_edges(&mut k, &mut fbox, &vertical_edges, 4.0, 1, 1, 1.0).unwrap();
-    fbox.refresh_cached_topology();
-    let top: BTreeSet<FaceId> = planar_faces_at(&k, &fbox, 2, 10.0).into_iter().collect();
-    assert_eq!(top.len(), 1);
-
-    for (thickness, expect_spines, expect_inverted) in [
-        (-2.0_f64, 0usize, false),
-        (-4.0_f64, 4usize, false),
-        (-5.0_f64, 0usize, true),
-    ] {
-        let raw = build_raw_offset_surface(
-            &k,
-            &mut fbox,
-            &OffsetSpec::Shell {
-                thickness,
-                open_faces: top.clone(),
-            },
-            &MitreOptions::default(),
-        )
-        .unwrap();
-        let rep = raw.verify_closed(&k).unwrap();
-        assert!(
-            rep.is_closed(),
-            "vertical-fillet box t={thickness} defects: {:?}",
-            rep.defects
-        );
-        assert_eq!(raw.dropped_spines.len(), expect_spines);
-        let has_inv = raw.sheets.iter().any(|s| {
-            matches!(
-                s.role,
-                SheetRole::OffsetFace {
-                    class: SheetClass::Inverted,
-                    ..
-                }
-            )
-        });
-        assert_eq!(has_inv, expect_inverted);
-        if expect_spines > 0 {
-            assert!(raw.edges.iter().any(|e| e.kind == MitreKind::AcrossSpine));
-        }
-    }
-}
-
-#[test]
-fn s2_verify_closed_detects_topological_and_geometric_defects() {
+fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
     use solidcore::math::{Point3, Vec3};
     use solidcore::offset::construction::mitres::{
-        build_raw_offset_surface, ClosednessDefect, MitreOptions, OffsetSpec,
+        ClosednessDefect, EdgeDirection, MitreEdge, MitreEdgeId, MitreKind, MitreLoop, MitreVertex,
+        MitreVertexId, OrientedEdge, RawOffsetSurface, SheetId, SheetRole, SheetSide, TrimmedSheet,
+        VertexProvenance,
     };
-    use solidcore::primitive::api_primitives::create_box;
-    use std::collections::BTreeSet;
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::surface::plane::Plane;
 
-    let mut k = Kernel::default();
-    let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
-    body.refresh_cached_topology();
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let domain = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
 
-    let base = build_raw_offset_surface(
-        &k,
-        &mut body,
-        &OffsetSpec::Shell {
-            thickness: -2.0,
-            open_faces: BTreeSet::new(),
+    // Construct an exact closed 10 x 10 x 10 cube as a RawOffsetSurface:
+    // 6 bounded Plane sheets, 12 Line edges, 8 vertices.
+    let v_pts = [
+        Point3::new(0.0, 0.0, 0.0),    // 0
+        Point3::new(10.0, 0.0, 0.0),   // 1
+        Point3::new(10.0, 10.0, 0.0),  // 2
+        Point3::new(0.0, 10.0, 0.0),   // 3
+        Point3::new(0.0, 0.0, 10.0),   // 4
+        Point3::new(10.0, 0.0, 10.0),  // 5
+        Point3::new(10.0, 10.0, 10.0), // 6
+        Point3::new(0.0, 10.0, 10.0),  // 7
+    ];
+    let vertices: Vec<MitreVertex> = v_pts
+        .iter()
+        .enumerate()
+        .map(|(i, &point)| MitreVertex {
+            id: MitreVertexId(i),
+            point,
+            tolerance: tol,
+            provenance: VertexProvenance::ClosedCurveSeam,
+        })
+        .collect();
+
+    let edge_pairs: [(usize, usize); 12] = [
+        (0, 1), // 0: bottom -Y
+        (1, 2), // 1: bottom +X
+        (2, 3), // 2: bottom +Y
+        (3, 0), // 3: bottom -X
+        (4, 5), // 4: top -Y
+        (5, 6), // 5: top +X
+        (6, 7), // 6: top +Y
+        (7, 4), // 7: top -X
+        (0, 4), // 8: vertical (0,0)
+        (1, 5), // 9: vertical (10,0)
+        (2, 6), // 10: vertical (10,10)
+        (3, 7), // 11: vertical (0,10)
+    ];
+    let edges: Vec<MitreEdge> = edge_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b))| {
+            let line = Curve::from(Line::from_points(v_pts[a], v_pts[b], 3));
+            let interval = line.natural_interval();
+            MitreEdge {
+                id: MitreEdgeId(i),
+                kind: MitreKind::Sharp,
+                curve_3d: line,
+                interval,
+                start: MitreVertexId(a),
+                end: MitreVertexId(b),
+                tolerance: tol,
+            }
+        })
+        .collect();
+
+    let oe = |idx: usize, forward: bool| OrientedEdge {
+        edge: MitreEdgeId(idx),
+        direction: if forward {
+            EdgeDirection::Forward
+        } else {
+            EdgeDirection::Reversed
         },
-        &MitreOptions::default(),
-    )
-    .unwrap();
-    assert!(base.verify_closed(&k).unwrap().is_closed());
+    };
 
-    // 1. Dropping one edge use breaks both ∂Σ = 0 and loop chaining.
+    // 6 faces with outward-consistent loops (every edge used once Forward and once Reversed).
+    let face_defs: [(Point3, Vec3, Vec3, [OrientedEdge; 4]); 6] = [
+        // 0: z = 0 (bottom, normal -Z -> loop 0->3->2->1)
+        (
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            [oe(3, false), oe(2, false), oe(1, false), oe(0, false)],
+        ),
+        // 1: z = 10 (top, normal +Z -> loop 4->5->6->7)
+        (
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            [oe(4, true), oe(5, true), oe(6, true), oe(7, true)],
+        ),
+        // 2: y = 0 (-Y -> loop 0->1->5->4)
+        (
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            [oe(0, true), oe(9, true), oe(4, false), oe(8, false)],
+        ),
+        // 3: x = 10 (+X -> loop 1->2->6->5)
+        (
+            Point3::new(10.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            [oe(1, true), oe(10, true), oe(5, false), oe(9, false)],
+        ),
+        // 4: y = 10 (+Y -> loop 2->3->7->6)
+        (
+            Point3::new(0.0, 10.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            [oe(2, true), oe(11, true), oe(6, false), oe(10, false)],
+        ),
+        // 5: x = 0 (-X -> loop 3->0->4->7)
+        (
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            [oe(3, true), oe(8, true), oe(7, false), oe(11, false)],
+        ),
+    ];
+
+    let sheets: Vec<TrimmedSheet> = face_defs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (o, x, y, loop_edges))| {
+            let mut plane = Plane::new(o, x, y, Vec2::new(1.0, 1.0), &domain);
+            plane.make_nurb().unwrap();
+            let surface = Surface::from(plane);
+            let uv_domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            TrimmedSheet {
+                id: SheetId(i),
+                role: SheetRole::OffsetFace {
+                    source: FaceId::from_index(i as u32),
+                    displacement: 0.0,
+                    class: SheetClass::Regular,
+                    side: SheetSide::Forward,
+                },
+                surface,
+                uv_domain,
+                tolerance: 0.0,
+                outward_reversed: false,
+                loops: vec![MitreLoop {
+                    edges: loop_edges.to_vec(),
+                    is_outer: true,
+                }],
+            }
+        })
+        .collect();
+
+    let base = RawOffsetSurface {
+        tolerance: tol,
+        sheets,
+        edges,
+        vertices,
+        dropped_spines: Vec::new(),
+    };
+    let report = base.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "exact cube must pass certified curve_on_surfaces verify_closed: {:?}",
+        report.defects
+    );
+
+    // 1. Exact tolerance budget `τ_e + τ_v = 2 * tol`: moving a vertex by `5 * tol` must fail.
+    let mut moved_v = base.clone();
+    moved_v.vertices[0].point += Vec3::new(5.0 * tol, 0.0, 0.0);
+    let rep_tol = moved_v.verify_closed(&k).unwrap();
+    assert!(rep_tol.defects.iter().any(|d| matches!(
+        d,
+        ClosednessDefect::EndpointMismatch { limit, .. } if (*limit - 2.0 * tol).abs() < 1e-15
+    )));
+
+    // 2. Dangling vertex reference (popping last vertex) must be reported as DanglingVertexRef.
+    let mut missing_v = base.clone();
+    missing_v.vertices.pop();
+    let rep_dv = missing_v.verify_closed(&k).unwrap();
+    assert!(rep_dv
+        .defects
+        .iter()
+        .any(|d| matches!(d, ClosednessDefect::DanglingVertexRef { .. })));
+
+    // 3. Dangling edge reference in a loop must be reported as DanglingEdgeRef.
+    let mut missing_e = base.clone();
+    missing_e.sheets[0].loops[0].edges[0].edge = MitreEdgeId(99);
+    let rep_de = missing_e.verify_closed(&k).unwrap();
+    assert!(rep_de
+        .defects
+        .iter()
+        .any(|d| matches!(d, ClosednessDefect::DanglingEdgeRef { .. })));
+
+    // 4. Perturbing an edge curve off its incident plane by 5*tol must fail CurveOffSheet
+    //    (proved via curve_on_surfaces).
+    let mut off_curve = base.clone();
+    let shifted = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 5.0 * tol),
+        Point3::new(10.0, 0.0, 5.0 * tol),
+        3,
+    ));
+    off_curve.edges[0].interval = shifted.natural_interval();
+    off_curve.edges[0].curve_3d = shifted;
+    let rep_off = off_curve.verify_closed(&k).unwrap();
+    assert!(rep_off.defects.iter().any(|d| matches!(
+        d,
+        ClosednessDefect::CurveOffSheet {
+            edge: MitreEdgeId(0),
+            ..
+        }
+    )));
+
+    // 5. Dropping one edge use breaks both ∂Σ = 0 and loop chaining; clearing loops triggers EmptySheet.
     let mut missing_use = base.clone();
     missing_use.sheets[0].loops[0].edges.pop();
-    let rep1 = missing_use.verify_closed(&k).unwrap();
-    assert!(!rep1.is_closed());
-    assert!(rep1
+    let rep_unbal = missing_use.verify_closed(&k).unwrap();
+    assert!(rep_unbal
         .defects
         .iter()
         .any(|d| matches!(d, ClosednessDefect::UnbalancedEdgeUse { .. })));
-    assert!(rep1
+    assert!(rep_unbal
         .defects
         .iter()
         .any(|d| matches!(d, ClosednessDefect::BrokenLoopChain { .. })));
 
-    // 2. Perturbing a vertex position triggers EndpointMismatch.
-    let mut moved_v = base.clone();
-    moved_v.vertices[0].point += Vec3::new(5.0, 0.0, 0.0);
-    let rep2 = moved_v.verify_closed(&k).unwrap();
-    assert!(!rep2.is_closed());
-    assert!(rep2
-        .defects
-        .iter()
-        .any(|d| matches!(d, ClosednessDefect::EndpointMismatch { .. })));
-
-    // 3. Clearing a sheet's loops triggers EmptySheet.
     let mut empty_sheet = base;
     empty_sheet.sheets[0].loops.clear();
-    let rep3 = empty_sheet.verify_closed(&k).unwrap();
-    assert!(!rep3.is_closed());
-    assert!(rep3
+    let rep_empty = empty_sheet.verify_closed(&k).unwrap();
+    assert!(rep_empty
         .defects
         .iter()
         .any(|d| matches!(d, ClosednessDefect::EmptySheet { .. })));
