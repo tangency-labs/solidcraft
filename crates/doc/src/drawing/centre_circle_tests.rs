@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::circle_points::off_line;
 
 const TOL: f64 = 1e-6;
 
@@ -59,7 +60,7 @@ fn the_kernel_off_line_key_and_circle_match_the_old_formulas() {
         }
     }
     let old_key = |a: Vec2, b: Vec2, p: Vec2| (b - a).normalized().map(|along| along.cross(p - a));
-    let new_key = |a: Vec2, b: Vec2, p: Vec2| planar::unit_between([a.x, a.y], [b.x, b.y]).map(|along| off_line(a, along, p));
+    let new_key = |a: Vec2, b: Vec2, p: Vec2| planar::unit_between([a.x, a.y], [b.x, b.y]).map(|along| off_line(a, Vec2::from(along), p));
     let same = |old: f64, new: f64| (old - new).abs() <= 1e-12 * old.abs().max(new.abs());
     let same_sign = |old: f64, new: f64| (old == 0.0 && new == 0.0) || old.signum() == new.signum();
     let check = |a: Vec2, b: Vec2, p: Vec2| match (old_key(a, b, p), new_key(a, b, p)) {

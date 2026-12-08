@@ -6586,6 +6586,7 @@ dependencies = [
 name = "solidcraft-feature-drawing"
 version = "0.58.3"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-geom",
  "solidcraft-kernel-api",

@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 
+use cad_geom::circle_points::radial_through;
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -65,24 +66,19 @@ pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], over
     if !radius_mm.is_finite() || radius_mm <= 0.0 || [centre_mm.x, centre_mm.y].iter().any(|v| v.abs() + radius_mm > MAX_COORDINATE_MM) {
         return Err(Invalid("the paper radius must be above zero and the circle within the paper scene's coordinate limit"));
     }
-    let radial = |at: Vec2| {
-        let out = at - centre_mm;
-        let len = out.len();
-        (at.is_finite() && len.is_finite() && len > 0.0)
-            .then(|| out * (1.0 / len))
-            .ok_or(Invalid("a hole must be finite and away from the circle's centre"))
-    };
-    let first = holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?.0;
-    let toward = radial(first)?;
-    let at_first = toward.angle();
-    let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
-    let mut lines = Vec::with_capacity(holes.len());
-    for &(at, hole_mm) in holes {
+    // Each hole's diameter along the radius through it, and the first hole's angle about the centre.
+    let radial = |&(at, hole_mm): &(Vec2, f64)| {
         if !hole_mm.is_finite() || hole_mm <= 0.0 {
             return Err(Invalid("a hole's paper radius must be finite and above zero"));
         }
-        let out = radial(at)? * hole_mm;
-        lines.push(centre_line(at - out, at + out, overshoot_mm)?);
+        radial_through(centre_mm, at, hole_mm).ok_or(Invalid("a hole must be finite and away from the circle's centre"))
+    };
+    let (_, at_first) = radial(holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?)?;
+    let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
+    let mut lines = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let ([a, b], _) = radial(hole)?;
+        lines.push(centre_line(a, b, overshoot_mm)?);
     }
     Ok((halves, lines))
 }

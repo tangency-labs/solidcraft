@@ -1,0 +1,215 @@
+//! Points on one circle in the plane, and lines straight out from a circle's centre: the
+//! plain-number steps a drawing's pitch circle (a centre line circle through hole centres, with a
+//! radial centre line through each hole) is built from. The circle through three points is the
+//! kernel's (`three_point_circle`); these choose the three and check the rest against it.
+
+use crate::prelude::*;
+use cad_values::Vec2;
+
+/// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
+#[must_use]
+pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
+    along.cross(p - a)
+}
+
+/// Three of `points` spread as far apart as they go, as indices: the first, the one farthest from
+/// it, and the one farthest from the line through those two (of points as far, the last listed). A circle through them is the best
+/// placed of the circles through three of the points. `None` when there are no points, when the
+/// first two coincide (or aren't finite), or when every point lies within `tol` of one line.
+#[must_use]
+pub fn spread_three(points: &[Vec2], tol: f64) -> Option<[usize; 3]> {
+    let a = *points.first()?;
+    let farthest = |key: &dyn Fn(Vec2) -> f64| {
+        points
+            .iter()
+            .enumerate()
+            .max_by(|(_, p), (_, q)| key(**p).total_cmp(&key(**q)))
+            .map(|(i, _)| i)
+    };
+    let b = farthest(&|p| p.dist(a))?;
+    let along = (*points.get(b)? - a).normalized()?;
+    let c = farthest(&|p| off_line(a, along, p).abs())?;
+    // A NaN `tol` never says "on one line": the points then fail the circle check instead.
+    (!(off_line(a, along, *points.get(c)?).abs() <= tol)).then_some([0, b, c])
+}
+
+/// The first of `points` farther than `tol` off the circle of `radius` about `centre`, and how far
+/// off it is. A point, centre, radius or `tol` that isn't finite counts as off, so nothing hostile
+/// passes as on the circle.
+#[must_use]
+pub fn first_off_circle(
+    points: &[Vec2],
+    centre: Vec2,
+    radius: f64,
+    tol: f64,
+) -> Option<(usize, f64)> {
+    points
+        .iter()
+        .map(|p| (p.dist(centre) - radius).abs())
+        .enumerate()
+        .find(|(_, off)| !(*off <= tol))
+}
+
+/// The line through `at` straight out from `centre`, reaching `half` either side of `at`, and the
+/// angle `at` stands at about `centre` (radians from +x, as `atan2` gives it). `None` when `at` is
+/// on the centre, or a value isn't finite.
+#[must_use]
+pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f64)> {
+    let out = at - centre;
+    let len = out.len();
+    if !(at.is_finite() && half.is_finite() && len.is_finite() && len > 0.0) {
+        return None;
+    }
+    // The unit direction first, as the drawing code this came from did, so its strokes are unchanged.
+    let unit = out * (1.0 / len);
+    let reach = unit * half;
+    Some(([at - reach, at + reach], unit.angle()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOL: f64 = 1e-6;
+
+    fn on_circle(centre: Vec2, radius: f64, degrees: &[f64]) -> Vec<Vec2> {
+        degrees
+            .iter()
+            .map(|d| centre + Vec2::from_angle(d.to_radians()) * radius)
+            .collect()
+    }
+
+    /// The left of a line is positive, its right negative, and a point on it is nothing.
+    #[test]
+    fn off_line_is_signed_by_side() {
+        let (a, along) = (Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0));
+        assert_eq!(off_line(a, along, Vec2::new(5.0, 3.0)), 2.0);
+        assert_eq!(off_line(a, along, Vec2::new(-5.0, -2.0)), -3.0);
+        assert_eq!(off_line(a, along, Vec2::new(9.0, 1.0)), 0.0);
+    }
+
+    /// A square of four: the first, the opposite one, then the one farthest from the line between
+    /// them (of two as far, the last listed, as `max_by` keeps).
+    #[test]
+    fn the_three_spread_farthest_are_chosen() {
+        let mut square = on_circle(Vec2::ZERO, 25.0, &[0.0, 90.0, 180.0, 270.0]);
+        assert_eq!(spread_three(&square, TOL), Some([0, 2, 3]));
+        square[1] += Vec2::new(0.0, 0.1);
+        assert_eq!(
+            spread_three(&square, TOL),
+            Some([0, 2, 1]),
+            "the one moved farther out"
+        );
+        let fan = on_circle(Vec2::new(40.0, -12.5), 25.0, &[0.0, 5.0, 10.0]);
+        assert_eq!(spread_three(&fan, TOL), Some([0, 2, 1]));
+    }
+
+    /// Points on one line, or all on one point, or none, have no three to make a circle.
+    #[test]
+    fn points_on_one_line_or_one_point_have_no_three() {
+        let line = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, TOL / 2.0),
+            Vec2::new(30.0, 0.0),
+        ];
+        assert_eq!(spread_three(&line, TOL), None);
+        assert_eq!(spread_three(&[Vec2::new(3.0, 4.0); 3], TOL), None);
+        assert_eq!(spread_three(&[], TOL), None);
+        let bent = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, 2.0 * TOL),
+            Vec2::new(30.0, 0.0),
+        ];
+        assert_eq!(
+            spread_three(&bent, TOL),
+            Some([0, 3, 2]),
+            "just past the tolerance"
+        );
+    }
+
+    /// Each point is checked; the first one off is named with how far off it is, and the boundary
+    /// (exactly `tol` off) is on.
+    #[test]
+    fn the_first_point_off_the_circle_is_named() {
+        let mut points = on_circle(Vec2::ZERO, 25.0, &[0.0, 90.0, 180.0, 270.0]);
+        assert_eq!(first_off_circle(&points, Vec2::ZERO, 25.0, TOL), None);
+        points[3] = Vec2::new(0.0, -25.5);
+        points[2] = Vec2::new(-25.25, 0.0);
+        assert_eq!(
+            first_off_circle(&points, Vec2::ZERO, 25.0, TOL),
+            Some((2, 0.25))
+        );
+        assert_eq!(
+            first_off_circle(&[Vec2::new(26.0, 0.0)], Vec2::ZERO, 25.0, 1.0),
+            None,
+            "exactly tol off is on"
+        );
+    }
+
+    /// Nothing hostile passes: a point, centre, radius or tolerance that isn't finite is off, and a
+    /// point that isn't finite has no three.
+    #[test]
+    fn hostile_values_are_never_on_a_circle() {
+        let points = on_circle(Vec2::ZERO, 25.0, &[0.0, 120.0, 240.0]);
+        for bad in [f64::NAN, f64::INFINITY, -f64::INFINITY] {
+            for i in 0..points.len() {
+                let mut moved = points.clone();
+                moved[i] = Vec2::new(bad, moved[i].y);
+                assert!(
+                    first_off_circle(&moved, Vec2::ZERO, 25.0, TOL).is_some(),
+                    "{bad} at {i}"
+                );
+            }
+            assert!(
+                first_off_circle(&points, Vec2::new(bad, 0.0), 25.0, TOL).is_some(),
+                "centre {bad}"
+            );
+            assert!(
+                first_off_circle(&points, Vec2::ZERO, bad, TOL).is_some(),
+                "radius {bad}"
+            );
+            let mut first = points.clone();
+            first[1] = Vec2::new(bad, 0.0);
+            assert_eq!(
+                spread_three(&[points[0], first[1], points[2]], TOL),
+                None,
+                "far point {bad}"
+            );
+        }
+        assert!(
+            first_off_circle(&points, Vec2::ZERO, 25.0, f64::NAN).is_some(),
+            "a NaN tolerance accepts nothing"
+        );
+        assert!(
+            spread_three(&points, f64::NAN).is_some(),
+            "a NaN tolerance never calls points a line"
+        );
+    }
+
+    /// The radial line runs through the point along the radius, `half` each way, and its angle is
+    /// the point's about the centre; a point on the centre, or not finite, has none.
+    #[test]
+    fn a_radial_line_runs_straight_out_through_its_point() {
+        let centre = Vec2::new(10.0, 5.0);
+        let ([a, b], angle) = radial_through(centre, Vec2::new(10.0, 25.0), 3.0).unwrap();
+        assert!(
+            a.dist(Vec2::new(10.0, 22.0)) < 1e-12 && b.dist(Vec2::new(10.0, 28.0)) < 1e-12,
+            "{a:?} {b:?}"
+        );
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        let ([a, b], angle) = radial_through(centre, Vec2::new(7.0, 1.0), 2.5).unwrap();
+        assert!(
+            a.dist(Vec2::new(8.5, 3.0)) < 1e-12 && b.dist(Vec2::new(5.5, -1.0)) < 1e-12,
+            "{a:?} {b:?}"
+        );
+        assert!((angle - (-4.0_f64).atan2(-3.0)).abs() < 1e-12);
+        assert_eq!(radial_through(centre, centre, 1.0), None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(radial_through(centre, Vec2::new(bad, 0.0), 1.0), None);
+            assert_eq!(radial_through(Vec2::new(bad, 0.0), Vec2::ZERO, 1.0), None);
+            assert_eq!(radial_through(centre, Vec2::ZERO, bad), None);
+        }
+    }
+}

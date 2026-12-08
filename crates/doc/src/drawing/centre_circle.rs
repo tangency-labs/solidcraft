@@ -4,11 +4,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_geom::circle_points::{first_off_circle, spread_three};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
-use solidcraft_kernel::{affine, planar};
+use solidcraft_kernel::planar;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge};
@@ -106,30 +107,18 @@ enum Off {
     Circle(usize, f64),
 }
 
-/// The circle through all of `points` to within `tol`: its centre and radius. It is the circle
-/// through three of them spread as far apart as they go (the first, the farthest from it, and the
-/// farthest from the line through those two), and every point must lie on it.
+/// The circle through all of `points` to within `tol`: its centre and radius. It is the kernel's
+/// circle through three of them spread as far apart as they go ([`spread_three`]), and every point
+/// must lie on it ([`first_off_circle`]).
 fn circle_through(points: &[Vec2], tol: f64) -> std::result::Result<(Vec2, f64), Off> {
-    let a = *points.first().ok_or(Off::Line)?;
-    let farthest = |key: &dyn Fn(Vec2) -> f64| points.iter().copied().max_by(|p, q| key(*p).total_cmp(&key(*q))).ok_or(Off::Line);
-    let b = farthest(&|p| p.dist(a))?;
-    let along = planar::unit_between([a.x, a.y], [b.x, b.y]).ok_or(Off::Line)?;
-    let c = farthest(&|p| off_line(a, along, p).abs())?;
-    if off_line(a, along, c).abs() <= tol {
-        return Err(Off::Line);
-    }
-    let (centre, radius, _) = planar::three_point_circle([a.x, a.y], [b.x, b.y], [c.x, c.y]).ok_or(Off::Line)?;
+    let [a, b, c] = spread_three(points, tol).ok_or(Off::Line)?;
+    let point = |i: usize| points.get(i).map(|p| [p.x, p.y]).ok_or(Off::Line);
+    let (centre, radius, _) = planar::three_point_circle(point(a)?, point(b)?, point(c)?).ok_or(Off::Line)?;
     let centre = Vec2::from(centre);
-    match points.iter().map(|p| (p.dist(centre) - radius).abs()).enumerate().find(|(_, off)| !(*off <= tol)) {
+    match first_off_circle(points, centre, radius, tol) {
         Some((i, off)) => Err(Off::Circle(i, off)),
         None => Ok((centre, radius)),
     }
-}
-
-/// How far `p` stands off the line through `a` along the unit `along`, positive on its left: the
-/// distance from `a` along the line's left normal.
-fn off_line(a: Vec2, along: [f64; 2], p: Vec2) -> f64 {
-    affine::distance_along([a.x, a.y, 0.0], [-along[1], along[0], 0.0], [p.x, p.y, 0.0])
 }
 
 /// Whether `holes` names one hole twice: the same edge of the same body, on the same occurrence.
