@@ -1951,3 +1951,22 @@ pub fn morph_surface(
 ) -> Result<Body> {
     refused("morph")
 }
+
+/// The chosen faces and every face on the same surface joined to them (the halves of a hole's
+/// wall), as face indices.
+///
+/// Unanswered in the stub build (`super::unanswered`): the chosen faces alone, as for a mesh body,
+/// since which faces share a surface is the kernel's reading of their forms.
+#[must_use]
+pub fn with_same_surface(_b: &Body, chosen: &[usize]) -> Vec<usize> {
+    unanswered("with_same_surface", chosen.to_vec())
+}
+
+/// Whether two non-analytic face records lie on one surface within `tol`.
+///
+/// Unanswered in the stub build (`super::unanswered`): `false`, as for two faces of different
+/// kinds, since comparing their spline nets is the kernel's.
+#[must_use]
+pub fn same_face_record_surface(_a: &solidcraft_kernel_api::record::brep::Face, _b: &solidcraft_kernel_api::record::brep::Face, _tol: f64) -> bool {
+    unanswered("same_face_record_surface", false)
+}
