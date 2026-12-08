@@ -2440,7 +2440,7 @@ mod tests {
     /// Cost of the hit proof: a 2 × 2 × 1 box under the dome of #27905 (peak 3 over
     /// [0, 10]²) flattened along `+Z` onto the xy sheet, `Φ = (x, y, z - h(x, y))`, at
     /// 1e-3 and 1e-4 mm, three runs each. Run by hand, one thread:
-    /// `cargo test -p solidcore-kernel --profile goldens --lib -- dome_flatten_direction_timing --ignored --nocapture --test-threads=1`.
+    /// `cargo test -p solidcore-deform --profile goldens --lib -- dome_flatten_direction_timing --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore = "timing, run by hand"]
     fn dome_flatten_direction_timing() {
