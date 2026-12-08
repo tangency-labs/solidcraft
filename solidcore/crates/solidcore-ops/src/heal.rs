@@ -73,6 +73,10 @@ pub struct HealReport {
     pub re_ended_edges: usize,
     /// Sliver faces between two coincident edges collapsed.
     pub collapsed_faces: usize,
+    /// Consecutive coincident edge hairpins folded.
+    pub folded_hairpins: usize,
+    /// Valid-length edges whose degenerate UV trims were rebuilt.
+    pub rebuilt_trims: usize,
     /// Pieces of no length cut out of edge curves.
     pub cut_pieces: usize,
     /// The largest certified bound behind a squeeze or a collapse: how far the geometry each
@@ -180,10 +184,7 @@ fn refusal_text(r: &Refusal) -> String {
 /// Whether the heal took nothing: no edge tightened, squeezed or cut, no face collapsed. Nothing
 /// is then given back.
 fn nothing_healed(healed: &Healed) -> bool {
-    healed.tightened_edges == 0
-        && healed.squeezed.is_empty()
-        && healed.collapsed.is_empty()
-        && healed.cut_pieces.is_empty()
+    healed.tightened_edges == 0 && !healed.any_edit()
 }
 
 fn summarise(healed: &Healed, report: &mut HealReport) {
@@ -192,12 +193,15 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
     report.squeezed_edges = healed.squeezed.len();
     report.re_ended_edges = healed.squeezed.iter().map(|s| s.re_ended.len()).sum();
     report.collapsed_faces = healed.collapsed.len();
+    report.folded_hairpins = healed.folded_hairpins.len();
+    report.rebuilt_trims = healed.rebuilt_trims.len();
     report.cut_pieces = healed.cut_pieces.len();
     report.largest_bound = healed
         .squeezed
         .iter()
         .map(|s| s.bound)
         .chain(healed.collapsed.iter().map(|(_, d)| *d))
+        .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
         .chain(healed.cut_pieces.iter().map(|(_, d)| *d))
         .fold(0.0, f64::max);
     report.refused = healed
@@ -274,6 +278,8 @@ pub fn heal_tolerance_defects(
         squeezed_edges: 0,
         re_ended_edges: 0,
         collapsed_faces: 0,
+        folded_hairpins: 0,
+        rebuilt_trims: 0,
         cut_pieces: 0,
         largest_bound: 0.0,
         refused: Vec::new(),
