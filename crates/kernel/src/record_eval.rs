@@ -8,7 +8,7 @@ use solidcraft_kernel_api::eval::RecordEval;
 #[cfg(feature = "solidcore")]
 #[must_use]
 pub fn record_eval() -> impl RecordEval {
-    solidcraft_kernel_solidcore::services::brep::eval::RecordGeometry
+    solidcraft_kernel_solidcore::record_geometry::RecordGeometry
 }
 
 /// What evaluates record curves and surfaces in this build: nothing, in the stub build.

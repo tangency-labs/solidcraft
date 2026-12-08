@@ -5,7 +5,7 @@
 //!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
 //!
-//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/17] clippy -D
+//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/18] clippy -D
 //! warnings: ok in 3m12s`), and a failure names its step. `--status-file PATH` also keeps one
 //! line of JSON about the current step in that file, for scripts and agents that watch a run.
 
@@ -63,7 +63,7 @@ pub const PATH_GATES: &[Gate] = &[
 
 /// The checks every run makes, in order, for the report.
 const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules, \
-mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
+mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -181,7 +181,7 @@ fn runner(check: &str) -> Option<Runner> {
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 17;
+const ALWAYS_STEPS: usize = 18;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
@@ -288,6 +288,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
     let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
     p.step("app-geometry", || crate::app_geometry::run(root, &base))?;
+    p.step("maths-copies", || crate::maths_copies::run(root, &[]))?;
     p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
     let (c, what) = crate::clippy_workspace();
     p.step("clippy -D warnings", || crate::run(c, what))?;

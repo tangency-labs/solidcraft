@@ -4,8 +4,9 @@
 use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused, SurfacePoint};
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use super::Solidcore;
 
@@ -107,11 +108,44 @@ impl Queries for Solidcore {
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
     }
+
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused> {
+        let eval = SurfaceEval::new(surface).map_err(|e| QueryRefused(e.to_string()))?;
+        Ok(eval.point(uv))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_record::brep::Frame;
+
+    /// The adapter's surface evaluation is the services' `SurfaceEval`, bit for bit; a record it
+    /// cannot evaluate is refused in its words.
+    #[test]
+    fn the_adapters_surface_at_is_surface_eval() {
+        let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.6, 0.8] };
+        let surfaces = [
+            Surface::Plane { origin: [0.0, 0.0, 1.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            Surface::Cylinder { frame: frame.clone(), radius: 2.5 },
+            Surface::Sphere { frame: frame.clone(), radius: 1.5 },
+            Surface::Torus { frame, major_radius: 4.0, minor_radius: 1.0, tube_start: 0.0 },
+            Surface::Spline {
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.5], [0.0, 2.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 2.0, 0.0]]],
+            },
+        ];
+        for surface in &surfaces {
+            let eval = SurfaceEval::new(surface).unwrap();
+            for uv in [[0.0, 0.0], [0.25, 0.75], [0.5, 0.4], [1.0, 1.0], [2.5, -0.5], [f64::NAN, 0.5]] {
+                assert_eq!(Solidcore.surface_at(surface, uv), Ok(eval.point(uv)));
+            }
+        }
+        let bad = Surface::Spline { u_knots: vec![0.0, 1.0], v_knots: vec![0.0, 1.0], points: vec![vec![[0.0; 3]; 3]; 3] };
+        let words = SurfaceEval::new(&bad).unwrap_err().to_string();
+        assert_eq!(Solidcore.surface_at(&bad, [0.5, 0.5]), Err(QueryRefused(words)));
+    }
 
     #[test]
     fn the_query_is_solidcore_ops_query() {
