@@ -1,7 +1,7 @@
 //! Context-menu actions for camera navigation, visibility, and section views.
 
 use crate::SolveApp;
-use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename, strs};
+use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
