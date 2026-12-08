@@ -893,24 +893,7 @@ impl std::fmt::Debug for RayFaces {
     }
 }
 
-/// Where a ray first meets a body ([`Body::fire_ray`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RayPick {
-    /// The face it meets, by its index in the record (0 for a mesh body).
-    pub face: usize,
-    /// The edge it meets, when it passes through one.
-    pub edge: Option<usize>,
-    /// The vertex it meets, when it passes through one.
-    pub vertex: Option<usize>,
-    /// The point on the ray.
-    pub point: Vec3,
-    /// The face's outward unit normal there.
-    pub normal: Vec3,
-    /// The distance from the ray's origin to the point.
-    pub depth: f64,
-}
-
-pub use solidcraft_kernel_api::body_values::PointClass;
+pub use solidcraft_kernel_api::body_values::{PointClass, RayPick};
 
 /// SMLib's class of a point as the kernel's.
 fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {

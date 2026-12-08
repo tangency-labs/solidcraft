@@ -14,7 +14,7 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, Planar
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
-    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
 };
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
@@ -463,6 +463,76 @@ impl Body {
     /// Always, in the stub build.
     pub fn rim_edges(&self, _faces: &[usize]) -> Result<Vec<usize>> {
         refused("rim edges")
+    }
+
+    /// Where the ray from `origin` along `dir` first meets the body.
+    ///
+    /// # Errors
+    /// Always, in the stub build, which numbers no faces.
+    pub fn fire_ray(&self, _origin: Vec3, _dir: Vec3) -> Result<Option<RayPick>> {
+        refused("a ray's first hit")
+    }
+
+    /// Edges `indices` read exactly in a plane parallel to `plane`: none, in the stub build,
+    /// which reads no edge's curve.
+    #[must_use]
+    pub fn planar_edges(&self, _plane: &Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        vec![None; indices.len()]
+    }
+
+    /// [`Body::planar_edges`] with a budget for big nets: none, in the stub build.
+    #[must_use]
+    pub fn planar_edges_within(&self, plane: &Plane, indices: &[usize], _nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges(plane, indices)
+    }
+
+    /// A mesh body's shared-vertex triangles: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_mesh(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
+        None
+    }
+
+    /// The constant-radius rounds that made this body: none known, in the stub build.
+    #[must_use]
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        None
+    }
+
+    /// How the body's lumps meet.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn region_contacts(&self) -> Result<Vec<solidcraft_kernel_api::record::brep::part::RegionContact>> {
+        refused("how a body's lumps meet")
+    }
+
+    /// The body cut into parts, one per group of its lumps.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn parts(&self, _groups: &[Vec<usize>]) -> Result<Vec<Body>> {
+        refused("a body's parts")
+    }
+
+    /// The same body: the stub keeps no meshes to reuse.
+    #[must_use]
+    pub fn keeping_meshes(&self) -> Body {
+        self.clone()
+    }
+
+    /// The same body: the stub certifies no planar construction supports to keep.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_preserved_planar_sources(self, _input: &Body) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// Keys any two bodies of the same shape ([`Body::same_shape`]) share: the held body's
+    /// identity.
+    #[must_use]
+    pub fn shape_keys(&self) -> (Option<usize>, Option<u64>) {
+        (Some(self.solid_id()), None)
     }
 
     /// The faces the ray from `origin` along `direction` meets, nearest first.
