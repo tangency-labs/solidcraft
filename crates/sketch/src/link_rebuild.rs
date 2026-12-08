@@ -377,11 +377,11 @@ fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
 
-/// Names have already fixed a one-to-one whole-edge correspondence. Only
-/// witness its extent and direction here; endpoints never choose another edge.
-/// A closed spline is the whole edge wherever its ends lie: the way its control polygon turns
-/// witnesses its direction ([`spline_turn`]). Changed extents without a unique witness keep the
-/// ordinary refusal.
+/// Names have already fixed a one-to-one whole-edge correspondence. For representation changes
+/// (such as spline <-> arc), endpoints witness the extent and direction; a closed spline's
+/// control polygon turn witnesses its direction ([`spline_turn`]). When the curve kept its kind
+/// (`same_shape`, such as a parameter-resized arc or line), its unique persistent name still
+/// identifies it across a rebuild even when its endpoints moved (#29086).
 fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, bool)> {
     let old_all = old;
     let ends = |c: &LCurve| match *c {
@@ -392,24 +392,27 @@ fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(
         .iter()
         .filter_map(|&(i, j)| {
             let (a, b) = (cur.get(i)?, lay.curves.get(j)?);
-            let [a0, a1] = ends(a)?;
-            let [b0, b1] = ends(b)?;
-            let old = [*old.get(a0)?, *old.get(a1)?];
-            let fresh = [*lay.pts.get(b0)?, *lay.pts.get(b1)?];
-            // A closed spline (its ends one point, in both readings) is the whole named edge
-            // wherever its ends lie: the way its control polygon turns says whether the fresh
-            // reading runs the other way.
-            let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
-            if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
-                let (was, now) = (spline_turn(a, old_all)?, spline_turn(b, &lay.pts)?);
-                return ((was * now).abs() > 0.0).then_some((i, (j, was * now < 0.0)));
+            if let (Some([a0, a1]), Some([b0, b1])) = (ends(a), ends(b)) {
+                let old = [*old.get(a0)?, *old.get(a1)?];
+                let fresh = [*lay.pts.get(b0)?, *lay.pts.get(b1)?];
+                // A closed spline (its ends one point, in both readings) is the whole named edge
+                // wherever its ends lie: the way its control polygon turns says whether the fresh
+                // reading runs the other way.
+                let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+                if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
+                    if let (Some(was), Some(now)) = (spline_turn(a, old_all), spline_turn(b, &lay.pts)) {
+                        return ((was * now).abs() > 0.0).then_some((i, (j, was * now < 0.0)));
+                    }
+                    return same_shape(a, b).then_some((i, (j, false)));
+                }
+                let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
+                match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
+                    (true, false) => return Some((i, (j, false))),
+                    (false, true) => return Some((i, (j, true))),
+                    _ => {}
+                }
             }
-            let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
-            match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
-                (true, false) => Some((i, (j, false))),
-                (false, true) => Some((i, (j, true))),
-                _ => None,
-            }
+            same_shape(a, b).then_some((i, (j, false)))
         })
         .collect()
 }
