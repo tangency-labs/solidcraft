@@ -135,15 +135,17 @@ pub fn measure(brep: &mut Brep) {
     });
 }
 
-/// [`measure`] on a standing copy of `brep` (`Brep::clone_standing_for_self`), so the body
-/// the runner goes on recording is untouched. Off, it does nothing; a body that cannot be
+/// [`measure`] on an independent copy of `brep` (`brep_copy`, its own ids and geometry
+/// owners, as `SmApiBrepCopy` makes it), so the body the runner goes on recording is
+/// untouched. (A standing copy, `Brep::clone_standing_for_self`, keeps the original's list
+/// owners and fails the check's owner test on bodies that are valid.) Off, it does nothing; a body that cannot be
 /// copied is measured as an unsound one with the copy's error.
 pub fn measure_copy(brep: &Brep) {
     let on = CAPTURED.with(|c| c.borrow().is_some());
     if !on {
         return;
     }
-    let found = match brep.clone_standing_for_self() {
+    let found = match solidcore::topology::brep::p3::brep_copy(&mut Kernel::default(), brep) {
         Ok(mut copy) => measured(&mut copy),
         Err(e) => Soundness {
             check: Err(format!("copy: {e}")),
