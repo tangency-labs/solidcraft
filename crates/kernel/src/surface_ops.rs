@@ -226,20 +226,20 @@ pub fn blend_between(
 mod tests {
     use super::*;
 
-    /// A surface operation the loopback fails and solidcore's rerun refuses too (faces picked at
-    /// a point on no face) is counted as a refusal both make, not as a fallback to solidcore, as
+    /// A surface operation the loopback fails and solidcore's rerun refuses too (extending a
+    /// body of six faces) is counted as a refusal both make, not as a fallback to solidcore, as
     /// for the modelling operations.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_surface_operation_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
         use solidcraft_kernel_api::asked::{counts, fallbacks};
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
-        let refused = || counts().into_iter().find(|((op, by), _)| op == "copy faces" && by == NAME).map_or(0, |(_, c)| c.refused_too);
-        let fell = || fallbacks().into_iter().find(|(what, _)| what == "copy faces: loopback failed").map_or(0, |(_, n)| n);
+        let refused = || counts().into_iter().find(|((op, by), _)| op == "extend" && by == NAME).map_or(0, |(_, c)| c.refused_too);
+        let fell = || fallbacks().into_iter().find(|(what, _)| what == "extend: loopback failed").map_or(0, |(_, n)| n);
         let solid = hold(crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap());
         let (refused_before, fell_before) = (refused(), fell());
         crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
-            assert!(copy_faces(&solid, &[Vec3::new(100.0, 100.0, 100.0)]).is_err(), "neither makes it");
+            assert!(extend(&solid, &[Vec3::new(5.0, 0.0, 30.0)], 1.0).is_err(), "neither makes it");
         });
         assert!(refused() > refused_before, "counted as refused by solidcore too");
         assert_eq!(fell(), fell_before, "and not as a fallback");
