@@ -2496,13 +2496,14 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // One reading of the file gives the document, the model (none for a signed file: it is
     // evaluated from its timeline, never from a cache the signature does not cover), the
     // provenance records and the signature check.
-    let file = read_design(s, path, verify)?;
+    // A window (which is given a stale model to show) opens another build's model at once, and
+    // is shown a signed file's.
+    let windowed = s.open_stale.is_some();
+    let file = read_design(s, path, verify, windowed)?;
     let disk = file.disk;
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    // A window (which is given a stale model to show) opens another build's model at once.
-    let windowed = s.open_stale.is_some();
     let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
@@ -2532,10 +2533,15 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
             // design, when the caller asked to be given it. Not when this build kept its own. A
-            // signed file's model likewise: its signature does not cover it, so it is only shown.
-            if let (Some(stale), Some(show)) = (file.stale.as_ref().or(file.shown.as_ref()).filter(|_| !kept_current), s.open_stale.take())
-                && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
-            {
+            // signed file's final state likewise: its signature does not cover it, so it is only
+            // shown.
+            let provisional = match (file.stale.as_ref(), file.shown.as_ref()) {
+                _ if kept_current => None,
+                (Some(stale), _) => Session::provisional_from(doc.clone(), stale),
+                (None, Some(shown)) => Session::provisional_showing(doc.clone(), shown),
+                (None, None) => None,
+            };
+            if let (Some(mut provisional), Some(show)) = (provisional, s.open_stale.take()) {
                 provisional = provisional.located_with(Some(path), checked.chain.clone());
                 provisional.disk = disk;
                 show(provisional);
@@ -2801,8 +2807,16 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
 }
 
 /// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own.
-fn read_design(s: &mut Session, path: &str, verify: bool) -> Result<solidcraft_io::DesignFile> {
-    let mut file = solidcraft_io::read_design_file_once(path, s.open_preview.take(), verify).map_err(|e| unreadable_design(path, &e.to_string()))?;
+/// With `show`, for a window: a signed file's model cache is read too, to show
+/// ([`solidcraft_io::DesignFile::shown`]).
+fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<solidcraft_io::DesignFile> {
+    let preview = s.open_preview.take();
+    let file = if show {
+        solidcraft_io::read_design_file_to_show(path, preview, verify)
+    } else {
+        solidcraft_io::read_design_file_once(path, preview, verify)
+    };
+    let mut file = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
@@ -7792,16 +7806,22 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(close(&volumes(&accepted), &volumes(&s)), "this build's model: {:?}", volumes(&accepted));
     }
 
-    /// A window opening a signed design shows the model its file keeps at once, view-only
+    /// A window opening a signed design shows the final state its file keeps at once, view-only
     /// (its signature does not cover the cache), and evaluates the design from its timeline as
-    /// before: the design's model is this build's, and nothing is kept from the cache.
+    /// before: the design's model is this build's, and nothing is taken from the cache. A
+    /// script's open never reads that cache.
     #[test]
     fn a_signed_design_is_shown_view_only_at_once_while_it_is_evaluated() {
         use std::io::{Read as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let mut s = Session::default();
         s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
-        let saved = s.model.saved(&s.doc).unwrap();
+        // The cache holds a Block 40 tall, the timeline makes it 30 tall: what is shown and what
+        // the design ends with tell the two apart.
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        saved.bodies = other.model.saved(&other.doc).unwrap().bodies;
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         // The file as a signed save writes it, as far as opening goes: a provenance entry.
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -7824,21 +7844,31 @@ Shape { geometry Box { size 2 2 2 } }",
         let seen = shown.clone();
         let mut opened = Session {
             open_stale: Some(Box::new(move |provisional: Session| {
-                seen.lock().unwrap().push((provisional.provisional, provisional.model.state().bodies.len()));
+                seen.lock().unwrap().push((provisional.provisional, provisional.model.is_shown_only(), volumes(&provisional)));
             })),
             ..Session::default()
         };
         opened.execute("doc.open", &json!({"path": path})).unwrap();
-        assert_eq!(*shown.lock().unwrap(), vec![(true, 1)], "shown view-only at once");
+        assert_eq!(*shown.lock().unwrap(), vec![(true, true, volumes(&other))], "the cache's final state, shown view-only at once");
         assert!(opened.model.recomputed > 0 && !opened.provisional && !opened.rechecking(), "evaluated from its timeline");
-        assert_eq!(volumes(&opened), volumes(&s));
+        assert_eq!(volumes(&opened), volumes(&s), "the timeline's result, not the cache's");
         // The stepped open shows it too.
         let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
-        assert!(steps.take_provisional().is_some_and(|p| p.provisional));
+        let provisional = steps.take_provisional().expect("shown at once");
+        assert!(provisional.provisional && provisional.model.is_shown_only());
+        assert_eq!(volumes(&provisional), volumes(&other));
         while steps.step() {}
         let mut stepped = Session::default();
         steps.finish(&mut stepped).unwrap();
         assert!(stepped.model.recomputed > 0 && !stepped.rechecking());
+        assert_eq!(volumes(&stepped), volumes(&s), "the timeline's result, not the cache's");
+        // A script's open (no window) evaluates it, and the cache is not read.
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(scripted.model.recomputed > 0);
+        assert_eq!(volumes(&scripted), volumes(&s));
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        assert!(file.signed && file.shown.is_none() && file.model.is_none());
     }
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the

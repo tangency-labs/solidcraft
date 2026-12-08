@@ -70,7 +70,8 @@ impl OpenSteps {
         let verify = bool_(p, "verify").unwrap_or(false);
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
-        let file = read_design(&mut Session::default(), path, verify)?;
+        // Opened in steps for a window: a signed file's model is read to show.
+        let file = read_design(&mut Session::default(), path, verify, true)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
@@ -95,8 +96,11 @@ impl OpenSteps {
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; for a signed file, whose signature does not cover a cache, the cache it keeps
         // is only shown so.
-        let shown = file_stale.as_ref().filter(|_| !file.signed && !reused).or(file.shown.as_ref());
-        let provisional = shown.and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+        let provisional = match file_stale.as_ref().filter(|_| !file.signed && !reused) {
+            Some(stale) => Session::provisional_from(doc.clone(), stale),
+            None => file.shown.as_ref().and_then(|shown| Session::provisional_showing(doc.clone(), shown)),
+        };
+        let provisional = provisional.map(|provisional| {
             let mut provisional = provisional.located_with(Some(path), chain.clone());
             provisional.disk = disk;
             provisional
