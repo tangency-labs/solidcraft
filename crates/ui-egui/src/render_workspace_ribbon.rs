@@ -236,7 +236,8 @@ pub(super) fn submit_explicit_final(app: &mut SolveApp, params: serde_json::Valu
 
 fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
     let pending = PendingFinal {
-        action: action.into(), params,
+        action: action.into(),
+        params,
         document: std::sync::Arc::downgrade(&app.session.doc),
         revision: app.session.revision,
         model: std::sync::Arc::downgrade(&app.session.model.state()),
@@ -244,7 +245,9 @@ fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> 
         shot: app.render_workspace.view.name.clone(),
         visual: final_visual(app),
     };
-    if super::live::defer_final(app, pending.clone()) { return Ok(()); }
+    if super::live::defer_final(app, pending.clone()) {
+        return Ok(());
+    }
     submit_deferred(app, pending)
 }
 

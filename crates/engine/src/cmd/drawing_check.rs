@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;
@@ -25,7 +25,7 @@ use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
-use crate::drawing_scene::{SheetScene, Status as ViewStatus, ViewState};
+use crate::drawing_scene::{SheetScene, Status as ViewStatus, TableState, ViewState};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_check::{
@@ -105,6 +105,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
     let dimensions =
         shown.dimensions.into_iter().filter_map(|state| status_finding(sheet, object(CheckedKind::Dimension, state.dimension), state.status));
     out.extend(dimensions);
+    out.extend(shown.tables.iter().filter_map(|table| table_finding(sheet, table)));
     // These failures belong to the accepted sheet, including a deferred sheet's held frame.
     // Automatic marks belong to the view; manual annotations name their own records.
     out.extend(shown.annotation_failures.into_iter().filter_map(|failure| {
@@ -112,6 +113,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             ObjectKind::CentreLine => CheckedKind::CentreLine,
             ObjectKind::CentreMark if failure.object == failure.view => CheckedKind::View,
             ObjectKind::CentreMark => CheckedKind::CentreMark,
+            ObjectKind::PlacedSymbol => CheckedKind::Symbol,
             _ => return None,
         };
         Some(finding(FindingKind::Failed, sheet, object(kind, failure.object), failure.reason))
@@ -241,6 +243,8 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::CentreMark => Some(CheckedKind::CentreMark),
         ObjectKind::Sketch => Some(CheckedKind::Sketch),
         ObjectKind::Fill => Some(CheckedKind::Fill),
+        // A placed symbol isn't a sheet object: its failures are reported as the scene gives them.
+        ObjectKind::PlacedSymbol => None,
         ObjectKind::Note => Some(CheckedKind::Note),
         ObjectKind::ViewLabel => Some(CheckedKind::ViewLabel),
         ObjectKind::Balloon => Some(CheckedKind::Balloon),
@@ -264,6 +268,13 @@ fn view_finding(sheet: u64, view: &ViewState) -> Option<Finding> {
 }
 
 /// A reference's finding, by where it stands with the model: none when it is found and measured.
+/// A table the sheet doesn't draw, a parts list among them: it can't be read or laid out, or its
+/// lines would take the sheet past a paper scene's limits. An export still writes the sheet without it.
+fn table_finding(sheet: u64, table: &TableState) -> Option<Finding> {
+    let why = || table.why.clone().unwrap_or_else(|| "the sheet doesn't draw it".into());
+    (!table.drawn).then(|| finding(FindingKind::Failed, sheet, object(CheckedKind::Table, table.table), why()))
+}
+
 fn status_finding(sheet: u64, object: CheckedObject, status: Status) -> Option<Finding> {
     let (kind, why) = match status {
         Status::Ok => return None,

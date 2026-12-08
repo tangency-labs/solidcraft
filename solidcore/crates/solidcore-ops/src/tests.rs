@@ -209,6 +209,36 @@ fn a_local_check_passes_where_the_body_does() {
 /// A box's faces are planes whose u and v directions are square everywhere: none has a flat
 /// corner. A face past the record's is an argument error. (A surface with flat corners is
 /// SolidCraft's boundary surface over a loop of tangent arcs, tested where it is built.)
+/// The shared check's gap measure: a box's record from the kernel holds its curves on its
+/// vertices and its pcurves on its curves to rounding, and a vertex moved off its corner by 1e-4
+/// is measured at that distance, past the tolerance the agreement check refuses it at.
+#[test]
+fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(gap.gap < 1e-9, "a box's record agrees to rounding: {gap:?}");
+    assert!(gap.gap <= gap.tolerance);
+    crate::record_check::agreement(&record).unwrap();
+    let v = record.vertices.first_mut().unwrap();
+    v.point[0] += 1e-4;
+    let tolerance = v.tolerance;
+    assert!(
+        tolerance < 1e-4,
+        "the vertex's tolerance is under the move: {tolerance}"
+    );
+    assert!(crate::record_check::agreement(&record).is_err());
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(
+        (gap.gap - 1e-4).abs() < 1e-9,
+        "the moved vertex is the largest gap: {gap:?}"
+    );
+    assert!(
+        matches!(gap.record, crate::record_check::Record::Edge(_)),
+        "{gap:?}"
+    );
+}
+
 #[test]
 fn a_box_has_no_flat_corners() {
     all_fixes();
@@ -2066,4 +2096,93 @@ fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
         crate::error::status(other),
         Error::Status(solidcore::error::SM_ERR)
     );
+}
+
+/// Periodic seam completion on a solid with an internal void (3 regions, 2 shells): shifting a
+/// periodic cylindrical wall's trims by one full period triggers a real seam completion through
+/// `to_kernel_enclosing_first` + `to_record`, and the completed record keeps its void region
+/// and outer-first shell order intact.
+#[test]
+fn periodic_seams_complete_on_a_voided_solid() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::brep::enclosing::containment_tests;
+    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_record::brep::{Curve2, Loop, Surface};
+
+    let mut k = solidcore::Kernel::default();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+    let inner = create_box(&mut k, Point3::new(-2.0, -2.0, 6.0), 4.0, 4.0, 8.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (mut record, _) = to_record(&mut k, &mut b).unwrap();
+    assert_eq!(record.regions.len(), 3);
+    assert_eq!(record.shells.len(), 2);
+
+    // Shift every UV trim of the cylindrical wall by one period (+period in u) without moving
+    // `face.domain` past its natural domain, so `complete_periodic_seams_noted` must translate
+    // them back into the base period.
+    let mut shifted = false;
+    for face in &mut record.faces {
+        if !matches!(face.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let surface = solidcore_convert::surface(face.parameters()).unwrap();
+        let period = solidcore::eval::SurfaceEval::new(&surface)
+            .unwrap()
+            .domain()
+            .period[0]
+            .expect("cylinder u-period");
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                match &mut u.pcurve {
+                    Curve2::Spline { points, .. } => {
+                        for p in points {
+                            p[0] += period;
+                        }
+                    }
+                    Curve2::RationalSpline { homogeneous, .. } => {
+                        for p in homogeneous {
+                            p[0] += period * p[2];
+                        }
+                    }
+                }
+            }
+        }
+        shifted = true;
+    }
+    assert!(shifted, "expected at least one cylindrical face");
+
+    let before_ctrl = containment_tests();
+    let _ = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ctrl,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_seam = containment_tests();
+    let (completed, skipped) = crate::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert_eq!(
+        containment_tests() - before_seam,
+        0,
+        "complete_periodic_seams_noted must skip containment tests"
+    );
+    assert!(skipped.is_none(), "unexpected skip: {skipped:?}");
+    let (completed, _origins) = completed.expect("shifted periodic trims should complete");
+    assert_eq!(completed.regions.len(), 3);
+    assert_eq!(completed.shells.len(), 2);
+    let material = completed
+        .regions
+        .iter()
+        .find(|r| r.shells.len() == 2 && !r.void)
+        .expect("material region with 2 shells");
+    let void = completed
+        .regions
+        .iter()
+        .find(|r| r.void)
+        .expect("void region");
+    assert_eq!(void.shells, vec![material.shells[1]]);
+    crate::record_check::validate(&completed).unwrap();
+    crate::record_check::agreement(&completed).unwrap();
 }
