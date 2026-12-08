@@ -293,6 +293,15 @@ fn child() {
         "abort" => {
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
+        "scratch_abort" => {
+            let mut discarded = s.scratch();
+            discarded.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
+            drop(discarded);
+            let mut copy = s.scratch();
+            copy.execute("solid.box", &json!({"length": 70, "width": 80, "height": 90})).unwrap();
+            println!("SCRATCH_READY");
+            let _ = copy.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
         // Back to the root between two components: only the session's active component changes.
         "components" => {
             s.execute("component.create", &json!({"name": "Tray"})).unwrap();
@@ -704,6 +713,30 @@ fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let (out, _) = run_child(&d, "none");
     assert!(out.contains("FRESH []"), "{out}");
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_scratch_abort_names_the_command_and_replays_its_copy() {
+    let dir = fresh_dir("scratch-abort");
+    let (started, ok) = run_child(&dir, "scratch_abort");
+    assert!(!ok && started.contains("SCRATCH_READY"), "{started}");
+    let (out, ok) = run_child(&dir, "none");
+    assert!(ok, "{out}");
+    let (summary, report) = only_report(&dir);
+    assert_eq!(summary.kind, "unclean_exit");
+    assert_eq!(report["command"]["command"], "diagnostics.crash_test");
+    assert!(summary.message.contains("while computing `diagnostics.crash_test` beside the window"), "{}", summary.message);
+    let replay: Value = serde_json::from_slice(&fs::read(report["replay_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        replay["commands"],
+        json!([
+            {"command":"solid.box","params":{"length":10,"width":20,"height":30}},
+            {"command":"solid.box","params":{"length":70,"width":80,"height":90}},
+            {"command":"diagnostics.crash_test","params":{"mode":"abort"}},
+        ])
+    );
+    assert_eq!(replay["ids"], json!(printed_seed(&started, "BASE_IDS ")));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
