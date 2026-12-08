@@ -958,8 +958,9 @@ pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileS
     design_path_refusal(path, design).is_none().then(|| stat(path))
 }
 
-/// A font read may also use Windows' installed-font folders. This grant applies
-/// only to font reads, never to general file access or writes.
+/// A font read may also use the installed-font folders that a family lookup searches
+/// ([`solidcraft_doc::sketch::font_dirs`]). This grant applies only to font reads, never to
+/// general file access or writes.
 fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
         return Err(design_path_error(path, &why));
@@ -974,25 +975,13 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     }
 }
 
-fn windows_font_dirs() -> Vec<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
-        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
-        if let Some(local) = env("LOCALAPPDATA") {
-            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
-        }
-        dirs
-    }
-    #[cfg(not(windows))]
-    Vec::new()
-}
-
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| {
+        check_font_path(&p.to_string_lossy(), solidcraft_doc::sketch::font_dirs()).map_err(|e| e.to_string())
+    });
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -1891,6 +1880,18 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An agent finds the same installed fonts by family name as the app does: the folders a
+    /// family lookup searches are granted for font reads on macOS as well as on Windows.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn an_agent_finds_the_installed_font_families() {
+        super::install_checks();
+        let installed = solidcraft_doc::sketch::installed_families();
+        assert!(!installed.is_empty(), "this system has installed fonts");
+        let in_scope = super::scoped(Some(super::PathScope::new([])), solidcraft_doc::sketch::installed_families);
+        assert_eq!(in_scope, installed);
     }
 
     /// The font file a design's sketch text names follows the same rule.
