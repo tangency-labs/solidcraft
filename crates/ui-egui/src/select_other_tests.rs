@@ -1902,3 +1902,31 @@ fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
     super::area_chip_input(&mut h.app, &mut raw);
     assert_eq!(raw.events, vec![outside]);
 }
+
+#[test]
+fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, at) = two_lines();
+    let p = pos(&at);
+    let mut down = PointerEvent::new(Source::Pen, 1, Phase::Down, p, 0.0);
+    down.buttons = 1;
+    down.button = Some(0);
+    h.frame_with_input(
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+        PointerFrame { events: vec![down], ..Default::default() },
+    );
+    h.frames(45);
+    assert!(super::holding(&h.app));
+    let mut moved = PointerEvent::new(Source::Pen, 1, Phase::Move, p, 1.0);
+    moved.buttons = 1;
+    h.frame_with_input(
+        vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() }],
+        PointerFrame { events: vec![moved], ..Default::default() },
+    );
+    assert!(super::holding(&h.app));
+    assert!(!crate::pen_wheel::is_open(&h.app), "a synthetic right-click cannot open a second owner");
+    assert!(h.app.viewport.context_menu.is_none());
+}
