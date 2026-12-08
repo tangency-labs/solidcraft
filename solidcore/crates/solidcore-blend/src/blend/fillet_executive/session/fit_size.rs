@@ -526,28 +526,75 @@ fn ball_touching(
     Ok(None)
 }
 
-/// Not the fork's: the root of `h` between `a` and `b` (`h(a) > 0 >= h(b)`, their values given),
-/// to within `eps = 2 EPSILON b`: the middle of a bracket of the root no wider than `2 eps`.
-/// The fork bisected 60 times, one evaluation each (on a pair of planes, a drop and two
-/// evaluations), to the resolution of the doubles: halving stalls at adjacent doubles,
-/// `EPSILON b` apart, after some 47 of them. Each point here is regula falsi's with the
-/// Illinois rule (the value kept at an end the last two steps did not move is halved), moved
-/// no further from the bracket's middle than leaves the bracket as narrow as halving would
-/// after as many steps, plus one (the projection of the ITP search: Oliveira and Takahashi,
-/// ACM TOMS 47, 2020), and at least `eps` inside the bracket. So it never needs more
-/// evaluations than halving to `2 eps` plus one (about 47 for a scan step), and needs a few
-/// where `h` is smooth: where it is straight (two planes), one on the root and one `eps` across
-/// it. Both answers lie in the bracket of the same sign change: they differ by at most
-/// `3 EPSILON b`, far below the six decimals a refusal names its size to. `None` where `h`
-/// has no value at a point it is asked at, as for the bisection.
+/// Not the fork's: the fork's root of `h` between `a` and `b` (`h(a) > 0 >= h(b)`, their values
+/// given), found in fewer evaluations. The fork bisected 60 times, one evaluation each (on a
+/// pair of planes, a drop and two evaluations), to the resolution of the doubles: halving
+/// stalls at adjacent doubles after some 47 of them, and the answer is the middle of the last
+/// bracket. Here a bracket `[ra, rb]` of the same sign change is first narrowed to `2 eps`
+/// (`eps = 2 EPSILON b`) by regula falsi with the Illinois rule (the value kept at an end the
+/// last two steps did not move is halved), each point moved no further from the bracket's
+/// middle than leaves it as narrow as halving would after as many steps, plus one (the
+/// projection of the ITP search: Oliveira and Takahashi, ACM TOMS 47, 2020), and at least
+/// `eps` inside it; that takes a few evaluations where `h` is smooth, never more than halving
+/// to `2 eps` plus one. Then the fork's 60 halvings are replayed: a middle at or below `ra`
+/// takes `h > 0`, one at or above `rb` takes `h <= 0` (as `h` has them where its sign changes
+/// once in `[a, b]`), and only a middle inside `(ra, rb)` is evaluated, narrowing it; inside
+/// a bracket of `2 eps`, a handful of doubles, that is a few more. So the answer is the
+/// fork's own wherever `h` changes sign once between `a` and `b`, bit for bit, and its
+/// refusals name the same sizes. `None` where `h` has no value at a point it is asked at, as
+/// for the bisection.
 ///
 /// # Errors
 /// Those of `h`.
 fn root_between(
     h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+) -> Result<Option<f64>> {
+    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb))? else {
+        return Ok(None);
+    };
+    // the fork's 60 halvings of [a, b], evaluating only inside (ra, rb)
+    let (mut lo, mut hi) = (a, b);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let above = if mid <= ra {
+            true
+        } else if mid >= rb {
+            false
+        } else {
+            let Some(h_mid) = h(mid)? else {
+                return Ok(None);
+            };
+            if h_mid > 0.0 {
+                ra = mid;
+                true
+            } else {
+                rb = mid;
+                false
+            }
+        };
+        if above {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(0.5 * (lo + hi)))
+}
+
+/// [`root_between`]'s first stage: a bracket `[a, b]` of the root of `h` (`h(a) > 0 >= h(b)`)
+/// no wider than `2 eps`, `eps = 2 EPSILON b`, by Illinois regula falsi with the ITP
+/// projection, in at most as many evaluations as halving to that width takes, plus one.
+/// `None` where `h` has no value at a point it is asked at.
+///
+/// # Errors
+/// Those of `h`.
+fn narrowed(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
     (mut a, mut fa): (f64, f64),
     (mut b, mut fb): (f64, f64),
-) -> Result<Option<f64>> {
+) -> Result<Option<(f64, f64)>> {
     let eps = 2.0 * f64::EPSILON * b.abs();
     let w0 = b - a;
     // halving's count to a bracket of 2 eps, plus one; `scale` is eps 2^(that count): the
@@ -571,12 +618,9 @@ fn root_between(
         if !x.is_finite() {
             x = middle;
         }
-        if x > middle + reach {
-            x = middle + reach;
-        } else if x < middle - reach {
-            x = middle - reach;
-        }
-        x = x.clamp(a + eps, b - eps);
+        // into [middle - reach, middle + reach], then at least eps inside the bracket
+        x = x.min(middle + reach).max(middle - reach);
+        x = x.min(b - eps).max(a + eps);
         let Some(fx) = h(x)? else {
             return Ok(None);
         };
@@ -596,7 +640,7 @@ fn root_between(
             last = -1;
         }
     }
-    Ok(Some(0.5 * (a + b)))
+    Ok(Some((a, b)))
 }
 
 /// The most halvings [`root_between`] allows for: a bracket as wide as `b` to `4 EPSILON b`
@@ -2486,6 +2530,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::{knife_chamfer_distance_through, root_between};
 
+    /// The most points the replay of the halvings evaluates in these cases, inside a bracket
+    /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
+    const REPLAY_MOST: usize = 8;
+
     /// The fork's search: 60 halvings of `[a, b]` (`h(a) > 0 >= h(b)`).
     fn bisected(h: impl Fn(f64) -> f64, (mut a, mut b): (f64, f64)) -> f64 {
         for _ in 0..60 {
@@ -2499,11 +2547,11 @@ mod tests {
         0.5 * (a + b)
     }
 
-    /// The root search finds the root the 60 halvings find, to within `3 EPSILON b`, in a few
-    /// evaluations where `h` is smooth (straight, as between two planes, or curved), and never
-    /// in more than the halvings to that width take, plus one: steep at one end of the
-    /// bracket, kinked at the root, or with its root at the top. Where `h` has no value at a
-    /// point it asks, none.
+    /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations
+    /// where `h` is smooth (straight, as between two planes, or curved), and never in more
+    /// than the halvings to `4 EPSILON b` take, plus one, plus the few the replay of the
+    /// halvings evaluates inside that bracket: steep at one end of the bracket, kinked at the
+    /// root, or with its root at the top. Where `h` has no value at a point it asks, none.
     #[test]
     fn the_root_search_finds_the_halvings_root_in_a_few_steps() {
         type Case = (&'static str, fn(f64) -> f64, (f64, f64), Option<usize>);
@@ -2549,23 +2597,29 @@ mod tests {
                 "{what}: {} evaluations, {found:e} vs {halved:e}",
                 calls.get()
             );
-            assert!(
-                (found - halved).abs() <= 3.0 * f64::EPSILON * b,
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
                 "{what}: {found} vs {halved}"
             );
-            // the halvings from b - a to 4 EPSILON b, plus one
+            // the halvings from b - a to 4 EPSILON b, plus one, plus the replay's few
             let (mut halvings, mut w) = (0, b - a);
             while w > 4.0 * f64::EPSILON * b {
                 w *= 0.5;
                 halvings += 1;
             }
             assert!(
-                calls.get() <= halvings + 1,
+                calls.get() <= halvings + 1 + REPLAY_MOST,
                 "{what}: {} evaluations, halving takes {halvings}",
                 calls.get()
             );
+            // (the narrowing's few where `h` is smooth, plus the replay's)
             if let Some(most) = smooth {
-                assert!(calls.get() <= most, "{what}: {} evaluations", calls.get());
+                assert!(
+                    calls.get() <= most + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
             }
         }
         let mut none = |_: f64| Ok(None);
