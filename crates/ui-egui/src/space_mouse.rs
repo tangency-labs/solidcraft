@@ -938,6 +938,21 @@ pub fn bridge_device(name: &str) -> String {
 /// What every [`bridge_device`] key starts with.
 pub const BRIDGE_DEVICE_PREFIX: &str = "bridge ";
 
+/// The 3D mouse key a device read over OpenAxis (Rotatrix's ball, through its desktop app) is read
+/// and saved under: `openaxis ` and the name its server gave.
+pub fn openaxis_device(name: &str) -> String {
+    format!("{OPENAXIS_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`openaxis_device`] key starts with.
+pub const OPENAXIS_DEVICE_PREFIX: &str = "openaxis ";
+
+/// Whether `device` is a 3D mouse that another program reads and hands on already calibrated (the
+/// navigation bridge's, or one read over OpenAxis): there is nothing to calibrate here.
+pub fn read_by_device_app(device: &str) -> bool {
+    device.starts_with(BRIDGE_DEVICE_PREFIX) || device.starts_with(OPENAXIS_DEVICE_PREFIX)
+}
+
 /// One axis of a cap read by another program (a device app's `motion`), a share of the cap's full deflection (-1 to 1; a value
 /// past that is the cap at the end of its travel, and one that isn't a finite number is none), in
 /// the raw units a cap reports: 0 stays 0, and any other value lands past the dead zone by its share

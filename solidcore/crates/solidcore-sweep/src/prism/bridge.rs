@@ -39,7 +39,8 @@
 
 use crate::math::det;
 
-use crate::error::{Failure, Fit, FitMeasure, Reason, Result, SolidError};
+use crate::error::{Bound, Failure, Fit, FitMeasure, Reason, Result, SolidError};
+use crate::geom::certified::next_down;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2, TWO_PI};
 use crate::prism::profile::Seg2;
@@ -136,10 +137,13 @@ pub fn bridge(k: &Kernel, left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Re
     let level = h - below;
     let shallower = (h - n.dot(root_l)).min(h - n.dot(root_r));
     if below > 0.0 && shallower <= below + eps {
-        let fit = shallower - 2.0 * eps;
+        // below `shallower` by `2 eps`, and by more than `eps` after rounding: one step under
+        // `shallower`, less `eps`, one step down again lies below the exact difference, so the
+        // check's own `fit + eps` rounds below `shallower` and a retry at the fit meets it
+        let fit = (shallower - 2.0 * eps).min(next_down(next_down(shallower) - eps));
         let failure = Failure::new(OP, Reason::Fill(FillFailure::FaceBelowRoot { below }));
         let failure = if fit > 0.0 {
-            failure.with_fit(Fit::new(fit, FitMeasure::Distance, None))
+            failure.with_fit(Fit::closed(fit, FitMeasure::Distance, Bound::AtMost, None))
         } else {
             failure
         };
