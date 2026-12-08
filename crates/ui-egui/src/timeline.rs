@@ -833,9 +833,8 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 /// then its error and its warning, each labelled.
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
-    let display_name = crate::i18n::tr_name(name);
     StatusTip {
-        head: format!("{display_name}  ({ty})"),
+        head: format!("{}  ({ty})", crate::i18n::tr_default_name(name)),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),
@@ -1795,7 +1794,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 id: *id,
                 slot: i,
                 label: &display_name,
-                icon,
+                icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
                     selected: picked.contains(id),

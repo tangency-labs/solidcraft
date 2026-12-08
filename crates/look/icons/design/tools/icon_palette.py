@@ -241,7 +241,7 @@ def themed(svg, palette, theme, accent='', vision='off', live=False, namespace='
     # Only non-blue dashed references become guides. Original blue action paints
     # keep their semantic accent. Knockout mask coverage stays literal black.
     preserved = {value.get('source', value['light']).lower() for role, value in palette['roles'].items()
-                 if role == 'gap' or role.startswith('active-')}
+                 if role == 'gap' or role.startswith(('active-', 'cue-'))}
     # Resolve this paint after hex substitution, so a guide colour that happens
     # to equal another source hex cannot be remapped a second time.
     dashed = {}

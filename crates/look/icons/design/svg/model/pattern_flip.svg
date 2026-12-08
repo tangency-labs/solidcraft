@@ -6,8 +6,8 @@
   <path d="M52 45L32 45" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M48 37L56 37A2 2 0 0 1 58 39L58 51A2 2 0 0 1 56 53L48 53A2 2 0 0 1 46 51L46 39A2 2 0 0 1 48 37Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M28 37L36 37A2 2 0 0 1 38 39L38 51A2 2 0 0 1 36 53L28 53A2 2 0 0 1 26 51L26 39A2 2 0 0 1 28 37Z" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M44 19L51 19" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M58 19L50 23.5L50 14.5Z" fill="#236ead"/>
-  <path d="M20 45L13 45" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M6 45L14 40.5L14 49.5Z" fill="#236ead"/>
+  <path d="M44 19L51 19" fill="none" stroke="#c66a00" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M58 19L50 23.5L50 14.5Z" fill="#c66a00"/>
+  <path d="M20 45L13 45" fill="none" stroke="#c66a00" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6 45L14 40.5L14 49.5Z" fill="#c66a00"/>
 </svg>

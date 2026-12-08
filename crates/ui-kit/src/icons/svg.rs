@@ -86,6 +86,19 @@ pub struct Doc {
     clips: Vec<Vec<Node>>,
 }
 
+impl Doc {
+    /// Whether an inking painter draws the master `name` two-tone: a flat control that marks a
+    /// part with a function cue (a `cue-*` role) keeps that colour, and only its line art takes the
+    /// ink. A theme file that sets cue colours of its own (the monochrome themes) keeps inked
+    /// controls one colour.
+    pub(super) fn keeps_cues_when_inked(&self, name: &str) -> bool {
+        let set = self.set;
+        let theme_has_own = theme_palette_state()
+            .is_some_and(|(_, palette)| palette.roles.iter().enumerate().any(|(role, colour)| colour.is_some() && set.is_cue(role)));
+        set.is_flat(name) && !theme_has_own && set.draws_cue(&self.items)
+    }
+}
+
 impl std::fmt::Debug for Doc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Doc").field("items", &self.items).field("masks", &self.masks).field("clips", &self.clips).finish_non_exhaustive()
@@ -215,6 +228,26 @@ impl IconSet {
 
     fn role(&self, name: &str) -> Option<usize> {
         self.data.role_names.iter().position(|role| *role == name)
+    }
+
+    /// Whether the master drawn for `name` is a flat control: line art that painters ink.
+    pub(super) fn is_flat(&self, name: &str) -> bool {
+        // The first full-size master of a name is the one drawn.
+        let drawn = self.extension.masters.iter().chain(self.data.masters).find(|(id, family, _)| *id == name && *family != "small");
+        drawn.is_some_and(|(_, family, _)| *family == "flat")
+    }
+
+    /// Whether the role at `index` is a function cue.
+    fn is_cue(&self, index: usize) -> bool {
+        self.data.role_names.get(index).is_some_and(|name| name.starts_with("cue-"))
+    }
+
+    /// Whether any of these shapes is painted in a function cue.
+    fn draws_cue(&self, items: &[Item]) -> bool {
+        items.iter().any(|item| match item {
+            Item::Node(node) => [node.fill, node.stroke].into_iter().any(|paint| matches!(paint, Paint::Role(role) if self.is_cue(role))),
+            Item::Group { items, .. } => self.draws_cue(items),
+        })
     }
 
     fn table(&'static self) -> &'static Table {
@@ -487,10 +520,17 @@ struct PaintLook {
     set: &'static IconSet,
     look: Look,
     tint_passive: bool,
+    /// The caller's colour for `currentColor`, in place of the `line` role.
+    ink: Option<[u8; 3]>,
 }
 
 impl PaintLook {
     fn resolve(self, paint: Paint) -> Option<[u8; 3]> {
+        if paint == Paint::Line
+            && let Some(ink) = self.ink
+        {
+            return Some(ink);
+        }
         if self.tint_passive
             && let Paint::Role(role) = paint
         {
@@ -581,12 +621,21 @@ fn draw_items(pm: &mut sk::Pixmap, items: &[Item], look: PaintLook, tf: sk::Tran
 
 /// Rasterise `doc` into a square `px` × `px` premultiplied RGBA image.
 pub fn render(doc: &Doc, look: Look, px: u32) -> Option<sk::Pixmap> {
-    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: false }, px)
+    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: false, ink: None }, px)
 }
 
 /// Tint passive faces through the active ramp while retaining shading and all geometry.
 pub fn render_tinted(doc: &Doc, look: Look, px: u32) -> Option<sk::Pixmap> {
-    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: true }, px)
+    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: true, ink: None }, px)
+}
+
+/// [`render`] with the line art (`currentColor`) in `ink`; every other role keeps its colour.
+/// A light ink means a dark surface, so the function cues take that base's colours.
+pub(super) fn render_inked(doc: &Doc, look: Look, ink: egui::Color32, px: u32) -> Option<sk::Pixmap> {
+    let [r, g, b, _] = ink.to_srgba_unmultiplied();
+    let dark = u32::from(r) * 54 + u32::from(g) * 183 + u32::from(b) * 19 > 127 * 256;
+    let look = Look { dark, palette: theme_palette(dark), ..look };
+    render_with_look(doc, PaintLook { set: doc.set, look, tint_passive: false, ink: Some([r, g, b]) }, px)
 }
 
 fn render_with_look(doc: &Doc, look: PaintLook, px: u32) -> Option<sk::Pixmap> {

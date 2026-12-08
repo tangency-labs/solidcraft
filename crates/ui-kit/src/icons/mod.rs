@@ -127,7 +127,8 @@ pub fn paint_on(p: &Painter, r: Rect, name: &str, dark: Option<bool>, opacity: f
     paint_with_ink(p, r, name, dark, opacity, None, Mirror::None);
 }
 
-/// Monochrome flat controls on the application bar use its text token exactly.
+/// Flat controls on the application bar use its text token exactly for their line art; a control's
+/// function cue keeps its colour.
 pub fn paint_app_bar(p: &Painter, r: Rect, name: &str, opacity: f32) {
     paint_with_ink(p, r, name, Some(true), opacity, Some(solidcraft_theme::Tokens::get().app_bar_text), Mirror::None);
 }
@@ -137,9 +138,20 @@ pub const fn window_icon(current: bool) -> &'static str {
     if current { "window_here" } else { "window_other" }
 }
 
-/// Paint a single-colour icon in `ink`.
+/// Paint an icon in `ink`; a flat control's function cue keeps its colour.
 pub fn paint_ink(p: &Painter, r: Rect, name: &str, ink: Color32) {
     paint_with_ink(p, r, name, Some(true), 1.0, Some(ink), Mirror::None);
+}
+
+/// An option's icon beside its label (dropdowns, segments, menus, headers): coloured artwork keeps
+/// its colours so that options stay apart; a flat control takes `ink`. The ink's alpha dims either.
+pub fn paint_option(p: &Painter, r: Rect, name: &str, ink: Color32) {
+    let set = installed();
+    if set.is_flat(set.resolve(name).master) {
+        paint_ink(p, r, name, ink);
+    } else {
+        paint_icon(p, r, name, f32::from(ink.a()) / 255.0);
+    }
 }
 
 /// Paint a single-colour icon in `ink`, mirrored top to bottom (a chevron pointing up).
@@ -267,7 +279,16 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
             _ => px,
         };
         let Some(doc) = doc_for(resolved.master, artwork_size) else { return };
-        let pm = if finish == Finish::Danger { render_tinted(doc, look, px) } else { render(doc, look, px) };
+        // A flat control with a function cue stays two-tone when a painter inks it.
+        let two_tone = match finish {
+            Finish::Ink(ink) if doc.keeps_cues_when_inked(resolved.master) => Some(ink),
+            _ => None,
+        };
+        let pm = match two_tone {
+            Some(ink) => svg::render_inked(doc, look, ink, px),
+            None if finish == Finish::Danger => render_tinted(doc, look, px),
+            None => render(doc, look, px),
+        };
         let Some(pm) = pm else { return };
         let mut image = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
         if matches!(finish, Finish::Accent | Finish::AccentGrey | Finish::Neutral) {
@@ -275,7 +296,12 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
                 *pixel = split(*pixel, finish);
             }
         }
-        if let Finish::Ink(ink) = finish {
+        if let Some(ink) = two_tone {
+            // The ink's own translucency (a dimmed control) applies to the cue too.
+            for pixel in &mut image.pixels {
+                *pixel = pixel.gamma_multiply(f32::from(ink.a()) / 255.0);
+            }
+        } else if let Finish::Ink(ink) = finish {
             for pixel in &mut image.pixels {
                 *pixel = ink.gamma_multiply(f32::from(pixel.a()) / 255.0);
             }

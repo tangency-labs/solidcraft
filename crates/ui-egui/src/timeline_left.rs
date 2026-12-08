@@ -1221,7 +1221,7 @@ fn feature_row_body(
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     let display_name = crate::i18n::tr_name(name);
     crate::ui_kit::HistoryChip {
-        icon,
+        icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
