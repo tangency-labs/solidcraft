@@ -31,7 +31,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_RAD, EFF_ZERO_SQRT, PI};
+use crate::math::{Point3, Vec3, EFF_ZERO_RAD, EFF_ZERO_SQRT, PI};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW};
 use crate::surface::surface::p4::NoObject;
