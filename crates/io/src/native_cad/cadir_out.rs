@@ -335,8 +335,8 @@ mod tests {
         assert!(!subset_export.whole);
         assert!(subset_export.structure.is_none());
         let subset_shown = subset_export.shown.unwrap();
-        assert_eq!(subset_shown.iter().map(|s| s.body.name.as_str()).collect::<Vec<_>>(), vec![names[3].as_str(), names[0].as_str()]);
-        assert_eq!(subset_shown.iter().map(|s| s.hidden).collect::<Vec<_>>(), vec![true, false]);
+        assert_eq!(subset_shown.iter().map(|s| s.body.name.as_str()).collect::<Vec<_>>(), vec![names[0].as_str(), names[3].as_str()]);
+        assert_eq!(subset_shown.iter().map(|s| s.hidden).collect::<Vec<_>>(), vec![false, true]);
         assert!(subset_shown.iter().all(|s| s.body.mesh.is_none()));
 
         let missing = export_model(
