@@ -1032,6 +1032,13 @@ impl Body {
         Err(solidcraft_kernel_api::projection::ProjectionRefused(format!("projecting an edge: {NO_KERNEL}")))
     }
 
+    /// A weak identity for this body: it matches the same body as [`Body::same`] without
+    /// keeping it alive.
+    #[must_use]
+    pub fn weak_identity(&self) -> WeakBodyIdentity {
+        WeakBodyIdentity(Arc::downgrade(&self.held))
+    }
+
     /// The mesh of `plan`, a plan [`Body::mesh_plan_shared`] made of this body.
     ///
     /// # Errors
@@ -1104,6 +1111,26 @@ impl Body {
         _fan_diagonals: &[u32],
     ) -> Result<Body> {
         refused("a mesh body")
+    }
+}
+
+/// A weak identity for a [`Body`] ([`Body::weak_identity`]): matches the same body as
+/// [`Body::same`] without keeping the body its kernel holds alive, while preventing pointer reuse
+/// as long as this key lives.
+#[derive(Clone, Debug)]
+pub struct WeakBodyIdentity(std::sync::Weak<dyn HeldBody>);
+
+impl WeakBodyIdentity {
+    /// Whether the body its kernel holds is still alive anywhere.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether `body` is the same body as the one this identity came from ([`Body::same`]).
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.0.upgrade().is_some_and(|held| Arc::ptr_eq(&held, &body.held))
     }
 }
 
