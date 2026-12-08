@@ -130,6 +130,21 @@ fn corner_miss(m: Miss) -> Error {
     }
 }
 
+/// A blend's result judged as the application keeps it ([`solidcore_ops::body::FinishJudge`]):
+/// its record ([`crate::Brep::to_native_ordered`]) imported as every later operation imports
+/// it ([`crate::Brep::from_record_unchecked`], trusted, its uncertified blend faces marked),
+/// and that body checked ([`crate::Brep::check_owned`]), the check the document makes of the
+/// body it keeps. That check then finds every face, edge and vertex this one passed in the
+/// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
+/// level-2 check of the result decides then.
+fn judged_as_kept(result: Body) -> Option<bool> {
+    let made = crate::Brep::made_core(result);
+    let (record, order) = made.to_native_ordered().ok()?;
+    let uncertified = made.unchecked_faces(&order).ok()?;
+    let kept = crate::Brep::from_record_unchecked(&record, true, &uncertified).ok()?;
+    kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
+}
+
 /// The capi's statuses for a pick that is near nothing, and for one equally near to two.
 const ERR_PICK_NONE: i32 = -1101;
 const ERR_PICK_AMBIGUOUS: i32 = -1102;
@@ -481,7 +496,11 @@ fn blend_call(
         Blend::Chord => solidcore_ops::Blend::Chord,
         Blend::Chamfer => solidcore_ops::Blend::Chamfer,
     };
-    let options = solidcore_ops::BlendOptions { turn: map_turn(turn), ..solidcore_ops::BlendOptions::default() };
+    let options = solidcore_ops::BlendOptions {
+        turn: map_turn(turn),
+        judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
+        ..solidcore_ops::BlendOptions::default()
+    };
     let corners_made = match open {
         Corners::Filled => solidcore_ops::Corners::Filled,
         Corners::Open => solidcore_ops::Corners::Open,
