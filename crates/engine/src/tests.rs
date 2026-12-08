@@ -202,6 +202,40 @@ mod weld_tests {
         assert!(s.weld_preview(&json!({"weld_type":"fillet"})).unwrap().is_empty(), "no picks: no preview");
     }
     #[test]
+    fn moving_a_part_builds_again_only_the_welds_near_it() {
+        let mut s = Session::default();
+        // two T joints 500 mm apart, a fillet in each
+        let tees = [(0.0, "Plate A", "Stem A"), (500.0, "Plate B", "Stem B")];
+        for (x, plate, stem) in tees {
+            s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[x - 50.0,-30,-8],"operation":"new","body_name":plate})).unwrap();
+            s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[x - 50.0,-4,0],"operation":"new","body_name":stem})).unwrap();
+        }
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        for (x, plate, stem) in tees {
+            let line = [face(plate, [0.0, 0.0, 1.0], [x, -20.0, 0.0]), face(stem, [0.0, -1.0, 0.0], [x, -4.0, 20.0])];
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        }
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let shown = s.with_weld_beads(world.clone());
+            shown.bodies[world.bodies.len()..].to_vec()
+        };
+        let before = beads(&s);
+        assert_eq!(before.len(), 2, "{:?}", before.iter().map(|b| &b.name).collect::<Vec<_>>());
+        s.execute("solid.move", &json!({"bodies":["Stem A"],"translate":[5,0,0]})).unwrap();
+        let after = beads(&s);
+        assert_eq!(after.len(), 2);
+        assert!(!after[0].body.same_shape(&before[0].body), "the weld on the moved stem is built again");
+        assert!(after[1].body.same_shape(&before[1].body), "the weld 500 mm from it is kept as it was");
+    }
+    #[test]
     fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
         let mut s = Session::default();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":3}})).unwrap();

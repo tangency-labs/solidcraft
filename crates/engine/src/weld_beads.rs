@@ -5,6 +5,7 @@ use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::WeldSettings;
 use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_geom::Aabb3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -34,10 +35,67 @@ pub struct WeldBeads {
 }
 
 struct Built {
-    world: Weak<ModelState>,
+    /// The session's model the beads were built on (held: a later model is compared with it).
+    model: Arc<ModelState>,
     settings: WeldSettings,
     name: String,
     beads: Result<Vec<ModelBody>, String>,
+}
+
+/// How far clear of a weld, its parts and its beads a changed part must stay for the weld to be
+/// kept as built: twice the reach joints are found within, room for every part a builder looks
+/// at beside its picks.
+const CLEAR_MM: f64 = 2.0 * solidcraft_doc::weld_joints::DEFAULT_REACH_MM;
+
+/// Whether `built` still holds the beads of its weld on the model `now`: built on it, or on one
+/// where every part that changed since (moved, edited, added, removed) stands more than
+/// [`CLEAR_MM`] clear of the weld's parts, its fixed points and its beads. Moving one part then
+/// builds again only the welds near it (weld playground 4d: a move built every weld again).
+fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
+    if Arc::ptr_eq(&built.model, now) {
+        return true;
+    }
+    let before = &built.model;
+    let changed: Vec<&Body> = now
+        .bodies
+        .iter()
+        .filter(|b| before.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body)))
+        .chain(before.bodies.iter().filter(|b| now.body(&b.name).is_none_or(|new| !new.body.same_shape(&b.body))))
+        .map(|b| &b.body)
+        .collect();
+    if changed.is_empty() {
+        return true;
+    }
+    let bounds = |b: &Body| b.exact_bounds().ok();
+    let mut region = Vec::new();
+    for pick in built.settings.picks.values().flatten() {
+        match (&pick.body, pick.point) {
+            (Some(name), _) => match before.body(name).and_then(|b| bounds(&b.body)) {
+                Some(b) => region.push(b),
+                None => return false,
+            },
+            (None, Some(p)) => region.push(Aabb3 { min: p.into(), max: p.into() }),
+            (None, None) => return false,
+        }
+    }
+    for bead in built.beads.iter().flatten() {
+        match bounds(&bead.body) {
+            Some(b) => region.push(b),
+            None => return false,
+        }
+    }
+    !region.is_empty() && changed.iter().all(|c| bounds(c).is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM))))
+}
+
+/// Whether boxes `a` and `b` stand more than `gap` apart along some axis (false for a box that is
+/// not finite).
+fn apart(a: &Aabb3, b: &Aabb3, gap: f64) -> bool {
+    a.min.x > b.max.x + gap
+        || b.min.x > a.max.x + gap
+        || a.min.y > b.max.y + gap
+        || b.min.y > a.max.y + gap
+        || a.min.z > b.max.z + gap
+        || b.min.z > a.max.z + gap
 }
 
 /// The bead bodies of `settings` among the model's bodies `parts` (by name), or why none.
@@ -104,7 +162,7 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     {
         beads = kept.beads;
     }
-    held.built.insert(weld.id, Built { world: Arc::downgrade(model), settings: weld.settings, name: weld.name, beads });
+    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -149,7 +207,7 @@ impl Session {
         let name = weld.name();
         let beads = Ok(named(&name, &weld.settings.weld_type, beads));
         if let Ok(mut held) = self.weld_beads.lock() {
-            held.built.insert(id, Built { world: Arc::downgrade(&self.model.state()), settings: weld.settings.clone(), name, beads });
+            held.built.insert(id, Built { model: self.model.state(), settings: weld.settings.clone(), name, beads });
             held.shown = None;
         }
     }
@@ -233,10 +291,7 @@ impl Session {
             .iter()
             .filter_map(|weld| {
                 let name = weld.name();
-                let current = held
-                    .built
-                    .get(&weld.id)
-                    .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model)) && b.settings == weld.settings && b.name == name);
+                let current = held.built.get(&weld.id).is_some_and(|b| b.settings == weld.settings && b.name == name && untouched(b, &model));
                 (!current).then(|| Stale { id: weld.id, settings: weld.settings.clone(), name })
             })
             .collect();

@@ -177,3 +177,9 @@ path = "tests/step_export_regressions.rs"
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+# Weld playground, local only (never a PR): the weld timing probe, its own binary so a timing
+# round builds only it against the engine.
+[[test]]
+name = "weld_timing"
+path = "tests/weld_timing.rs"
