@@ -1249,8 +1249,7 @@ impl<const N: usize> CurveN<N> {
     /// point at the last parameter (one parameter more than points), its first `degree - 1`
     /// derivatives equal at its two ends: it runs on across its seam without a corner.
     pub fn interpolate_closed(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
-        let fit = solidcraft_kernel_services::form_cage::interpolate_closed_curve(params, points, degree)
-            .map_err(|error| SplineError::Invalid(error.to_string()))?;
+        let fit = cad_nurbs::interpolation::closed_curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
         Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
     }
 
