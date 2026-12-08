@@ -6,7 +6,7 @@ use solidcraft_kernel_api::eval::RecordEval;
 
 /// What evaluates record curves and surfaces in this build.
 #[cfg(feature = "solidcore")]
-pub type RecordEvaluator = solidcraft_kernel_solidcore::services::brep::eval::RecordGeometry;
+pub type RecordEvaluator = solidcraft_kernel_solidcore::record_geometry::RecordGeometry;
 /// What evaluates record curves and surfaces in this build: nothing, in the stub build.
 #[cfg(not(feature = "solidcore"))]
 pub type RecordEvaluator = solidcraft_kernel_api::eval::Unavailable;

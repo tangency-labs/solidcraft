@@ -596,23 +596,7 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Vec3> {
     x.is_finite().then_some(x)
 }
 
-/// solidcore's evaluation of the record behind kernel-api's read-only eval traits
-/// ([`solidcraft_kernel_api::eval`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RecordGeometry;
-
 const _: () = assert!(solidcraft_kernel_api::eval::MAX_PARTIAL_ORDER == crate::plan_glue::partials::MAX_PARTIAL_ORDER);
-
-impl solidcraft_kernel_api::eval::RecordEval for RecordGeometry {
-    type Curve = CurveEval;
-    type Surface = SurfaceEval;
-    fn curve(&self, curve: &Curve) -> Result<CurveEval, solidcraft_kernel_api::eval::EvalRefused> {
-        CurveEval::new(curve).map_err(|e| solidcraft_kernel_api::eval::EvalRefused::Unreadable(e.to_string()))
-    }
-    fn surface(&self, surface: &Surface) -> Result<SurfaceEval, solidcraft_kernel_api::eval::EvalRefused> {
-        SurfaceEval::new(surface).map_err(|e| solidcraft_kernel_api::eval::EvalRefused::Unreadable(e.to_string()))
-    }
-}
 
 impl solidcraft_kernel_api::eval::CurveEval for CurveEval {
     fn point(&self, t: f64) -> Option<Vec3> {
@@ -658,22 +642,5 @@ impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
             SurfaceEval::Sphere { axes, radius } => SurfaceForm::Sphere { frame: frame(axes), radius: *radius },
             SurfaceEval::Torus { axes, major, minor, tube } => SurfaceForm::Torus { frame: frame(axes), major: *major, minor: *minor, tube: *tube },
         }
-    }
-}
-
-#[cfg(test)]
-mod form_tests {
-    use super::*;
-    use solidcraft_kernel_api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
-
-    #[test]
-    fn a_surface_reads_back_its_record_form() {
-        let plane = Surface::Plane { origin: [1.0, 2.0, 3.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
-        let SurfaceForm::Plane { origin, du, dv } = RecordGeometry.surface(&plane).unwrap().form() else { panic!("a plane") };
-        assert_eq!((origin, du, dv), (Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y));
-        let frame = Frame { origin: [0.0, 0.0, 5.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
-        let cylinder = Surface::Cylinder { frame, radius: 2.5 };
-        let SurfaceForm::Cylinder { frame, radius } = RecordGeometry.surface(&cylinder).unwrap().form() else { panic!("a cylinder") };
-        assert_eq!((frame.origin, frame.z, radius), (Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 2.5));
     }
 }

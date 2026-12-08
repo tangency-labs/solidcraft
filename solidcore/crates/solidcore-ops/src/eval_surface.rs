@@ -1,0 +1,158 @@
+//! Exact evaluation of a portable surface in its record parameters: solidcore's
+//! [`solidcore::eval::SurfaceEval`] over the record, in the record's vectors.
+
+use solidcore::eval::{Axes, EvalSurface, SurfaceEval};
+use solidcore_record::{brep::Surface, Vec3};
+
+pub use solidcore::eval::normal_section::SectionJet;
+pub use solidcore::eval::{Domain, EvalError, Starts, MAX_PARTIAL_ORDER};
+pub use solidcore_convert::Table as Partials;
+
+use solidcore_convert::{record_table, record_triple, record_vec3, vec3};
+
+/// A frame's origin and axes, z = x × y, in the record's vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormFrame {
+    /// The origin.
+    pub origin: Vec3,
+    /// The x axis.
+    pub x: Vec3,
+    /// The y axis.
+    pub y: Vec3,
+    /// The z axis, x × y.
+    pub z: Vec3,
+}
+
+/// The exact form of an [`ExactSurface`], in the record's own parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form<'a> {
+    /// `origin + u·du + v·dv`.
+    Plane { origin: Vec3, du: Vec3, dv: Vec3 },
+    /// Angle u about the frame's z axis, height v along it.
+    Cylinder { frame: FormFrame, radius: f64 },
+    /// As a cylinder, with the radius `radius_at_origin + slope·v`.
+    Cone { frame: FormFrame, radius_at_origin: f64, slope: f64 },
+    /// Longitude u about the frame's z axis, latitude v.
+    Sphere { frame: FormFrame, radius: f64 },
+    /// Angle u about the frame's z axis, tube angle v from `tube` at v = 0.
+    Torus { frame: FormFrame, major: f64, minor: f64, tube: f64 },
+    /// A rational tensor B-spline: control `(i, j)` is `ctrl[j·count[0] + i]`, homogeneous
+    /// `[x·w, y·w, z·w, w]`.
+    Nurbs { degree: [usize; 2], knots: [&'a [f64]; 2], count: [usize; 2], ctrl: &'a [[f64; 4]] },
+    /// A profile turned about an axis.
+    Other,
+}
+
+/// A surface evaluator that owns its geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExactSurface(SurfaceEval);
+
+impl ExactSurface {
+    /// Read a portable surface record. A label with no (u, v) of its own (a blend, a sweep, a
+    /// ball patch: its face evaluates its NURBS form), an unsupported degree or a malformed
+    /// record is refused.
+    pub fn new(surface: &Surface) -> Result<Self, EvalError> {
+        let surface =
+            solidcore_convert::surface(surface).map_err(|e| EvalError::Invalid(e.0.to_string()))?;
+        SurfaceEval::new(&surface).map(Self)
+    }
+
+    /// The kernel's evaluator.
+    pub fn eval(&self) -> &SurfaceEval {
+        &self.0
+    }
+
+    /// The parameter box and periods.
+    pub fn domain(&self) -> Domain {
+        self.0.domain()
+    }
+
+    /// The surface's exact form in its record parameters, borrowed from the evaluator.
+    pub fn form(&self) -> Form<'_> {
+        let frame = |a: &Axes| FormFrame {
+            origin: record_vec3(a.o),
+            x: record_vec3(a.x),
+            y: record_vec3(a.y),
+            z: record_vec3(a.z),
+        };
+        match &self.0 {
+            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => Form::Plane {
+                origin: record_vec3(*origin),
+                du: record_vec3(*du),
+                dv: record_vec3(*dv),
+            },
+            SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+                let [ku, kv] = n.knots();
+                Form::Nurbs { degree: n.degree(), knots: [ku, kv], count: n.count(), ctrl: n.ctrl() }
+            }
+            SurfaceEval::Eval(EvalSurface::Revolved { .. }, _) => Form::Other,
+            SurfaceEval::Cylinder { axes, radius } => Form::Cylinder { frame: frame(axes), radius: *radius },
+            SurfaceEval::Cone { axes, radius_at_origin, slope } => Form::Cone {
+                frame: frame(axes),
+                radius_at_origin: *radius_at_origin,
+                slope: *slope,
+            },
+            SurfaceEval::Sphere { axes, radius } => Form::Sphere { frame: frame(axes), radius: *radius },
+            SurfaceEval::Torus { axes, major, minor, tube } => {
+                Form::Torus { frame: frame(axes), major: *major, minor: *minor, tube: *tube }
+            }
+        }
+    }
+
+    /// Point and first partial derivatives at (u, v).
+    pub fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.derivs(u, v).map(record_triple)
+    }
+
+    /// The point at `uv`.
+    pub fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        self.0.point(uv).map(record_vec3)
+    }
+
+    /// The second partial derivatives `(S_uu, S_uv, S_vv)` at (u, v).
+    pub fn second(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.second(u, v).map(record_triple)
+    }
+
+    /// The partial derivatives at (u, v) up to [`MAX_PARTIAL_ORDER`].
+    pub fn partials(&self, u: f64, v: f64) -> Option<Partials> {
+        self.0.partials(u, v).map(|d| record_table(&d))
+    }
+
+    /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
+    pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(vec3(p), near, accept)
+    }
+
+    /// [`Self::project`] with the search grid of a spline or revolution kept in `starts`, which
+    /// must serve this surface only.
+    pub fn project_with(
+        &self,
+        starts: &Starts,
+        p: Vec3,
+        near: Option<[f64; 2]>,
+        accept: f64,
+    ) -> Option<[f64; 2]> {
+        self.0.project_with(starts, vec3(p), near, accept)
+    }
+
+    /// Whether moving along each direction at `uv` leaves the point where it is (a pole).
+    pub fn pole(&self, uv: [f64; 2]) -> Result<[bool; 2], EvalError> {
+        self.0.pole(uv)
+    }
+
+    /// [`Self::pole`], or within `reach` mm of one ([`SurfaceEval::pole_within`]).
+    pub fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], EvalError> {
+        self.0.pole_within(uv, reach)
+    }
+}
+
+/// The normal section at the point of `d` with unit normal `normal`, along the unit tangent
+/// `direction` ([`solidcore::eval::normal_section::normal_section`]).
+pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<SectionJet> {
+    solidcore::eval::normal_section::normal_section(
+        &solidcore_convert::table(d),
+        vec3(normal),
+        vec3(direction),
+    )
+}
