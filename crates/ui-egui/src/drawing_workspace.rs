@@ -24,6 +24,7 @@ mod panels;
 pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
+pub(crate) mod tool_card;
 mod view_bodies;
 
 use panels::Tool;
@@ -1375,7 +1376,7 @@ fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
 
 pub fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.drawing_workspace.settings = None;
-    if !active(app) || (!app.drawing_workspace.settings_open && app.drawing_workspace.options.is_none()) {
+    if !active(app) || !docked(app) {
         return;
     }
     let left = app.preferences.drawing_panel_side == "left";
@@ -1455,9 +1456,13 @@ fn panel_title(app: &SolveApp) -> &'static str {
 }
 
 pub(crate) fn inspector_visible(app: &SolveApp) -> bool {
-    active(app)
-        && app.preferences.drawing_sheets_visibility != "legacy"
-        && (app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some())
+    active(app) && app.preferences.drawing_sheets_visibility != "legacy" && docked(app)
+}
+
+/// Whether the drawing's docked panel has something to show: the sheet's settings, or a tool's
+/// options. A tool drawn as its own card ([`Tool::carded`]) is not shown there too.
+fn docked(app: &SolveApp) -> bool {
+    app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some_and(|tool| !tool.carded())
 }
 
 pub(crate) fn inspector_title(app: &SolveApp) -> &str {
