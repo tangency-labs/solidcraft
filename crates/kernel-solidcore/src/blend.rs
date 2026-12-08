@@ -764,7 +764,9 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     let mut parts: Vec<&Body> = vec![&open.sheet];
     parts.extend(patches.iter());
     let sewn = crate::stitch(&parts, 0.0)?;
-    let open_shells = sewn.validity();
+    // The volume's sign by which way the sewn shell faces, not by integrating it: half the
+    // time of the whole fillet ([`Body::validity_facing_out`], the same verdict).
+    let open_shells = sewn.validity_facing_out();
     if !open_shells.is_empty() {
         return Err(KernelError::Failed(format!("fillet: the G2 corners do not close the body: {}", open_shells.join("; "))));
     }

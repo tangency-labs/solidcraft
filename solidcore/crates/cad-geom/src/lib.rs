@@ -25,6 +25,7 @@ pub mod mass;
 pub mod path;
 pub mod planar;
 pub mod ray_frame;
+pub mod rigid;
 pub mod ring;
 pub mod run;
 pub mod sketch;
