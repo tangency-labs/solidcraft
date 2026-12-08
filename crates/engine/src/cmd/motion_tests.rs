@@ -993,7 +993,18 @@ fn exploded_views_show_without_changing_the_design() {
     assert!(
         (run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-6
     );
-    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["views"].as_array().map(Vec::len), Some(2));
+    // The list says which view is shown, so a view switch can mark it (#26898).
+    assert_eq!(list["shown"], list["views"][1]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["shown"], list["views"][0]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null());
+    run(&mut s, "explode.show", json!({"view": "Hand"}));
+    run(&mut s, "explode.delete", json!({"view": "Hand"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "a deleted view is not shown");
 }
 
 /// An exploded view's move is a world translation: a part inside a component turned 90° about z

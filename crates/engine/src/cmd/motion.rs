@@ -2226,7 +2226,17 @@ fn placements_at(moves: impl Iterator<Item = (u64, Mat, Vec3)>, amount: f64) -> 
 
 fn explode_list(s: &mut Session, _p: &Value) -> Result<Value> {
     let views = s.doc.assembly.exploded.iter().map(ExplodedViewInfo::from).collect();
-    typed_reply("explode.list", ExplodeViews { views, param_warnings: Vec::new() })
+    typed_reply("explode.list", ExplodeViews { views, shown: shown_exploded_view(s), param_warnings: Vec::new() })
+}
+
+/// The exploded view shown now, by id: the first whose placements are the ones `explode.show`
+/// left pending. None once the assembled placement is back, the view was deleted, or its parts
+/// were moved since.
+fn shown_exploded_view(s: &Session) -> Option<u64> {
+    if s.exploded.is_empty() || s.exploded != s.pending_moves {
+        return None;
+    }
+    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.exploded).map(|v| v.id)
 }
 
 fn explode_delete(s: &mut Session, p: &Value) -> Result<Value> {

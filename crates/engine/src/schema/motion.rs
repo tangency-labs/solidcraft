@@ -1158,6 +1158,8 @@ pub struct ExplodeShown {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExplodeViews {
     pub views: Vec<ExplodedViewInfo>,
+    /// The view shown now (`explode.show`), by id; `null` when the assembled placement is shown.
+    pub shown: Option<u64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
