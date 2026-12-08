@@ -4803,18 +4803,44 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let bodies = string_list(cmd, p, "bodies")?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
-    if let Some(value) = p.get("face_names").filter(|value| !value.is_null()) {
-        let names: solidcraft_io::StepFaceNames = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?;
-        if !names.is_empty() {
-            if bodies.is_empty() && !s.doc.occurrences.is_empty() {
-                return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
-            }
-            let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-            let proof_notes = prove_for_export(s, &bodies)?;
-            let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-            let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
+    let pmi = match p.get("pmi") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
+    };
+    let names: Option<solidcraft_io::StepFaceNames> = match p.get("face_names").filter(|value| !value.is_null()) {
+        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?),
+        None => None,
+    };
+    if pmi {
+        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+            return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
+        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let proof_notes = prove_for_export(s, &bodies)?;
+        let state = s.doc.painted(&*s.world_state()?);
+        let (bytes, warnings, report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+        let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
+        reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
+            datums: report.datums,
+            tolerances: report.tolerances,
+            not_written: report.not_written,
+        })
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+        return Ok(reply);
+    }
+    if let Some(names) = names
+        && !names.is_empty()
+    {
+        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+            return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
+        }
+        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let proof_notes = prove_for_export(s, &bodies)?;
+        let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
+        let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+        return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
     }
     export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true, stamp)
 }
