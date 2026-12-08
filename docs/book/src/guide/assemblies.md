@@ -88,6 +88,16 @@ pending. Scripts and agents do the same with `occurrence.drag {occurrence or pat
 which moves the placement by `point - at` in world coordinates and answers the placements it
 `moved`.
 
+**Snap parts together in Assemble mode.** Choose **Assemble > Assemble Mode** to enter the mode
+(**Finish** or Esc twice leaves it). While you drag a free part (one no joint holds) in the mode,
+it snaps to the other parts: its corners, the middles of its straight edges, its faces' centers and the
+centers of its holes and round edges (a pin's end centers) land exactly on the same kinds of
+points of another part when you bring them within a few pixels. Center to center, center to middle
+and corner to corner all snap, and a hole's or pin's center also slides onto another part's
+parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
+in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
+Corners and Axes on or off.
+
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
@@ -420,7 +430,9 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
 their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
 degrees of freedom out of joint answers, and
-`motion.play` with `quiet: true` gives the poses of only the parts that moved.
+`motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
+from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
+its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
 
 **Motion Trace** (`motion.trace`, on the **ASSEMBLE** panel) draws the path a point of a part
 takes while a joint is driven or a motion study plays, such as the coupler curve of a four-bar.
@@ -1102,7 +1114,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 

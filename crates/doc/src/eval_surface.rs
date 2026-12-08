@@ -140,7 +140,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                 // A design may carry an order the fill does not build yet: refused, not built lower.
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
-                    kernel::BuiltBy::built_by(g, kernel::Construction::Patch)?;
+                    kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,
@@ -267,7 +267,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| e.and_said(&note))?;
+                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);
@@ -1633,15 +1633,8 @@ fn round_seam(
 fn round_the_seam(sewn: &Traced, round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>) -> Result<Traced> {
     // Each surface is one face and they are sewn along their seam: the edges two different faces
     // share (not a periodic face's own seam, which has two uses on one face).
-    let seams: Vec<usize> = sewn
-        .body
-        .record()
-        .edges
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e.uses.as_slice(), [u, v] if u.face != v.face))
-        .map(|(k, _)| k)
-        .collect();
+    let topology = sewn.body.topology();
+    let seams: Vec<usize> = (0..topology.edge_count()).filter(|&k| topology.edge_face_pair(k).is_some_and(|[a, b]| a != b)).collect();
     if seams.is_empty() {
         return Err(DocError::Invalid("Surface Fillet and Chamfer: the two surfaces don't meet along an edge".into()));
     }

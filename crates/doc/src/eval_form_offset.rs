@@ -107,7 +107,7 @@ fn matched(refit: &Body, own: &Body) -> Option<History> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::subdivision::{Cage, primitives::Parameters};
+    use solidcraft_feature_forms::{Cage, primitives::Parameters};
 
     fn cage(kind: &str, dimensions: [f64; 3], segments: [usize; 3]) -> Cage {
         Parameters { kind: kind.into(), dimensions, segments, ..Default::default() }.build().unwrap()

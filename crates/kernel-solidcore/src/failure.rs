@@ -70,6 +70,23 @@ pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> cr
     error
 }
 
+/// `error` with `words` said after its own: [`KernelError::failed_and`] for a refusal of the input or
+/// the size as well, and for a fold, which says them after its operation. It keeps its kind and its
+/// code ([`code_for`]).
+///
+/// [`KernelError::failed_and`]: crate::KernelError::failed_and
+pub fn and_said(error: crate::KernelError, words: &str) -> crate::KernelError {
+    use crate::KernelError as E;
+    let code = code_for(&error);
+    let error = match error {
+        E::Invalid(m) => E::Invalid(m + words),
+        E::TooLarge(m) => E::TooLarge(m + words),
+        E::WallFolds { op, largest, at } => E::WallFolds { op: op + words, largest, at },
+        e => e.failed_and(words),
+    };
+    remember(error, code)
+}
+
 /// Preserve the code when an adapter replaces the original kernel message.
 pub(crate) fn translated(source: solidcraft_smlib::Error, map: impl FnOnce(solidcraft_smlib::Error) -> crate::KernelError) -> crate::KernelError {
     let code = code_in(&source.to_string());
@@ -131,7 +148,7 @@ mod tests {
             (E::Failed("no".into()), E::Failed("no (as it is)".into())),
             (folds("shell"), folds("shell (as it is)")),
         ] {
-            let error = remember(error, Some(code.clone())).and_said(" (as it is)");
+            let error = and_said(remember(error, Some(code.clone())), " (as it is)");
             assert_eq!((code_for(&error), error), (Some(code.clone()), said));
         }
         clear();
