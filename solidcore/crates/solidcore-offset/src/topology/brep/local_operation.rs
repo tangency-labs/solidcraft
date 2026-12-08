@@ -4691,6 +4691,38 @@ mod tests {
         assert!(near(e.max_at(2), 3.0) && near(e.min_at(2), 0.0) && near(e.max_at(0), 2.0));
     }
 
+    /// The final gate measures the body as the caller's check does, editing off, though the
+    /// operation runs with editing on (as `OffsetFacesExecutive::offset_faces` runs it): a
+    /// check of the returned body then finds every neighbourhood the gate passed clean
+    /// (`geom::check_memo`), and tests none of them again. Measured with editing on, the gate's
+    /// digests were taken under another salt, and the check found nothing clean: each moved face
+    /// cost a second full check of the body (tangency-labs/solidcraft#27064, a plate whose
+    /// threads each move a hole's wall).
+    #[test]
+    fn a_check_after_the_operation_finds_what_the_final_gate_passed_clean() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+        let top = box_top(&k, &b);
+        let raised = Surface::from(Plane::from_normal(Vec3::new(0.0, 0.0, 25.0), Vec3::Z));
+        b.set_editing_enabled(true);
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &[top], vec![raised], notes)
+        })
+        .unwrap();
+        b.set_editing_enabled(false);
+        let all = [b.faces().len(), b.edges().len(), b.vertices().len()];
+        assert_eq!(all, [6, 12, 8]);
+        let lines = validation::check_brep(
+            &mut k,
+            &mut b.clone_standing_for_self().unwrap(),
+            validation::CheckLevel::Level2,
+        )
+        .unwrap()
+        .lines();
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(k.check_memo.borrow().last_clean(), all);
+    }
+
     /// A cylinder's side meets itself across its seam: given its tangent plane (open), it
     /// is refused before anything changes (fc0016 of the difftest unit kept the wrong side
     /// of an open shell, volume -877.6).
