@@ -758,12 +758,12 @@ impl Loopback {
     /// worked out from that, so a run under it proves the exchange loses nothing.
     ///
     /// A body that doesn't cross is kept as it is and counted as a fallback
-    /// ([`crate::route::held_kernel::fell_back`]), so a run shows it.
+    /// ([`crate::held_kernel::fell_back`]), so a run shows it.
     fn of(body: &Body) -> Loopback {
         match round_trip(body) {
             Ok(body) => Loopback { body },
             Err(e) => {
-                crate::route::held_kernel::fell_back(&format!("the loopback's record -> form -> record of a body ({e})"));
+                crate::held_kernel::fell_back(&format!("the loopback's record -> form -> record of a body ({e})"));
                 Loopback { body: body.clone() }
             }
         }
