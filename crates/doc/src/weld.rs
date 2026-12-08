@@ -7,8 +7,9 @@ pub const MAX_WELDS: usize = 1000;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
-/// pick, only with a backing root ([`BACKING_ROOTS`]).
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing"];
+/// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
+/// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
@@ -168,6 +169,12 @@ pub struct WeldSettings {
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
@@ -247,6 +254,7 @@ impl Default for WeldSettings {
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -378,6 +386,11 @@ impl WeldSettings {
         {
             return Err("a backing pick is one face of a butt weld with a backing strip root".into());
         }
+        if let Some(start) = self.picks.get("start")
+            && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
+        {
+            return Err("a start pick is one face".into());
+        }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
         }
@@ -432,6 +445,11 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
@@ -445,10 +463,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

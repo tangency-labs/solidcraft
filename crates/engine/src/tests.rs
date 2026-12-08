@@ -55,6 +55,57 @@ mod weld_tests {
             assert_eq!(s.doc, before);
         }
     }
+    /// The joints found among every part of the design `JOINTS_DESIGN` names, written for a
+    /// picture to `JOINTS_OUT` (JSON: each part's edges as polylines, each found run with its
+    /// parts and kind). For looking at joint finding on a real design (T352: Test_Frame.sc).
+    #[test]
+    #[ignore = "writes a picture's data for a design named in JOINTS_DESIGN"]
+    fn found_joints_of_a_design_for_a_picture() {
+        let (Ok(path), Ok(out)) = (std::env::var("JOINTS_DESIGN"), std::env::var("JOINTS_OUT")) else {
+            panic!("set JOINTS_DESIGN and JOINTS_OUT");
+        };
+        let (doc, saved) = crate::io::read_design_file(&path, None::<fn(crate::io::DesignPreview)>).unwrap();
+        let s = Session::opened(doc, saved.as_ref());
+        let state = s.model.state();
+        let parts: Vec<&solidcraft_kernel::Body> = state.bodies.iter().map(|b| &b.body).collect();
+        use solidcraft_doc::weld_joints::{DEFAULT_REACH_MM, FoundJoint, PickedJoint, find_joints, find_joints_among};
+        // Where finding among all parts fails, each pair on its own (no third part cutting a
+        // run), the pairs that fail named, so the picture shows what is found.
+        let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap_or_else(|e| {
+            println!("among all parts: {e}; pair by pair");
+            let mut out = Vec::new();
+            for i in 0..parts.len() {
+                for j in i + 1..parts.len() {
+                    match find_joints([parts[i], parts[j]], DEFAULT_REACH_MM) {
+                        Ok(found) => {
+                            out.extend(found.into_iter().map(|joint: FoundJoint| PickedJoint { parts: [i, j], joint, stretch: None, contact: None }))
+                        }
+                        Err(e) => println!("pair {} / {}: {e}", state.bodies[i].name, state.bodies[j].name),
+                    }
+                }
+            }
+            out
+        });
+        let bodies: Vec<Value> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let edges: Vec<Vec<[f64; 3]>> =
+                    b.body.edge_polylines(0.05).unwrap().iter().map(|e| e.iter().map(|p| [p.x, p.y, p.z]).collect()).collect();
+                serde_json::json!({"name": b.name, "edges": edges})
+            })
+            .collect();
+        // A run round a bend carries its arc (T347), so the picture draws it round.
+        let runs: Vec<Value> = joints
+            .iter()
+            .map(|j| {
+                let arc = j.joint.arc.as_ref().map(|a| serde_json::json!({"centre": a.centre, "axis": a.axis, "radius": a.radius, "sweep": a.sweep}));
+                serde_json::json!({"parts": j.parts, "kind": format!("{:?}", j.joint.kind), "path": j.joint.path, "arc": arc})
+            })
+            .collect();
+        println!("{} parts, {} joints", bodies.len(), runs.len());
+        std::fs::write(&out, serde_json::json!({"design": path, "parts": bodies, "joints": runs}).to_string()).unwrap();
+    }
     #[test]
     fn weld_create_is_a_graphic_and_undoable() {
         let mut s = Session::default();
@@ -353,9 +404,10 @@ fn fillet_as_wide_as_a_face_rounds_it_off() {
 /// The owner's ruling of 2026-10-30: two edges of a 20 mm box rounded r2 in one fillet (they
 /// meet in a mitre at the corner (20, 0, 20), the upright edge there sharp), then the upright edge
 /// r3 in a second fillet, whose tangent chain takes the mitre's seam with it. The corner is
-/// solidcore's setback corner for three rounds of different radii there (solidcore#2382): 15
-/// faces, 7927.724282512234 mm³. The r2 rounds keep their names, and the r3 round and the
-/// corner's six patches are the second fillet's.
+/// solidcore's two-pass exact ring torus for three rounds with two equal radii (r=2 on the top
+/// pair, R=3 upright): 10 faces (6 planes, 3 cylindrical rounds, 1 ring torus of major radius
+/// R - r = 1 and minor radius r = 2), exact Pappus volume 7928.743041406826 mm³. The r2 rounds
+/// keep their names, and the r3 round and the corner's torus face are the second fillet's.
 #[test]
 fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let mut s = Session::default();
@@ -377,17 +429,23 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let second = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 3}))["feature"].as_u64().unwrap();
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let v = volume(&mut s);
-    assert!((v - 7927.724282512234).abs() < 1e-6, "{v}");
+    let (small_r, big_r) = (2.0_f64, 3.0_f64);
+    let spandrel = 1.0 - 0.25 * PI;
+    let want = 8000.0
+        - 20.0 * big_r * big_r * spandrel
+        - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+        - 0.5 * PI * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * PI));
+    assert!((v - want).abs() < 1e-6, "{v} vs {want}");
     let faces = run(&mut s, "model.faces", json!({"body": "Box"}))["faces"].as_array().cloned().unwrap_or_default();
-    assert_eq!(faces.len(), 15);
+    assert_eq!(faces.len(), 10);
     let after: Vec<String> = rounds.iter().map(|p| named(&mut s, *p)).collect();
     assert_eq!(after, before);
-    // The r3 round (halfway up, at 45°) and the corner's patches: the faces the second fillet made.
+    // The r3 round (halfway up, at 45°) and the corner's ring torus: the faces the second fillet made.
     let k3 = 3.0 - 4.5_f64.sqrt();
     assert!(named(&mut s, cad_values::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend(")));
     let made = faces.iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&format!("F{second}:")))).count();
-    // the r3 round and the corner's six patches
-    assert_eq!(made, 7, "{faces:?}");
+    // the r3 round and the corner's ring torus
+    assert_eq!(made, 2, "{faces:?}");
 }
 
 #[test]
@@ -4273,6 +4331,44 @@ fn checkpoint_restores_with_a_full_undo_history() {
     assert!(s.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_err());
 }
 
+/// #27921: with `keep`, a restore leaves its checkpoint and the later ones in place, so a caller
+/// can build two alternatives and go back to either.
+#[test]
+fn a_kept_checkpoint_can_be_restored_again_and_so_can_the_later_ones() {
+    let mut s = Session::default();
+    let take = |s: &mut Session| run(s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    let has = |s: &Session, name: &str| s.doc.find_feature(name).is_some();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let base = take(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "One"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let one = take(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let two = take(&mut s);
+    let undo_at_one = s.checkpoints.iter().find(|c| c.id == one).map(|c| c.undo.len());
+    // Back to the base, then on to each alternative, in any order and more than once.
+    for (id, there) in [(base, [false, false]), (two, [true, true]), (one, [true, false]), (two, [true, true]), (base, [false, false])] {
+        let back = run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": id, "keep": true}));
+        assert_eq!(back["restored"], true, "{back}");
+        assert_eq!([has(&s, "One"), has(&s, "Two")], there, "after checkpoint {id}");
+        assert!(has(&s, "Base"));
+        assert_eq!(s.checkpoints.iter().map(|c| c.id).collect::<Vec<_>>(), [base, one, two]);
+    }
+    // The undo history goes back with it, as without `keep`.
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": one, "keep": true}));
+    assert_eq!(Some(s.undo.len()), undo_at_one);
+    // Without `keep` the restore still uses up its checkpoint and the later one.
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": one}));
+    assert_eq!(s.checkpoints.iter().map(|c| c.id).collect::<Vec<_>>(), [base]);
+    assert!(s.execute("edit.restore_checkpoint", &json!({"checkpoint": two, "keep": true})).is_err());
+    // `keep` and `forget` contradict each other: refused, and nothing is dropped.
+    let both = s.execute("edit.restore_checkpoint", &json!({"checkpoint": base, "keep": true, "forget": true})).unwrap_err().to_string();
+    assert!(both.contains("`forget`") && both.contains("`keep`"), "{both}");
+    assert_eq!(s.checkpoints.len(), 1);
+}
+
 /// Regression (#9746): a checkpoint restored already, or one of more than the 16 kept, was
 /// refused with only "no checkpoint N", so a script that restores twice could not tell why.
 #[test]
@@ -4937,6 +5033,56 @@ fn split_body_by_sketch_curves() {
     let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let split = saved["features"].as_array().and_then(|f| f.iter().find(|f| f["type"] == "split")).cloned().unwrap();
     assert_eq!(split["extend"], json!(false), "{split}");
+}
+
+/// Split Body by a fit spline through five points: each piece holds one face where the spline cut
+/// it, as Surface Extrude's wall of it is one face, where it held one per span the box crosses
+/// (four); `whole_curves: false` cuts with a face per span; a split saved before (no field) keeps
+/// its faces, through a reopening and an Edit Feature; the pieces are the same either way.
+#[test]
+fn split_body_by_a_spline_cuts_one_face_per_side() {
+    let make = |extra: Value| -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 15], [5, 22], [20, 8], [35, 20], [50, 12]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"body": "Block", "sketch": sk, "line": "s1", "name": "Split1"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.split_body", p);
+        s
+    };
+    let faces = |s: &Session| {
+        let st = s.world_state().unwrap();
+        let mut v: Vec<usize> = st.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| b.body.face_count()).collect();
+        v.sort_unstable();
+        v
+    };
+    let whole = make(json!({}));
+    let spans = make(json!({"whole_curves": false}));
+    let (w, a) = (faces(&whole), faces(&spans));
+    assert_eq!(w.len(), 2);
+    assert_eq!(a.iter().map(|n| n - 3).collect::<Vec<_>>(), w, "one cut face where four spans cut: {w:?} and {a:?}");
+    let (vw, va) = (volumes_of(&whole, "Block"), volumes_of(&spans, "Block"));
+    assert!(vw.iter().zip(&va).all(|(x, y)| rel(*x, *y) < 1e-9), "{vw:?} and {va:?}");
+    // A design saved before the field: its split has none, and keeps a face per span.
+    let mut old: Value = serde_json::from_str(&whole.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "split" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), a, "a split saved before keeps its faces");
+    let sk = reopened.doc.find_feature("Cut").unwrap().id;
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Split1", "command": "solid.split_body", "params": {"body": "Block", "sketch": sk, "line": "s1"}}),
+    );
+    assert_eq!(faces(&reopened), a, "Edit Feature keeps the faces the split has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&whole.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), w);
 }
 
 /// A 10 mm block in a new component, then the design's root active again.
@@ -9618,7 +9764,7 @@ fn a_round_whose_contact_line_misses_the_seam_it_joins_across_names_the_radius_t
     // The size named: the largest ball touching the seam, 297.99 / 80 at y = 0, less the fit
     // margin (a thousand of the edge's tolerances, about 1.2e-5 here: 0.012).
     let named: f64 = e
-        .split_once("the largest radius that fits is ")
+        .split_once("it builds at a radius of ")
         .and_then(|(_, rest)| rest.split_once(" mm"))
         .and_then(|(n, _)| n.parse().ok())
         .unwrap_or_else(|| panic!("no radius named: {e}"));
@@ -9791,9 +9937,9 @@ fn fillet_fit_reduce_uses_the_largest_radius_that_fits() {
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "6 mm"}));
     run(&mut s, "solid.box", json!({"length": 14, "width": "w", "height": 10, "corner": [14, 0, 0]}));
     let mids = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
-    // The exact fit refuses it, naming the largest radius that fits.
+    // The exact fit refuses it, naming the full round's 3 mm, which solidcore built.
     let e = s.execute("solid.fillet", &json!({"edges": mids, "radius": 3.5})).unwrap_err().to_string();
-    assert!(e.contains("the largest radius that fits is 3 mm"), "{e}");
+    assert!(e.contains("it builds at a radius of 3 mm"), "{e}");
     let out = run(&mut s, "solid.fillet", json!({"edges": mids, "radius": 3.5, "fit": "reduce", "name": "Round"}));
     assert_eq!(out["radius_applied"].as_f64(), Some(3.0), "{out}");
     let full = 840.0 - (4.0 - PI) * 9.0 * 10.0;

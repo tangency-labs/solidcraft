@@ -1429,6 +1429,10 @@ pub(crate) enum Dragged {
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
+    /// A feature control frame or datum feature on an annotation plane (RFC 0025), by its id,
+    /// dragged in the model view on its plane: `annotation.frame.edit` or `annotation.datum.edit`
+    /// with its new place, `at`.
+    Annotation { id: u64, frame: bool, plane: solidcraft_kernel::api::record::Plane },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1499,6 +1503,11 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let at = *from + by;
                 let _ = app.session.execute("sketch.dimension_text", &json!({"sketch": sketch, "dimension": id, "at": [at.x, at.y]}));
             }
+            Dragged::Annotation { id, frame, .. } => {
+                let at = *from + by;
+                let (command, key) = if *frame { ("annotation.frame.edit", "frame") } else { ("annotation.datum.edit", "datum") };
+                let _ = app.session.execute(command, &json!({key: id, "set": {"at": [at.x, at.y]}}));
+            }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
         }
@@ -1520,20 +1529,29 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     app.session.undo.truncate(drag.depth + 1);
 }
 
-/// Start dragging the text of the annotation plane dimension under `press` in the model view
-/// (true: one took the drag). The pointer's place on the plane is where it meets the plane.
+/// Start dragging the text of the annotation plane dimension under `press` in the model view, or
+/// the feature control frame or datum feature drawn there (true: one took the drag). The pointer's
+/// place on the plane is where it meets the plane.
 pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
-    let Some(d) = model_hit(press) else { return false };
-    let Some((plane, text)) = d.on_plane.map(|b| *b) else { return false };
+    if let Some(d) = model_hit(press)
+        && let Some((plane, text)) = d.on_plane.map(|b| *b)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
+        return true;
+    }
+    let Some((id, kind)) = crate::model_annotations::hit(app, proj, press) else { return false };
+    let Some((plane, [x, y])) = crate::model_annotations::place_of(app, id) else { return false };
     let Some(at) = on_plane(proj, &plane, press) else { return false };
-    begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
+    let frame = kind == crate::model_annotations::Kind::Frame;
+    begin_drag(app, Dragged::Annotation { id, frame, plane }, Vec2::new(x, y), at);
     true
 }
 
 /// The plane of the annotation plane dimension being dragged, if one is.
 pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
     match dragged()? {
-        Dragged::Plane { plane, .. } => Some(plane),
+        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } => Some(plane),
         _ => None,
     }
 }
@@ -1594,6 +1612,12 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
 /// Remove only the current design unit from a displayed length dimension. The editor
 /// retains its units; angle labels keep their degree symbol. Driven labels end in a
 /// closing parenthesis, so the unit is removed from just before that mark (#16315).
+/// How many like features a dimension measures, before its text: `4X ` under ASME Y14.5, `4× `
+/// under ISO, nothing for one.
+pub(crate) fn count_prefix(count: Option<u32>, asme: bool) -> String {
+    count.filter(|n| *n > 1).map(|n| format!("{n}{} ", if asme { 'X' } else { '×' })).unwrap_or_default()
+}
+
 pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
     if !hide_design_unit {
         return label;
@@ -3489,6 +3513,14 @@ mod tests {
 
     /// Display labels can omit just the design's length unit. Inputs and the existing
     /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn a_count_reads_4x_under_asme_and_4_times_under_iso_and_nothing_for_one() {
+        assert_eq!(count_prefix(Some(4), true), "4X ");
+        assert_eq!(count_prefix(Some(4), false), "4× ");
+        assert_eq!(count_prefix(Some(1), true), "");
+        assert_eq!(count_prefix(None, false), "");
+    }
+
     #[test]
     fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
         let length = ConstraintKind::Length { l: 0, value: 25.4 };

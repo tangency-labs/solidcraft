@@ -10,9 +10,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The words of every stub refusal.
 pub const NO_KERNEL: &str = "this build has no geometry kernel";
 
+/// The stub's answer to a call whose interface cannot refuse (a predicate, a measure, a list):
+/// `answer`, a value no caller can take for a real one (false, NaN, nothing), counted through
+/// [`solidcraft_kernel_api::asked::fell_back`] as `stub <call>` so the stub build reports how
+/// often it answered without a kernel ([`crate::held_kernel::fallbacks`]). The first of each is
+/// logged.
+pub(crate) fn unanswered<T>(call: &str, answer: T) -> T {
+    let what = format!("stub {call}");
+    if solidcraft_kernel_api::asked::fell_back(&what) {
+        log::warn!("{what}: {NO_KERNEL}, so it answers with a value no caller takes for an answer");
+    }
+    answer
+}
+
 /// A form only a kernel makes. The stub makes none, so a value of a type that holds one (a
 /// spline) never exists in the stub build, and its readers need no answer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Never {}
 
 /// The stub build's cancel token: shared, cooperative, and with the kernel token's rules. Clones
@@ -90,5 +103,20 @@ impl Stub {
 
     pub(crate) fn take_failure_code(self) -> Option<solidcraft_kernel_api::runtime::FailureCode> {
         None
+    }
+}
+
+#[cfg(test)]
+mod unanswered_tests {
+    use super::*;
+
+    /// Every answer the stub gives where it cannot refuse is counted under its call's name.
+    #[test]
+    fn an_unanswered_call_is_counted() {
+        let count = || solidcraft_kernel_api::asked::fallbacks().into_iter().find(|(k, _)| k == "stub test::call").map_or(0, |(_, n)| n);
+        let before = count();
+        assert!(unanswered("test::call", f64::NAN).is_nan());
+        assert!(!unanswered("test::call", false));
+        assert_eq!(count(), before + 2);
     }
 }

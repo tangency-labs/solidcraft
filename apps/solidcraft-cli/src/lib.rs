@@ -375,6 +375,9 @@ pub fn run() -> ExitCode {
     };
     #[cfg(not(feature = "solidcore-profile"))]
     let r = run_command(&args);
+    // The models kept for the designs this run opened are written before it ends: the next run
+    // opens them without rebuilding.
+    solidcraft_engine::wait_for_kept_designs();
     // The table also when the command failed: where it spent its time before failing.
     let r = match (r, profiling.map(profiling::Profiling::finish)) {
         (Ok(()), Some(Err(e))) => Err(e),
@@ -703,14 +706,29 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    load_with(path, check, solidcraft_engine::kernel::Validation::default())
+    load_with(path, check, solidcraft_engine::kernel::Validation::default(), Next::Other)
+}
+
+/// What a command does first with the design it loads: what it can start on while the imports'
+/// checks still run ([`settle_import_checks_before`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Anything else: nothing is started before the checks end.
+    Other,
+    /// It measures every body (`eval`).
+    Measure,
 }
 
 /// `load_checked`, the features computed under `validation` (`diagnostics.validation`), which
-/// the session keeps.
-fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
+/// the session keeps; `next` is what the caller does with the design first.
+fn load_with(
+    path: &str,
+    check: solidcraft_engine::schema::ParamCheck,
+    validation: solidcraft_engine::kernel::Validation,
+    next: Next,
+) -> Result<Session, String> {
     let mut s = read_session(path, check, validation)?;
-    settle_import_checks(&mut s);
+    settle_import_checks_before(&mut s, next);
     Ok(s)
 }
 
@@ -720,6 +738,24 @@ fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validatio
 /// `file.save_as` keeps no model cache while a check runs (#20133): a design saved then is
 /// rebuilt in full every time it opens.
 fn settle_import_checks(s: &mut Session) {
+    settle_import_checks_before(s, Next::Other);
+}
+
+/// [`settle_import_checks`], with the caller's first work on the bodies as read (`next`) done
+/// while the checks run, rather than after them on one thread: `eval` measured a STEP rod for
+/// 1.0 s after its 1.3 s check, where 0.52 measured it beside the check. A body the checks
+/// leave as it was keeps what was worked out on it (the measure is kept on the body), so what
+/// follows reads it; a body they heal is a new body, worked on again after them. Either way the
+/// command reads the design as the checks left it, as before.
+fn settle_import_checks_before(s: &mut Session, next: Next) {
+    if next == Next::Measure
+        && s.model.checking_imports()
+        && let Ok(state) = s.world_state()
+    {
+        let bodies: Vec<_> = state.bodies.iter().collect();
+        // Errors are left to the measure that reports them; the checks run on their own threads.
+        let _ = solidcraft_engine::kernel::map_on_threads(&bodies, 16, |b| b.measure());
+    }
     for (_, checks) in s.model.running_import_checks() {
         checks.wait();
     }
@@ -1016,7 +1052,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             // A command script as `--in` runs as it loads, before any override could be set.
             Some(b) if !overrides.is_empty() && is_script(b) => return Err(overrides_need_design("run")),
             Some(b) => {
-                let mut s = load_with(b, check, validation)?;
+                let mut s = load_with(b, check, validation, Next::Other)?;
                 let rest = apply_known_overrides("run", &mut s, &overrides)?;
                 (s, rest)
             }
@@ -1058,7 +1094,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         (s, Some(out))
     } else {
-        (open_overriding(base, path, check, validation, "run", &overrides, &mut lost)?, None)
+        (open_overriding(base, path, check, validation, "run", &overrides, &mut lost, Next::Other)?, None)
     };
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
@@ -1204,7 +1240,8 @@ fn run_from_script_directory(args: &[String]) -> Result<(), String> {
 /// positional script (or stdin `-`) run on top of it, or either one alone, with `overrides`
 /// (`--param`, `--params-file`) set on the design before the script's own commands run. One the
 /// design doesn't have, or any when there is no design, is a parameter the script sets itself: the
-/// script runs with the value given instead (#22309).
+/// script runs with the value given instead (#22309). `next` is what the command does first with
+/// the design it opens ([`Next`]), when nothing else runs on it before.
 fn open_overriding(
     base: Option<&str>,
     path: Option<&String>,
@@ -1213,13 +1250,15 @@ fn open_overriding(
     cmd: &str,
     overrides: &[(String, String)],
     lost: &mut Vec<String>,
+    next: Next,
 ) -> Result<Session, String> {
-    let load = |p: &str| load_with(p, check, validation);
+    // Overrides or a script after the load change the bodies before the command reads them.
+    let load = |p: &str, then_more: bool| load_with(p, check, validation, if then_more || !overrides.is_empty() { Next::Other } else { next });
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
         (Some(b), Some(p)) => {
-            let mut s = load(b)?;
+            let mut s = load(b, true)?;
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
@@ -1227,7 +1266,7 @@ fn open_overriding(
             Ok(s)
         }
         (Some(b), None) => {
-            let mut s = load(b)?;
+            let mut s = load(b, false)?;
             apply_overrides(cmd, &mut s, overrides)?;
             Ok(s)
         }
@@ -1252,7 +1291,7 @@ fn open_overriding(
             Ok(s)
         }
         (None, Some(p)) => {
-            let mut s = load(p)?;
+            let mut s = load(p, false)?;
             apply_overrides(cmd, &mut s, overrides)?;
             Ok(s)
         }
@@ -1601,8 +1640,16 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let validation = validation_flag("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s =
-        open_overriding(flag(args, "--in"), path, solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides, &mut Vec::new())?;
+    let mut s = open_overriding(
+        flag(args, "--in"),
+        path,
+        solidcraft_engine::schema::ParamCheck::Off,
+        validation,
+        "eval",
+        &overrides,
+        &mut Vec::new(),
+        Next::Measure,
+    )?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
     let d = s.execute("document.inspect", &json!({})).map_err(|e| e.to_string())?;
     let mut out = json!({
@@ -1842,6 +1889,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         "snapshot",
         &overrides,
         &mut Vec::new(),
+        Next::Other,
     )?;
     // How the bodies are drawn and where the model is cut, through the commands the app's
     // Appearance dialog and Section Analysis run (`preview`).
@@ -2548,6 +2596,45 @@ mod tests {
         drop(open);
         assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
         loading.join().unwrap();
+    }
+
+    /// `eval` measures a STEP file's bodies while SMLib's check of its parts runs, as 0.52 did
+    /// beside the check, instead of on one thread after it: the load still ends with the check
+    /// ended, and measures the same as a load that measures after it.
+    #[test]
+    fn a_step_file_is_measured_while_its_import_check_runs() {
+        use std::time::{Duration, Instant};
+        let path = Temp(std::env::temp_dir().join(format!("solidcraft-measure-step-{}.step", std::process::id())));
+        // A cached import would come back checked: this read must make its own check.
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = Session::default();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
+        let file = path.0.to_string_lossy().into_owned();
+        // The check is held open while the read and the settle run.
+        let open = solidcraft_engine::kernel::ImportChecks::hold_open_for_tests();
+        let mut s = super::read_session(&file, solidcraft_engine::schema::ParamCheck::Off, solidcraft_engine::kernel::Validation::default()).unwrap();
+        assert!(s.model.checking_imports(), "the check runs on after the read");
+        let body = s.world_state().unwrap().bodies.first().expect("the box").body.clone();
+        assert_eq!(body.cached_measure_bits().0, None, "not measured by the read");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let settling = std::thread::spawn(move || {
+            super::settle_import_checks_before(&mut s, super::Next::Measure);
+            let checking = s.model.checking_imports();
+            tx.send((checking, s.execute("inspect.measure", &json!({})).unwrap())).unwrap();
+        });
+        let start = Instant::now();
+        while body.cached_measure_bits().0.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the body is measured while the check runs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "the settle waits for the import's check");
+        drop(open);
+        let (checking, measured) = rx.recv().unwrap();
+        settling.join().unwrap();
+        assert!(!checking, "settled with the check ended");
+        let mut waited = super::load(&file).unwrap();
+        assert_eq!(measured, waited.execute("inspect.measure", &json!({})).unwrap(), "measured as a load that waits first");
     }
 
     /// A design saved after a STEP insert keeps its model cache, which `file.save_as` leaves out
