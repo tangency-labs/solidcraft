@@ -84,18 +84,34 @@ pub fn angle_range(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Resul
     guard(WHAT, || solidcore_ops::bead::pair_angle_range(ops, order, edge, faces).map_err(kernel_error))
 }
 
-/// One weld's beads along `runs` of `body`, as one body: profile `sagitta` (`> 0` convex, `< 0`
-/// concave, `0` flat), along `spans` of each edge (fractions of its length; none: the whole
-/// edge) with `ends` at each span's ends. `body` is left as it was.
+/// The stretches of record edge `edge` of `body` where the angle between the two faces a bead
+/// on it lies between is at most `max_angle` (radians), in order, each `[from, to]` fractions of
+/// the edge's length as [`weld`]'s spans; faces as [`angle`]'s. A fillet weld round a tube on a
+/// tube stops where they end (#24180 W20).
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for runs, sizes or spans the bead cannot take;
-/// [`KernelError::TooLarge`] for a size past its faces (naming the size that fits); the
-/// kernel's other refusals.
-pub fn weld(body: &Body, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+/// As [`angle`]'s; a limit that is not finite.
+pub fn stretches_within(body: &Body, edge: usize, faces: Option<[usize; 2]>, max_angle: f64) -> Result<Vec<[f64; 2]>> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_body(ops, order, runs, sagitta, spans, ends).map_err(kernel_error))?;
+    guard(WHAT, || solidcore_ops::bead::pair_stretches_within(ops, order, edge, faces, max_angle).map_err(kernel_error))
+}
+
+/// One weld's beads along `runs` of `body`, as one body: profile `sagitta` (`> 0` convex, `< 0`
+/// concave, `0` flat), along `spans` of each edge (fractions of its length; none: the whole
+/// edge) with `ends` at each span's ends, each run's bead only within its stretches in `within`
+/// (one per run, or none; `None`: the whole edge; [`stretches_within`]). `body` is left as it
+/// was.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for runs, sizes, spans or stretches the bead cannot take;
+/// [`KernelError::TooLarge`] for a size past its faces (naming the size that fits); the
+/// kernel's other refusals.
+pub fn weld(body: &Body, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], within: &[Option<Vec<[f64; 2]>>], ends: [End; 2]) -> Result<Body> {
+    let form = ops_of(body)?;
+    let (ops, order) = &*form;
+    let bead =
+        guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, sagitta, spans, within, ends).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Body::from_record(record)
 }

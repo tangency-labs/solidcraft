@@ -1,9 +1,9 @@
 //! Beads laid along joints, a body of their own per part (#15130): the bead an application's
 //! welds, sealant and glue share. The kernel builds them through its one entry point
-//! ([`bead_body`]), which picks the build from the geometry (the exact planar bead for a
-//! straight edge between two planes, the foot blend otherwise); ops picks the joints'
-//! entities, makes one kernel call per body, on a copy of it, and gives the refusals as
-//! [`Error`]s. The parts are never changed or merged into.
+//! ([`bead_body`](solidcore::blend::weld_bead::bead_body)), which picks the build from the
+//! geometry (the exact planar bead for a straight edge between two planes, the foot blend
+//! otherwise); ops picks the joints' entities, makes one kernel call per body, on a copy of
+//! it, and gives the refusals as [`Error`]s. The parts are never changed or merged into.
 //!
 //! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
 //! gives every bead of a call its profile (one call, one weld). [`weld_body`] lays one weld's
@@ -16,8 +16,8 @@ use solidcore::blend::foot_blend::{foot_end, FootBlend};
 /// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
 pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
-    bead_body, bead_body_with, beads_among, joints_found_between, span_lengths as span_lengths_on,
-    BeadEnd, BeadJoint,
+    bead_body_with, bead_body_within, beads_among, joints_found_between,
+    span_lengths as span_lengths_on, stretches_within_angle, BeadEnd, BeadJoint,
 };
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
@@ -243,8 +243,8 @@ pub struct Run {
 /// the profile `sagitta` (the arc's height over the chord between the toes: `> 0` convex, `< 0`
 /// concave, `0` flat), along the spans `spans` of each edge (fractions of its length from the
 /// start of its curve, in order; none: the whole edge) with `ends` at each span's start and
-/// end. The one entry point ([`bead_body`]) builds it, on a copy, so `body` is left as it was,
-/// built or refused.
+/// end. The one entry point ([`bead_body`](solidcore::blend::weld_bead::bead_body)) builds it,
+/// on a copy, so `body` is left as it was, built or refused.
 ///
 /// # Errors
 /// [`Error::Argument`] for no runs, a sagitta or a span end not finite, an edge or face index
@@ -259,6 +259,29 @@ pub fn weld_body(
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
+    weld_body_within(body, order, runs, sagitta, spans, &[], ends)
+}
+
+/// [`weld_body`] with each run's bead only within stretches of its edge (#24180 W20: a fillet
+/// weld round a tube on a tube stops where the angle between the faces passes its limit,
+/// [`pair_stretches_within`]): `within` is one per run, or empty; each the run's stretches,
+/// fractions of its edge's length as `spans` are (`None`: the whole edge). The weld's spans are
+/// cut to them, a span cut ending in `ends` as any span's end does; a run whose stretches hold
+/// none of the weld builds nothing.
+///
+/// # Errors
+/// Those of [`weld_body`]; [`Error::Argument`] for `within` neither empty nor one per run, or a
+/// stretch's end not finite; the kernel's refusal of stretches out of order or outside the edge,
+/// or that leave no run any of the weld ([`Error::Refused`]).
+pub fn weld_body_within(
+    body: &Body,
+    order: &Order,
+    runs: &[Run],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    within: &[Option<Vec<[f64; 2]>>],
+    ends: [End; 2],
+) -> Result<Body> {
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |r: &Run| match r.size {
         Size::Legs(legs) => legs.into_iter().all(ok),
@@ -268,6 +291,13 @@ pub fn weld_body(
         || !sagitta.is_finite()
         || !runs.iter().all(sized)
         || !spans.iter().flatten().all(|v| v.is_finite())
+        || !(within.is_empty() || within.len() == runs.len())
+        || !within
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .all(|v| v.is_finite())
     {
         return Err(Error::Argument);
     }
@@ -311,7 +341,7 @@ pub fn weld_body(
                 Err(_) => return Ok(Err(Error::Argument)),
             }
         }
-        let bead = match bead_body(
+        let bead = match bead_body_within(
             k,
             b,
             &edges,
@@ -319,9 +349,11 @@ pub fn weld_body(
             sagitta,
             &pairs,
             &along,
+            within,
             ends.map(bead_end),
+            OutsideCorner::default(),
         ) {
-            Ok(bead) => bead,
+            Ok((bead, _)) => bead,
             Err(e) => return refused(k, b, e).map(Err),
         };
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
@@ -1092,6 +1124,41 @@ pub fn pair_angle_range(
         let range = FootBlend::of_edge(k, b, e, pair).and_then(|blend| blend.angle_range(k));
         Ok(match range {
             Ok(range) => Ok(AngleRange::of(range)),
+            Err(e) => Err(refused(k, b, e)?),
+        })
+    })?
+}
+
+/// The stretches of record edge `edge` of `body` where the angle between the two faces a bead
+/// on it lies between is at most `max_angle` (radians), in order, each `[from, to]` fractions of
+/// the edge's length from the start of its curve, as [`weld_body`]'s spans
+/// ([`solidcore::blend::weld_bead::stretches_within_angle`]); faces as [`pair_angle`]'s. A
+/// fillet weld round a tube on a tube stops where they end (#24180 W20).
+///
+/// # Errors
+/// As [`pair_angle`]'s; [`Error::Argument`] for a limit that is not finite.
+pub fn pair_stretches_within(
+    body: &Body,
+    order: &Order,
+    edge: usize,
+    faces: Option<[usize; 2]>,
+    max_angle: f64,
+) -> Result<Vec<[f64; 2]>> {
+    if !max_angle.is_finite() {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let e = mapped.edges.get(edge).copied().ok_or(Error::Argument)?;
+    let pair = match faces {
+        Some([f, g]) => match (mapped.faces.get(f), mapped.faces.get(g)) {
+            (Some(&f), Some(&g)) => Some([f, g]),
+            _ => return Err(Error::Argument),
+        },
+        None => None,
+    };
+    with_body("pair_stretches_within", &copy, |k, b| {
+        Ok(match stretches_within_angle(k, b, e, pair, max_angle) {
+            Ok(found) => Ok(found),
             Err(e) => Err(refused(k, b, e)?),
         })
     })?
