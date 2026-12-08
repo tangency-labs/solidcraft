@@ -611,7 +611,7 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
     let _span = solidcraft_profile::span("kernel", "split_by_plane");
     let mut out = Vec::new();
     for positive in [true, false] {
-        out.extend(half_space(body, plane, positive)?.0);
+        out.extend(half_space_part(body, plane, positive)?);
     }
     Ok(out)
 }
@@ -624,18 +624,43 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let _span = solidcraft_profile::span("kernel", "half_space");
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
-    // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
-    if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
-        if !on_kept_side {
-            return Ok((None, tool));
-        }
-        // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
-        // and none of the box's (its own history describes the step that built it, not this one).
-        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
-        kept.operands = 2;
-        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
+    let part = part_with_tool(body, &tool, wholly_on_one_side(body, plane, positive)?)?;
+    Ok((part, tool))
+}
+
+/// [`half_space`]'s part alone, for a caller that drops the tool: the same part, or the same error. A body whose box
+/// lies wholly on one side builds no box, when the box would have been built: its square passes the extrusion's checks,
+/// so only SMLib's sweep of a plain box is skipped.
+pub fn half_space_part(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<Body>> {
+    let _span = solidcraft_profile::span("kernel", "half_space_part");
+    let (square, lo, hi) = half_box_square(body, plane, positive)?;
+    let side = wholly_on_one_side(body, plane, positive);
+    if let Ok(Some(on_kept_side)) = side
+        && crate::build::extrusion_plans(plane, std::slice::from_ref(&square), lo, hi, None, |_| Ok(())).is_ok()
+    {
+        return if on_kept_side { kept_whole(body).map(Some) } else { Ok(None) };
     }
-    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    let tool = sweep_half_box(plane, &square, lo, hi)?.with_face_sources(None);
+    part_with_tool(body, &tool, side?)
+}
+
+/// The part of `body` that [`half_space`] keeps, cut with `tool`, given which side the body's box lies wholly on.
+fn part_with_tool(body: &Body, tool: &Body, side: Option<bool>) -> Result<Option<Body>> {
+    // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
+    match side {
+        Some(true) => kept_whole(body).map(Some),
+        Some(false) => Ok(None),
+        None => boolean(body, tool, BoolOp::Intersect),
+    }
+}
+
+/// All of `body`, kept by [`half_space`]. Its history is the intersection's, over the body and the box: every face and
+/// edge the body's own, kept, and none of the box's (its own history describes the step that built it, not this one).
+/// No origin names the box, so its face and edge counts are never read: none are given.
+fn kept_whole(body: &Body) -> Result<Body> {
+    let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    kept.operands = 2;
+    body.clone().with_history_counts(kept, &[(body.face_count(), body.edge_count()), (0, 0)])
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -681,7 +706,7 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
 /// `positive`), wholly on the other (`Some(false)`), or across it (`None`). Within a billionth of the body's size of
 /// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
-fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
+pub(crate) fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
     let [lo, hi] = crate::measure::box_levels(body, plane)?;
     let tol = 1e-9 * (1.0 + b.diagonal());
@@ -698,6 +723,12 @@ fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bo
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
+    let (square, lo, hi) = half_box_square(body, plane, positive)?;
+    sweep_half_box(plane, &square, lo, hi)
+}
+
+/// The square [`half_box`] sweeps along the plane's normal, and the offsets it sweeps it between.
+fn half_box_square(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(solidcore_record::Region2, f64, f64)> {
     body.require_brep("split")?;
     let bb = body.exact_bounds()?;
     let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
@@ -712,7 +743,28 @@ pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: b
         holes: vec![],
     };
     let (lo, hi) = if positive { (0.0, reach) } else { (-reach, 0.0) };
-    crate::build::extrude(plane, std::slice::from_ref(&sq), lo, hi)?.pop().ok_or_else(|| KernelError::Failed("half space".into()))
+    Ok((sq, lo, hi))
+}
+
+/// [`half_box`] from its square ([`half_box_square`]).
+fn sweep_half_box(plane: &solidcore_record::Plane, square: &solidcore_record::Region2, lo: f64, hi: f64) -> Result<Body> {
+    #[cfg(test)]
+    half_box_counts::SWEEPS.with(|c| c.set(c.get() + 1));
+    crate::build::extrude(plane, std::slice::from_ref(square), lo, hi)?.pop().ok_or_else(|| KernelError::Failed("half space".into()))
+}
+
+/// How many half-space boxes were swept ([`sweep_half_box`]), for the tests that pin it: a count, not a time. Per
+/// thread, so tests do not mix.
+#[cfg(test)]
+pub(crate) mod half_box_counts {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static SWEEPS: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The count, then back to zero.
+    pub(crate) fn take() -> usize {
+        SWEEPS.with(|c| c.replace(0))
+    }
 }
 
 #[cfg(test)]

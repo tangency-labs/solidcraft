@@ -4809,3 +4809,112 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
+
+/// #28639: [`half_space_part`] against the old `half_space` (its box built first, then the side tested),
+/// kept here compactly as the reference: the same part, history and errors, with no box swept for a body on one side.
+mod half_space_part_parity {
+    use super::*;
+    use crate::ops::half_box_counts;
+
+    /// `half_space` before #28639.
+    fn old_half_space(body: &Body, plane: &Plane, positive: bool) -> crate::Result<(Option<Body>, Body)> {
+        let tool = crate::ops::half_box(body, plane, positive)?.with_face_sources(None);
+        if let Some(on_kept_side) = crate::ops::wholly_on_one_side(body, plane, positive)? {
+            if !on_kept_side {
+                return Ok((None, tool));
+            }
+            let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+            kept.operands = 2;
+            return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
+        }
+        Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    }
+
+    /// The new part equals the old one: the same error, or the same geometry, history and face sources.
+    fn check(body: &Body, plane: &Plane, positive: bool, what: &str) {
+        let old = old_half_space(body, plane, positive).map(|(part, _)| part);
+        let new = half_space_part(body, plane, positive);
+        match (&old, &new) {
+            (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what}"),
+            (Ok(None), Ok(None)) => {}
+            (Ok(Some(a)), Ok(Some(b))) => {
+                assert_eq!(a.record(), b.record(), "{what}");
+                assert_eq!(a.history(), b.history(), "{what}");
+                assert_eq!(a.face_sources(), b.face_sources(), "{what}");
+            }
+            _ => panic!("{what}: old {:?} new {:?}", old.as_ref().map(Option::is_some), new.as_ref().map(Option::is_some)),
+        }
+    }
+
+    fn notched_block() -> Body {
+        let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+        boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_part_is_the_old_one_for_random_planes_and_edge_cases() {
+        let body = notched_block();
+        let mut seed = 28639u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for k in 0..16 {
+            let origin = Vec3::new(60.0 * next() - 25.0, 80.0 * next() - 30.0, 100.0 * next() - 35.0);
+            let normal = Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+            let Some(plane) = Plane::from_normal(origin, normal) else { continue };
+            for positive in [true, false] {
+                check(&body, &plane, positive, &format!("random plane {k}, positive {positive}"));
+            }
+        }
+        let z = |at: f64, up: bool| Plane::from_normal(Vec3::new(0.0, 0.0, at), if up { Vec3::Z } else { -Vec3::Z }).unwrap();
+        let tol = 1e-9 * (1.0 + body.exact_bounds().unwrap().diagonal());
+        let far = Plane::from_normal(Vec3::new(6e6, 0.0, 0.0), Vec3::X).unwrap();
+        let skewed = Plane { origin: Vec3::new(0.0, 0.0, -5.0), x: Vec3::X, y: Vec3::new(1.0, 1.0, 0.0) };
+        let nan = Plane { origin: Vec3::new(f64::NAN, 0.0, 0.0), ..Plane::XY };
+        let cases = [
+            ("touching the bottom", z(0.0, true)),
+            ("touching the top", z(30.0, false)),
+            ("a tolerance below", z(-tol, true)),
+            ("a tolerance above", z(tol, true)),
+            ("box too far to build", far),
+            ("frame not orthonormal", skewed),
+            ("NaN origin", nan),
+        ];
+        for (what, plane) in cases {
+            for positive in [true, false] {
+                check(&body, &plane, positive, &format!("{what}, positive {positive}"));
+            }
+        }
+        // The smallest and largest bodies, near the extrusion's limits, and a mesh body (refused).
+        let tiny = box_solid(Vec3::ZERO, Vec3::new(1e-3, 1e-3, 1e-3)).unwrap();
+        let huge = box_solid(Vec3::ZERO, Vec3::new(1e6, 1e6, 1e6)).unwrap();
+        let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        for (what, b, at) in [("tiny", &tiny, -1e-3), ("huge", &huge, -1.0), ("mesh", &mesh, -1.0)] {
+            for positive in [true, false] {
+                check(b, &z(at, true), positive, &format!("{what} body, positive {positive}"));
+            }
+        }
+    }
+
+    /// A row of blocks split by a plane across it: the old split swept a box per side of every block, now only the
+    /// block the plane crosses sweeps its two.
+    #[test]
+    fn only_a_body_the_plane_crosses_sweeps_a_box() {
+        let blocks: Vec<Body> =
+            (0..12).map(|i| box_solid(Vec3::new(100.0 * i as f64, 0.0, 0.0), Vec3::new(100.0 * i as f64 + 80.0, 30.0, 10.0)).unwrap()).collect();
+        let plane = Plane::from_normal(Vec3::new(440.0, 0.0, 0.0), Vec3::X).unwrap();
+        half_box_counts::take();
+        let old: Vec<usize> = blocks
+            .iter()
+            .map(|b| [true, false].iter().filter(|&&positive| old_half_space(b, &plane, positive).unwrap().0.is_some()).count())
+            .collect();
+        let old_sweeps = half_box_counts::take();
+        let new: Vec<usize> = blocks.iter().map(|b| split_by_plane(b, &plane).unwrap().len()).collect();
+        let new_sweeps = half_box_counts::take();
+        assert_eq!(old, new);
+        println!("half-space boxes swept splitting 12 blocks: old {old_sweeps}, new {new_sweeps}");
+        assert_eq!((old_sweeps, new_sweeps), (24, 2));
+    }
+}
