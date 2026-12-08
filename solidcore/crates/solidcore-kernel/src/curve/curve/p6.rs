@@ -2728,6 +2728,160 @@ mod tests {
         );
     }
 
+    /// A cubic B-spline of 24 control points on a helix of radius 10, 3 turns over 30: many
+    /// spans, none a line or conic, so a drop without a guess runs the global solve.
+    fn helix_spline() -> Curve {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let n = 24;
+        let points: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(n - 1);
+                let (s, c) = det::sin_cos(3.0 * std::f64::consts::TAU * t);
+                Vec3::new(10.0 * c, 10.0 * s, 30.0 * t)
+            })
+            .collect();
+        let inner = n - 4;
+        let knots: Vec<f64> = (0..=inner + 1)
+            .map(|i| f64::from(i) / f64::from(inner + 1))
+            .collect();
+        let mut mults = vec![1usize; knots.len()];
+        mults[0] = 4;
+        mults[knots.len() - 1] = 4;
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &mults,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A nearest point asked with no tolerance (`BIG_DOUBLE`, as the blend's band checks ask) is
+    /// the one asked with a small tolerance, to the bit, from points on, near and far from the
+    /// curve: the single minimum's cull keeps at most its merge margin of tolerance
+    /// (`GlobalSolver::cull_tolerance`), which culls no span that could hold the answer.
+    #[test]
+    fn a_nearest_point_without_tolerance_is_the_one_with_tolerance() {
+        let c = helix_spline();
+        let ivl = c.natural_interval();
+        let k = Kernel::default();
+        let points = [
+            Vec3::new(0.0, 0.0, 15.0),
+            Vec3::new(12.0, 1.0, 4.0),
+            Vec3::new(-9.5, 3.0, 21.0),
+            Vec3::new(40.0, -25.0, -10.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ];
+        for p in points {
+            let drop = |tol: f64| {
+                c.drop_point(&k, &ivl, p, None, tol, None, SolverOperation::Minimize)
+                    .unwrap()
+            };
+            let (free, held) = (drop(BIG_DOUBLE), drop(1e-3));
+            assert!(free.success && held.success, "{p:?}");
+            assert_eq!(free.parameter.to_bits(), held.parameter.to_bits(), "{p:?}");
+            assert_eq!(free.distance.to_bits(), held.distance.to_bits(), "{p:?}");
+        }
+    }
+
+    /// The same of an offset curve (#27545 review): its cache's spans are cubic Hermite fits,
+    /// whose boxes hold the fit rather than the curve, so its tree does not vouch for them
+    /// (a B-spline's does) and a nearest point without tolerance culls with the solve's own,
+    /// as upstream; the answer is the one asked with a small tolerance, to the bit.
+    #[test]
+    fn a_nearest_point_on_an_offset_curve_without_tolerance_is_the_one_with_tolerance() {
+        use crate::curve::curve::p5::make_curve_cache;
+        use crate::curve::offset_curve::OffsetCurve;
+        let helix = helix_spline();
+        let ivl = helix.natural_interval();
+        let c = Curve::from(OffsetCurve::new(3, helix_spline(), ivl, Vec3::Z, 2.0, true).unwrap());
+        let k = Kernel::default();
+        let vouches = |curve: &Curve| {
+            make_curve_cache::<u32>(&k, curve, None)
+                .unwrap()
+                .tree()
+                .unwrap()
+                .boxes_hold_pieces()
+        };
+        assert!(vouches(&helix), "a B-spline's spans are pieces of it");
+        assert!(!vouches(&c), "an offset curve's spans are fits");
+        let points = [
+            Vec3::new(0.0, 0.0, 15.0),
+            Vec3::new(12.0, 1.0, 4.0),
+            Vec3::new(-9.5, 3.0, 21.0),
+            Vec3::new(40.0, -25.0, -10.0),
+            Vec3::new(12.0, 0.0, 0.0),
+        ];
+        for p in points {
+            let drop = |tol: f64| {
+                c.drop_point(&k, &ivl, p, None, tol, None, SolverOperation::Minimize)
+                    .unwrap()
+            };
+            let (free, held) = (drop(BIG_DOUBLE), drop(1e-3));
+            assert!(free.success && held.success, "{p:?}");
+            assert_eq!(free.parameter.to_bits(), held.parameter.to_bits(), "{p:?}");
+            assert_eq!(free.distance.to_bits(), held.distance.to_bits(), "{p:?}");
+        }
+    }
+
+    /// A nearest point asked with a distance limit short of the curve still finds the point
+    /// within the limit plus the tolerance: while no kept solution reaches the limit the
+    /// solve culls with its own tolerance, not the capped margin
+    /// (`GlobalSolver::cull_tolerance`; the goldens case `curve.ellipse_p1` gen0177).
+    #[test]
+    fn a_nearest_point_past_a_distance_limit_is_found_within_the_tolerance() {
+        let c = helix_spline();
+        let ivl = c.natural_interval();
+        let k = Kernel::default();
+        for p in [Vec3::new(12.0, 1.0, 4.0), Vec3::new(-9.5, 3.0, 21.0)] {
+            let free = c
+                .drop_point(
+                    &k,
+                    &ivl,
+                    p,
+                    None,
+                    BIG_DOUBLE,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .unwrap();
+            assert!(
+                free.success && free.distance > 0.5,
+                "{p:?} {}",
+                free.distance
+            );
+            let opts = GlobalPointSolveOptions::<crate::geom::solution_array::OperandObject> {
+                target_distance: Some(free.distance - 0.5),
+                ..GlobalPointSolveOptions::default()
+            };
+            let sols = c
+                .global_point_solve(
+                    &k,
+                    &ivl,
+                    SolverOperation::Minimize,
+                    p,
+                    1.0,
+                    SolutionRequested::Single,
+                    &opts,
+                )
+                .unwrap();
+            assert_eq!(sols.len(), 1, "{p:?}");
+            let found = sols.as_slice()[0].start.solution_value;
+            assert!(
+                (found - free.distance).abs() < 1e-9,
+                "{p:?} {found} {}",
+                free.distance
+            );
+        }
+    }
+
     #[test]
     fn drop_point_with_guess() {
         let c = quarter_line();

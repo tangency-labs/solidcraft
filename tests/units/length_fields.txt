@@ -546,6 +546,8 @@ joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
 joint.edit .translate_world Point3
+markup.add .at Point3
+markup.edit .at Point3
 mesh.convert .tolerance LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3
@@ -578,6 +580,7 @@ occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>[] LengthExpr
 occurrence.copy .translate Move3
 occurrence.drag .at Point3
 occurrence.drag .point Point3
+occurrence.drag .rotate<DragRotate>.origin Point3
 occurrence.move .matrix<MoveMatrixExprs> LengthExpr
 occurrence.move .origin PointExpr3
 occurrence.move .origin<PointExpr3>.x LengthExpr

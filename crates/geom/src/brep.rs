@@ -4,8 +4,5 @@
 //! them as `solidcraft_kernel::services::brep`, docs/design/kernel-layer.md §12 step 6). The record
 //! itself is data: see SolidCraft's docs/native-brep.md.
 
-/// The services' evaluation, forms and normal sections under their old paths, for the callers
-/// that open pull requests still touch (they move with them; then this goes).
-pub use solidcraft_kernel_services::brep::{eval, form, normal_section};
 mod split;
 pub use split::split_edges;

@@ -321,7 +321,7 @@ pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
-const MAX_PIECES: usize = 4096;
+pub(crate) const MAX_PIECES: usize = 4096;
 
 /// The record edges (in `Body::edges` order, sorted, `edge` among them) that are one edge to the
 /// user with `edge`: the pieces a seam of a curved surface cuts it into. A sphere cut by a slot
@@ -356,7 +356,45 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
                 break;
             }
             let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
-            if let Some(next) = runs_on(&faces, keep, a, v, at_v)
+            if let Some(next) = runs_on(&faces, keep, a, v, at_v, false)
+                && !out.contains(&next)
+            {
+                out.push(next);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The record edges (in `Body::edges` order, sorted, `edge` among them) that are one free edge
+/// of a sheet to the user with `edge`: the pieces a seam of its curved face cuts its rim into,
+/// as [`whole_edge`] gathers the pieces of an edge between two faces. A loft through closed
+/// sections has its seam where the first section starts, so a half of it cut off beside the seam
+/// has a rim in two record edges where the other half's is one (#27910). Two free edges are one
+/// through a vertex they share when both lie on pieces of one curved surface, a seam ends there,
+/// every other edge at the vertex is a seam, and one runs on into the other, their exact curves'
+/// tangents within [`crate::smooth_edges::ANGLE`] of one line. A corner of the rim, a rim of a
+/// flat face and a vertex an authored split ends on stay apart. Just `edge` for an edge that is
+/// not free, one that closes on itself, an index out of range or a mesh body. Reads exact
+/// geometry only; each step scans the body's edges once.
+pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
+    let faces = Faces::of(b, surface_tol(b));
+    if edge >= faces.edge_count() || !is_rim_piece(&faces, edge) {
+        return vec![edge];
+    }
+    let keep = b.split_keep();
+    let mut out = vec![edge];
+    let mut k = 0;
+    while let Some(&a) = out.get(k) {
+        k += 1;
+        let Some(ends) = faces.edge_vertices(a) else { continue };
+        for v in ends {
+            if out.len() >= MAX_PIECES {
+                break;
+            }
+            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+            if let Some(next) = runs_on(&faces, keep, a, v, at_v, true)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -387,7 +425,7 @@ pub fn running_on_vertices(b: &Body) -> Vec<u32> {
     }
     let mut out = Vec::new();
     for (v, edges) in (0u32..).zip(&at) {
-        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some();
+        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied(), false).is_some();
         if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
             out.push(v);
         }
@@ -429,13 +467,21 @@ fn is_piece(faces: &Faces, e: usize, fs: &[usize]) -> bool {
     fs.len() == 2 && faces.edge_vertices(e).is_some_and(|[s, t]| s != t) && !is_seam(faces, e, fs)
 }
 
-/// The edge that edge `a` runs on into through its end vertex `v`, as [`whole_edge`] joins them.
+/// Can edge `e` be a piece of a longer free edge of a sheet: used by one face only, not closed
+/// on itself?
+fn is_rim_piece(faces: &Faces, e: usize) -> bool {
+    faces.edge_use_count(e) == 1 && faces.edge_vertices(e).is_some_and(|[s, t]| s != t)
+}
+
+/// The edge that edge `a` runs on into through its end vertex `v`, as [`whole_edge`] joins them,
+/// or with `rim` as [`whole_rim`] joins two free edges: only where a seam ends on `v`.
 /// `keep` holds the lines faces were split along on purpose ([`Body::split_keep`]): an edge on
 /// one is authored, never a seam. `at_v` holds the edges that end on `v` (more do no harm).
-fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>) -> Option<usize> {
+fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>, rim: bool) -> Option<usize> {
     faces.edge_vertices(a)?;
     let fa = faces.edge_faces(a);
     let mut next: Option<(usize, Vec<usize>)> = None;
+    let mut seams = 0;
     for i in at_v {
         let Some(ends) = faces.edge_vertices(i) else { continue };
         if i == a || !ends.contains(&v) {
@@ -443,15 +489,21 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
         }
         let fo = faces.edge_faces(i);
         if is_seam(faces, i, &fo) && (keep.is_empty() || !on_split_line(&faces.edge_points(i), keep)) {
+            seams += 1;
             continue;
         }
         // A second edge that is not a seam: a corner, a branch or an authored split.
-        if next.is_some() || !is_piece(faces, i, &fo) {
+        if next.is_some() || !(if rim { is_rim_piece(faces, i) } else { is_piece(faces, i, &fo) }) {
             return None;
         }
         next = Some((i, fo));
     }
     let (b, fb) = next?;
+    // A rim's pieces are one edge only where a seam cut it: two free edges that meet alone are
+    // the sides of a corner or two drawn curves.
+    if rim && seams == 0 {
+        return None;
+    }
     // Defensive: in a manifold record the faces round `v` already put both edges between the same
     // two faces when every other edge there is a seam, so no body the kernel builds reaches this;
     // a damaged or imported record might.
@@ -470,15 +522,17 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // concave one (or the crease closes up there): each side is an edge of its own to blend.
     // Only two curved faces can touch so; a plane's pieces are not asked about.
     let curved = fa.iter().all(|&f| !faces.planar(f));
-    (!(curved && faces.closes(v))).then_some(b)
+    (rim || !(curved && faces.closes(v))).then_some(b)
 }
 
 /// Do two edges' faces (two each) lie on the same two faces: each the same face, or a piece of
 /// the same curved surface (a surface the record holds in several faces, split only by seams)?
+/// Two free edges (one face each): do they lie on pieces of one curved surface?
 fn same_pair(faces: &Faces, a: &[usize], b: &[usize]) -> bool {
     let one = |x: usize, y: usize| x == y || (!faces.planar(x) && faces.same(x, y));
     match (a, b) {
         ([a0, a1], [b0, b1]) => (one(*a0, *b0) && one(*a1, *b1)) || (one(*a0, *b1) && one(*a1, *b0)),
+        ([a0], [b0]) => !faces.planar(*a0) && one(*a0, *b0),
         _ => false,
     }
 }
@@ -813,7 +867,7 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
             }
         }
         if let Some(e) = record.edges.get(edge)
-            && let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters())
+            && let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters())
         {
             let [t0, t1] = e.interval;
             for k in 0..=4 {

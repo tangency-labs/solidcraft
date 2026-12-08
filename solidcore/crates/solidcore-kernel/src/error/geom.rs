@@ -680,6 +680,19 @@ mod tests {
             super::super::query::tests::bare_statuses_in("geom", 30),
             Vec::<(String, usize)>::new()
         );
+        // the Forms maths, cut out of `geom` into `solidcore-forms`
+        for area in [
+            "form_cage",
+            "form_curves",
+            "form_match",
+            "form_pipe",
+            "form_subdivision",
+        ] {
+            assert_eq!(
+                super::super::query::tests::bare_statuses_in(area, 1),
+                Vec::<(String, usize)>::new()
+            );
+        }
     }
 
     /// The sites that build a geometry-utility phrase cause only fall:

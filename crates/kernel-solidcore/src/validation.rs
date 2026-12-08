@@ -18,46 +18,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep as Record;
 use solidcraft_smlib::CheckLevel;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// When SMLib's full check of a result runs during a model evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Validation {
-    /// After every sweep, boolean and blend: a step whose result fails the check fails the
-    /// feature there (how every evaluation checked before the mode existed).
-    EachStep,
-    /// Once per feature: the steps inside a feature are not checked, and each body the feature
-    /// makes or changes is checked before it is kept, so a feature that makes a body the check
-    /// refuses still fails, with the check's reason.
-    #[default]
-    EachFeature,
-    /// Never (experimental): a body the check would refuse is kept.
-    Off,
-}
-
-impl Validation {
-    pub const ALL: [Validation; 3] = [Validation::EachStep, Validation::EachFeature, Validation::Off];
-
-    /// The mode's name: `each_step`, `each_feature` or `off` (as it is saved and sent).
-    pub fn id(self) -> &'static str {
-        match self {
-            Validation::EachStep => "each_step",
-            Validation::EachFeature => "each_feature",
-            Validation::Off => "off",
-        }
-    }
-
-    /// The mode named `id` ([`Validation::id`]), `None` for anything else.
-    pub fn parse(id: &str) -> Option<Validation> {
-        Validation::ALL.into_iter().find(|v| v.id() == id)
-    }
-}
+/// When a kernel's full check of a result runs during a model evaluation: kernel-api's value.
+pub use solidcraft_kernel_api::validation::Validation;
 
 /// One feature's work under a mode, shared with the worker threads it starts.
 #[derive(Debug)]
@@ -278,9 +246,9 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     let brep = match solidcraft_smlib::Brep::from_record(record, true) {
         Ok(b) => b,
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
-        Err(e) => return Err(KernelError::smlib(format!("{what}: re-import"), e)),
+        Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e))
+    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
 /// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
@@ -293,8 +261,8 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
-    match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
-        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
+        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded(what, body.record()),
     }
 }
@@ -521,7 +489,7 @@ pub fn check_kept(body: &Body) -> Result<()> {
         None => verdict(
             "SMLib",
             Some(body),
-            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
             &[],
         ),
     }
@@ -561,8 +529,8 @@ pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
     if body.is_mesh() || body.smlib_refusal().is_some() {
         return Ok(None);
     }
-    let copy = body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))?;
-    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
+    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
+    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     Ok(check_failure_of(&check))
 }
 
@@ -591,7 +559,7 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
         Some((at(faces, &o.faces)?, at(edges, &o.edges)?))
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
-    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
+    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     Ok(check_failure_of(&check))
 }
 
@@ -660,7 +628,7 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
     if body.held_body().is_some() {
         return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new() }, stop);
     }
-    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
+    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
 }
 
 impl KeptCheck {
@@ -680,7 +648,7 @@ impl Kept {
             Kept::Copy(copy) => verdict(
                 "SMLib",
                 None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
                 &[],
             ),
         }
