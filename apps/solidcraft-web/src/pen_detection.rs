@@ -221,16 +221,21 @@ fn signal_value(signal: Signal, bytes: &[u8]) -> Option<bool> {
 
 #[derive(Default)]
 struct TapMatcher {
-    pointers: Vec<(f64, bool)>,
+    pointers: Vec<(f64, i32, Option<bool>)>,
     reports: Vec<(usize, f64, bool)>,
     last_tip: BTreeMap<usize, bool>,
     last_range: BTreeMap<usize, bool>,
 }
 
 impl TapMatcher {
-    fn pointer(&mut self, time: f64, down: bool) {
+    fn candidate_opened(&mut self) {
+        self.pointers.clear();
+        self.reports.clear();
+    }
+
+    fn pointer(&mut self, time: f64, id: i32, down: Option<bool>) {
         if time.is_finite() && self.pointers.len() < 32 {
-            self.pointers.push((time, down));
+            self.pointers.push((time, id, down));
         }
     }
 
@@ -260,29 +265,58 @@ impl TapMatcher {
     fn winner(&self, candidates: usize) -> Option<usize> {
         // A complete down/up tap must have matching report transitions; hover or a
         // steady report stream is insufficient. All timestamps use performance.now().
-        let mut winners = (0..candidates).filter(|candidate| {
-            self.pointers.windows(2).any(|pair| {
-                let [(down_time, true), (up_time, false)] = pair else {
-                    return false;
-                };
+        let mut pending = BTreeMap::new();
+        let mut taps = Vec::new();
+        for &(time, id, down) in &self.pointers {
+            match down {
+                Some(true) => {
+                    pending.insert(id, time);
+                }
+                Some(false) => {
+                    if let Some(start) = pending.remove(&id) {
+                        taps.push((start, time));
+                    }
+                }
+                None => {
+                    pending.remove(&id);
+                }
+            }
+        }
+        for (down_time, up_time) in taps.into_iter().rev() {
+            if up_time <= down_time || up_time - down_time > 2000.0 {
+                continue;
+            }
+            let mut winners = (0..candidates).filter(|candidate| {
                 let mut report_down = None;
-                up_time > down_time
-                    && up_time - down_time <= 2000.0
-                    && self.reports.iter().any(|(c, time, tip)| {
-                        if c != candidate {
-                            return false;
-                        }
-                        if *tip {
-                            report_down = Some(*time);
-                            return false;
-                        }
-                        report_down.is_some_and(|contact| *time > contact && (contact - down_time).abs() <= 80.0 && (time - up_time).abs() <= 80.0)
-                    })
-            })
-        });
-        let first = winners.next()?;
-        winners.next().is_none().then_some(first)
+                self.reports.iter().any(|(c, time, tip)| {
+                    if c != candidate {
+                        return false;
+                    }
+                    if *tip {
+                        report_down = Some(*time);
+                        return false;
+                    }
+                    report_down.is_some_and(|contact| *time > contact && (contact - down_time).abs() <= 80.0 && (time - up_time).abs() <= 80.0)
+                })
+            });
+            if let Some(first) = winners.next() {
+                return winners.next().is_none().then_some(first);
+            }
+        }
+        None
     }
+}
+
+fn combined_capabilities(caps: impl Iterator<Item = Capabilities>) -> Capabilities {
+    caps.fold(Capabilities::default(), |mut all, caps| {
+        all.barrel |= caps.barrel;
+        all.secondary_barrel |= caps.secondary_barrel;
+        all.eraser |= caps.eraser;
+        all.invert |= caps.invert;
+        all.in_range |= caps.in_range;
+        all.pressure |= caps.pressure;
+        all
+    })
 }
 
 /// Permissions supply the candidate set. Descriptor equality is only safe when unique:
@@ -362,8 +396,8 @@ mod tests {
     fn tap_requires_tip_edges_in_range_and_both_pointer_edges() {
         let layout = tap_layout();
         let mut matcher = TapMatcher::default();
-        matcher.pointer(1000.0, true);
-        matcher.pointer(1100.0, false);
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.pointer(1100.0, 1, Some(false));
         matcher.report(0, 1005.0, &layout, 3, &[0b0001_1000]);
         assert_eq!(matcher.winner(2), None);
         matcher.report(0, 1095.0, &layout, 3, &[0b0001_0000]);
@@ -379,8 +413,8 @@ mod tests {
             [(3, vec![16], 1005.0), (4, vec![24], 1005.0), (3, vec![], 1005.0), (3, vec![8], 1005.0), (3, vec![24], 1300.0)]
         {
             let mut matcher = TapMatcher::default();
-            matcher.pointer(1000.0, true);
-            matcher.pointer(1100.0, false);
+            matcher.pointer(1000.0, 1, Some(true));
+            matcher.pointer(1100.0, 1, Some(false));
             matcher.report(0, time, &tap_layout(), report_id, &data);
             matcher.report(0, 1100.0, &tap_layout(), 3, &[16]);
             assert_eq!(matcher.winner(1), None);
@@ -423,8 +457,8 @@ mod tests {
     #[test]
     fn a_release_before_the_reported_press_is_not_a_complete_tap() {
         let mut matcher = TapMatcher::default();
-        matcher.pointer(1000.0, true);
-        matcher.pointer(1010.0, false);
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.pointer(1010.0, 1, Some(false));
         matcher.report(0, 900.0, &tap_layout(), 3, &[24]);
         matcher.report(0, 940.0, &tap_layout(), 3, &[16]);
         matcher.report(0, 1070.0, &tap_layout(), 3, &[24]);
@@ -435,8 +469,8 @@ mod tests {
         let layout = [Signal { report_id: 3, bit: 0, size: 1, tip: true }, Signal { report_id: 4, bit: 0, size: 1, tip: false }];
         for in_range in [false, true] {
             let mut matcher = TapMatcher::default();
-            matcher.pointer(1000.0, true);
-            matcher.pointer(1100.0, false);
+            matcher.pointer(1000.0, 1, Some(true));
+            matcher.pointer(1100.0, 1, Some(false));
             matcher.report(0, 900.0, &layout, 4, &[u8::from(in_range)]);
             matcher.report(0, 1005.0, &layout, 3, &[1]);
             matcher.report(0, 1095.0, &layout, 3, &[0]);
@@ -449,10 +483,89 @@ mod tests {
             r#"[{"usagePage":13,"usage":2,"inputReports":[{"reportId":3,"items":[{"isConstant":true,"reportSize":64,"reportCount":1},{"reportSize":1,"reportCount":2,"usages":[852034,852018]}]}]}]"#,
         );
         let mut matcher = TapMatcher::default();
-        matcher.pointer(1000.0, true);
-        matcher.pointer(1100.0, false);
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.pointer(1100.0, 1, Some(false));
         matcher.report(0, 1005.0, &layout, 3, &[0, 0, 0, 0, 0, 0, 0, 0, 3]);
         matcher.report(0, 1095.0, &layout, 3, &[0, 0, 0, 0, 0, 0, 0, 0, 2]);
         assert_eq!(matcher.winner(1), Some(0));
+    }
+    #[test]
+    fn a_later_tap_can_disambiguate_interfaces() {
+        let mut matcher = TapMatcher::default();
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.pointer(1100.0, 1, Some(false));
+        for candidate in 0..2 {
+            matcher.report(candidate, 1005.0, &tap_layout(), 3, &[24]);
+            matcher.report(candidate, 1095.0, &tap_layout(), 3, &[16]);
+        }
+        assert_eq!(matcher.winner(2), None);
+        matcher.pointer(2000.0, 1, Some(true));
+        matcher.pointer(2100.0, 1, Some(false));
+        matcher.report(0, 2005.0, &tap_layout(), 3, &[24]);
+        matcher.report(0, 2095.0, &tap_layout(), 3, &[16]);
+        assert_eq!(matcher.winner(2), Some(0));
+    }
+
+    #[test]
+    fn cancelled_and_unrelated_pointer_edges_do_not_make_a_tap() {
+        for cancelled in [false, true] {
+            let mut matcher = TapMatcher::default();
+            matcher.pointer(1000.0, 1, Some(true));
+            if cancelled {
+                matcher.pointer(1050.0, 1, None);
+            }
+            matcher.pointer(1100.0, if cancelled { 1 } else { 2 }, Some(false));
+            matcher.report(0, 1005.0, &tap_layout(), 3, &[24]);
+            matcher.report(0, 1095.0, &tap_layout(), 3, &[16]);
+            assert_eq!(matcher.winner(1), None);
+            matcher.pointer(2000.0, 2, Some(true));
+            matcher.pointer(2100.0, 2, Some(false));
+            matcher.report(0, 2005.0, &tap_layout(), 3, &[24]);
+            matcher.report(0, 2095.0, &tap_layout(), 3, &[16]);
+            assert_eq!(matcher.winner(1), Some(0));
+        }
+    }
+
+    #[test]
+    fn opening_another_interface_discards_early_taps_and_reports() {
+        let mut matcher = TapMatcher::default();
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.report(0, 1005.0, &tap_layout(), 3, &[24]);
+        matcher.candidate_opened();
+        matcher.pointer(1100.0, 1, Some(false));
+        matcher.report(0, 1095.0, &tap_layout(), 3, &[16]);
+        assert_eq!(matcher.winner(2), None);
+        matcher.pointer(2000.0, 1, Some(true));
+        matcher.pointer(2100.0, 1, Some(false));
+        for candidate in 0..2 {
+            matcher.report(candidate, 2005.0, &tap_layout(), 3, &[24]);
+            matcher.report(candidate, 2095.0, &tap_layout(), 3, &[16]);
+        }
+        assert_eq!(matcher.winner(2), None);
+    }
+
+    #[test]
+    fn descriptor_detection_combines_selected_interfaces() {
+        let caps = combined_capabilities(
+            [
+                Capabilities { barrel: true, pressure: true, ..Default::default() },
+                Capabilities { secondary_barrel: true, eraser: true, ..Default::default() },
+            ]
+            .into_iter(),
+        );
+        assert_eq!(caps, Capabilities { barrel: true, pressure: true, secondary_barrel: true, eraser: true, ..Default::default() });
+    }
+
+    #[test]
+    fn opening_another_candidate_keeps_the_current_proximity_state() {
+        let layout = [Signal { report_id: 3, bit: 0, size: 1, tip: true }, Signal { report_id: 4, bit: 0, size: 1, tip: false }];
+        let mut matcher = TapMatcher::default();
+        matcher.report(0, 900.0, &layout, 4, &[1]);
+        matcher.candidate_opened();
+        matcher.pointer(1000.0, 1, Some(true));
+        matcher.pointer(1100.0, 1, Some(false));
+        matcher.report(0, 1005.0, &layout, 3, &[1]);
+        matcher.report(0, 1095.0, &layout, 3, &[0]);
+        assert_eq!(matcher.winner(2), Some(0));
     }
 }

@@ -67,7 +67,11 @@ impl Listener {
     fn new(target: web_sys::EventTarget, name: &'static str, callback: impl FnMut(web_sys::Event) + 'static) -> Option<Self> {
         let callback = Closure::new(callback);
         target
-            .add_event_listener_with_callback_and_bool(name, callback.as_ref().unchecked_ref(), matches!(name, "pointerdown" | "pointerup"))
+            .add_event_listener_with_callback_and_bool(
+                name,
+                callback.as_ref().unchecked_ref(),
+                matches!(name, "pointerdown" | "pointerup" | "pointercancel"),
+            )
             .ok()?;
         Some(Self { target, name, callback })
     }
@@ -78,7 +82,7 @@ impl Drop for Listener {
         let _ = self.target.remove_event_listener_with_callback_and_bool(
             self.name,
             self.callback.as_ref().unchecked_ref(),
-            matches!(self.name, "pointerdown" | "pointerup"),
+            matches!(self.name, "pointerdown" | "pointerup" | "pointercancel"),
         );
     }
 }
@@ -91,12 +95,12 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
     let devices: Vec<_> = choices.borrow().iter().map(|c| (c.device.clone(), c.signals.clone())).collect();
     let owned = Rc::new((0..devices.len()).map(|_| Cell::new(false)).collect::<Vec<_>>());
     let mut listeners = Vec::new();
-    for (name, down) in [("pointerdown", true), ("pointerup", false)] {
+    for (name, down) in [("pointerdown", Some(true)), ("pointerup", Some(false)), ("pointercancel", None)] {
         let matcher = matcher.clone();
         let window_for_event = window.clone();
         if let Some(listener) = Listener::new(window.clone().into(), name, move |event| {
-            if event.dyn_ref::<web_sys::PointerEvent>().is_some_and(|p| p.is_trusted() && p.pointer_type() == "pen") {
-                matcher.borrow_mut().pointer(now(&window_for_event), down);
+            if let Some(pointer) = event.dyn_ref::<web_sys::PointerEvent>().filter(|p| p.is_trusted() && p.pointer_type() == "pen") {
+                matcher.borrow_mut().pointer(now(&window_for_event), pointer.pointer_id(), down);
                 // The identification tap must not also draw or click a control.
                 event.prevent_default();
                 event.stop_propagation();
@@ -136,7 +140,7 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
         }
     }
     for (index, (device, signals)) in devices.iter().cloned().enumerate() {
-        let matcher = matcher.clone();
+        let report_matcher = matcher.clone();
         let report_owned = owned.clone();
         let window_for_event = window.clone();
         if let Ok(target) = device.clone().dyn_into::<web_sys::EventTarget>()
@@ -155,7 +159,7 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
                     return;
                 }
                 let bytes: Vec<u8> = (0..data.byte_length()).map(|i| data.get_uint8(i)).collect();
-                matcher.borrow_mut().report(index, now(&window_for_event), &signals, report_id as u8, &bytes);
+                report_matcher.borrow_mut().report(index, now(&window_for_event), &signals, report_id as u8, &bytes);
             })
         {
             listeners.push(listener);
@@ -164,6 +168,7 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
         let refused = refused.clone();
         let opening = opening.clone();
         let owned = owned.clone();
+        let matcher = matcher.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = match call(&device, "open") {
                 Ok(promise) => JsFuture::from(promise).await,
@@ -174,6 +179,8 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
             } else if let Some(owned) = owned.get(index) {
                 owned.set(true);
             }
+            // Only taps observed after every candidate finishes opening can prove uniqueness.
+            matcher.borrow_mut().candidate_opened();
             opening.set(opening.get().saturating_sub(1));
             // An open may finish after timeout or page hiding. Close late successes too.
             if !active.get()
@@ -196,7 +203,11 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
         // Wait for every open to settle before trusting uniqueness.
         if opening.get() == 0 {
             let matcher = matcher.borrow();
-            winner = matcher.pointers.last().filter(|(time, down)| !down && now(&window) - time >= 120.0).and_then(|_| matcher.winner(devices.len()));
+            winner = matcher
+                .pointers
+                .last()
+                .filter(|(time, _, down)| *down == Some(false) && now(&window) - time >= 120.0)
+                .and_then(|_| matcher.winner(devices.len()));
             if winner.is_some() || refused.get() && owned.iter().all(|opened| !opened.get()) {
                 break;
             }
@@ -247,7 +258,7 @@ pub fn install(app: &mut solidcraft_ui_egui::SolveApp, window: &web_sys::Window,
             let promise = if reuse {
                 call(&hid, "getDevices")
             } else {
-                js_sys::JSON::parse(&chooser_options(page_only.get()).to_string())
+                js_sys::JSON::parse(&chooser_options(!tap || page_only.get()).to_string())
                     .and_then(|options| request.call1(&hid, &options))
                     .and_then(|v| v.dyn_into::<Promise>())
             };
@@ -270,19 +281,23 @@ pub fn install(app: &mut solidcraft_ui_egui::SolveApp, window: &web_sys::Window,
                         *choices.borrow_mut() = candidates(devices);
                         if choices.borrow().is_empty() {
                             let _ = tx.send(Reply::Unavailable);
-                        } else if tap || choices.borrow().len() != 1 || choices.borrow().first().is_some_and(|c| c.caps == Capabilities::default()) {
+                        } else if tap {
                             probe(window, choices, tx, ctx).await;
                             return;
-                        } else if let Some(candidate) = choices.borrow().first() {
-                            remember(&window, candidate);
-                            let _ = tx.send(Reply::Found(candidate.caps));
+                        } else {
+                            let choices = choices.borrow();
+                            if let [candidate] = choices.as_slice() {
+                                remember(&window, candidate);
+                            }
+                            let caps = combined_capabilities(choices.iter().map(|c| c.caps));
+                            let _ = tx.send(Reply::Found(caps));
                         }
                     }
                     Err(error) => {
                         // Current Chrome supports both fields on both desktop OSes. If a
                         // browser rejects the usage filter, retry page-only on the next
                         // click, keeping user activation and respecting chooser cancellation.
-                        if get(&error, "name").ok().and_then(|v| v.as_string()).as_deref() == Some("TypeError") && !page_only.get() {
+                        if get(&error, "name").ok().and_then(|v| v.as_string()).as_deref() == Some("TypeError") && tap && !page_only.get() {
                             page_only.set(true);
                             let _ = tx.send(Reply::PageFallback);
                         } else {
