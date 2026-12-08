@@ -1618,7 +1618,8 @@ fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
     click_paper(&mut h, RIMS[0].0, RIMS[0].1);
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
     assert_eq!(picked(&h.app), 2);
-    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]})).unwrap();
+    // An edit and its undo that leave the views where they are, so the rims below are where they were.
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
     h.app.run("edit.undo", json!({})).unwrap();
     apply(&mut h.app);
     assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 0, 0)), "picks from before the undo make nothing");
