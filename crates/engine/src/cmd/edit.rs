@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::brep::{Loop, OrientedEdge};
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
+use solidcraft_kernel::api::record::brep::{Loop, OrientedEdge};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&RESTORE_CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("checkpoint: id; forget?: bool (true = drop it without going back). Goes back to it, undo history included. Restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
+        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
     CommandSpec::new("timeline.compute_all", "Compute All", crate::checked!("timeline.compute_all", compute_all))
         .at("SOLID", "MODIFY")
         .icon("compute")
@@ -396,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_undo_history();
     s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }
@@ -606,11 +607,15 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )
     };
+    let keep = bool_(p, "keep") == Some(true);
     if bool_(p, "forget") == Some(true) {
+        if keep {
+            return Err(bad(cmd, "`forget` drops the checkpoint and `keep` keeps it: give one of them"));
+        }
         s.drop_checkpoint(id);
         return done(false, false);
     }
-    let form_restored = s.restore_checkpoint_with_form(id)?;
+    let form_restored = s.restore_checkpoint_keeping(id, keep)?;
     done(true, form_restored)
 }
 
@@ -3036,7 +3041,7 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
 /// followed by the next use round its face's loop; where that edge is inside the set, the walk
 /// crosses to the edge's other use and goes on round that face's loop. So two loops that only
 /// meet at a vertex are two walks. `uses` holds every use of an edge in the set's loops.
-fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
+fn boundary_walks(record: &solidcraft_kernel::api::record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
     let loop_of = |f: usize, l: usize| match record.faces.get(f).and_then(|face| face.loops.get(l)) {
         Some(Loop::Edges { edges }) => edges.as_slice(),
         _ => &[],
@@ -3398,7 +3403,7 @@ fn reorder_features(
 /// without parsing the name; or, for an edge with no name, its pick point exactly, the only key
 /// such a reference has (docs/design/persistent-naming-proposal.md, change 1). Two picks are the
 /// same edge when they name the same edge, never by how near their points are.
-fn edge_token(names: &[String], k: usize, point: solidcore_record::Vec3) -> String {
+fn edge_token(names: &[String], k: usize, point: cad_values::Vec3) -> String {
     match names.get(k).filter(|n| !n.is_empty()) {
         Some(name) => format!("name{}:{name}", name.len()),
         None => format!("point:{},{},{}", point.x.to_bits(), point.y.to_bits(), point.z.to_bits()),
@@ -3822,6 +3827,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
@@ -3864,7 +3870,23 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
-    let ownership = if matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("solid.revolve", FeatureKind::Revolve { .. })) {
+    let ownership = if matches!(
+        (cid, &old.kind),
+        ("solid.extrude", FeatureKind::Extrude { .. })
+            | ("solid.revolve", FeatureKind::Revolve { .. })
+            | ("solid.sweep", FeatureKind::Sweep { .. })
+            | ("solid.loft", FeatureKind::Loft { .. })
+            | ("solid.box", FeatureKind::Box { .. })
+            | ("solid.cylinder", FeatureKind::Cylinder { .. })
+            | ("solid.sphere", FeatureKind::Sphere { .. })
+            | ("solid.torus", FeatureKind::Torus { .. })
+            | ("solid.cone", FeatureKind::Cone { .. })
+            | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
+            | ("surface.thicken", FeatureKind::Thicken { .. })
+            | ("solid.coil", FeatureKind::Coil { .. })
+    ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
         super::extrude_component::Change::Stay(None)
@@ -3893,25 +3915,86 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
     }
-    if let FeatureKind::Revolve { convention, join_profile_arcs, .. } = &old.kind
+    if let FeatureKind::Extrude { thin: Some(thin), .. } = &old.kind
+        && cid == "solid.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
+    }
+    if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
+        && cid == "solid.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Rib { whole_curves, .. } = &old.kind
+        && (cid == "solid.rib" || cid == "solid.web")
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+        && cid == "surface.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
+        && cid == "solid.split_body"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("convention").or_insert_with(|| json!(convention));
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
+        parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
-    if let FeatureKind::SurfaceRevolve { faced, stays_surface, .. } = &old.kind
+    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
+        && cid == "surface.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     if let FeatureKind::SurfaceLoft { faced, .. } = &old.kind
         && cid == "surface.loft"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
+    }
+    // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
+    // the sections, so it carries over whatever they become.
+    let stored_continuity = match &old.kind {
+        FeatureKind::Loft { continuity, .. } if cid == "solid.loft" => Some(*continuity),
+        FeatureKind::SurfaceLoft { continuity, .. } if cid == "surface.loft" => Some(*continuity),
+        _ => None,
+    };
+    if let Some(continuity) = stored_continuity
+        && continuity != [solidcraft_kernel::Continuity::G0; 2]
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
+    // continuity stays as it was, so its result does not move; one that picks other continuity
+    // gets square ends, as a new one does.
+    if let FeatureKind::SurfaceLoft { continuity, sampled_ends: true, .. } = &old.kind
+        && cid == "surface.loft"
+        && super::features::loft_continuity_param(&params, cid).is_ok_and(|asked| asked == *continuity)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("sampled_ends").or_insert(json!(true));
     }
     // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
     // where the loft's sections stay as they were, in order: a connector's points name the curves

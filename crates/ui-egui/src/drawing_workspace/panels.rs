@@ -203,17 +203,20 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     }
 }
 
+fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
+    VisualStyle::ALL.map(|style| match style {
+        VisualStyle::Visible => tr!("ui.drawing_panel.visible"),
+        VisualStyle::VisibleHidden => tr!("ui.drawing_panel.hidden"),
+        VisualStyle::Shaded => tr!("ui.drawing_panel.shaded"),
+        VisualStyle::ShadedVisible => tr!("ui.drawing_panel.shaded_visible"),
+        VisualStyle::ShadedVisibleHidden => tr!("ui.drawing_panel.shaded_hidden"),
+        VisualStyle::UnlitVisible => tr!("ui.drawing_panel.unlit_visible"),
+    })
+}
+
 fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
-    let options = [
-        "ui.drawing_panel.visible",
-        "ui.drawing_panel.hidden",
-        "ui.drawing_panel.shaded",
-        "ui.drawing_panel.shaded_visible",
-        "ui.drawing_panel.shaded_hidden",
-    ]
-    .map(tr);
     let selected = VisualStyle::ALL.iter().position(|candidate| *candidate == style).unwrap_or_default();
-    choice(ui, label, selected, &options);
+    choice(ui, label, selected, &visual_style_labels());
 }
 
 pub(super) struct ViewEdit {
@@ -426,13 +429,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let app_has_exploded = !app.session.doc.assembly.exploded.is_empty();
     let mut exploded_index = exploded_choices.iter().position(|(choice, _)| *choice == edit.exploded).unwrap_or_default();
     let styles = VisualStyle::ALL;
-    let labels = [
-        tr!("ui.drawing_panel.visible"),
-        tr!("ui.drawing_panel.hidden"),
-        tr!("ui.drawing_panel.shaded"),
-        tr!("ui.drawing_panel.shaded_visible"),
-        tr!("ui.drawing_panel.shaded_hidden"),
-    ];
+    let labels = visual_style_labels();
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
@@ -925,6 +922,12 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         let mut params = json!({"after": ids::encode(drawing.sheets.get(form.after)?.id), "size": paper.size, "orientation": paper.orientation});
         if !form.name.is_empty() {
             params["name"] = json!(form.name);
+        }
+        // The new sheet documents what the sheet it follows does, so its title block shows the same
+        // design (#19009). A linked design's file can't be read yet, so as on a new drawing of it the
+        // sheet documents nothing. The command itself leaves a new sheet's documents to the caller.
+        if let Some(documents) = after.documents.filter(|documents| drawing.own_source() == Some(documents.source)) {
+            params["documents"] = json!({"source": ids::encode(documents.source), "component": documents.component});
         }
         match form.title_block {
             1 => params["title_block"] = json!("built-in"),

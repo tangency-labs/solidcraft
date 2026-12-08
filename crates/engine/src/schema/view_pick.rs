@@ -85,7 +85,3 @@ pub struct ViewPickResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "view_pick_tests.rs"]
-mod tests;

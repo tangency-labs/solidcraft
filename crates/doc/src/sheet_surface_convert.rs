@@ -53,13 +53,13 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::brep::history::FaceOrigin;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::sheet::FlatWork;
@@ -394,7 +394,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let mean = |l: &Loop2| l.segs.iter().map(|s| s.start().y).sum::<f64>() / l.segs.len().max(1) as f64;
             let shift = ((mean(&outer) - mean(&hole)) / tau).round() * tau;
             if shift != 0.0 {
-                hole = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, shift) }.loop2(&hole);
+                hole = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, shift)).loop2(&hole);
                 for u in &mut hole_uses {
                     for c in &mut u.chart {
                         c.y += shift;
@@ -1517,11 +1517,11 @@ fn read_surfaces(
         let (twin, shift) = charted_on(&sf, &sg)?;
         let (rg, _) = face_chart(b, &q, &twin, g, sag, tol).ok()?;
         if !sf.angular() {
-            return Some(Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&rg));
+            return Some(Rigid2::shifted(shift).region(&rg));
         }
         [0.0, -std::f64::consts::TAU, std::f64::consts::TAU]
             .iter()
-            .map(|k| Rigid2 { cos: 1.0, sin: 0.0, shift: shift + Vec2::new(0.0, *k) }.region(&rg))
+            .map(|k| Rigid2::shifted(shift + Vec2::new(0.0, *k)).region(&rg))
             .map(|r| {
                 let on = cut(std::slice::from_ref(rf), std::slice::from_ref(&r), solidcraft_kernel::BoolOp::Intersect).map_or(0.0, |x| area(&x));
                 (on, r)
@@ -2113,7 +2113,7 @@ fn read_surfaces(
                     Some((depth, true)) if depth > near && depth < t => {
                         let (twin, shift) = charted_on(sf, &sg).ok_or_else(|| unread("no chart on the face's plane".into()))?;
                         let (floor, _) = face_chart(b, &q, &twin, g, sag, tol).map_err(unread)?;
-                        floors.push((depth, Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&floor)));
+                        floors.push((depth, Rigid2::shifted(shift).region(&floor)));
                     }
                     Some((depth, true)) if depth > near => {
                         return err(format!(
@@ -3972,7 +3972,8 @@ pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigi
             let m = at.then(&back);
             let level = m.z.dist(Vec3::Z) <= IN_FLAT && m.shift.z.abs() <= IN_FLAT * reach();
             let turn = Vec2::new(m.x.x, m.x.y).normalized()?;
-            level.then_some((i, Rigid2 { cos: turn.x, sin: turn.y, shift: Vec2::new(m.shift.x, m.shift.y) }))
+            let place = Rigid2::along_unit(turn, Vec2::new(m.shift.x, m.shift.y));
+            level.then_some((i, place))
         })
         .collect()
 }
@@ -5099,6 +5100,24 @@ impl SurfaceSheet {
         Ok(fold_onto(&self.sheet, &dev, &self.places)?.places)
     }
 
+    /// Each of [`Self::bend_infos`] where the sheet folds it now (see [`crate::sheet::FoldedBend`]):
+    /// the middle of its line wrapped onto the sheet's own fold, so no folding is worked out
+    /// twice. A bend the fold does not place is left out.
+    pub fn folded_bends(&self) -> crate::Result<Vec<crate::sheet::FoldedBend>> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        let fold = fold_onto(&self.sheet, &dev, &self.places)?;
+        Ok(self
+            .bend_infos()
+            .into_iter()
+            .filter_map(|info| {
+                let joint = self.bends.get(info.index.checked_sub(1)?)?.joint;
+                let bent = fold.bends.get(joint).copied().flatten()?;
+                let at = bent.point(info.start.lerp(info.end, 0.5), 0.0);
+                Some(crate::sheet::FoldedBend { info, at, axis: bent.axis() })
+            })
+            .collect())
+    }
+
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
@@ -5813,7 +5832,7 @@ impl SurfaceSheet {
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
     use super::extent_across;
@@ -5828,7 +5847,7 @@ mod tests {
     /// sharp and crosses the flange's tangent line 3 along.
     #[test]
     fn a_side_split_where_its_loop_starts_still_crosses_the_tangent_line() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
 
         use super::{BendEdge, outline_ends};
@@ -5908,7 +5927,7 @@ mod tests {
     /// solid volume and producing the expected annular-sector flat pattern.
     #[test]
     fn cone_roll_recognizes_and_converts_at_any_sweep_angle() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{revolve, revolve_sheet};
 
@@ -5981,7 +6000,7 @@ mod tests {
 
     #[test]
     fn multi_cutout_bent_bracket_recognizes_and_converts_with_exact_flat_area() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{BoolOp, boolean, extrude};
 
@@ -6076,7 +6095,7 @@ mod tests {
         };
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
-        crate::SurfaceSheet::base("Plate", "Rule", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap().0
+        crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
     #[test]
