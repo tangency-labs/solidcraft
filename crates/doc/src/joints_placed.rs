@@ -214,7 +214,7 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
 pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
     let (index, poses) = (Index::of(doc), Poses::of(doc));
     #[cfg(test)]
-    worlds_tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
     doc.occurrences.iter().map(|o| poses.as_ref().map_or_else(|| index.designed(o.id), |poses| poses.along(&index.chain(o.id)))).collect()
 }
 
@@ -302,7 +302,7 @@ impl<'a> Index<'a> {
         let mut m = IDENTITY;
         let mut cur = self.at.get(&occurrence).copied();
         #[cfg(test)]
-        worlds_tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        tests::PROBES.with(|probes| probes.set(probes.get() + 1));
         for _ in 0..1000 {
             let Some(o) = cur else { break };
             m = mat_mul(&o.transform, &m);
@@ -311,7 +311,7 @@ impl<'a> Index<'a> {
             }
             cur = self.first.get(&o.parent).copied();
             #[cfg(test)]
-            worlds_tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+            tests::PROBES.with(|probes| probes.set(probes.get() + 1));
         }
         m
     }
@@ -1018,7 +1018,3 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
 #[cfg(test)]
 #[path = "joints_placed_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "joints_worlds_tests.rs"]
-mod worlds_tests;

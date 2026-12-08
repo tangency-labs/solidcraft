@@ -2255,7 +2255,3 @@ mod tests;
 #[cfg(test)]
 #[path = "motion_collide_tests.rs"]
 mod collide_tests;
-
-#[cfg(test)]
-#[path = "motion_positions_tests.rs"]
-mod positions_tests;
