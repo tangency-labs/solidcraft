@@ -344,7 +344,8 @@ pub enum BooleanFailure {
         /// The code.
         code: i64,
     },
-    /// In a two-B-rep boolean, an intersection curve classified as running along an edge lies
+    /// An imprint tolerance would cover the edge's certified full length (invariant 7),
+    /// or, in a two-B-rep boolean, an intersection curve classified along an edge lies
     /// so far from it that covering the gap would give the edge a tolerance at or past
     /// [`crate::geom::tol::LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance, the edge
     /// tolerance pointer test 59 refuses (`docs/validity-and-tolerances.md` §5.1). The curve does
@@ -355,7 +356,7 @@ pub enum BooleanFailure {
     EdgeMergeOverreaches {
         /// The tolerance covering the gap would need.
         needed: f64,
-        /// The check's limit it reaches.
+        /// The check's limit it reaches, or a certified upper bound on the covered length.
         limit: f64,
     },
     /// The intersection loop is left open, and a face of one operand, classified at one

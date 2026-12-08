@@ -92,6 +92,8 @@ const MAX_IMPORT_FILES: usize = 4096;
 const O_NONBLOCK: i32 = 0o4000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 const O_NONBLOCK: i32 = 0x4;
+/// One log message, and all of one call's log messages together (docs/plugin-runtime.md).
+const MAX_LOG_MESSAGE_BYTES: usize = 1024;
 const MAX_LOG_BYTES: usize = 64 * 1024;
 const EPOCH_POLL: Duration = Duration::from_millis(10);
 /// The most components a path inside a granted or input folder may have.
@@ -163,6 +165,11 @@ fn wait_prefix<T>(reply: &mpsc::Receiver<Result<T>>, end: Instant) -> Result<T> 
 
 fn limit(name: &str) -> HostError {
     HostError::LimitExceeded { limit: name.into() }
+}
+/// A byte-size limit the plugin hit. The message names the limit, its value and the size at hand: a
+/// bare limit name never told the author which call to make smaller (#25866).
+fn size_limit(name: &str, max: usize, actual: usize) -> HostError {
+    HostError::LimitExceeded { limit: format!("{name} ({max} bytes): {actual} bytes") }
 }
 /// The deadline passed. [`with_limits`] fills in the enforced deadline.
 fn deadline() -> HostError {
@@ -288,7 +295,7 @@ struct State<H> {
     created_dirs: Vec<(String, PathBuf)>,
     clock: bool,
     forms: bool,
-    limits: StoreLimits,
+    limits: MemoryLimits,
     execution_limits: Limits,
     failed: Option<HostError>,
     calls: u64,
@@ -499,7 +506,7 @@ impl<H: PluginHost> design_state::Host for State<H> {
         let token = self.host.design_token().map_err(|error| self.fail(error))?;
         let text = serde_json::to_string(&token).map_err(|error| self.fail(trap(error.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("design token JSON size")));
+            return Err(self.fail(size_limit("design token JSON size", MAX_JSON_BYTES, text.len())));
         }
         Ok(text)
     }
@@ -510,8 +517,14 @@ impl<H: PluginHost> log::Host for State<H> {
             return;
         }
         self.log_bytes = self.log_bytes.saturating_add(message.len());
-        if message.len() > 1024 || self.log_bytes > MAX_LOG_BYTES {
-            self.fail(limit("log size"));
+        // The two limits are separate and the plugin can only act on the one it hit: a long message
+        // is shortened, a call that logged too much in total is not.
+        if message.len() > MAX_LOG_MESSAGE_BYTES {
+            self.fail(size_limit("log message length", MAX_LOG_MESSAGE_BYTES, message.len()));
+            return;
+        }
+        if self.log_bytes > MAX_LOG_BYTES {
+            self.fail(size_limit("log total bytes", MAX_LOG_BYTES, self.log_bytes));
             return;
         }
         let clean: String = message.chars().filter(|c| !c.is_control()).collect();
@@ -584,21 +597,21 @@ impl<H: PluginHost> storage::Host for State<H> {
         }
         self.check()?;
         if data.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage write size")));
+            return Err(self.fail(size_limit("storage write size", MAX_JSON_BYTES, data.len())));
         }
         self.host.storage_put_blob(&name, &data, cache, append).map_err(|error| self.storage_error(error))
     }
     fn get_blob(&mut self, plugin: Option<String>, name: String, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
         self.check()?;
         if len as usize > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage read size")));
+            return Err(self.fail(size_limit("storage read size", MAX_JSON_BYTES, len as usize)));
         }
         self.host.storage_get_blob(plugin.as_deref(), &name, offset, len).map_err(|error| self.storage_error(error))
     }
     fn get_document(&mut self, plugin: Option<String>, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
         self.check()?;
         if len as usize > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage read size")));
+            return Err(self.fail(size_limit("storage read size", MAX_JSON_BYTES, len as usize)));
         }
         self.host.storage_get_document(plugin.as_deref(), offset, len).map_err(|error| self.storage_error(error))
     }
@@ -643,7 +656,9 @@ impl<H: PluginHost> files::Host for State<H> {
             return Err(wit_error(HostError::InvalidInput { field: "path".into(), reason: "no such file".into() }));
         };
         if bytes.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("file read size")));
+            // The read above stops one byte past the limit, so this says the file is over it rather
+            // than its full size.
+            return Err(self.fail(size_limit("file read size", MAX_JSON_BYTES, bytes.len())));
         }
         Ok(bytes)
     }
@@ -656,7 +671,7 @@ impl<H: PluginHost> files::Host for State<H> {
         self.file_path(&grant, &path, true)?;
         let path: PathBuf = Path::new(&path).components().collect();
         if data.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("file write size")));
+            return Err(self.fail(size_limit("file write size", MAX_JSON_BYTES, data.len())));
         }
         let mut created = Vec::new();
         let write = (|| -> std::io::Result<PathBuf> {
@@ -1358,13 +1373,26 @@ fn execute<H: PluginHost + 'static>(
                 .map_err(|e| HostError::InvalidInput { field: "result".into(), reason: format!("entry result is not JSON: {e}") })?
         };
         if let Ok(remaining) = store.get_fuel() {
+            let fuel_consumed = limits.fuel.saturating_sub(remaining);
             ::log::debug!(
                 target: "craft_plugin_wasm",
-                "plugin entry completed: entry={}, fuel_consumed={}, fuel_remaining={remaining}, fuel_limit={}",
+                "plugin entry completed: entry={}, fuel_consumed={fuel_consumed}, fuel_remaining={remaining}, fuel_limit={}",
                 entry.name,
-                limits.fuel.saturating_sub(remaining),
                 limits.fuel
             );
+            let state = store.data_mut();
+            let running = Duration::from_millis(deadline_ms).saturating_sub(state.deadline.remaining);
+            let usage = craft_plugin::RunUsage {
+                fuel_consumed,
+                fuel_limit: limits.fuel,
+                host_calls: state.calls,
+                host_calls_limit: state.max_calls,
+                memory_peak_bytes: u64::try_from(state.limits.peak_bytes).unwrap_or(u64::MAX),
+                memory_limit_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
+                running_ms: u64::try_from(running.as_millis()).unwrap_or(u64::MAX),
+                deadline_ms,
+            };
+            state.host.run_usage(usage);
         }
         Ok(value)
     })();
@@ -1377,15 +1405,50 @@ fn execute<H: PluginHost + 'static>(
     )
 }
 
-fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
+fn store_limits(limits: &Limits, table_elements: usize) -> MemoryLimits {
+    let inner = StoreLimitsBuilder::new()
         .memory_size(limits.memory_mib.saturating_mul(1024 * 1024))
         .instances(8)
         .memories(1)
         .tables(2)
         .table_elements(table_elements)
         .trap_on_grow_failure(true)
-        .build()
+        .build();
+    MemoryLimits { inner, peak_bytes: 0 }
+}
+
+/// The store's limits, which also remember the largest linear memory they allowed. A Wasm
+/// memory never shrinks, so that size is the run's peak.
+struct MemoryLimits {
+    inner: StoreLimits,
+    peak_bytes: usize,
+}
+impl wasmtime::ResourceLimiter for MemoryLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let allowed = self.inner.memory_growing(current, desired, maximum)?;
+        if allowed {
+            self.peak_bytes = self.peak_bytes.max(desired);
+        }
+        Ok(allowed)
+    }
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.memory_grow_failed(error)
+    }
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.table_grow_failed(error)
+    }
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
 }
 
 /// Fuel, memory and the deadline and cancellation checks every epoch tick.
