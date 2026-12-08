@@ -1792,19 +1792,8 @@ fn pick_seam_curve(
             c2.evaluate_point(k, c2.natural_interval().evaluate(0.48765))?,
         )
     };
-    // Clamp to the surface's natural period along periodic directions so a stale or
-    // shifted face UV domain (e.g. during imported-seam completion) does not move the
-    // seam midpoint to a different angle on the surface before evaluating derivatives.
-    let surface_domain = surface.natural_uv_domain_with_nurb(k)?;
-    let mut eval_domain = *face_domain;
-    if surface.is_periodic(k, &surface_domain, SurfParamType::U)? {
-        eval_domain.set_u_interval(&surface_domain.u_interval());
-    }
-    if surface.is_periodic(k, &surface_domain, SurfParamType::V)? {
-        eval_domain.set_v_interval(&surface_domain.v_interval());
-    }
-    let uv1 = eval_domain.clamp_point(Point2::new(uv_pnt1.x, uv_pnt1.y));
-    let uv2 = eval_domain.clamp_point(Point2::new(uv_pnt2.x, uv_pnt2.y));
+    let uv1 = face_domain.clamp_point(Point2::new(uv_pnt1.x, uv_pnt1.y));
+    let uv2 = face_domain.clamp_point(Point2::new(uv_pnt2.x, uv_pnt2.y));
 
     // project NearMid UVCurve Points to 3Space through Edgeuse->Face->Surface
     let (_p1, du1, dv1) = surface.evaluate_1st_derivatives(k, uv1, true, true)?;

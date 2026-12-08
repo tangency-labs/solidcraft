@@ -3047,18 +3047,15 @@ fn complete_face_seams_edit(
                 None,
                 &|o: HealLoopHandle| o.as_topology(),
             )?;
-            for face in split.faces {
-                if !faces.contains(&face) {
-                    faces.push(face);
-                }
-            }
-            for &face in &faces {
-                reset_periodic_uv_domain(k, b, face)?;
-            }
             for e in split.edges {
                 store_imported_seam_curve(k, b, e, scope.env)?;
                 seams.push(e);
                 inserted = true;
+            }
+            for face in split.faces {
+                if !faces.contains(&face) {
+                    faces.push(face);
+                }
             }
         }
         #[cfg(test)]
@@ -3142,28 +3139,6 @@ fn complete_face_seams_edit(
         }
         Ok(Some((faces, inserted)))
     })
-}
-
-/// Resets each periodic direction of `face`'s cached UV domain to the surface's natural
-/// base period. After `split_at_seam_notified` inserts natural seams, any lazily rebuilt
-/// seam or boundary trim must be dropped and evaluated in the base period rather than a
-/// stale lifted imported domain.
-fn reset_periodic_uv_domain(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<()> {
-    let surface = surface_deref(b, face)?;
-    let natural = surface.natural_uv_domain_with_nurb(k)?;
-    let periodic_u = surface.is_periodic(k, &natural, SurfParamType::U)?;
-    let periodic_v = surface.is_periodic(k, &natural, SurfParamType::V)?;
-    if !periodic_u && !periodic_v {
-        return Ok(());
-    }
-    let mut domain = fp2::uv_domain(b, face)?;
-    if periodic_u {
-        domain.set_u_interval(&natural.u_interval());
-    }
-    if periodic_v {
-        domain.set_v_interval(&natural.v_interval());
-    }
-    fp2::set_uv_domain(b, face, &domain)
 }
 
 /// The bisection steps [`end_trim_on_seam`] takes at most: a bracket of doubles halves to
@@ -3623,6 +3598,15 @@ fn split_at_seam_merges<O: LoopObject>(
     closes: (bool, bool),
 ) -> Result<SeamSplit> {
     use SurfParamType as Sp;
+    if vertex_only_closed_surface {
+        // Every loop on `f` is a vertex loop, so seam insertion replaces the entire
+        // boundary with the surface's natural outer boundary. Refresh the cached UV
+        // domain before merging so lazy seam-trim creation during `merge_intervals`
+        // and after `remove_uv_trim_curves` never clamps against a stale or shifted
+        // domain.
+        let domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
+        fp2::set_uv_domain(b, f, &domain)?;
+    }
     let mut out = SeamSplit::default();
     let mut this_new = SeamSplit::default();
     if merge_u {
@@ -3788,11 +3772,6 @@ fn split_at_seam_merges<O: LoopObject>(
                 }
             }
         }
-        // Seam insertion has replaced the vertex-only boundary with the surface's natural
-        // outer boundary. Refresh the face's cached UV domain before clearing trims so
-        // subsequent lazy trim creation does not clamp against a stale or shifted domain.
-        let domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
-        fp2::set_uv_domain(b, f, &domain)?;
         remove_uv_trim_curves(b, f)?;
         face_notify(b, f, NotifyOperation::PostEdit)?;
     }

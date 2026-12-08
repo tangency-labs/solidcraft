@@ -8907,9 +8907,18 @@ fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
         )
     };
     let expected_vol = 2.0 * PI * 30.0 * PI * 8.0 * 16.0;
-    let baseline = one_solid(&p21::parse(&step_at(0.0)).unwrap());
-    let (base_body, _) = solidcore_ops::Body::from_record(&baseline.brep, false).unwrap();
-    let expected_area = base_body.area(1e-7).unwrap();
+    // Pappus surface area: 2π * R * perimeter(ellipse(a=16, b=8)), where the ellipse perimeter
+    // uses the exact Gauss-Kummer series π(a+b) * Σ (binom(1/2, n))^2 * h^n with h = ((a-b)/(a+b))^2.
+    let (a, b) = (16.0_f64, 8.0_f64);
+    let h = ((a - b) / (a + b)) * ((a - b) / (a + b));
+    let mut series = 1.0_f64;
+    let mut term = 1.0_f64;
+    for n in 1..25 {
+        let c = (0.5 - (n - 1) as f64) / (n as f64);
+        term *= c * c * h;
+        series += term;
+    }
+    let expected_area = 2.0 * PI * 30.0 * PI * (a + b) * series;
     for deg in [0.0, 45.0, 53.13010235415598, 90.0, 135.0, 217.0] {
         let s = one_solid(&p21::parse(&step_at(deg)).unwrap());
         assert!(s.notes.is_empty(), "deg={deg}: unexpected notes {:?}", s.notes);
