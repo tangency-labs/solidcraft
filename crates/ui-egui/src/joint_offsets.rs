@@ -117,39 +117,30 @@ thread_local! {
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
 }
 
-fn dot(a: Vec3, b: Vec3) -> f64 {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
 fn unit(v: Vec3) -> Option<Vec3> {
-    let len = dot(v, v).sqrt();
-    (len.is_finite() && len > 1e-12).then(|| v / len)
+    cad_geom::vector::unit(v.into()).map(Vec3::from)
 }
 
 /// Where along the line through `base` in direction `dir` the pointer ray `(o, d)` passes
 /// nearest, as the distance from `base`. `None` when the ray runs along the line.
 fn along(o: Vec3, d: Vec3, base: Vec3, dir: Vec3) -> Option<f64> {
-    let w = o - base;
-    let (a, b, c) = (dot(d, d), dot(d, dir), dot(dir, dir));
-    let (dd, e) = (dot(d, w), dot(dir, w));
-    let denom = a * c - b * b;
-    if !denom.is_finite() || denom.abs() < 1e-12 * a * c {
-        return None;
-    }
-    let t = (a * e - b * dd) / denom;
-    t.is_finite().then_some(t)
+    cad_geom::view_handle::ray_line_param(o.into(), d.into(), base.into(), dir.into())
 }
 
 /// The turn about `n` at `base` where the pointer ray `(o, d)` meets the plane square to `n`,
 /// from `u` toward `w`. `None` when the ray runs along the plane.
 fn turn(o: Vec3, d: Vec3, base: Vec3, u: Vec3, w: Vec3, n: Vec3) -> Option<f64> {
-    let across = dot(d, n);
-    if !across.is_finite() || across.abs() < 1e-9 {
-        return None;
-    }
-    let p = o + d * (dot(base - o, n) / across) - base;
-    let a = dot(p, w).atan2(dot(p, u));
-    a.is_finite().then_some(a)
+    cad_geom::view_handle::ray_turn(o.into(), d.into(), base.into(), u.into(), w.into(), n.into())
+}
+
+/// The distance between two screen points.
+fn apart(a: Pos2, b: Pos2) -> f32 {
+    cad_geom::view_handle::screen_distance(a.into(), b.into())
+}
+
+/// `v` made length 1 on screen.
+fn screen_unit(v: egui::Vec2) -> egui::Vec2 {
+    cad_geom::view_handle::screen_unit(v.into()).into()
 }
 
 /// `a` brought into (-π, π].
@@ -188,10 +179,10 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
     // How many screen points one mm along `dir` spans at `p`.
     let per_mm = |p: Vec3, dir: Vec3| -> Option<f32> {
         let s = proj.to_screen(p)?;
-        proj.to_screen(p + dir).map(|q| q.distance(s)).filter(|v| v.is_finite() && *v > 1e-4)
+        proj.to_screen(p + dir).map(|q| apart(q, s)).filter(|v| v.is_finite() && *v > 1e-4)
     };
     let label_by = |from: Pos2, to: Pos2| {
-        let side = (to - from).normalized();
+        let side = screen_unit(to - from);
         to + side * 16.0 + vec2(-side.y, side.x) * 8.0
     };
     // Only the values someone set get a handle: an offset that isn't 0, or one typed as an
@@ -220,7 +211,7 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         let end = proj.to_screen(base + dir * value)?;
         // A handle never sits closer to the start than STUB_PX, so a zero offset still has one.
         let sign = if value < 0.0 { -1.0 } else { 1.0 };
-        let (mut handle_at, mut stub) = if start.distance(end) >= STUB_PX {
+        let (mut handle_at, mut stub) = if apart(start, end) >= STUB_PX {
             (end, None)
         } else {
             let p = proj.to_screen(base + dir * (sign * f64::from(STUB_PX / per_mm(base, dir)?)))?;
@@ -229,8 +220,8 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         // Nor on the joint's symbol, which sits where the offsets X and Y end: it stands off
         // along its own axis, so the symbol and the handle each keep their click.
         // The handle's arrow points out along the offset, the way the value grows.
-        let toward = (proj.to_screen(base + dir)? - start).normalized() * sign as f32;
-        if handle_at.distance(glyph) < CLEAR_PX {
+        let toward = screen_unit(proj.to_screen(base + dir)? - start) * sign as f32;
+        if apart(handle_at, glyph) < CLEAR_PX {
             handle_at = glyph + toward * CLEAR_PX;
             stub = Some([end, handle_at]);
         }
@@ -253,7 +244,7 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
     let handle_at = proj.to_screen(arc_at(angle))?;
     // The arrow points along the arc where it ends, the way the angle grows.
     let sign = if angle < 0.0 { -1.0 } else { 1.0 };
-    let toward = (handle_at - proj.to_screen(arc_at(angle - sign * 0.05))?).normalized();
+    let toward = screen_unit(handle_at - proj.to_screen(arc_at(angle - sign * 0.05))?);
     let label = label_by(proj.to_screen(centre)?, handle_at);
     out.push(Handle { axis: Axis::Angle, base: centre, u: ex, w: ey, n: ez, value: angle, line, stub: None, at: handle_at, toward, label });
     Some((id, out))
@@ -267,8 +258,8 @@ fn grip(h: &Handle) -> Pos2 {
 fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Handle> {
     let (_, hs) = handles(app, proj)?;
     hs.into_iter()
-        .filter(|h| grip(h).distance(pos) <= GRAB_PX || h.at.distance(pos) <= GRAB_PX || h.label.distance(pos) <= GRAB_PX * 2.0)
-        .min_by(|a, b| grip(a).distance(pos).total_cmp(&grip(b).distance(pos)))
+        .filter(|h| apart(grip(h), pos) <= GRAB_PX || apart(h.at, pos) <= GRAB_PX || apart(h.label, pos) <= GRAB_PX * 2.0)
+        .min_by(|a, b| apart(grip(a), pos).total_cmp(&apart(grip(b), pos)))
 }
 
 /// Where the pointer ray is for handle `h`: along its axis, or round its arc.
@@ -408,19 +399,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         // angle's arc after the spoke from the axis), a point at the fixed start, and the
         // arrowhead at the moving end, which is the handle.
         let mut run = h.line.clone();
-        if let Some([a, b]) = h.stub.filter(|[a, b]| a.distance(*b) > 0.5) {
-            if run.last().is_some_and(|l| l.distance(a) < 0.5) {
+        if let Some([a, b]) = h.stub.filter(|[a, b]| apart(*a, *b) > 0.5) {
+            if run.last().is_some_and(|l| apart(*l, a) < 0.5) {
                 run.push(b);
             } else {
                 painter.line_segment([a, b], Stroke::new(LINE_PX, colour));
             }
         }
-        if run.len() >= 2 && run.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
+        if run.len() >= 2 && run.windows(2).any(|w| apart(w[0], w[1]) > 0.5) {
             painter.add(egui::Shape::line(run, Stroke::new(LINE_PX, colour)));
         }
         let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
         if let Some(&first) = ends.first()
-            && first.distance(h.at) > HANDLE_PX
+            && apart(first, h.at) > HANDLE_PX
         {
             painter.circle_filled(first, LINE_PX + 1.5, colour);
         }
@@ -441,13 +432,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
 
 /// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points).
 fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32) {
-    let d = dir.normalized();
-    if !d.is_finite() || d.length() < 0.5 {
-        return;
-    }
-    let back = tip - d * len;
-    let side = vec2(-d.y, d.x) * (len * 0.42);
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
+    let Some(corners) = cad_geom::view_handle::arrowhead(tip.into(), dir.into(), len, len * 0.42) else { return };
+    painter.add(egui::Shape::convex_polygon(corners.map(Pos2::from).to_vec(), colour, Stroke::NONE));
 }
 
 /// The box a click opened: Enter changes the joint, Escape or a click elsewhere closes it.

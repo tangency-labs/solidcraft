@@ -36,6 +36,7 @@ pub mod surf;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
+pub mod view_handle;
 
 #[cfg(test)]
 mod unit_vec3_tests;
