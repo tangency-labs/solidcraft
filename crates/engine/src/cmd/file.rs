@@ -6371,6 +6371,15 @@ Shape { geometry Box { size 2 2 2 } }",
         for name in &names {
             assert_eq!(named(&text, name), 1, "{name}");
         }
+
+        // And to the file with PMI (`pmi`), which takes its own path: the same faces, named.
+        let reply = s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true, "pmi": true})).unwrap();
+        assert!(reply["pmi"].is_object(), "{reply}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        for name in &names {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
     }
 
     /// A design whose one body came from a STEP file holds it in a component, yet exports its
