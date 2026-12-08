@@ -89,6 +89,7 @@ solidcraft-views = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }

@@ -837,9 +837,31 @@ impl Model {
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         // Nor while the SMLib checks of features still run ([`Model::set_background_checks`]): a
         // model kept before they pass would open with results no check has passed.
+        if self.checking_features() {
+            return None;
+        }
+        self.saved_records(doc)
+    }
+
+    /// The model as a save keeps it while the checks of its features or imports still run
+    /// ([`Self::checking_features`], [`Self::checking_imports`]): every state as it stands,
+    /// marked unchecked ([`SavedModel::is_unchecked`]). No build takes it as the design's model:
+    /// it is written as another build's ([`SavedModel::is_unchecked`]), so a window shows it at
+    /// once and rebuilds the design beside itself, and a script's open evaluates the design. A
+    /// save made while a check runs thereby still opens at once. `None` when the model is not
+    /// the evaluation of `doc` as [`Self::saved_now`] says, or no check runs.
+    pub fn saved_unchecked(&self, doc: &Document) -> Option<SavedModel> {
+        if !self.checking_features() && !self.checking_imports() {
+            return None;
+        }
+        let (mut saved, _) = self.saved_records(doc)?;
+        saved.records["unchecked"] = json!(true);
+        Some(saved)
+    }
+
+    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
         if self.results.is_empty()
-            || self.checking_features()
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
@@ -1406,6 +1428,13 @@ impl SavedModel {
         Ok(bodies)
     }
 
+    /// Whether this model was saved while the checks of its features or imports still ran
+    /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
+    /// compares a rebuild with it.
+    pub fn is_unchecked(&self) -> bool {
+        self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1659,6 +1688,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if self.is_unchecked() {
+            records["unchecked"] = json!(true);
+        }
         let kept: Vec<usize> = (0..self.bodies.len()).filter(|i| kernel_used.get(*i) == Some(&true)).collect();
         let bodies = kept.iter().filter_map(|i| self.bodies.get(*i).cloned()).collect();
         Some((SavedModel { records, bodies }, kept, used))
@@ -1709,6 +1741,21 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, true)
+    }
+
+    /// [`Model::adopt`] of the model another build computed for exactly this document (the
+    /// cache's own key holds the document's bytes): its fingerprints are that build's way of
+    /// writing the same features (a field added since, a hash worked out otherwise), so they are
+    /// not asked to match; each feature takes the fingerprint this build gives it, so later
+    /// evaluations reuse its result. Whether this build computes the same results is the
+    /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
+    /// ones, in the same order, and every record is well formed.
+    pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, false)
+    }
+
+    fn adopt_fingerprinted(doc: &Document, saved: &SavedModel, fingerprints_match: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -1810,7 +1857,7 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;

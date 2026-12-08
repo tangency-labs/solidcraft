@@ -52,8 +52,7 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         let l = a.dist(w[1]);
         if l > 0.0 {
             // How far along the segment the pick's foot is, by solidcore's projection.
-            let s =
-                (solidcraft_kernel_api::Affine::distance_along(&crate::backend::Solidcore, a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
+            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
             let gap = (a + d * s).dist(at);
             if best.is_none_or(|(g, _)| gap < g) {
                 best = Some((gap, (acc + s * l) / total));
@@ -418,52 +417,9 @@ pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
     solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.cos())
 }
 
-/// A sketch segment on `plane` as the record curve that is it, on its interval, running the
-/// segment's way: a line, a circle (an arc's; clockwise ones on the frame turned over), a cubic
-/// or Bézier as a spline of its degree, a conic as a rational quadratic. `None` for a segment
-/// with non-finite numbers.
-pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<(brep::Curve, [f64; 2])> {
-    use solidcore_record::Seg2;
-    let w = |p: solidcore_record::Vec2| {
-        let q = plane.to_world(p);
-        [q.x, q.y, q.z]
-    };
-    let d = |v: Vec3| [v.x, v.y, v.z];
-    let bezier = |pts: &[solidcore_record::Vec2]| {
-        let n = pts.len().checked_sub(1)?;
-        let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
-        Some((brep::Curve::Spline { knots, points: pts.iter().map(|p| w(*p)).collect() }, [0.0, 1.0]))
-    };
-    let out = match *s {
-        Seg2::Line { a, b } => (brep::Curve::Line { start: w(a), end: w(b) }, [0.0, 1.0]),
-        Seg2::Arc { center, radius, start, sweep } => {
-            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (plane.y * -1.0, -start) };
-            let frame = brep::Frame { origin: w(center), x_axis: d(plane.x), y_axis: d(y) };
-            (brep::Curve::Circle { frame, radius }, [t0, t0 + sweep.abs()])
-        }
-        Seg2::Cubic { p0, p1, p2, p3 } => bezier(&[p0, p1, p2, p3])?,
-        Seg2::Bezier { n, p } => bezier(p.get(..=usize::from(n))?)?,
-        Seg2::Conic { a, apex, b, w: wt } => {
-            let h = |p: solidcore_record::Vec2, k: f64| {
-                let q = w(p);
-                [q[0] * k, q[1] * k, q[2] * k, k]
-            };
-            (
-                brep::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous: vec![h(a, 1.0), h(apex, wt), h(b, 1.0)] },
-                [0.0, 1.0],
-            )
-        }
-    };
-    let finite = |q: &[f64]| q.iter().all(|x| x.is_finite());
-    let ok = match &out.0 {
-        brep::Curve::Line { start, end } => finite(start) && finite(end),
-        brep::Curve::Circle { frame, radius } => finite(&frame.origin) && radius.is_finite() && *radius > 0.0,
-        brep::Curve::Spline { points, .. } => points.iter().all(|q| finite(q)),
-        brep::Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|q| finite(q) && q[3] > 0.0),
-        _ => false,
-    };
-    (ok && out.1.iter().all(|t| t.is_finite())).then_some(out)
-}
+/// A sketch segment on `plane` as the record curve that is it: kernel-api's, under the path its
+/// callers always used.
+pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
 
 /// The B-spline (homogeneous `ctrl` on `knots`) on `[t0, t1]` as its Bézier spans, one per knot
 /// span: each the piece of the spline between two neighbouring knots ([`segment`]), exactly.

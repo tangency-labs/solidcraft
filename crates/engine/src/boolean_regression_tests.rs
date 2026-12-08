@@ -2739,6 +2739,51 @@ fn fuzz_seed_185_pattern_builds() {
     println!("#10 seed 185: pattern result volume {volume:.2} mm³", volume = m.volume);
 }
 
+/// Issue #10: fuzzer seed 141. A tube revolved from a 7.5..22.5 x 27.5 rectangle, cut by a
+/// R10 sphere that touches the outer wall's seam at one point, (22.5, 0, -12.5). The sphere meets
+/// the wall in a closed curve that reaches the wall's boundary only there, and its trace starts
+/// there. That trace used to go round the curve until it stopped at 5,000 points (the kernel
+/// test `a_closed_curve_touching_the_seam_is_traced_once_round`); now it closes on its start.
+/// The cut keeps the shape it had: the seam split at the touch point and the curve one closed
+/// edge from there, once round, on a curve that ends where the edge does.
+#[test]
+fn fuzz_seed_141_sphere_cut_curve_goes_round_once() {
+    let s = replay(include_str!("../../../examples/regressions/fuzz_seed_141_boolean_cut.json"));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "the cut must leave one body: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+    let b = &state.bodies[0];
+    assert!(b.body.validity().is_empty(), "the cut body must be sound: {:?}", b.body.validity());
+    let edges = b.body.edges(1e-3).unwrap();
+    // the tube's 6 edges with the wall's seam split at the touch point, and the sphere's curve
+    assert_eq!(edges.len(), 8, "the cut must add one edge and one vertex on the seam: {:?}", edges.iter().map(|e| e.length).collect::<Vec<_>>());
+    let touch = Vec3::new(22.5, 0.0, -12.5);
+    let at_touch = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(touch) < 1e-6);
+    let laps: Vec<_> = edges.iter().filter(|e| e.points.len() > 2 && at_touch(e.points.first()) && at_touch(e.points.last())).collect();
+    let [lap] = laps.as_slice() else {
+        panic!("the sphere's curve must be one closed edge from the seam point: {:?}", laps.iter().map(|e| (e.index, e.length)).collect::<Vec<_>>());
+    };
+    let rim = 2.0 * std::f64::consts::PI * 22.5;
+    assert!(lap.length > 50.0 && lap.length < rim, "the closed edge must go round once: {} long", lap.length);
+    let exact = b.body.edge_exact(lap.index).expect("the closed edge has a curve");
+    // the parameter range of the curve the edge's interval is in, and its point count
+    fn range(c: &solidcraft_kernel::api::record::brep::Curve) -> Option<(f64, f64, usize)> {
+        use solidcraft_kernel::api::record::brep::Curve;
+        match c {
+            Curve::Spline { knots, points } => Some((*knots.first()?, *knots.last()?, points.len())),
+            Curve::RationalSpline { knots, homogeneous } => Some((*knots.first()?, *knots.last()?, homogeneous.len())),
+            Curve::Polyline { points } => Some((0.0, points.len().checked_sub(1)? as f64, points.len())),
+            Curve::SurfaceIntersection { leader, .. } => range(leader),
+            Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => None,
+        }
+    }
+    let Some((c0, c1, count)) = range(exact.parameters()) else {
+        panic!("the sphere's curve on the wall is a traced curve: {:?}", exact.curve);
+    };
+    let [t0, t1] = exact.interval;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * (1.0 + t1.abs());
+    assert!(near(c0, t0) && near(c1, t1), "the curve must end where the closed edge does: curve {c0}..{c1}, edge {t0}..{t1}, {count} points");
+}
+
 /// Issue #10: fuzzer seed 178. Box, fillet, cut cylinder, cut box, shell, rectangular pattern,
 /// then fillet. The final fillet was refused as "SMLib fillet: SMLib's check refuses the result:
 /// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)"

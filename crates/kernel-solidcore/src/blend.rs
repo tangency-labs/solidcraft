@@ -17,6 +17,11 @@ use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+};
+
 pub(crate) fn unsupported(msg: &str) -> KernelError {
     KernelError::Failed(format!("not supported yet: {msg}"))
 }
@@ -24,68 +29,6 @@ pub(crate) fn unsupported(msg: &str) -> KernelError {
 /// A blend too large for the faces around it.
 pub(crate) fn too_large(msg: &str) -> KernelError {
     KernelError::TooLarge(msg.into())
-}
-
-/// The note on a blend's refusal as too large that names the largest `size` (radius, distance)
-/// that fits: "the largest radius that fits is 3 mm". The kernel's own sized refusals and a fillet
-/// feature's search for the size ([`fillet_max`]) word it alike.
-pub fn largest_fit_note(size: &str, largest: f64) -> String {
-    format!("the largest {size} that fits is {} mm", trimmed_mm(largest))
-}
-
-/// The note naming the largest scale of a two-sided chamfer's distances that fits: "the largest
-/// that fits is 0.6 times the distances given".
-pub fn scale_fit_note(scale: f64) -> String {
-    format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
-}
-
-/// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
-/// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
-/// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
-/// a larger size than the one named may build too.
-pub fn built_fit_note(size: &str, built: f64) -> String {
-    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(built))
-}
-
-/// The words before the size [`built_fit_note`] names.
-const BUILDS_AT: &str = "it builds at a ";
-
-/// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
-/// [`built_fit_note`]).
-fn fit_note_start(why: &str) -> Option<usize> {
-    why.find("the largest ").or_else(|| why.find(BUILDS_AT))
-}
-
-/// Whether a refusal already names a smaller size: the largest that fits
-/// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
-pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ") || why.contains(BUILDS_AT)
-}
-
-/// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
-/// `largest`: a feature's search the largest it built. `why` itself where it names none.
-pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
-    let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
-    let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
-    format!("{head}{}{tail}", largest_fit_note(size, largest))
-}
-
-/// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
-/// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
-/// it. `why` itself where it names none.
-pub fn without_fit_note(why: &str) -> String {
-    let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
-    let head = why.get(..start).unwrap_or_default();
-    let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
-    format!("{head}{}", why.get(start + len + 3..).unwrap_or_default())
-}
-
-/// `v` to the micrometre, without trailing zeros.
-pub(crate) fn trimmed_mm(v: f64) -> String {
-    let s = format!("{v:.6}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn v3(p: [f64; 3]) -> Vec3 {
@@ -271,22 +214,7 @@ pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
 /// face at some radii, and the refusal stays there.
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2");
-    let checked = || -> Result<()> {
-        if !(radius.is_finite() && radius > 1e-6 && radius < 1e6) {
-            return Err(KernelError::Invalid("G2 fillet size must be positive and finite".into()));
-        }
-        if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-            return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
-        asked?;
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2(h, edges, radius)) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
     let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
@@ -728,7 +656,6 @@ pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
 pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_setback");
     body.require_brep("fillet")?;
-    setbacks_reach(body, edges, radius, setbacks)?;
     crate::blend_smlib::fillet_setback(body, edges, radius, setbacks).and_then(|b| closed(body, b))
 }
 
@@ -787,46 +714,28 @@ fn over_body_alone(joined: Body, body: &Body, edge: usize) -> Body {
     }
 }
 
-/// Refuses a setback that does not reach past where its corner's rounds meet without one
-/// ([`setback_minimum`]), naming the least it must exceed, at a corner where every edge is one
-/// of `edges` (the others are SMLib's to refuse). SMLib fails there with its own status
-/// (smlib_blend_setback): its patch does not join contact lines that already cross.
-fn setbacks_reach(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<()> {
-    let faces = Faces::of(body)?;
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
-    let picked: BTreeSet<usize> = picked.into_iter().collect();
-    for (at, distance) in setbacks {
-        let Some(v) = corner_vertex(body, &faces, *at) else { continue };
-        let all_rounded = (0..faces.rec.edges.len())
-            .filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&v)))
-            .all(|e| picked.contains(&e));
-        if !all_rounded {
-            continue;
-        }
-        let Some(least) = setback_minimum(&faces, v, radius) else { continue };
-        if *distance <= least * (1.0 + 1e-9) {
-            let p = faces.point(v).unwrap_or(*at);
-            let shown = format!("{:.4}", least).trim_end_matches('0').trim_end_matches('.').to_string();
-            let why =
-                if (least - radius).abs() <= radius * 1e-9 { format!("more than the radius ({shown} mm)") } else { format!("more than {shown} mm") };
-            return Err(KernelError::Invalid(format!(
-                "the setback must be {why} at the corner ({:.3}, {:.3}, {:.3}): the rounds' contact lines meet {shown} mm from it along its edges, \
-                 and the corner's patch starts past that",
-                p.x, p.y, p.z
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The least setback the corner at the vertex nearest `at` takes with rounds of `radius`
-/// ([`setback_minimum`]): a setback there must be more than this, or [`fillet_setback`] and
-/// [`fillet_g2_corners`] refuse it. `None` where no vertex is near `at`, or at a corner whose
-/// least SMLib decides (one with a curved face or edge).
+/// The least setback the corner at the vertex nearest `at` takes with rounds of `radius` on
+/// every edge there: where the rounds' contact lines meet along its edges, the farthest from
+/// it, as solidcore names it refusing a setback short of that. A setback must be more than
+/// this, or [`fillet_setback`] and [`fillet_g2_corners`] refuse it (a longer one may still be
+/// too short for the corner's fill, which their refusal names). `None` where no vertex is near
+/// `at`, at a vertex with fewer than three edges, and where solidcore names none.
 pub fn fillet_least_setback(body: &Body, at: Vec3, radius: f64) -> Result<Option<f64>> {
     body.require_brep("fillet")?;
     let faces = Faces::of(body)?;
-    Ok(corner_vertex(body, &faces, at).and_then(|v| setback_minimum(&faces, v, radius)))
+    let Some(v) = corner_vertex(body, &faces, at) else { return Ok(None) };
+    let Some(corner) = faces.point(v) else { return Ok(None) };
+    let at_corner: Vec<usize> =
+        (0..faces.rec.edges.len()).filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&v))).collect();
+    if at_corner.len() < 3 {
+        return Ok(None);
+    }
+    let mut picks = Vec::with_capacity(at_corner.len());
+    for e in at_corner {
+        let Some(p) = crate::curvature_comb::edge_middle(body, e)? else { return Ok(None) };
+        picks.push(p);
+    }
+    crate::blend_smlib::least_setback(body, &picks, radius, corner)
 }
 
 /// The vertex a setback at `at` names: the nearest, within the reach the setbacks take.
@@ -838,50 +747,6 @@ fn corner_vertex(body: &Body, faces: &Faces, at: Vec3) -> Option<u32> {
         .filter(|(d, _)| *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, v)| v)
-}
-
-/// The least setback a corner of rounds of `radius` at `vertex` takes: on each face at the
-/// corner, the contact lines (rails) of the two rounded edges beside it cross, and a setback
-/// must reach past that crossing along both edges (smlib_blend_setback). A rail lies
-/// r tan(psi / 2) from its edge, psi the angle between the outward normals of the edge's two
-/// faces (r on faces square to each other); the rails of edges at angle alpha on a face, d1 and
-/// d2 from them, cross (d2 + d1 cos alpha) / sin alpha along the first edge from the vertex.
-/// Exact for planar faces and straight edges; `None` for a corner with any other (left to SMLib)
-/// or one it cannot read.
-fn setback_minimum(faces: &Faces, vertex: u32, radius: f64) -> Option<f64> {
-    let at: Vec<usize> =
-        (0..faces.rec.edges.len()).filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&vertex))).collect();
-    if at.len() < 3 {
-        return None;
-    }
-    // Each edge's direction away from the vertex and its rail's distance from it.
-    let mut away = Vec::with_capacity(at.len());
-    let mut rail = Vec::with_capacity(at.len());
-    for e in &at {
-        let [a, b] = faces.rec.edges.get(*e)?.vertices;
-        if a == b || !faces.straight(*e) {
-            return None;
-        }
-        let (pa, pb) = faces.ends(*e)?;
-        away.push(if a == vertex { (pb - pa).normalized()? } else { (pa - pb).normalized()? });
-        let [f, g]: [u32; 2] = faces.faces_of(*e).into_iter().collect::<Vec<_>>().try_into().ok()?;
-        let cos = faces.plane_normal(f as usize)?.dot(faces.plane_normal(g as usize)?).clamp(-1.0, 1.0);
-        rail.push(radius * (cos.acos() / 2.0).tan());
-    }
-    let mut least: f64 = 0.0;
-    let around: BTreeSet<u32> = at.iter().flat_map(|e| faces.faces_of(*e)).collect();
-    for f in around {
-        let beside: Vec<usize> = (0..at.len()).filter(|i| at.get(*i).is_some_and(|e| faces.faces_of(*e).contains(&f))).collect();
-        let [i, j] = beside[..] else { return None };
-        let cos = away.get(i)?.dot(*away.get(j)?).clamp(-1.0, 1.0);
-        let sin = (1.0 - cos * cos).sqrt();
-        if sin <= 1e-9 {
-            return None;
-        }
-        let (di, dj) = (*rail.get(i)?, *rail.get(j)?);
-        least = least.max((dj + di * cos) / sin).max((di + dj * cos) / sin);
-    }
-    (least.is_finite() && least > 0.0).then_some(least)
 }
 
 /// [`fillet`] whose corners where three or more rounded edges meet are G2 patches
@@ -910,21 +775,7 @@ pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setba
 /// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
 fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2_corners");
-    let checked = || -> Result<()> {
-        if !(radius.is_finite() && radius > 0.0) {
-            return Err(KernelError::Invalid("the blend radius must be finite and positive".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
-        asked?;
-        checked()?;
-        if let Some(made) =
-            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2_corners(h, edges, radius, setbacks, curvature))
-        {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_g2_corners(radius);
     body.require_brep("fillet")?;
     checked()?;
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
@@ -981,7 +832,6 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         }
     }
     let set_back: Vec<(Vec3, f64)> = corners.iter().copied().zip(distance).collect();
-    setbacks_reach(body, edges, radius, &set_back)?;
     let open = crate::blend_smlib::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     let mut patches = Vec::with_capacity(open.holes.len());
     for hole in &open.holes {
@@ -1084,78 +934,6 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
         };
         chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
     })
-}
-
-/// The largest fitting size reported by a blend refusal: a length in mm (radius, chord width, or
-/// chamfer distance) or a scale factor on a two-sided chamfer's distances.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BlendFit {
-    /// A constant or curvature fillet radius (mm).
-    Radius(f64),
-    /// A chord-length fillet width (mm).
-    Chord(f64),
-    /// An equal or fixed-angle chamfer distance (mm).
-    Distance(f64),
-    /// A scale factor on a two-sided chamfer's distances.
-    Scale(f64),
-}
-
-impl BlendFit {
-    /// The fitting length in mm for a radius, chord width, or chamfer distance (`None` for a
-    /// two-sided scale factor).
-    pub fn length_mm(self) -> Option<f64> {
-        match self {
-            BlendFit::Radius(v) | BlendFit::Chord(v) | BlendFit::Distance(v) => Some(v),
-            BlendFit::Scale(_) => None,
-        }
-    }
-}
-
-/// The size in mm a refusal names ([`largest_fit_note`], [`built_fit_note`]): 3 for "...; the
-/// largest radius that fits is 3 mm" or "...; it builds at a radius of 3 mm". `None` where it
-/// names none, or names a scale ("2 times the distances").
-pub fn named_fit(why: &str) -> Option<f64> {
-    let rest = match why.split_once("that fits is ") {
-        Some((_, rest)) => rest,
-        None => why.split_once(BUILDS_AT)?.1.split_once(" of ")?.1,
-    };
-    let (number, _) = rest.split_once(" mm")?;
-    number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
-}
-
-/// The typed size a refusal names ([`largest_fit_note`], [`built_fit_note`] or [`scale_fit_note`]).
-/// `None` where the refusal names no usable positive size.
-pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
-    let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    if let Some((_, built)) = why.split_once(BUILDS_AT) {
-        let (kind, after) = built.split_once(" of ")?;
-        let (number, _) = after.split_once(" mm")?;
-        let size = positive(number)?;
-        return match kind {
-            "radius" => Some(BlendFit::Radius(size)),
-            "chord width" => Some(BlendFit::Chord(size)),
-            "distance" => Some(BlendFit::Distance(size)),
-            _ => None,
-        };
-    }
-    let (_, rest) = why.split_once("the largest ")?;
-    if let Some(after) = rest.strip_prefix("radius that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Radius);
-    }
-    if let Some(after) = rest.strip_prefix("chord width that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Chord);
-    }
-    if let Some(after) = rest.strip_prefix("distance that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Distance);
-    }
-    if let Some(after) = rest.strip_prefix("that fits is ") {
-        let (number, _) = after.split_once(" times the distances given")?;
-        return positive(number).map(BlendFit::Scale);
-    }
-    None
 }
 
 /// What [`largest_that_fits`] found: the largest size it built, with its result, or (none built)
@@ -1441,24 +1219,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 
 /// A tangent conic fillet with a setback on each adjacent face.
 pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
-    let checked = || -> Result<()> {
-        if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
-            return Err(KernelError::Invalid("fillet distances must be positive".into()));
-        }
-        if edges.is_empty() || edges.len() > 1000 {
-            return Err(KernelError::Invalid("select 1…1000 edges".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
-        asked?;
-        checked()?;
-        if let Some(made) =
-            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_two_distances(h, edges, distances, flip))
-        {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_two_distances(edges, distances);
     body.require_brep("fillet")?;
     checked()?;
     crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
@@ -1756,6 +1517,11 @@ fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
     CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
 }
 
+/// The point halfway along record edge `e` of `body`, if it has one.
+pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
+    edge_middle(&Faces::of(body).ok()?, e)
+}
+
 /// How far from a face's surface a point may lie for its normal there.
 fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
@@ -2048,85 +1814,37 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     Some(into_b.dot(rec.normal_at(ua.face as usize, p, accept)?) < 0.0)
 }
 
-/// Before blending exactly `edges` (the record's edges `picks` took, in order): refuses an edge
-/// whose faces meet tangentially (a smooth edge, nothing to round), and names the first edge a
-/// picked one runs on into tangentially without being blended with it, if any (tangent
-/// propagation off). SMLib blends the picked edges alone where it can end a blend there (a round
-/// ending on the round it runs into); where it can't, [`with_continuation`] says why.
-pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
-    let rec = Faces::of(body)?;
-    let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
-        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-    }
+/// After a blend of exactly `edges` (the record's edges the picks took) has FAILED: the middle
+/// of the first edge one of them runs on into tangentially that is not blended with them, if
+/// any (solidcore's walk, [`chain_of`]; `hidden` marks the edges a pick passes over). Asked
+/// only once the blend has failed, never before it: it decides nothing, it only names why a
+/// tangent chain cut short may be the cause ([`with_continuation`]). A walk that fails names
+/// nothing.
+fn continued_into(body: &Body, edges: &[usize], hidden: &[bool]) -> Option<Vec3> {
+    let rec = Faces::of(body).ok()?;
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
         if !seeds.contains(&e) {
             seeds.push(e);
         }
     }
-    Ok(chain_of(&rec, &seeds, hidden)?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next)))
+    chain_of(&rec, &seeds, hidden).ok()?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next))
 }
 
-/// Before rounding exactly `edges` (the record's edges `picks` took, in order), edge i at radius
-/// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
-/// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
-/// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
-/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
-/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
-/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
-/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
-/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
-/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
-/// check passes it.
-pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
-    let rec = Faces::of(body)?;
-    let mut form = None;
-    for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
-        let Some(edge) = rec.rec.edges.get(e) else { continue };
-        let [ua, ub] = edge.uses.as_slice() else { continue };
-        if ua.face == ub.face {
-            continue;
-        }
-        let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        // The turn under which a round of radius r stays within the tolerance of its edge.
-        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
-        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
-            continue;
-        }
-        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
-        let form = match &form {
-            Some(form) => form,
-            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
-                Ok(f) => form.insert(f),
-                Err(_) => return Ok(()),
-            },
-        };
-        let (ops, order) = &**form;
-        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
-        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
-        let turn = crate::angle_between_deg(na, nb).to_radians();
-        let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
-            continue;
-        }
-        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
-            continue;
-        }
-        let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-        let smallest = (tolerance / reach * 1e3).ceil() / 1e3;
-        return Err(KernelError::Invalid(format!(
-            "a round of radius {r} mm on the edge at {at} is too small: its faces turn only {:.2}° across the edge, so the round stays within the model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {smallest:.3} mm",
-            turn.to_degrees()
-        )));
+/// A blend's failure `e` on exactly `edges` of `body` (the record's edges the picks took),
+/// with the tangent-chain note where a picked edge continues tangentially into an edge left
+/// out ([`continued_into`], asked only now): solidcore blends a tangent chain as one sequence
+/// and could not end the blend there, so the reason and the way out are named. A failure that
+/// already says so (solidcore's typed `ContinuesInto`) is left as it is.
+pub(crate) fn noting_continuation(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool]) -> KernelError {
+    if e.to_string().contains("continues tangentially") {
+        return e;
     }
-    Ok(())
+    with_continuation(e, continued_into(body, edges, hidden))
 }
 
 /// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
-/// ([`unfinished_chain`]): SMLib rounds a tangent chain as one sequence and could not end the
-/// blend there, so the reason and the way out are named.
+/// ([`continued_into`]): the note is appended, the failure's kind and code kept.
 pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
     let Some(p) = next else { return e };
     let code = crate::failure::code_for(&e);
@@ -2351,6 +2069,33 @@ mod tests {
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "by sides: added {added}, want {want}");
+    }
+
+    /// A round pocket r 20, 0.5 deep in the top of a 60 x 60 x 10 plate, its outline one circle
+    /// starting at 45°, its floor's edge chamfered 1: carried on past the rim and clipped at the
+    /// top, the section is the racetrack's, d h - h^2 / 2, turned all the way round the pocket's
+    /// axis, by Pappus 2 pi (20 x 0.375 - (d^3 - (d - h)^3) / 6). The edge's quarter points
+    /// are on the diagonals, 14.14 from the axis along x and y, where the edge itself reaches
+    /// 20: the fill must cover the whole edge, not only those points. One valid shell, below the top.
+    #[test]
+    fn a_concave_chamfer_of_a_round_pockets_floor_past_its_rim_fills_the_whole_circle() {
+        let (d, h, r) = (1.0, 0.5, 20.0);
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+        let circle = Loop2 {
+            segs: vec![Seg2::Arc { center: Vec2::new(30.0, 30.0), radius: r, start: std::f64::consts::FRAC_PI_4, sweep: std::f64::consts::TAU }],
+        };
+        let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: circle, holes: vec![] }], 10.0 - h, 11.0).unwrap().pop().unwrap();
+        let body = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(30.0 + r, 30.0, 10.0 - h)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = d * h - h * h / 2.0;
+        let want = std::f64::consts::TAU * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.z <= 10.0 + 1e-9, "{:?}", m.bbox);
     }
 
     /// A slot 4 wide (|y| <= 2) cut along the whole length of a cylinder r 10, 20 long, its flat
@@ -3283,7 +3028,7 @@ mod tests {
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
-            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
+            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true, rails_cross: None },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
@@ -3321,7 +3066,7 @@ mod tests {
         let errors = wrapper_errors();
         assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
         for e in errors {
-            let made = KernelError::smlib(CALL, e.clone());
+            let made = crate::smlib_error(CALL, e.clone());
             let text = match &e {
                 solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
                 e => KernelError::Failed(format!("{CALL}: {e}")),
@@ -3340,10 +3085,10 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
-        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        let text = crate::smlib_error(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
         assert_eq!(text.wrapper_status(), None);
         for e in wrapper_errors() {
-            let made = KernelError::smlib(CALL, e.clone());
+            let made = crate::smlib_error(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
@@ -3379,17 +3124,17 @@ mod tests {
                 "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
             )
         };
-        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
+        let step = crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
-        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
+        let noted = with_continuation(crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
         assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
-        let step = KernelError::smlib("SMLib fillet: operation", fit);
+        let step = crate::smlib_error("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
         assert!(!why.contains("2 mm"), "{why}");
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
@@ -4426,24 +4171,33 @@ mod tests {
 
     /// A round lies r·(sec(δ/2) − 1) inside the crease it replaces (δ the faces' turn): below the
     /// edge's tolerance it changes nothing and is refused as too small, naming the smallest
-    /// radius that rounds. The block's edges are held to 2e-5 mm (SMLib's intersection tolerance
-    /// for a part this size, twice its zone tolerance of 1e-5). At 1° an R0.4 round would lie
-    /// 0.4 · (sec 0.5° − 1) = 0.015 µm in, under it: the smallest is 2e-5 / (sec 0.5° − 1) =
-    /// 0.52523 mm, named rounded up. At 3° the R2 round is 0.685 µm in and builds: one face more,
-    /// the top that much lower, removing 20 · r²(tan(δ/2) − δ/2) = 4.786e-4 mm³.
+    /// radius that rounds. solidcore decides it (its `round_too_small`) at the tolerance its own
+    /// form of the block holds the edge to, its zone tolerance of 1e-5 mm (the record says 2e-5,
+    /// SMLib's intersection tolerance for a part this size). At 1° the smallest is
+    /// 1e-5 / (sec 0.5° − 1) = 0.26262 mm, named rounded up: R0.2 lies 0.0076 µm in and is
+    /// refused; R0.4 lies 0.015 µm in, over it, and builds, removing 20 · r²(tan(δ/2) − δ/2) =
+    /// 7.09e-7 mm³. At 3° the R2 round is 0.685 µm in and builds: one face more, the top that
+    /// much lower, removing 4.786e-4 mm³.
     #[test]
     fn a_round_too_small_to_change_the_part_is_refused_naming_the_smallest_that_rounds() {
         let (gentle, crease) = roof(0.5);
         let rec = Faces::of(&gentle).unwrap().rec;
         assert!(rec.tolerance == 2e-5 && rec.edges.iter().all(|e| e.tolerance == 2e-5), "{}", rec.tolerance);
         let turn = 1f64.to_radians();
-        let smallest = 2e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
-        assert!((smallest - 0.52523).abs() < 1e-5, "{smallest}");
-        let e = fillet(&gentle, &[crease], 0.4).unwrap_err().to_string();
+        let smallest = 1e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
+        assert!((smallest - 0.26262).abs() < 1e-5, "{smallest}");
+        let e = fillet(&gentle, &[crease], 0.2).unwrap_err().to_string();
         assert!(
-            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.526 mm"),
+            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.263 mm"),
             "{e}"
         );
+        let r = 0.4;
+        let rounded = fillet(&gentle, &[crease], r).unwrap();
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.face_count(), gentle.face_count() + 1);
+        let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+        let gone = crate::measure(&gentle).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((gone - removed).abs() < 1e-8, "{gone} vs {removed}");
 
         let (steeper, crease) = roof(1.5);
         let (r, turn) = (2.0, 3f64.to_radians());
@@ -4457,7 +4211,7 @@ mod tests {
         assert!(((before.volume - after.volume) - removed).abs() < 1e-6, "{} vs {removed}", before.volume - after.volume);
     }
 
-    /// At 1° the crease rounds from 0.526 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
+    /// At 1° the crease rounds from 0.263 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
     /// builds, removing 20 · r²(tan(δ/2) − δ/2).
     /// A box 104 x 64 x 42 hollowed 2 mm from the inside, open at the bottom: 1668's thin wall.
     fn thin_walled_case() -> Body {
