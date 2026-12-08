@@ -1024,7 +1024,7 @@ const GRAZING: f64 = 0.05;
 /// plane is seen (nearly) edge-on.
 fn plane_point(plane: &Plane, proj: &Proj, screen: Pos2) -> Option<Vec2> {
     let (origin, direction) = proj.ray(screen);
-    let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let arr = |v: solidcraft_kernel::api::Vec3| [v.x, v.y, v.z];
     let cosine = solidcraft_kernel::direction_cosine(arr(direction), arr(plane.normal()))?;
     if cosine.abs() < GRAZING {
         return None;
@@ -2762,8 +2762,8 @@ mod tests {
         let id = canvas(&mut h);
         let (proj, _, a, _) = open_edit(&mut h, id);
         let (origin, direction) = proj.ray(a);
-        let side = direction.cross(solidcore_record::Vec3::Z);
-        let side = if side.length() > 1e-6 { side } else { direction.cross(solidcore_record::Vec3::X) };
+        let side = direction.cross(solidcraft_kernel::api::Vec3::Z);
+        let side = if side.length() > 1e-6 { side } else { direction.cross(solidcraft_kernel::api::Vec3::X) };
         let edge_on = Plane::from_normal(origin + direction * 100.0, side).unwrap();
         assert!(super::plane_point(&edge_on, &proj, a).is_none());
         let tilted = Plane::from_normal(origin + direction * 100.0, side.normalized().unwrap() + direction.normalized().unwrap() * 0.2).unwrap();
