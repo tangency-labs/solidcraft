@@ -98,6 +98,7 @@ pub fn track(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
             && !others
             && free(app)
             && rect.contains(a)
+            && !crate::viewport::axis_rect(app, rect).contains(a)
             && !crate::shell::covered(app, a)
         {
             begin(app, rect, a);
@@ -119,6 +120,11 @@ pub fn track(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
         return;
     }
     if !here || t.spent {
+        return;
+    }
+    // The left or middle button came down mid-turn: the camera takes the move, the turn stops.
+    if others {
+        stop(app);
         return;
     }
     // Another document came up without `leave`: its history is not the turn's to touch.
