@@ -2517,3 +2517,25 @@ fn a_spline_parameter_line_has_its_end_span_derivatives_and_other_kinds_none() {
     .unwrap();
     assert_eq!(cylinder.spline_line_derivatives([0.3, 0.5], [a, b]), None);
 }
+
+/// A parameter line on a spline runs on the end span's derivatives up to and at the corner, and
+/// on each span's own inside it: the bilinear sheet `(x(u), v, 0)`, `x` running from -1 to 0 over
+/// `u` in [-1, 0] and from 0 to 2 over [0, 1], has the line `(u, v) + t (1, -1)` moving at
+/// `(x', -1, 0)` (1 on the first span, 2 on the second) with no second or third derivative. At
+/// the interior knot `u = 0` the spans disagree, so the caller chooses a side.
+#[test]
+fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller() {
+    let s = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .map(|x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .to_vec(),
+    })
+    .unwrap();
+    for (u, speed) in [(-1.0, 1.0), (-0.25, 1.0), (0.25, 2.0), (1.0, 2.0)] {
+        let d = s.spline_line_derivatives([u, 0.0], [1.0, -1.0]).unwrap();
+        assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
+    }
+    assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
+}
