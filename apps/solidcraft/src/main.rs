@@ -390,7 +390,8 @@ impl eframe::App for App {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if let Some(space_mouse) = &mut self.space_mouse {
             // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
-            if self.solve.file_picker_busy() {
+            // So does a device app sending a 3D mouse's input: its device is the one read until it goes.
+            if self.solve.file_picker_busy() || self.nav_bridge.reads_3d_mouse() {
                 space_mouse.show_display(&self.solve, ctx);
             } else {
                 space_mouse.tick(&mut self.solve, ctx);
@@ -453,10 +454,17 @@ impl eframe::App for App {
         macos_fullscreen_title_bar();
         // Before the app's own hook, which adds the control channel's events.
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if let Some(space_mouse) = &mut self.space_mouse {
+        let read = self.space_mouse.as_mut().map(|space_mouse| {
             space_mouse.raw_input_hook(self.solve.preferences.space_mouse_enabled, raw);
-            // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
-            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
+            space_mouse.buttons()
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let read: Option<solidcraft_ui_egui::space_mouse::Buttons> = None;
+        // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
+        // A device app's keys instead while it is the 3D mouse read; the reader's are taken all the same,
+        // so a press made meanwhile isn't run once the app goes.
+        if let Some(seen) = self.nav_bridge.buttons().or(read) {
+            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
         self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }

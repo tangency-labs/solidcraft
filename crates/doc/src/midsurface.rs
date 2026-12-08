@@ -640,7 +640,7 @@ fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<
     }
     let mut common = 0.0;
     for turns in [-1.0, 0.0, 1.0] {
-        let turned = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, turns * std::f64::consts::TAU) };
+        let turned = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, turns * std::f64::consts::TAU));
         let moved: Vec<Region2> = y.iter().map(|r| Region2 { outer: turned.loop2(&r.outer), holes: Vec::new() }).collect();
         let shared = planar_regions_boolean(x, &moved, BoolOp::Intersect, slack)
             .map_err(|e| DocError::Invalid(format!("midsurface: {what} compared round their axis: {e}")))?;

@@ -13,14 +13,23 @@ const FRAME_TOL: f64 = 1e-9;
 
 /// A rigid motion of the plane: a turn about the origin (its cosine and sine), then a shift. It
 /// never reflects, so a panel keeps its handedness and an arc its sense of turning.
+///
+/// Its parts are private, so no value scales or reflects: it is made only by its constructors,
+/// as the kernel's `develop::rigid::Rigid2` is.
+///
+/// ```compile_fail
+/// use solidcraft_math::Rigid2;
+/// use cad_values::Vec2;
+/// let scaled = Rigid2 { cos: 2.0, sin: 0.0, shift: Vec2::ZERO };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rigid2 {
     /// The turn's cosine.
-    pub cos: f64,
+    cos: f64,
     /// The turn's sine.
-    pub sin: f64,
+    sin: f64,
     /// The shift after the turn.
-    pub shift: Vec2,
+    shift: Vec2,
 }
 
 impl Rigid2 {
@@ -31,6 +40,44 @@ impl Rigid2 {
     #[must_use]
     pub fn turn(angle: f64) -> Rigid2 {
         Rigid2 { cos: angle.cos(), sin: angle.sin(), shift: Vec2::ZERO }
+    }
+
+    /// The pure shift by `by`, no turn.
+    #[must_use]
+    pub fn shifted(by: Vec2) -> Rigid2 {
+        Rigid2 { cos: 1.0, sin: 0.0, shift: by }
+    }
+
+    /// The turn that takes the x axis to the direction of `dir`, then the shift `shift`. `None`
+    /// when `dir` has no length.
+    #[must_use]
+    pub fn along(dir: Vec2, shift: Vec2) -> Option<Rigid2> {
+        let d = dir.normalized()?;
+        Some(Rigid2 { cos: d.x, sin: d.y, shift })
+    }
+
+    /// This motion, then a shift by `by`.
+    #[must_use]
+    pub fn then_shift(&self, by: Vec2) -> Rigid2 {
+        Rigid2 { shift: self.shift + by, ..*self }
+    }
+
+    /// The turn's cosine.
+    #[must_use]
+    pub fn cos(&self) -> f64 {
+        self.cos
+    }
+
+    /// The turn's sine.
+    #[must_use]
+    pub fn sin(&self) -> f64 {
+        self.sin
+    }
+
+    /// The shift after the turn.
+    #[must_use]
+    pub fn shift(&self) -> Vec2 {
+        self.shift
     }
 
     /// The motion that puts the point `from` on `to` and turns the direction `from_dir` to
