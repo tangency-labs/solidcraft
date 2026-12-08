@@ -281,7 +281,7 @@ mod layout_tests {
         b[13].color = [0.6, 0.2, 0.1, 0.0];
         b[13].ggx_alpha = 0.25;
         b[13].dielectric_f0 = 0.04;
-        b[13].optics_or_coat = [0.70,0.12_f32.powi(2),0.04,0.0];
+        b[13].optics_or_coat = [0.70, 0.12_f32.powi(2), 0.04, 0.0];
         b[13].normals = [[1.0, 0.0, 0.0]; 3];
         let hit = cache.pack(b.clone(), true).unwrap();
         assert_ne!(data.0, hit.0);
@@ -378,29 +378,27 @@ impl Device {
         Self::open_with_storage_buffers(6)
     }
     pub(super) fn open_normal() -> Result<Self> {
-        Self::open_device(7,6)
+        Self::open_device(7, 6)
     }
     pub(super) fn open_importance_lights() -> Result<Self> {
-        let mut engine=Self::open_normal()?;
-        engine.importance_lights=true;
+        let mut engine = Self::open_normal()?;
+        engine.importance_lights = true;
         Ok(engine)
     }
-    pub(super) fn open_panel_benchmark(
-        panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool,
-    ) -> Result<Self> {
-        let mut engine=Self::open_normal()?;
-        engine.importance_lights=weighted;
-        engine.occlusion_hint=weighted&&occlusion_hint;
-        engine.benchmark_panels=Some(panels);
+    pub(super) fn open_panel_benchmark(panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool) -> Result<Self> {
+        let mut engine = Self::open_normal()?;
+        engine.importance_lights = weighted;
+        engine.occlusion_hint = weighted && occlusion_hint;
+        engine.benchmark_panels = Some(panels);
         Ok(engine)
     }
     pub(super) fn open_optical_fixture() -> Result<Self> {
         Self::open_with_storage_buffers(7)
     }
     fn open_with_storage_buffers(storage_buffers: u32) -> Result<Self> {
-        Self::open_device(storage_buffers,storage_buffers)
+        Self::open_device(storage_buffers, storage_buffers)
     }
-    fn open_device(preferred:u32,minimum:u32) -> Result<Self> {
+    fn open_device(preferred: u32, minimum: u32) -> Result<Self> {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
@@ -425,7 +423,7 @@ impl Device {
         Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
     }
     pub(super) fn supports_texture_storage(&self) -> bool {
-        self.device.limits().max_storage_buffers_per_shader_stage>=7
+        self.device.limits().max_storage_buffers_per_shader_stage >= 7
     }
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
@@ -449,7 +447,18 @@ impl Device {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Penumbra pinhole guide"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("guide_primary.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("wavefront.wgsl"),
+                    "\n",
+                    include_str!("smooth_interface.wgsl"),
+                    "\n",
+                    include_str!("rough_interface.wgsl"),
+                    "\n",
+                    include_str!("guide_primary.wgsl")
+                )
+                .into(),
+            ),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Penumbra pinhole guide"),
@@ -562,15 +571,15 @@ impl Run {
         geometry: Vec<Triangle>,
         pixels: u32,
         depth: u32,
-        layout:Option<(&LayoutCache,bool)>,
-        texture_data:Option<Vec<u8>>,
+        layout: Option<(&LayoutCache, bool)>,
+        texture_data: Option<Vec<u8>>,
         adaptive: Option<Arc<[u8]>>,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
         let (geo, node) = match layout {
-            Some((cache,eligible))=>cache.pack(geometry,eligible)?,
-            None=>pack(geometry)?,
+            Some((cache, eligible)) => cache.pack(geometry, eligible)?,
+            None => pack(geometry)?,
         };
         let binding_limit = gpu.geometry_binding_limit();
         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
@@ -579,12 +588,12 @@ impl Run {
         if texture_data.is_some() && (caustic_data.is_some() || !gpu.supports_texture_storage()) {
             return Err("unsupported Penumbra texture storage combination".into());
         }
-        if let Some(budgets)=adaptive.as_ref(){
-            let irradiance=caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
-            if budgets.len()!=pixels as usize || irradiance.len()!=16+128*128*4 {
+        if let Some(budgets) = adaptive.as_ref() {
+            let irradiance = caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
+            if budgets.len() != pixels as usize || irradiance.len() != 16 + 128 * 128 * 4 {
                 return Err("unmatched adaptive fixture buffer".into());
             }
-            irradiance.extend(budgets.iter().flat_map(|&b|f32::from(b).to_le_bytes()));
+            irradiance.extend(budgets.iter().flat_map(|&b| f32::from(b).to_le_bytes()));
         }
         let selected = 0;
         let source = if caustic_data.is_some() {
@@ -599,32 +608,44 @@ impl Run {
             std::borrow::Cow::Borrowed(SHADER)
         };
         let source = if gpu.importance_lights {
-            let from="const IMPORTANCE_LIGHTS: bool = false;";
-            if !source.contains(from) {return Err("missing light selection probe switch".into());}
-            let mut selected=source.replace(from,"const IMPORTANCE_LIGHTS: bool = true;");
+            let from = "const IMPORTANCE_LIGHTS: bool = false;";
+            if !source.contains(from) {
+                return Err("missing light selection probe switch".into());
+            }
+            let mut selected = source.replace(from, "const IMPORTANCE_LIGHTS: bool = true;");
             if gpu.occlusion_hint {
-                let from="const OCCLUSION_LIGHTS: bool = false;";
-                if !selected.contains(from) {return Err("missing occlusion proposal switch".into());}
-                selected=selected.replace(from,"const OCCLUSION_LIGHTS: bool = true;");
+                let from = "const OCCLUSION_LIGHTS: bool = false;";
+                if !selected.contains(from) {
+                    return Err("missing occlusion proposal switch".into());
+                }
+                selected = selected.replace(from, "const OCCLUSION_LIGHTS: bool = true;");
             }
             std::borrow::Cow::Owned(selected)
-        } else {source};
-        let source = if adaptive.is_some(){
-            let src=source.into_owned();
-            let limit="    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
-            let filtered=format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
-            let mut s=src;
-            for entry in ["primary","accumulate"] {
-                let key=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
-                if !s.contains(&key){return Err("adaptive shader remap cannot find stage".into());}
-                let value=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{filtered}");
-                s=s.replace(&key,&value);
+        } else {
+            source
+        };
+        let source = if adaptive.is_some() {
+            let src = source.into_owned();
+            let limit = "    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
+            let filtered = format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
+            let mut s = src;
+            for entry in ["primary", "accumulate"] {
+                let key = format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
+                if !s.contains(&key) {
+                    return Err("adaptive shader remap cannot find stage".into());
+                }
+                let value = format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{filtered}");
+                s = s.replace(&key, &value);
             }
-            let old="    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
-            if !s.contains(old){return Err("adaptive shader remap cannot find queue".into());}
-            let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
-            std::borrow::Cow::Owned(s.replace(old,new))
-        }else{source};
+            let old = "    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
+            if !s.contains(old) {
+                return Err("adaptive shader remap cannot find queue".into());
+            }
+            let new = "    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
+            std::borrow::Cow::Owned(s.replace(old, new))
+        } else {
+            source
+        };
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
@@ -642,8 +663,10 @@ impl Run {
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
-        let auxiliary = caustic_data.as_ref().map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(||texture_data.as_ref().map(|data|init("immutable planar textures",data,B::STORAGE)));
+        let auxiliary = caustic_data
+            .as_ref()
+            .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
+            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
         let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -688,7 +711,26 @@ impl Run {
         let shadow = pipe("shadow");
         let sum = pipe("accumulate");
         finish_setup_scopes(validation, allocation)?;
-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
+        Ok(Self {
+            gpu,
+            params,
+            q0,
+            q1,
+            film,
+            readback,
+            film_bytes,
+            even,
+            odd,
+            primary,
+            intersect,
+            shade,
+            shadow,
+            sum,
+            pixels,
+            depth,
+            adaptive,
+            sample: 0,
+        })
     }
     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
@@ -709,7 +751,9 @@ impl Run {
         let queue = &self.gpu.queue;
         queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
+        if self.adaptive.is_some() && self.sample >= 24 {
+            encoder.clear_buffer(&self.q0, 0, Some(4));
+        }
         dispatch(&mut encoder, &self.even, &self.primary);
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
@@ -742,12 +786,17 @@ impl Run {
         image.try_reserve_exact(self.pixels as usize)?;
         for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
             let mut v = [0.0; 4];
-            let denom=self.adaptive.as_ref().map_or(self.sample,|a|self.sample.min(u32::from(a[i]))) as f32;
+            let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                return Err(format!("wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32)).into());
+                return Err(format!(
+                    "wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}",
+                    self.sample,
+                    v.map(|x| x * self.sample as f32)
+                )
+                .into());
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);
