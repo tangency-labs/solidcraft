@@ -798,10 +798,45 @@ impl Session {
     /// they were (the rebuild is of the design as it is now).
     fn take_realigned(&mut self, realigned: Arc<Document>) {
         let clean = !self.document_differs();
+        // The undo and redo steps taken before now hold the imports as they were read: each one
+        // that still holds an import exactly so takes it realigned, so taking the step never
+        // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
+        let moved: Vec<(&solidcraft_doc::Feature, &solidcraft_doc::Feature)> = realigned
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
+            .filter_map(|new| self.doc.feature(new.id).filter(|old| *old != new).map(|old| (old, new)))
+            .collect();
+        let moved_none = moved.is_empty();
+        if !moved_none {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if !step.doc.features.iter().any(|f| moved.iter().any(|(old, _)| f == *old)) {
+                    continue;
+                }
+                let mut doc = (*step.doc).clone();
+                for feature in &mut doc.features {
+                    if let Some((_, new)) = moved.iter().find(|(old, _)| feature == *old) {
+                        feature.clone_from(new);
+                    }
+                }
+                step.doc = Arc::new(doc);
+                // Its results were the import's as it was read.
+                step.evaluated = None;
+            }
+        }
         let mut doc = Arc::unwrap_or_clone(realigned);
         // Named after the file a save gave it meanwhile, as the design is now.
         doc.name.clone_from(&self.doc.name);
         self.set_doc(doc);
+        // A step that now holds the design as it is shares it, as a step taken of it does:
+        // taking it then changes only what it changed (a Show or Hide evaluates nothing).
+        if !moved_none {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if !Arc::ptr_eq(&step.doc, &self.doc) && *step.doc == *self.doc {
+                    step.doc = self.doc.clone();
+                }
+            }
+        }
         self.commit_design_token();
         if clean {
             self.saved = self.doc.clone();
@@ -929,11 +964,21 @@ mod tests {
         let first = Session::opened(older.clone(), None);
         let mut shown = Session::with_model(Arc::new(older), solidcraft_doc::Visibility::default(), s.model.clone());
         shown.mark_saved();
+        // Steps taken before the rebuild lands (a Show or Hide) hold the import as it was read.
+        shown.undo.push(crate::Snapshot::of(&shown, "Hide"));
+        shown.redo.push(crate::Snapshot::of(&shown, "Show"));
         shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
         let said = shown.settle_recheck(true);
         assert!(said.is_empty(), "each body kept its name: {said:?}");
         assert!(!shown.rechecking() && !shown.is_dirty(), "realigned as an open realigns it: nothing unsaved");
         assert_eq!(shown.doc.features, first.doc.features, "the design an open that rebuilt first gives");
+        for step in shown.undo.iter().chain(&shown.redo) {
+            assert_eq!(step.doc.features, first.doc.features, "{}: the step takes the import realigned", step.label);
+            assert!(step.evaluated.is_none());
+        }
+        shown.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown.doc.features, first.doc.features, "undo keeps the realigned import");
+        assert!(!shown.is_dirty(), "nothing unsaved");
         let volumes = |s: &Session| -> Vec<(String, f64)> {
             s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
         };
