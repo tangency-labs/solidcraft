@@ -4259,7 +4259,7 @@ mod header_report_tests {
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
     }
 
-    /// File › Export SDF Model… first asks whether gravity pulls on the links (off unless ticked),
+    /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
     /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
     /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
     /// folder.
@@ -4274,11 +4274,11 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity off; its Export button asks for the folder.
+        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
         let export = |h: &mut crate::scenario::Harness, gravity: bool| {
             run_file_row(&mut h.app, "file.export_sdf");
             let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(!form.gravity, "gravity is off unless ticked");
+            assert!(form.gravity, "gravity is on unless unticked");
             h.app.dialog = None;
             crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
             h.frames(3);
@@ -4290,14 +4290,14 @@ mod header_report_tests {
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
         // The assembly as a simulator moves it: its links (here the base, holding the box), not
-        // one static link, each link out of gravity's pull.
+        // one static link, each link out of gravity's pull when unticked.
         assert!(sdf.contains("<static>false</static>") && sdf.contains("<link name=\"base_link\">"), "{sdf}");
         assert_eq!(sdf.matches("<gravity>false</gravity>").count(), sdf.matches("<link ").count(), "{sdf}");
         assert!(folder.join("model.config").is_file());
         assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
         assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");
 
-        // Ticked: gravity pulls on the links, as SDFormat has it with no `<gravity>`.
+        // Left on: gravity pulls on the links, as SDFormat has it with no `<gravity>`.
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");

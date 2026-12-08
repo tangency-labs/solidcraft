@@ -569,8 +569,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
         options.is_static
     );
     let files = files.into_iter().map(|(file, bytes)| (in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file), bytes)).collect();
-    let mut out =
-        SdfPackage { files, bodies: drawn, decals: out_decals, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
+    let mut out = SdfPackage { files, bodies: drawn, decals: out_decals, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
     out.files.push(("model.config".into(), config.into_bytes()));
     out.files.push(("model.sdf".into(), sdf.into_bytes()));
     out.warnings = warnings;

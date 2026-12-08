@@ -1,6 +1,7 @@
 //! Export SDF Model: what File › Export SDF Model… asks before the model's folder is picked
-//! (docs/sdf.md): whether gravity pulls on the links. It is asked for each export, and off unless
-//! ticked, so a simulated panel's parts stay where their joints hold them.
+//! (docs/sdf.md): whether gravity pulls on the links. It is asked for each export, and on unless
+//! unticked, as SDFormat has it; unticked, a simulated panel's parts stay where their joints hold
+//! them.
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
@@ -8,15 +9,25 @@ use crate::tool_form::{Content, Field};
 use serde_json::{Value, json};
 
 /// The form.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SdfExport {
-    /// Gravity pulls on every link (`gravity`). False, the default, writes
+    /// Gravity pulls on every link (`gravity`), the default. False writes
     /// `<gravity>false</gravity>` on each.
     pub gravity: bool,
 }
 
-/// File › Export SDF Model…: the dialog, with gravity off.
+impl Default for SdfExport {
+    fn default() -> Self {
+        SdfExport { gravity: true }
+    }
+}
+
+/// File › Export SDF Model…: the dialog, with gravity on. An editor still open ends first as
+/// Cancel ends it, so the timeline marker it rolled back goes back before the model is exported.
 pub fn open(app: &mut SolveApp) {
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
     app.dialog = Some(Dialog::new(Kind::SdfExport(SdfExport::default()), Vec::new()));
 }
 
@@ -58,10 +69,11 @@ pub fn run(app: &mut SolveApp, f: &SdfExport) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Gravity is off unless ticked, and the export always writes the links and joints.
+    /// Gravity is on unless unticked, as SDFormat has it, and the export always writes the links
+    /// and joints.
     #[test]
-    fn the_dialog_leaves_gravity_off_unless_ticked() {
-        assert_eq!(params(&SdfExport::default(), "m"), json!({"path": "m", "format": "sdf", "kinematics": true, "gravity": false}));
-        assert_eq!(params(&SdfExport { gravity: true }, "m")["gravity"], json!(true));
+    fn the_dialog_leaves_gravity_on_unless_unticked() {
+        assert_eq!(params(&SdfExport::default(), "m"), json!({"path": "m", "format": "sdf", "kinematics": true, "gravity": true}));
+        assert_eq!(params(&SdfExport { gravity: false }, "m")["gravity"], json!(false));
     }
 }

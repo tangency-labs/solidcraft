@@ -8,7 +8,8 @@ the files they name. Put the folder in a folder on `GZ_SIM_RESOURCE_PATH` (or a 
 shows it.
 
 - **Desktop:** **File → Export SDF Model…** asks whether gravity pulls on the links (**Gravity on
-  the links**, off unless ticked: Gazebo then leaves each link where its joints hold it), then the
+  the links**, on unless unticked, as SDFormat has it; unticked, Gazebo leaves each link where its
+  joints hold it), then the
   model's name and where to put it: the dialog offers the name with no ending, and that name is
   the folder made. The model has its links and joints ([Kinematics](#kinematics)).
 - **Commands:** `file.export_sdf {"path": "models/Panel"}`, or `file.export {"path":
@@ -60,7 +61,7 @@ or export into a new folder.
   each body's material density; with none, a token mass of 1 mg and a warning.
 - **`gravity`** (default true): `false` writes `<gravity>false</gravity>` on every link, so
   Gazebo does not pull the model's parts down; a part then stays where its joints, or a joint
-  controller, hold it. **File → Export SDF Model…** leaves gravity off unless you tick it.
+  controller, hold it. **File → Export SDF Model…** leaves gravity on unless you untick it.
 - **File names** are relative to `model.sdf` (`meshes/Body1.stl`, `textures/Aruco13.png`),
   which Gazebo Sim resolves against the file's folder. `model_uris: true` writes
   `model://<folder>/meshes/<file>` instead, for tools that resolve only model paths.
@@ -143,8 +144,10 @@ warning. A joint that would close a loop is left out with a warning, as the mode
 **Copies of a sub-assembly.** In SolidCraft the copies of a sub-assembly share the joints inside
 it, and move together. In the model, each copy has its own copies of those joints, with the same
 type and limits, named after the copy (`Switch_2_Turn` for joint `Turn` in `Switch:2`), so the
-simulation moves each copy on its own. A flexible occurrence of a linked subassembly already has
-joints of its own in the design: each of its copies hangs on those, with their names and values.
+simulation moves each copy on its own. A linked subassembly placed more than once keeps each
+placement as the design moves it: a flexible placement's parts hang on that placement's own joints,
+with their names, values and limits, whether the first placement is flexible or rigid; a rigid
+placement moves as one in the design, so its parts are fixed where they stand.
 
 **Meshes and decals.** The links of a component share its one STL, and a mesh or an image whose
 content another one has (an STL compared without its header) is written once, so a part placed
