@@ -1472,28 +1472,58 @@ impl AttributeStore {
         for slot in source.slots {
             let new = match slot {
                 Some(mut attribute) => {
-                    attribute.users = attribute
-                        .users
-                        .iter()
-                        .map(|&user| rekey(user))
-                        .collect::<Result<_>>()?;
+                    for user in &mut attribute.users {
+                        *user = rekey(*user)?;
+                    }
                     Some(self.insert(attribute)?)
                 }
                 None => None,
             };
             handles.push(new);
         }
-        for (key, list) in source.lists {
-            let renamed: Vec<AttributeHandle> = list
-                .iter()
-                .filter_map(|h| handles.get(h.index()).copied().flatten())
-                .collect();
-            if renamed.is_empty() {
+        let mut renamed = Vec::new();
+        for (key, mut list) in source.lists {
+            list.retain_mut(|h| match handles.get(h.index()).copied().flatten() {
+                Some(new) => {
+                    *h = new;
+                    true
+                }
+                None => false,
+            });
+            if list.is_empty() {
                 continue;
             }
-            self.lists.entry(rekey(key)?).or_default().extend(renamed);
+            match rekey(key) {
+                Ok(key) => renamed.push((key, list)),
+                Err(err) => {
+                    // (the lists before the refused key are in, as when each went in at once)
+                    self.extend_lists(renamed);
+                    return Err(err);
+                }
+            }
         }
+        self.extend_lists(renamed);
         Ok(())
+    }
+
+    /// Appends each of `renamed`'s lists, in order, to the list of its key. When this
+    /// store has no list yet and the keys increase (a renaming that keeps the key order,
+    /// as from one B-rep's keys to an edit's), the map is built in one pass from them
+    /// rather than by a search per key: the same map.
+    fn extend_lists(&mut self, renamed: Vec<(ObjectKey, Vec<AttributeHandle>)>) {
+        let increasing = renamed
+            .iter()
+            .zip(renamed.iter().skip(1))
+            .all(|((a, _), (b, _))| a < b);
+        if self.lists.is_empty() && increasing {
+            self.lists = renamed.into_iter().collect();
+            return;
+        }
+        for (key, list) in renamed {
+            #[cfg(test)]
+            LISTS_SEARCHED.with(|n| n.set(n.get() + 1));
+            self.lists.entry(key).or_default().extend(list);
+        }
     }
 
     /// (not upstream) Ends an operation's naming: each attributed object `keep` does
@@ -1516,13 +1546,19 @@ impl AttributeStore {
             self.clear_attributes(key)?;
         }
         let lists = core::mem::take(&mut self.lists);
-        for (key, list) in lists {
-            if let Some(renamed) = keep(key) {
-                self.lists.entry(renamed).or_default().extend(list);
-            }
-        }
+        let renamed = lists
+            .into_iter()
+            .filter_map(|(key, list)| keep(key).map(|renamed| (renamed, list)))
+            .collect();
+        self.extend_lists(renamed);
         for attribute in self.slots.iter_mut().flatten() {
-            attribute.users = attribute.users.iter().filter_map(|&u| keep(u)).collect();
+            attribute.users.retain_mut(|u| match keep(*u) {
+                Some(renamed) => {
+                    *u = renamed;
+                    true
+                }
+                None => false,
+            });
         }
         Ok(())
     }
@@ -2149,6 +2185,12 @@ fn region_is_void(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The lists [`AttributeStore::extend_lists`] placed by a search of the map.
+    pub(crate) static LISTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2586,5 +2628,150 @@ mod tests {
         // A 1001st byte that is not a line end passes the limit.
         assert_eq!(fail(vec![b'a'; 1001]), unterminated(1001, false));
         assert!(goto_next_attline(&mut InputStream::new(b"abc\nx".to_vec())).is_ok());
+    }
+
+    // ---- lists renamed in key order are placed in one pass (#28867) ---------------
+
+    /// `absorb` as it was: one search of the map per list placed (returned).
+    fn absorb_by_search(
+        s: &mut AttributeStore,
+        source: AttributeStore,
+        rekey: &dyn Fn(ObjectKey) -> Result<ObjectKey>,
+    ) -> Result<usize> {
+        let mut handles = Vec::new();
+        for slot in source.slots {
+            handles.push(match slot {
+                Some(mut a) => {
+                    a.users = a.users.iter().map(|&u| rekey(u)).collect::<Result<_>>()?;
+                    Some(s.insert(a)?)
+                }
+                None => None,
+            });
+        }
+        let mut searches = 0;
+        for (key, list) in source.lists {
+            let renamed: Vec<AttributeHandle> = list
+                .iter()
+                .filter_map(|h| handles.get(h.index()).copied().flatten())
+                .collect();
+            if !renamed.is_empty() {
+                s.lists.entry(rekey(key)?).or_default().extend(renamed);
+                searches += 1;
+            }
+        }
+        Ok(searches)
+    }
+
+    /// `retain_rekeyed` as it was, with its searches.
+    fn retain_by_search(
+        s: &mut AttributeStore,
+        keep: &dyn Fn(ObjectKey) -> Option<ObjectKey>,
+    ) -> Result<usize> {
+        let gone: Vec<ObjectKey> = s
+            .lists
+            .keys()
+            .copied()
+            .filter(|&k| keep(k).is_none())
+            .collect();
+        for key in gone {
+            s.clear_attributes(key)?;
+        }
+        let mut searches = 0;
+        for (key, list) in core::mem::take(&mut s.lists) {
+            if let Some(renamed) = keep(key) {
+                s.lists.entry(renamed).or_default().extend(list);
+                searches += 1;
+            }
+        }
+        for a in s.slots.iter_mut().flatten() {
+            a.users = a.users.iter().filter_map(|&u| keep(u)).collect();
+        }
+        Ok(searches)
+    }
+
+    /// Shared, standalone and dependent attributes on keys 1..=60, deleted slots, an
+    /// empty list, lists naming a deleted handle or one past the slots, and a list (80)
+    /// no user names.
+    fn random_store(seed: u64) -> AttributeStore {
+        let mut x = seed;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let behaviors = [
+            Behavior::Copy,
+            Behavior::StandaloneCopy,
+            Behavior::Reference,
+        ];
+        let mut s = AttributeStore::new();
+        for i in 0..40 {
+            let b = behaviors[next(3) as usize];
+            s.insert(Attribute::long(500 + next(4), i, b)).unwrap();
+        }
+        for _ in 0..120 {
+            let h = AttributeHandle(next(40) as u32);
+            s.add_attribute(ObjectKey(1 + next(60)), h).unwrap();
+        }
+        let dead = AttributeHandle(next(40) as u32);
+        s.destroy(dead).unwrap();
+        s.lists.insert(ObjectKey(70), Vec::new());
+        s.lists
+            .insert(ObjectKey(71), vec![AttributeHandle(999), dead]);
+        let live = (0..40)
+            .map(AttributeHandle)
+            .find(|&h| s.is_live(h))
+            .unwrap();
+        s.lists.insert(ObjectKey(80), vec![live]);
+        s
+    }
+
+    #[test]
+    fn lists_renamed_in_key_order_are_placed_without_a_search() {
+        type Rekey<'a> = &'a dyn Fn(ObjectKey) -> Result<ObjectKey>;
+        type Keep<'a> = &'a dyn Fn(ObjectKey) -> Option<ObjectKey>;
+        let count = || LISTS_SEARCHED.with(|n| n.replace(0));
+        let up = |k: ObjectKey| Ok(ObjectKey(3 * k.0 + 1000));
+        let fold = |k: ObjectKey| Ok(ObjectKey(k.0 % 7));
+        let refuse = |k: ObjectKey| match k.0 {
+            80 => Err(SolidError::invalid_input("test", "no name")),
+            _ => Ok(k),
+        };
+        let keep_up = |k: ObjectKey| (k.0 % 2 == 0).then_some(ObjectKey(k.0 + 5));
+        let keep_fold = |k: ObjectKey| (k.0 % 3 != 0).then_some(ObjectKey(k.0 % 11));
+        let rekeys: [(Rekey, bool); 3] = [(&up, true), (&fold, false), (&refuse, true)];
+        let keeps: [(Keep, bool); 2] = [(&keep_up, true), (&keep_fold, false)];
+        for seed in 1..=20 {
+            for (rekey, ordered) in rekeys {
+                for into_empty in [true, false] {
+                    let base = if into_empty {
+                        AttributeStore::new()
+                    } else {
+                        random_store(seed + 100)
+                    };
+                    let (mut old, mut new) = (base.clone(), base);
+                    let searched = absorb_by_search(&mut old, random_store(seed), rekey);
+                    count();
+                    let result = new.absorb(random_store(seed), rekey);
+                    assert_eq!(result, searched.as_ref().map(|_| ()).map_err(Clone::clone));
+                    assert_eq!(new, old, "absorb, seed {seed}");
+                    if into_empty && ordered && result.is_ok() {
+                        assert_eq!((count(), searched.as_ref().ok() > Some(&30)), (0, true));
+                    }
+                    for (keep, kept_order) in keeps {
+                        let (mut old, mut new) = (old.clone(), new.clone());
+                        let searched = retain_by_search(&mut old, keep);
+                        count();
+                        let result = new.retain_rekeyed(keep);
+                        assert_eq!(result, searched.as_ref().map(|_| ()).map_err(Clone::clone));
+                        assert_eq!(new, old, "retain_rekeyed, seed {seed}");
+                        if ordered && kept_order && result.is_ok() {
+                            assert_eq!((count(), searched.as_ref().ok() > Some(&10)), (0, true));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
