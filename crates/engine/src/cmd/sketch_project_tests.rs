@@ -1030,6 +1030,50 @@ fn extend_and_break_a_projected_edge_stay_live() {
     assert!((reach(&sk) + 5.0).abs() < 1e-6);
 }
 
+/// A projected arc trimmed at both ends keeps to its source circle (#8979): the middle piece
+/// names neither end of the source, and still takes the source's new radius.
+#[test]
+fn a_projected_arc_trimmed_at_both_ends_keeps_its_radius_live() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 180}))["created"]["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{arc}.center"), "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "radius", "value": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": arc}]}));
+    let projected = s.doc.sketch(target).unwrap().curves.iter().find(|c| c.link.is_some()).unwrap().id.clone();
+    for (id, x) in [("left", -5), ("right", 5)] {
+        run(&mut s, "sketch.line", json!({"points": [[x, -30], [x, 30]], "ids": [id]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    let t = 15f64.to_radians();
+    let first = run(&mut s, "sketch.trim", json!({"curve": projected, "at": [10.0 * t.cos(), 10.0 * t.sin()]}));
+    let piece = first["result"]["trimmed"].as_str().unwrap().to_string();
+    assert_eq!(first["result"]["follows"], json!(projected), "{first}");
+    // The trimmed-away end is not left as a point to see or snap to.
+    let sk = s.doc.sketch(target).unwrap();
+    let at_end = |sk: &solidcraft_sketch::Sketch| {
+        (0..sk.points.len()).filter(|&i| sk.points[i].pos.dist(cad_values::Vec2::new(10.0, 0.0)) < 1e-6).collect::<Vec<_>>()
+    };
+    assert!(!at_end(sk).is_empty() && at_end(sk).iter().all(|&i| !crate::view::sketch_point_visible(sk, i)), "{:?}", at_end(sk));
+    run(&mut s, "sketch.trim", json!({"curve": piece,"at": [-10.0 * t.cos(), 10.0 * t.sin()]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "15 mm"}));
+    let sk = evaluated(&s, target);
+    let ci = sk.curve_index(&piece).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[ci].kind else { panic!("{piece} is not an arc") };
+    let (c, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+    for end in [a, b] {
+        assert!(((end - c).len() - 15.0).abs() < 1e-6, "the piece keeps to the source's circle: {c:?} {end:?}");
+        assert!((end.x.abs() - 5.0).abs() < 1e-6, "and its ends to the cutters: {end:?}");
+    }
+}
+
 /// The rest of a projected edge's life after a live trim (#8979): one undo step, save and
 /// reload, Break Link making the pieces plain geometry, and the last piece going with its source.
 #[test]
@@ -1043,10 +1087,14 @@ fn a_live_trimmed_edge_undoes_reloads_and_breaks_free() {
     let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
     assert_eq!(s.undo.len(), undo + 1, "one undo step");
     // Save and reload: the piece still names its source, and the source stays hidden.
-    let reloaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reloaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let sk = reloaded.doc.sketch(sid).unwrap();
     assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].cut_from.as_deref(), Some(bottom.as_str()));
     assert!(sk.cut_source_of(sk.curve_index(&bottom).unwrap()));
+    // Reloaded, the piece still follows the model.
+    run(&mut reloaded, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let [_, b] = piece_ends(&evaluated(&reloaded, sid), &piece);
+    assert!((b[0] - 50.0).abs() < 1e-6 && b[1].abs() < 1e-6, "{b:?}");
     // Undo puts the edge back whole.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);

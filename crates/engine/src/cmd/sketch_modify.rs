@@ -310,9 +310,11 @@ fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
     for (p, q) in joins {
         add_c(sk, ConstraintKind::Coincident { p, q })?;
     }
+    // A line stays on the source's line and an arc or circle on its circle, whatever later cuts
+    // take away of the ends tied above.
     if equal {
         add_c(sk, ConstraintKind::Collinear { a: copy, b: ci })?;
-    } else if matches!(src.kind, CurveKind::Circle { .. }) {
+    } else {
         add_c(sk, ConstraintKind::Equal { a: copy, b: ci })?;
     }
     // The source no longer joins profiles or shows: its pieces stand for it.
@@ -341,8 +343,9 @@ fn on_bounded(sh: &Shape, p: Vec2) -> Option<f64> {
 fn cut_points(sk: &Sketch, ci: usize, cmd: &str) -> Result<Vec<(f64, Vec2, usize)>> {
     let Some(sh) = sk.shape(ci) else { return Ok(Vec::new()) };
     let mut out: Vec<(f64, Vec2, usize)> = Vec::new();
+    let sources = sk.cut_sources();
     for (oi, _) in sk.curves.iter().enumerate() {
-        if oi == ci || sk.cut_source_of(oi) {
+        if oi == ci || sources.get(oi).copied().unwrap_or(false) {
             continue;
         }
         let Some(other) = sk.shape(oi) else { continue };
@@ -1660,8 +1663,9 @@ fn line_aim(sk: &Sketch, ci: usize, at: Vec2) -> Result<Option<LineAim>> {
     let mut best: Option<(f64, Vec2, usize)> = None;
     let mut budget = 1_000_000usize;
     let mut segment_count = 0usize;
+    let sources = sk.cut_sources();
     for (oi, other) in sk.curves.iter().enumerate() {
-        if oi == ci || other.spline_guide_owner().is_some() || sk.cut_source_of(oi) {
+        if oi == ci || other.spline_guide_owner().is_some() || sources.get(oi).copied().unwrap_or(false) {
             continue;
         }
         let mut pieces = sk.exact_segs(oi).unwrap_or_else(|| sk.segs(oi));
@@ -1797,8 +1801,9 @@ fn arc_aim(sk: &Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<Option<ArcAim>
     let mut best: Option<(f64, Vec2, usize)> = None;
     let mut budget = 1_000_000usize;
     let mut segment_count = 0usize;
+    let sources = sk.cut_sources();
     for (oi, curve) in sk.curves.iter().enumerate() {
-        if oi == ci || curve.spline_guide_owner().is_some() || sk.cut_source_of(oi) {
+        if oi == ci || curve.spline_guide_owner().is_some() || sources.get(oi).copied().unwrap_or(false) {
             continue;
         }
         // A circle passes over arcs lying on it, so no intersection reports them: an arc on the

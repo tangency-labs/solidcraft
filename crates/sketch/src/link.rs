@@ -1240,7 +1240,14 @@ impl Sketch {
     /// Does any sketch-owned piece name this curve as the linked curve it was cut from (#8979)?
     /// Such a source stays in its link but is hidden, construction and never cut again.
     pub fn cut_source_of(&self, ci: usize) -> bool {
-        self.curves.get(ci).is_some_and(|src| self.curves.iter().any(|c| c.cut_from.as_deref() == Some(src.id.as_str())))
+        self.curves.get(ci).is_some_and(|src| src.link.is_some() && self.curves.iter().any(|c| c.cut_from.as_deref() == Some(src.id.as_str())))
+    }
+
+    /// Which curves are hidden sources of cut pieces (#8979), by index: [`Self::cut_source_of`]
+    /// for every curve at once, for a loop over the sketch's curves.
+    pub fn cut_sources(&self) -> Vec<bool> {
+        let named: std::collections::BTreeSet<&str> = self.curves.iter().filter_map(|c| c.cut_from.as_deref()).collect();
+        self.curves.iter().map(|c| c.link.is_some() && named.contains(c.id.as_str())).collect()
     }
 
     /// Is this curve text outline (linked, but drawn like normal geometry)?
