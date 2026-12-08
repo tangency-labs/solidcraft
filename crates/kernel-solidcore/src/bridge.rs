@@ -16,11 +16,12 @@
 //! curvature. Open spline spans supply these derivatives directly, including at corners.
 //! Other supports and interior knots use the five-point stencils on the support.
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -156,7 +157,7 @@ struct Station {
 /// on the edge's own curve, not on a chord. A chain that closes ends back on its first point. Each
 /// edge's curve is walked the way the chain runs along it.
 struct ChainLine {
-    curves: Vec<(CurveEval, [f64; 2])>,
+    curves: Vec<(ExactCurve, [f64; 2])>,
     samples: Vec<Sample>,
     closed: bool,
 }
@@ -175,7 +176,7 @@ impl ChainLine {
         let fail = || KernelError::Failed("bridge: an edge has no point".into());
         for (i, &(e, forward)) in chain.iter().enumerate() {
             let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-            let c = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
+            let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("bridge: {err}")))?;
             let [t0, t1] = edge.interval;
             let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
             for k in 0..=PER_EDGE {
@@ -451,7 +452,10 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
 /// direction without bound), whether its face is used along its natural normal, and how close a
 /// station must lie to it.
 struct Support {
-    surf: SurfaceEval,
+    surf: ExactSurface,
+    /// The display evaluator's form of a plane, spline or revolution, for the derivatives of a
+    /// parameter line at a spline corner (solidcore's evaluator has no such call yet).
+    lines: Option<solidcraft_kernel_services::brep::eval::SurfaceEval>,
     range: [(f64, f64); 2],
     forward: bool,
     tol: f64,
@@ -476,7 +480,7 @@ impl Walk {
 impl Support {
     fn of(r: &Brep, face: usize, length: f64) -> Result<Support> {
         let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid("no such face".into()))?;
-        let surf = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let surf = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
         let dom = surf.domain();
         let range = [0, 1].map(|d| match (dom.period[d], dom.range[d]) {
             (None, Some(r)) => r,
@@ -493,7 +497,13 @@ impl Support {
         // A face's own edges may sit a fit tolerance off its surface, so the projection is only
         // asked to be close, not exact.
         let tol = (length * 1e-4).max(1e-6);
-        Ok(Support { surf, range, forward, tol })
+        let lines = match solidcraft_kernel_services::brep::eval::SurfaceEval::new(f.parameters()) {
+            Ok(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(e, d)) => {
+                Some(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(e, d))
+            }
+            _ => None,
+        };
+        Ok(Support { surf, lines, range, forward, tol })
     }
 
     /// The frame at `p`, leaving in `leave(n)` (`n` the surface's natural unit normal there), and
@@ -524,7 +534,7 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let SurfaceEval::Eval(spline, _) = surf
+        if let Some(solidcraft_kernel_services::brep::eval::SurfaceEval::Eval(spline, _)) = &self.lines
             && let Some(jet) = spline.spline_line_derivatives([u, v], [du, dv])
         {
             let [d1, d2, d3] = jet.map(solidcraft_geom::tess::from_kernel);
@@ -799,10 +809,10 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
 }
 
 /// The one face of a bridge body: its surface and its parameter box.
-pub(crate) fn the_face(body: &Body) -> Result<(SurfaceEval, [[f64; 2]; 2])> {
+pub(crate) fn the_face(body: &Body) -> Result<(ExactSurface, [[f64; 2]; 2])> {
     let r = body.record();
     let face = r.faces.first().ok_or_else(|| KernelError::Failed("bridge: no face".into()))?;
-    let surf = SurfaceEval::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+    let surf = ExactSurface::new(face.parameters()).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
     Ok((surf, face.domain))
 }
 
@@ -846,14 +856,14 @@ fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-        let mid = CurveEval::new(edge.parameters())
+        let mid = ExactCurve::read(edge.parameters())
             .ok()
             .and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
             .ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
         let mut best: Option<(f64, usize)> = None;
         for u in &edge.uses {
             let face = u.face as usize;
-            let Some(surf) = r.faces.get(face).and_then(|f| SurfaceEval::new(f.parameters()).ok()) else { continue };
+            let Some(surf) = r.faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { continue };
             let Some(uv) = surf.project(mid, None, size * 1e-6 + 1e-9) else { continue };
             let Some(n) = surf.derivs(uv[0], uv[1]).and_then(|(_, su, sv)| su.cross(sv).normalized()) else { continue };
             let score = (leave - n * leave.dot(n)).len();
@@ -970,35 +980,9 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
-    let checked = || {
-        if !(5..=401).contains(&samples) {
-            return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
-        }
-        if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
-            return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
-        }
-        Ok(())
-    };
-    if let Some(asked) = crate::route::asked_holds(&[a, b], "blend") {
-        asked?;
-        checked()?;
-        let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
-        let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
-            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples),
-            _ => None,
-        });
-        if let Some(made) = made {
-            let (blend, gap) = made?;
-            if !stitch {
-                return Ok((blend, gap));
-            }
-            // Sewn as solidcore's blend is (below): the stitch asks the same kernel.
-            return Ok((crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
-        }
-    }
     a.require_brep("blend")?;
     b.require_brep("blend")?;
-    checked()?;
+    crate::checks::blend_between(samples, align, seam)?;
     let chain_a = chain(a, picks_a)?;
     let chain_b = chain(b, picks_b)?;
     let (line_a, line_b) = (ChainLine::of(a, &chain_a)?, ChainLine::of(b, &chain_b)?);

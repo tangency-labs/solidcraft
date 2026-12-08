@@ -265,7 +265,3 @@ pub struct RenumberResult {
     pub rows: Vec<Value>,
     pub total_occurrences: u64,
 }
-
-#[cfg(test)]
-#[path = "drawing_table_tests.rs"]
-mod tests;

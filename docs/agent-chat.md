@@ -409,8 +409,8 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
-  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
+  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
+  `https://api.atlascloud.ai/v1`, OpenRouter `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
@@ -598,7 +598,7 @@ plane vectors"). Every chat starts with it, after SolidCraft's own note about wh
 is, by the same route that note takes: the system prompt of an endpoint's requests, or the
 session an ACP agent opens. An agent that reads neither doesn't get it. A change applies from
 the next chat (**Connect** or **New chat**), not to the one running. Blank text adds nothing;
-at most 4000 characters are kept.
+at most 8000 characters are kept.
 
 They are for this chat only: an MCP client you run yourself keeps its own instruction files,
 and one text applies to every design.
