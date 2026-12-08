@@ -243,6 +243,10 @@ pub const MARK_ONTO: i64 = -16;
 /// across a blend that follows a moved face, while the feature is off
 /// ([`OffsetFacesExecutive::move_onto`]).
 const MARK_STANDS: i64 = -4;
+/// Not in the fork (solidcraft#23043): a picked round, to be put back at a new radius
+/// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
+/// faces are off.
+const MARK_PICKED: i64 = -5;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -565,6 +569,18 @@ pub struct OffsetFacesExecutive {
     followed: usize,
 }
 
+/// What a face `IdentifyFillet` found a fillet is to the face move
+/// ([`OffsetFacesExecutive::recognised`]).
+enum Recognised {
+    /// A blend that can be taken off and put back, and how its surface's normals turn across
+    /// its section (positive where they point away from the centre of the section's circle).
+    Blend(Followed, f64),
+    /// The two faces it rolls on do not meet at an angle: it blends no edge.
+    NoEdge,
+    /// A blend that cannot be taken off and put back, and why.
+    Unsupported(&'static str),
+}
+
 impl OffsetFacesExecutive {
     /// `SmOffsetFacesExecutive(crContext, pBrep)`: no refusal, no reason, no blends.
     #[must_use]
@@ -683,144 +699,168 @@ impl OffsetFacesExecutive {
                 {
                     continue;
                 }
-                // (each contact line one edge, or pieces of one line, `one_line_rail`)
-                let (Some(rail0), Some(rail1)) = (
-                    one_line_rail(b, blend, &id.rail_edges_min)?,
-                    one_line_rail(b, blend, &id.rail_edges_max)?,
-                ) else {
-                    return Err(self.refuse(
-                        OffsetFacesRefusal::Unsupported,
-                        "a blend on a moved face has its contact line in pieces: it cannot be taken off and put back",
-                        None,
-                    ));
-                };
-                // (a manifold rail of the blend's outer loop: no face across it is the blend
-                // on both its sides)
-                let support = |rail| -> Result<FaceId> {
-                    face_across(b, rail, blend)?.ok_or_else(|| {
-                        failed(OffsetFailure::BlendRailWithoutSupport { edge: rail })
-                    })
-                };
-                let supports = [support(rail0)?, support(rail1)?];
-                if supports[0] == supports[1] {
-                    return Err(self.refuse(
-                        OffsetFacesRefusal::Unsupported,
-                        "a blend on a moved face rolls on one face on both sides",
-                        None,
-                    ));
-                }
-
-                // The faces it rolls on must meet at an angle: a half round between
-                // parallel faces (a slot's end) blends no edge.
-                {
-                    let prim = primary_edgeuse(b, rail0)?
-                        .ok_or_else(|| defect(RAIL_WITHOUT_PRIMARY_EDGEUSE, SM_ERR_NULL_POINTER))?;
-                    let on0 = normalized_evaluate(k, b, prim, 0.5, false, false, true)?.point;
-                    let no_section = || failed(OffsetFailure::BlendSectionNotFound { face: blend });
-                    // (the foot on the other rail: on its piece nearest, where it is in
-                    // pieces)
-                    let mut foot: Option<(f64, crate::math::Point3)> = None;
-                    for &piece in &id.rail_edges_max {
-                        let curve = edge::curve(b, piece)?.ok_or_else(|| {
-                            failed(OffsetFailure::EdgeHasNoCurve { edge: Some(piece) })
-                        })?;
-                        let d = curve.drop_point(
-                            k,
-                            &edge::interval(b, piece)?,
-                            on0,
-                            None,
-                            tol,
-                            None,
-                            SolverOperation::Minimize,
-                        )?;
-                        if d.success && foot.is_none_or(|(best, _)| d.distance < best) {
-                            foot = Some((d.distance, curve.evaluate_point(k, d.parameter)?));
-                        }
-                    }
-                    let Some((_, on1)) = foot else {
-                        return Err(no_section());
-                    };
-                    let surf = crate::topology::face::p2::surface(b, blend)?
-                        .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: blend }))?;
-                    let domain = surf.natural_uv_domain_with_nurb(k)?;
-                    let mut normals = [crate::math::Vec3::UNDEF; 2];
-                    for (normal, on) in normals.iter_mut().zip([on0, on1]) {
-                        let dp = surf.drop_point::<NoObject>(
-                            k,
-                            on,
-                            &domain,
-                            &DropPointOptions::default(),
-                        )?;
-                        if !dp.success {
-                            return Err(no_section());
-                        }
-                        *normal = surf.evaluate_normal(k, dp.result_uv, Side::Left, Side::Left)?;
-                    }
-                    let cos =
-                        normals[0].dot(normals[1]) / (normals[0].length() * normals[1].length());
-                    let limit = det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
-                    // (`!(dCos > -limit) || !(dCos < limit)`: a NaN cosine skips too)
-                    let at_an_angle = cos > -limit && cos < limit;
-                    if !at_an_angle {
-                        continue;
+                match Self::recognised(k, b, blend, &id, tol)? {
+                    Recognised::Blend(followed, _) => blends.push(followed),
+                    Recognised::NoEdge => {}
+                    Recognised::Unsupported(why) => {
+                        return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
                     }
                 }
-
-                // Its kind, as SMLib recovers it exactly: a circular section at constant
-                // radius (a round), or at constant chord.
-                if id.cross_section != 0 {
-                    return Err(self.refuse(
-                        OffsetFacesRefusal::Unsupported,
-                        if (3..=5).contains(&id.cross_section) {
-                            "a curvature-continuous blend on a moved face: SMLib cannot recover its section exactly to put it back"
-                        } else {
-                            "a blend on a moved face whose section is no circle: SMLib cannot recover it exactly to put it back"
-                        },
-                        None,
-                    ));
-                }
-                let (solver, size) = if id.solver_type == 0 && id.radius > 0.0 {
-                    (FilletSolverType::ConstRadius, id.radius)
-                } else if id.solver_type == 1 && id.dist > 0.0 {
-                    (FilletSolverType::ConstDist, id.dist)
-                } else {
-                    return Err(self.refuse(
-                        OffsetFacesRefusal::Unsupported,
-                        "a variable round on a moved face: SMLib cannot recover its radius law exactly to put it back",
-                        None,
-                    ));
-                };
-                if !is_radius_supported(size, tol) {
-                    return Err(self.refuse(
-                        OffsetFacesRefusal::Unsupported,
-                        "a blend on a moved face is too small for SMLib to put back",
-                        None,
-                    ));
-                }
-                let rail_pieces = id
-                    .rail_edges_min
-                    .iter()
-                    .chain(&id.rail_edges_max)
-                    .copied()
-                    .filter(|&e| e != rail0 && e != rail1)
-                    .collect();
-                blends.push(Followed {
-                    blend: Some(blend),
-                    rails: [Some(rail0), Some(rail1)],
-                    rail_pieces,
-                    solver,
-                    size,
-                    face_attrs: Vec::new(),
-                    rail_attrs: [Vec::new(), Vec::new()],
-                    seam_attrs: Vec::new(),
-                    end_attrs: Vec::new(),
-                    end_across: Vec::new(),
-                    taken_off: false,
-                });
             } // end iter every edge of a moved face
         } // end iter every moved face
         self.followed = blends.len();
         Ok(blends)
+    }
+
+    /// The blend face `blend`, which `IdentifyFillet` found a fillet (`id`), as a blend that
+    /// can be taken off and put back ([`Recognised::Blend`]): its two contact lines, its kind
+    /// and its size; and, with it, how its surface's normals turn across its section:
+    /// positive where they point away from the centre of the section's circle, negative where
+    /// they point at it (`(q − p)·(n(q) − n(p))` for the two ends `p`, `q` of the section at
+    /// the middle of the first contact line: `|q − p|² / r` on a circle of radius `r` whose
+    /// normals point out, the opposite where they point in). [`Recognised::NoEdge`] where
+    /// the two faces it rolls on do not meet at an angle (a half round between parallel faces
+    /// blends no edge); [`Recognised::Unsupported`], with why, for a blend that cannot be
+    /// taken off and put back (its rails in pieces, one face on both sides, a section that is
+    /// no circle, a variable radius, too small a size). The caller decides what that means:
+    /// a refusal for a blend that follows a moved face ([`Self::collect`]), a face to move
+    /// for a picked one ([`Self::picked_rounds`]).
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetFailure::BlendRailWithoutSupport`] and
+    /// [`OffsetFailure::BlendSectionNotFound`]; those of the evaluations and drops.
+    #[allow(clippy::too_many_lines)] // one fork routine's body
+    fn recognised(
+        k: &Kernel,
+        b: &mut Brep,
+        blend: FaceId,
+        id: &crate::blend::identify_fillet::FilletIdentification,
+        tol: f64,
+    ) -> Result<Recognised> {
+        // (each contact line one edge, or pieces of one line, `one_line_rail`)
+        let (Some(rail0), Some(rail1)) = (
+            one_line_rail(b, blend, &id.rail_edges_min)?,
+            one_line_rail(b, blend, &id.rail_edges_max)?,
+        ) else {
+            return Ok(Recognised::Unsupported(
+                "a blend on a moved face has its contact line in pieces: it cannot be taken off and put back",
+            ));
+        };
+        // (a manifold rail of the blend's outer loop: no face across it is the blend
+        // on both its sides)
+        let support = |rail| -> Result<FaceId> {
+            face_across(b, rail, blend)?
+                .ok_or_else(|| failed(OffsetFailure::BlendRailWithoutSupport { edge: rail }))
+        };
+        let supports = [support(rail0)?, support(rail1)?];
+        if supports[0] == supports[1] {
+            return Ok(Recognised::Unsupported(
+                "a blend on a moved face rolls on one face on both sides",
+            ));
+        }
+
+        // The faces it rolls on must meet at an angle: a half round between
+        // parallel faces (a slot's end) blends no edge.
+        let bulge = {
+            let prim = primary_edgeuse(b, rail0)?
+                .ok_or_else(|| defect(RAIL_WITHOUT_PRIMARY_EDGEUSE, SM_ERR_NULL_POINTER))?;
+            let on0 = normalized_evaluate(k, b, prim, 0.5, false, false, true)?.point;
+            let no_section = || failed(OffsetFailure::BlendSectionNotFound { face: blend });
+            // (the foot on the other rail: on its piece nearest, where it is in
+            // pieces)
+            let mut foot: Option<(f64, crate::math::Point3)> = None;
+            for &piece in &id.rail_edges_max {
+                let curve = edge::curve(b, piece)?
+                    .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(piece) }))?;
+                let d = curve.drop_point(
+                    k,
+                    &edge::interval(b, piece)?,
+                    on0,
+                    None,
+                    tol,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                if d.success && foot.is_none_or(|(best, _)| d.distance < best) {
+                    foot = Some((d.distance, curve.evaluate_point(k, d.parameter)?));
+                }
+            }
+            let Some((_, on1)) = foot else {
+                return Err(no_section());
+            };
+            let surf = crate::topology::face::p2::surface(b, blend)?
+                .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: blend }))?;
+            let domain = surf.natural_uv_domain_with_nurb(k)?;
+            let mut normals = [crate::math::Vec3::UNDEF; 2];
+            for (normal, on) in normals.iter_mut().zip([on0, on1]) {
+                let dp =
+                    surf.drop_point::<NoObject>(k, on, &domain, &DropPointOptions::default())?;
+                if !dp.success {
+                    return Err(no_section());
+                }
+                *normal = surf.evaluate_normal(k, dp.result_uv, Side::Left, Side::Left)?;
+            }
+            let cos = normals[0].dot(normals[1]) / (normals[0].length() * normals[1].length());
+            let limit = det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
+            // (`!(dCos > -limit) || !(dCos < limit)`: a NaN cosine skips too)
+            let at_an_angle = cos > -limit && cos < limit;
+            if !at_an_angle {
+                return Ok(Recognised::NoEdge);
+            }
+            // across the section the surface's normals turn away from each other where
+            // they point away from the centre of the section's circle
+            (on1 - on0).dot(normals[1].unitize()? - normals[0].unitize()?)
+        };
+
+        // Its kind, as SMLib recovers it exactly: a circular section at constant
+        // radius (a round), or at constant chord.
+        if id.cross_section != 0 {
+            return Ok(Recognised::Unsupported(
+                if (3..=5).contains(&id.cross_section) {
+                    "a curvature-continuous blend on a moved face: SMLib cannot recover its section exactly to put it back"
+                } else {
+                    "a blend on a moved face whose section is no circle: SMLib cannot recover it exactly to put it back"
+                },
+            ));
+        }
+        let (solver, size) = if id.solver_type == 0 && id.radius > 0.0 {
+            (FilletSolverType::ConstRadius, id.radius)
+        } else if id.solver_type == 1 && id.dist > 0.0 {
+            (FilletSolverType::ConstDist, id.dist)
+        } else {
+            return Ok(Recognised::Unsupported(
+                "a variable round on a moved face: SMLib cannot recover its radius law exactly to put it back",
+            ));
+        };
+        if !is_radius_supported(size, tol) {
+            return Ok(Recognised::Unsupported(
+                "a blend on a moved face is too small for SMLib to put back",
+            ));
+        }
+        let rail_pieces = id
+            .rail_edges_min
+            .iter()
+            .chain(&id.rail_edges_max)
+            .copied()
+            .filter(|&e| e != rail0 && e != rail1)
+            .collect();
+        Ok(Recognised::Blend(
+            Followed {
+                blend: Some(blend),
+                rails: [Some(rail0), Some(rail1)],
+                rail_pieces,
+                solver,
+                size,
+                face_attrs: Vec::new(),
+                rail_attrs: [Vec::new(), Vec::new()],
+                seam_attrs: Vec::new(),
+                end_attrs: Vec::new(),
+                end_across: Vec::new(),
+                taken_off: false,
+            },
+            bulge,
+        ))
     }
 
     /// `OffsetFaces` step 2: what each followed blend stands for, kept (its face's, rails',
@@ -1979,6 +2019,9 @@ enum Move<'s> {
     By { distance: f64, tol: f64 },
     /// Each moved face onto the surface its [`MARK_ONTO`] code names.
     Onto(&'s [Surface]),
+    /// No face moves: only picked rounds change their radii
+    /// ([`OffsetFacesExecutive::picked_rounds`]).
+    Nowhere,
 }
 
 // ---- step 3 and OffsetFaces ------------------------------------------------------------
@@ -2600,7 +2643,7 @@ impl OffsetFacesExecutive {
         }
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.move_without_features(k, b, features, Move::Onto(surfaces), tol);
+        let r = self.move_without_features(k, b, features, Move::Onto(surfaces), None, tol);
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
@@ -2642,23 +2685,39 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         let tol = b.tolerance();
 
+        // (not in the fork, solidcraft#23043) a picked face that is a clean round is no face
+        // to move: it is taken off and put back at a new radius; every other picked face moves
+        let (picked, faces) = self.picked_rounds(k, b, faces, distance, tol)?;
+        let faces = faces.as_slice();
+
         // The faces to move, marked: taking blends off can replace a face by another
         // piece of it.
         for &f in faces {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
         }
+        let how = if faces.is_empty() {
+            Move::Nowhere
+        } else {
+            Move::By { distance, tol }
+        };
 
         // (not in the fork, #22810) features standing on the blends come off first, and
-        // back on after
+        // back on after; the picked rounds marked, as taking a feature off can replace a
+        // face, and found again once the features are off
         let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
         if !features.is_empty() {
-            return self.move_without_features(k, b, &features, Move::By { distance, tol }, tol);
+            for round in &picked {
+                FollowedBlendMark::add(b, round.blend.map(EntityRef::Face), MARK_PICKED)?;
+            }
+            let rounds = (!picked.is_empty()).then_some(distance);
+            return self.move_without_features(k, b, &features, how, rounds, tol);
         }
 
         // (not in the fork, #24675) with a plain hole opening on a moved plane, a move that
         // refuses is made again from the body as it was, the holes filled first and drilled
-        // again after (`holes`); that failing too, the first refusal stands
-        if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
+        // again after (`holes`); that failing too, the first refusal stands. (Not with a
+        // picked round, solidcraft#23043: the move without holes knows no picked rounds.)
+        if picked.is_empty() && !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
             let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
@@ -2685,9 +2744,222 @@ impl OffsetFacesExecutive {
             };
         }
 
-        // 1. The blends that follow.
-        let blends = self.collect(k, b, faces, tol)?;
-        self.follow(k, b, blends, Move::By { distance, tol })
+        // 1. The blends that follow, and the picked rounds.
+        self.follow_with_picked(k, b, faces, picked, how, tol)
+    }
+
+    /// Steps 1 to 6 for the moved `faces` and the `picked` rounds
+    /// ([`Self::picked_rounds`]): the blends that follow the faces, and the picked rounds at
+    /// their new radii (a picked round beside a moved face follows it too, at its new
+    /// radius) with the rounds at their ends ([`Self::with_rounds_at_their_ends`]), taken off
+    /// and put back about the move `how`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::collect`], [`Self::with_rounds_at_their_ends`] and [`Self::follow`].
+    fn follow_with_picked(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        picked: Vec<Followed>,
+        how: Move<'_>,
+        tol: f64,
+    ) -> Result<()> {
+        let mut blends = self.collect(k, b, faces, tol)?;
+        blends.retain(|x| !picked.iter().any(|p| p.blend == x.blend));
+        let first_picked = blends.len();
+        blends.extend(picked);
+        self.with_rounds_at_their_ends(k, b, &mut blends, first_picked, faces, tol)?;
+        self.followed = blends.len();
+        self.follow(k, b, blends, how)
+    }
+
+    /// Not in the fork (solidcraft#23043): the picked `faces` that are clean rounds, each as
+    /// a blend to take off and put back at a new radius, and the other picked faces, which
+    /// move as they did before rounds were recognised.
+    ///
+    /// A clean round is a face `IdentifyFillet` finds a fillet of circular section and
+    /// constant radius `r` between two faces that meet at an angle, that can be taken off and
+    /// put back ([`Self::recognised`]). Moved by `distance` along its outward normals, it goes
+    /// back at the radius `r − distance` where those normals point away from the section's
+    /// centre (a round on a convex edge) and `r + distance` where they point at it (a fillet
+    /// in a concave one): the face moves the way it is dragged. Its middle, on the bisector of
+    /// the edge, moves `(1 / sin(α/2) − 1) distance` along its outward normal where the two
+    /// faces meet at the angle `α` on its side (`0.414 distance` at a right angle), the way the
+    /// plain offset moves it, and moving it out never takes material off. The round put back
+    /// is tangent to the two faces again, which the offset surface on the old axis is not: it
+    /// stops short of them on one side and passes through them on the other.
+    ///
+    /// Every other picked face is moved as a face, as it was before: a face `IdentifyFillet`
+    /// finds no fillet or cannot read, a half round between parallel faces, a blend of
+    /// constant chord, and one that cannot be taken off and put back (rails in pieces, a
+    /// section that is no circle or of higher continuity, a variable radius, too small to put
+    /// back, or one [`Self::recognised`] cannot read). Only a face proven a clean round takes
+    /// the round's path. A clean round picked with both faces it rolls on (an outside Shell
+    /// moves every wall) moves as a face too: the three offsets are tangent again, the round's
+    /// on its own axis.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetFailure::Collapses`] for a clean round whose new radius is not above zero,
+    /// naming the face, the distance and its radius, which the distance reaches;
+    /// [`OffsetFailure::FaceHasNoOuterFaceuse`] for a round with no outer face use; `SM_ERR`
+    /// with [`OffsetFacesRefusal::Unsupported`] for a new radius too small to put back.
+    fn picked_rounds(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<(Vec<Followed>, Vec<FaceId>)> {
+        let mut rounds = Vec::new();
+        let mut others = Vec::new();
+        for &f in faces {
+            // (a face IdentifyFillet or `recognised` cannot read is not proven a round: it
+            // moves, and the move reports what it meets)
+            let id = identify_fillet(
+                k,
+                b,
+                f,
+                &IdentifyFilletOptions {
+                    tol_3d: tol,
+                    tangency_tol_deg: TANGENCY_TOL_DEG,
+                    require_tangent: true,
+                    require_manifold: true,
+                    want_min_max_radii: false,
+                },
+            );
+            let recognised = match id {
+                Ok(id) if id.is_fillet => Self::recognised(k, b, f, &id, tol).ok(),
+                Ok(_) | Err(_) => None,
+            };
+            let Some(Recognised::Blend(mut round, bulge)) = recognised else {
+                others.push(f);
+                continue;
+            };
+            if round.solver != FilletSolverType::ConstRadius {
+                others.push(f);
+                continue;
+            }
+            // a round picked with both faces it rolls on (an outside Shell moves every wall)
+            // moves as a face: the offsets of two faces and of a round tangent to both are
+            // tangent again, the round's offset on its own axis at the radius r ± d
+            let mut rolls_on = Vec::with_capacity(2);
+            for rail in round.rails.iter().flatten() {
+                rolls_on.push(face_across(b, *rail, f)?);
+            }
+            if rolls_on
+                .iter()
+                .all(|s| s.is_some_and(|s| faces.contains(&s)))
+            {
+                others.push(f);
+                continue;
+            }
+            // the surface's normal is the face's outward one on the face use it runs with
+            let outer = crate::topology::face::p2::outer_faceuse(b, f)?.ok_or_else(|| {
+                Failure::new(OP, OffsetFailure::FaceHasNoOuterFaceuse { face: f })
+                    .with_status(SM_ERR_INVALID_INPUT)
+                    .into_error()
+            })?;
+            let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+            let away = (bulge > 0.0) == with_surface;
+            let radius = if away {
+                round.size - distance
+            } else {
+                round.size + distance
+            };
+            let positive = radius > 0.0;
+            if !positive {
+                return Err(failed(OffsetFailure::Collapses {
+                    face: f,
+                    distance,
+                    radius: round.size,
+                }));
+            }
+            if !is_radius_supported(radius, tol) {
+                return Err(self.refuse(
+                    OffsetFacesRefusal::Unsupported,
+                    "a picked round's new radius is too small for SMLib to put back",
+                    None,
+                ));
+            }
+            round.size = radius;
+            rounds.push(round);
+        }
+        Ok((rounds, others))
+    }
+
+    /// Not in the fork (solidcraft#23043): the rounds that meet a picked round at its ends,
+    /// and those that meet them, added to `blends` (the picked rounds are `blends[from..]`)
+    /// at the sizes they have. A round whose end is a mitre with another round cannot come
+    /// off alone: the two come off together, as a group ([`Self::take_off`]), and go back
+    /// together, the picked one at its new radius and the others as they were. A face
+    /// across an end is such a round where `IdentifyFillet` finds it a fillet with that
+    /// edge no rail of its own, and it is no face of `moved`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `IdentifyFillet` and of [`Self::recognised`].
+    fn with_rounds_at_their_ends(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        blends: &mut Vec<Followed>,
+        from: usize,
+        moved: &[FaceId],
+        tol: f64,
+    ) -> Result<()> {
+        let mut next = from;
+        while let Some(round) = blends.get(next) {
+            next = next.saturating_add(1);
+            let Some(face) = round.blend else {
+                continue;
+            };
+            let rails: Vec<EdgeId> = round
+                .rails
+                .iter()
+                .flatten()
+                .chain(&round.rail_pieces)
+                .copied()
+                .collect();
+            for e in face_edges(b, face)? {
+                if rails.contains(&e) {
+                    continue;
+                }
+                let Some(across) = face_across(b, e, face)? else {
+                    continue;
+                };
+                if moved.contains(&across) || blends.iter().any(|x| x.blend == Some(across)) {
+                    continue;
+                }
+                let id = identify_fillet(
+                    k,
+                    b,
+                    across,
+                    &IdentifyFilletOptions {
+                        tol_3d: tol,
+                        tangency_tol_deg: TANGENCY_TOL_DEG,
+                        require_tangent: true,
+                        require_manifold: true,
+                        want_min_max_radii: false,
+                    },
+                )?;
+                if !id.is_fillet || id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e)
+                {
+                    continue;
+                }
+                match Self::recognised(k, b, across, &id, tol)? {
+                    Recognised::Blend(followed, _) => blends.push(followed),
+                    Recognised::NoEdge => {}
+                    Recognised::Unsupported(why) => {
+                        return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Steps 2 to 6 for the blends `blends` that follow the faces marked [`MARK_MOVED`],
@@ -2707,6 +2979,7 @@ impl OffsetFacesExecutive {
         match how {
             Move::By { distance, tol } => self.move_faces(k, b, distance, tol)?,
             Move::Onto(surfaces) => Self::move_marked_onto(k, b, surfaces)?,
+            Move::Nowhere => {}
         }
         if blends.is_empty() {
             return FollowedBlendMark::remove_from_topology(b);
@@ -2978,19 +3251,24 @@ impl OffsetFacesExecutive {
     /// face it stands on when that face moved, where it was when the face stays (#24990). That
     /// is the body as modelled with the blends before the features: a blend put back by the
     /// fillet with a feature standing in its band would have the feature's wall cut it, where
-    /// the feature overhangs it.
+    /// the feature overhangs it. With `rounds`, the distance of [`Self::offset_faces`], the
+    /// faces marked [`MARK_PICKED`] are the picked rounds (solidcraft#23043): found again
+    /// once the features are off ([`Self::picked_rounds`]) and put back at their new radii
+    /// with the blends that follow.
     ///
     /// # Errors
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
     /// off, whose cap does not run into the face it stands on, whose underside does not move
-    /// or that does not join back on; the refusals and errors of the move.
+    /// or that does not join back on, or for picked rounds no longer found rounds with the
+    /// features off; the refusals and errors of the move.
     fn move_without_features(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         features: &[(Vec<FaceId>, Standing)],
         how: Move<'_>,
+        rounds: Option<f64>,
         tol: f64,
     ) -> Result<()> {
         // the faces that stay with a feature on them, marked: taking a feature off can
@@ -3048,10 +3326,28 @@ impl OffsetFacesExecutive {
             taken.push((made, *standing));
         }
 
-        // the faces moved, their blends following, as without the features
+        // the faces moved, their blends following, and the picked rounds put back at their
+        // new radii, as without the features
         let moved = marked_moved(b)?;
-        let blends = self.collect(k, b, &moved, tol)?;
-        self.follow(k, b, blends, how)?;
+        let picked = match rounds {
+            Some(distance) => {
+                let marked: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?
+                    .into_iter()
+                    .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_PICKED))
+                    .collect();
+                let (picked, others) = self.picked_rounds(k, b, &marked, distance, tol)?;
+                if marked.is_empty() || !others.is_empty() {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a picked round is no round once the features standing beside the moved faces are off",
+                        None,
+                    ));
+                }
+                picked
+            }
+            None => Vec::new(),
+        };
+        self.follow_with_picked(k, b, &moved, picked, how, tol)?;
 
         for (mut made, standing) in taken {
             FollowedBlendMark::remove_from_topology(&mut made)?;

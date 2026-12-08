@@ -28,7 +28,7 @@ use std::f64::consts::TAU;
 use super::{Budget, Clip, Dashes, Group, Invalid, Item, RECORD_LIMIT, Result, meet};
 use crate::prelude::*;
 use crate::{Aabb2, EPS};
-use solidcore_record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 
 /// How closely a curve's crossing of a clip's edge is found: the span of its last part's control
 /// points, in millimetres.

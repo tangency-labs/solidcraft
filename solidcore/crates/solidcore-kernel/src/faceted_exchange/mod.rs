@@ -10,3 +10,4 @@ pub mod mesh;
 pub mod repair;
 pub mod sweep;
 pub mod triangulate;
+pub mod winding;

@@ -6,8 +6,8 @@
 
 use std::f64::consts::TAU;
 
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError, in_range3};
 use crate::wire::{ARC_TOL, BREAK_GAP, Wire, WireArc, arc_polyline, arc_sweep, drawn_polyline, over_plane_arc_point, over_plane_point};

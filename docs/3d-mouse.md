@@ -13,15 +13,17 @@ versions. Two preferences opt into holding the model:
 - Preferences › Input › 3D mouse › **Orbit** defaults to **Classic**. Choose **Traced**
   (`space_mouse_model_pivot: true`) to turn around the model point in the middle of the view when
   the turn begins. A faint ball marks that point until the cap is back at rest. Over empty space,
-  the pivot is the middle of the bodies in view. The navigation bridge uses the same preference,
-  but picks the point each frame because device apps do not report rest.
+  the pivot is the middle of the bodies in view. The navigation bridge uses the same preference.
+  A device app's `motion` keeps the point until rest, as the cap does; its drag-like messages
+  carry no rest, so they pick the point each frame.
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target
 camera** (`space_mouse_motion: "target_camera"`) moves the camera that way instead, around the
 point the view turns about, so the model moves the other way along every axis. Each axis's
-**Invert** still reverses that axis in either model. The navigation bridge is not affected: a
-device app sends view motion, not cap motion.
+**Invert** still reverses that axis in either model. A device app's `motion` follows the motion
+model as the cap does; its drag-like messages (`axis`, `zoom`, `roll`) are view motion and are not
+affected.
 
 While editing a sketch, the cap pans and zooms without changing the sketch's initial view. After you
 adjust the view with the view navigator, the cap can rotate it too. Turn on **Turn sketches with
@@ -64,7 +66,8 @@ section then shows two jobs in each key's row, under **Press** and **Held**; a k
 is **As a short press** does its short job when held, and one that holds Shift, Ctrl or Alt has no
 held job, since the modifier stays held for as long as the key is down. On the devices we have
 measured (SpaceMouse Pro and SpaceMouse Enterprise) each row is named by the key printed on it
-(**T**, its held job **T, held**), and every key is listed from the start, also one without a job;
+(**T**, its held job **T, held**), and every key is listed from the start, also one without a job,
+in the order the keys are printed in groups (views, V1–V3, 1–12, keyboard keys, the lock key);
 others show **Button N** once it is pressed. The SpaceMouse Enterprise starts with
 the jobs printed on its keys, and T, R and F held give the bottom, left and back views. Its keys
 1–12 start with SolidCraft's commands: Create Sketch, Line, Rectangle, Circle, Dimension and
@@ -82,6 +85,9 @@ with the command's icon where it has one, while SolidCraft's window has the focu
 Buttons section shows there straight away. When the window loses the focus, smed shows its own page
 again. The display only shows the jobs: the keys run them as before. While the keys do nothing
 (Preferences, a dialog, a menu or a text field is open), its header reads "Buttons · paused".
+A key with a held job of its own shows that job's icon small in its tile's corner (a dot when the
+job has none), and a command its key would not run now, such as a sketch tool with no sketch open,
+is greyed out; nothing is greyed while the keys are paused.
 
 Older SpaceNavigators use Logitech's vendor id `046d`, so add a rule with their product id (see
 `lsusb`) instead of matching every Logitech device. A homemade device needs a rule with its own
@@ -133,3 +139,69 @@ know, is ignored:
 
 Values that aren't finite numbers count as none, and each is limited to ±10 000 per message and per
 frame. The protocol is the one the MAKMOUSE driver app uses for its add-ins.
+
+### A device app as a 3D mouse
+
+A device app can also send what a 3D mouse sends: the six axes of its cap, and its keys. These go
+through the same steps as a 3D mouse read over HID, so every 3D mouse preference applies: Motion
+model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall speed, Keep
+the horizon level, Turn sketches with the 3D mouse, calibration and the Buttons section.
+
+| Message | Meaning |
+|---|---|
+| `{"t":"motion","tx":0.0,"ty":0.0,"tz":0.0,"rx":0.25,"ry":0.0,"rz":-0.1}` | The cap's deflection on its six axes, each a share of full deflection from -1 to 1. An axis left out counts as 0. The values hold until the next `motion` or `rest`, so send one each time they change, or one per report of the device. |
+| `{"t":"rest"}` | The cap is back at rest, as a `motion` of all zeros. A Traced turn lets go of its point. |
+| `{"t":"button","key":1,"down":true}` | Key 1 to 255 went down (`"down":true`) or up (`"down":false`). It runs the job set for that key in the Buttons section, as a 3D mouse's key does. |
+
+The axes are a 3Dconnexion cap's, read without a driver profile: `tx` right, `ty` towards the user
+and `tz` down, then `rx`, `ry` and `rz` the turns about those axes (right-handed). As for a cap read
+directly, 3DxWare's object mode applies: `rx` tilts the view, `ry` rolls it and `rz` spins it.
+**Invert** in the 3D mouse settings reverses any axis that goes the wrong way for the device.
+
+A share `s` becomes the raw reading `sign(s) × (20 + 330 × |s|)`, rounded, on a cap whose full
+deflection reads 350 and whose dead zone is ±20, so the cap reads back the share that was sent.
+Shares below about 0.0015 round to rest, and shares past ±1 count as ±1. At 1× speed with the
+axis's speed at 1, a share of 1 turns the view 2 radians per second, pans 0.6 view heights per
+second and zooms by a factor of e^1.5 per second. A device that measures how fast it turns, such
+as a trackball reading its ball's rotation in radians per second (`ω`), sends `ω / 2` on each turn
+axis and the view turns as fast as the ball.
+
+A `motion` older than 0.5 s counts as rest, so a device app that stops sending without a `rest`
+does not leave the view turning; while the device moves, send at least every 0.5 s. Losing the
+connection is rest too.
+
+From the first `motion` or `button` on a connection, the app's device is the 3D mouse that
+SolidCraft reads. Preferences › Input › 3D mouse shows it as `bridge <name>`, with the name the
+app gave for its device in `hello` (else its own name), and its calibration and key jobs are saved
+under that name. A 3D mouse read through HID, spacenavd or smed waits until the device app
+disconnects or the bridge is switched off. No calibration is offered for the device app's device,
+since the app sends calibrated motion; **Calibrate** still works on it.
+
+## Rotatrix
+
+SolidCraft supports OpenAxis input from Rotatrix. Rotatrix's desktop app reads the ball and serves
+its axes to programs on the same computer over OpenAxis at `ws://localhost:6607`. Nothing else needs
+to be installed.
+
+1. Start Rotatrix's app.
+2. In Preferences › Input › 3D mouse, turn on **Navigate with a device app on this computer**. The
+   Port field is for the navigation bridge above; OpenAxis always uses 6607.
+
+The desktop app then connects to `localhost:6607` (and tries again every second while nothing
+answers), and Preferences shows **Connected** with the name Rotatrix's app gives. If a navigation
+bridge app is connected too, Preferences names that one.
+
+SolidCraft asks only for the six axis rates (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`, in radians per
+second) and the ball's buttons, and moves the view with its own 3D mouse navigation. Each rate times
+the time since the last frame is the ball's turn, and the view turns as far as the ball: 1 radian
+per second is half of a 3D mouse's full deflection (see the share rule above). Every 3D mouse
+preference applies, as for a device app's `motion`: Motion model, Orbit (Classic or Traced), each
+axis's assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with
+the 3D mouse and the Buttons section. Preferences lists the ball as `openaxis <name>`, and its key
+jobs are saved under that name. Button 1 is the lowest bit of Rotatrix's button mask.
+
+The window with focus tells Rotatrix's app so, and only that window moves. While the ball turns or a
+button changes, and for a second after, the ball is the 3D mouse that SolidCraft reads; a 3D mouse
+on USB works again once the ball rests. Turning the setting off closes the connection.
+
+SolidCraft's OpenAxis client is its own code, written from the list of OpenAxis messages.

@@ -782,6 +782,7 @@
     "call": {
       "command": "solid.extrude",
       "params": {
+        "body_name": "E",
         "to": [
           "$V",
           12.7,
@@ -790,15 +791,18 @@
       }
     },
     "field": ".to",
-    "note": "to is the underside of block U (z = 2 in); reading is the extrusion's own box over every body (placeholder)",
+    "note": "to is the underside of block U (z = 2 in); reads the top of the new body E (third in inspect.measure) so the blocks U and D do not set the box",
     "read": {
-      "bbox": "z",
-      "stat": "size"
+      "path": "bodies.2.bbox.max.2",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
     },
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 152.4,
+        "number": 50.8,
         "text": "refused",
         "unit": "refused"
       },
@@ -1175,6 +1179,7 @@
     "call": {
       "command": "solid.extrude",
       "params": {
+        "body_name": "E",
         "direction": "positive",
         "distance": "1 in",
         "to2": [
@@ -1185,15 +1190,18 @@
       }
     },
     "field": ".to2",
-    "note": "to2 is the top of block D (z = -2 in)",
+    "note": "to2 is the top of block D (z = -2 in); reads the bottom of the new body E (third in inspect.measure) so the blocks U and D do not set the box",
     "read": {
-      "bbox": "z",
-      "stat": "size"
+      "path": "bodies.2.bbox.min.2",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
     },
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 152.4,
+        "number": -50.8,
         "text": "refused",
         "unit": "refused"
       },
