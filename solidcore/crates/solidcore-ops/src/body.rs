@@ -72,8 +72,9 @@ pub(crate) struct Held {
     rays: Option<RayCache>,
     /// The point classifier the last point classification made ([`KeptClassifier`]), kept for
     /// the next while the B-rep is as it was then; any mutable access drops it, as it drops
-    /// the kept ray structure.
-    classifier: Option<KeptClassifier>,
+    /// the kept ray structure. Boxed: it holds a whole B-rep, which would otherwise make
+    /// every body larger whether it classifies points or not.
+    classifier: Option<Box<KeptClassifier>>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -456,15 +457,14 @@ impl BodyGuard<'_> {
             .classifier
             .take()
             .filter(|c| c.settings == settings && c.edits == edits);
-        let classifier = match kept {
-            Some(c) => c,
-            None => {
-                let made = KeptClassifier::new(k, &held.brep, settings, edits)?;
-                k.work_counters.add_point_classifier_made();
-                made
-            }
+        let classifier = if let Some(c) = kept {
+            c
+        } else {
+            let made = Box::new(KeptClassifier::new(k, &held.brep, settings, edits)?);
+            k.work_counters.add_point_classifier_made();
+            made
         };
-        Ok(held.classifier.insert(classifier))
+        Ok(&mut **held.classifier.insert(classifier))
     }
 
     /// Drops the kept point classifier ([`BodyGuard::kept_classifier`]), for a call whose
