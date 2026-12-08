@@ -1103,6 +1103,64 @@ mod tests {
         assert!(matches!(dimension_export(datum).2, Err(KernelError::Invalid(_))));
     }
 
+    /// A distance from a hole's or boss's centre ends on a `CENTRE_OF_SYMMETRY` derived from a shape
+    /// aspect of its cylinder face and identified with the cylinder's axis as supplemental
+    /// geometry (CAx-IF PMI recommended practice 4.1, §5.1.4).
+    #[test]
+    fn a_distance_from_a_centre_ends_on_the_axis_derived_from_its_cylinder() {
+        let from_centre = |p: &mut StepPmi| {
+            let pin = match &p.dimensions[0].measured {
+                PmiMeasured::Size { items, .. } => items[0],
+                _ => panic!("the first dimension is a size"),
+            };
+            let PmiItem::Face(pin) = pin else { panic!("the pin's face") };
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(pin)];
+            }
+        };
+        let text = dimension_export(from_centre).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let centres = named("CENTRE_OF_SYMMETRY");
+        let [(centre, _)] = centres.as_slice() else { panic!("one centre\n{text}") };
+        let locations = named("DIMENSIONAL_LOCATION");
+        assert_eq!(locations[0].1.params()[2].as_ref_id(), Some(*centre), "{text}");
+        // Derived from a shape aspect of the pin's cylinder face.
+        let deriving = named("SHAPE_ASPECT_DERIVING_RELATIONSHIP");
+        let [(_, d)] = deriving.as_slice() else { panic!("one derivation\n{text}") };
+        assert_eq!(d.params()[2].as_ref_id(), Some(*centre));
+        let source = d.params()[3].as_ref_id().unwrap();
+        let usage =
+            |aspect: u64| named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(aspect)).unwrap().1;
+        let face = ex.get(usage(source).params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(ex.get(face.params()[2].as_ref_id().unwrap()).unwrap().name(), "CYLINDRICAL_SURFACE");
+        // Identified with the pin's axis, x 60 y 15 along z, in supplemental geometry.
+        let centre_usage = usage(*centre);
+        assert_eq!(ex.get(centre_usage.params()[3].as_ref_id().unwrap()).unwrap().name(), "CONSTRUCTIVE_GEOMETRY_REPRESENTATION");
+        let axis = ex.get(centre_usage.params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(axis.name(), "AXIS1_PLACEMENT");
+        let numbers = |id: u64| -> Vec<f64> { ex.get(id).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let point = numbers(axis.params()[1].as_ref_id().unwrap());
+        let direction = numbers(axis.params()[2].as_ref_id().unwrap());
+        assert!((point[0] - 60.0).abs() < 1e-9 && (point[1] - 15.0).abs() < 1e-9, "{point:?}");
+        assert!(direction[0].abs() < 1e-12 && direction[1].abs() < 1e-12 && (direction[2].abs() - 1.0).abs() < 1e-12, "{direction:?}");
+        assert_eq!(named("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP").len(), 1, "{text}");
+        // A plane has no axis, and a centre is an end on its own.
+        let on_plane = |p: &mut StepPmi| {
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(PmiFace { body: 0, face: 0 })];
+            }
+        };
+        assert!(matches!(dimension_export(on_plane).2, Err(KernelError::Invalid(_))));
+        let with_more = move |p: &mut StepPmi| {
+            from_centre(p);
+            if let PmiMeasured::Distance { from, to } = &mut p.dimensions[1].measured {
+                from.push(to[0]);
+            }
+        };
+        assert!(matches!(dimension_export(with_more).2, Err(KernelError::Invalid(_))));
+    }
+
     fn collect_refs(p: &[p21::Param], out: &mut Vec<u64>) {
         for x in p {
             match x {
